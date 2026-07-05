@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <sstream>
 #include <utility>
@@ -14,6 +15,113 @@
 namespace dgfem {
 
 using Stage = DGSolverBase::Stage;
+
+namespace {
+
+// Vector-space helpers for StateVector = std::vector<Eigen::MatrixXd> (block per element).
+using SV = std::vector<Eigen::MatrixXd>;
+
+double sv_dot(const SV& a, const SV& b) {
+    double s = 0.0;
+    for (size_t e = 0; e < a.size(); ++e) {
+        s += (a[e].array() * b[e].array()).sum();
+    }
+    return s;
+}
+
+double sv_norm(const SV& a) {
+    return std::sqrt(sv_dot(a, a));
+}
+
+SV sv_zero_like(const SV& a) {
+    SV r(a.size());
+    for (size_t e = 0; e < a.size(); ++e) {
+        r[e] = Eigen::MatrixXd::Zero(a[e].rows(), a[e].cols());
+    }
+    return r;
+}
+
+// r = a*x + b*y
+SV sv_lin(double a, const SV& x, double b, const SV& y) {
+    SV r(x.size());
+    for (size_t e = 0; e < x.size(); ++e) {
+        r[e] = a * x[e] + b * y[e];
+    }
+    return r;
+}
+
+// y += a*x
+void sv_axpy(double a, const SV& x, SV& y) {
+    for (size_t e = 0; e < x.size(); ++e) {
+        y[e] += a * x[e];
+    }
+}
+
+// Identity "preconditioner" (no-op), used when no better one is available.
+SV identity_pinv(const SV& v) {
+    return v;
+}
+
+// Right-preconditioned, matrix-free BiCGStab solving Aop(x) = b starting from x = 0, with
+// preconditioner application y = Pinv(v) approximating (A^-1) v. Reports whether the
+// requested tolerance was actually reached (converged_out) and the achieved relative
+// residual (final_resid_out = ||r|| / ||b||) so callers can detect and react to failure
+// instead of silently trusting a possibly-garbage result (see imex_euler_step).
+template <typename Op, typename Precond>
+SV bicgstab(Op&& Aop, Precond&& Pinv, const SV& b, double tol, int max_iter, int& iters_out,
+            bool& converged_out, double& final_resid_out) {
+    SV x = sv_zero_like(b);
+    SV r = b;  // residual with x0 = 0
+    SV r0 = r;
+    SV p = sv_zero_like(b);
+    SV v = sv_zero_like(b);
+    double rho_old = 1.0, alpha = 1.0, omega = 1.0;
+    const double bnorm = std::max(sv_norm(b), 1e-30);
+    iters_out = 0;
+    converged_out = false;
+    final_resid_out = sv_norm(r) / bnorm;
+
+    for (int k = 0; k < max_iter; ++k) {
+        iters_out = k + 1;
+        const double rho = sv_dot(r0, r);
+        if (std::abs(rho) < 1e-300) {
+            break;
+        }
+        const double beta = (rho / rho_old) * (alpha / omega);
+        for (size_t e = 0; e < p.size(); ++e) {
+            p[e] = r[e] + beta * (p[e] - omega * v[e]);
+        }
+        SV y = Pinv(p);
+        v = Aop(y);
+        alpha = rho / sv_dot(r0, v);
+        SV s = sv_lin(1.0, r, -alpha, v);
+        final_resid_out = sv_norm(s) / bnorm;
+        if (final_resid_out < tol) {
+            sv_axpy(alpha, y, x);
+            converged_out = true;
+            break;
+        }
+        SV z = Pinv(s);
+        SV t = Aop(z);
+        const double tt = sv_dot(t, t);
+        omega = (tt > 1e-300) ? sv_dot(t, s) / tt : 0.0;
+        sv_axpy(alpha, y, x);
+        sv_axpy(omega, z, x);
+        r = sv_lin(1.0, s, -omega, t);
+        final_resid_out = sv_norm(r) / bnorm;
+        if (final_resid_out < tol) {
+            converged_out = true;
+            break;
+        }
+        if (std::abs(omega) < 1e-300) {
+            break;
+        }
+        rho_old = rho;
+    }
+    return x;
+}
+
+}  // namespace
 
 CompressibleDGSolverBase::CompressibleDGSolverBase(std::shared_ptr<DGMesh> mesh,
                                                    std::shared_ptr<EulerWeakFormulation> weak_form,
@@ -110,6 +218,162 @@ CompressibleDGSolverBase::time_step_ssp_rk3(const StateVector& u_n, double dt) c
         return apply_mass_inv(assemble_residual(u));
     };
     return SSP_RK::step_rk3<StateVector>(u_n, dt, rhs_func);
+}
+
+void CompressibleDGSolverBase::ensure_element_coloring() const {
+    if (!element_colors_.empty()) {
+        return;
+    }
+    const int n_elem = mesh_->get_n_elements();
+    element_colors_.assign(n_elem, -1);
+    int max_color = -1;
+    std::vector<bool> used;
+    for (int e = 0; e < n_elem; ++e) {
+        std::fill(used.begin(), used.end(), false);
+        for (const auto& nf : mesh_->get_element_neighbors(e)) {
+            const int nbr = nf.first;
+            if (nbr >= 0 && nbr < n_elem && element_colors_[nbr] >= 0) {
+                const int c = element_colors_[nbr];
+                if (c >= static_cast<int>(used.size())) {
+                    used.resize(c + 1, false);
+                }
+                used[c] = true;
+            }
+        }
+        int c = 0;
+        while (c < static_cast<int>(used.size()) && used[c]) {
+            ++c;
+        }
+        element_colors_[e] = c;
+        max_color = std::max(max_color, c);
+    }
+    n_element_colors_ = max_color + 1;
+
+    std::ostringstream oss;
+    oss << "Built element coloring for IMEX block-Jacobi preconditioner: " << n_element_colors_
+        << " colors over " << n_elem << " elements.";
+    log(Stage::Setup, oss.str());
+}
+
+CompressibleDGSolverBase::StateVector
+CompressibleDGSolverBase::imex_euler_step(const StateVector& u_n, double dt) const {
+    // Explicit right-hand side: dt * M^{-1} * R_full(u_n)  (convection + viscous at u_n).
+    StateVector rhs = apply_mass_inv(assemble_residual(u_n));
+    for (auto& block : rhs) {
+        block *= dt;
+    }
+
+    // Baseline viscous residual for the matrix-free viscous Jacobian.
+    StateVector R_visc_U;
+    assembler_->assemble_viscous_residual(u_n, R_visc_U);
+    const double u_norm = sv_norm(u_n);
+
+    // Apply A = I - dt * M^{-1} * J_visc, with J_visc*v approximated by a directional
+    // derivative of the viscous residual: J_visc*v ~ (R_visc(u_n + eps*v) - R_visc(u_n))/eps.
+    auto A_op = [&](const StateVector& v) -> StateVector {
+        const double v_norm = sv_norm(v);
+        if (v_norm < 1e-300) {
+            return v;  // A(0) = 0
+        }
+        const double eps = 1.0e-7 * (1.0 + u_norm) / v_norm;
+        StateVector u_pert = sv_lin(1.0, u_n, eps, v);
+        StateVector R_pert;
+        assembler_->assemble_viscous_residual(u_pert, R_pert);
+        StateVector dR(R_pert.size());
+        for (size_t e = 0; e < R_pert.size(); ++e) {
+            dR[e] = (R_pert[e] - R_visc_U[e]) / eps;
+        }
+        StateVector Jv = apply_mass_inv(dR);  // M^{-1} J_visc v
+        return sv_lin(1.0, v, -dt, Jv);       // v - dt * M^{-1} J_visc v
+    };
+
+    // Block-Jacobi preconditioner: for each element, extract its own local diagonal block of
+    // A_op via finite-difference probes, using a graph coloring so same-colored elements never
+    // share a face. This is essential, not optional: a naive "perturb every element the same
+    // way" probe would exactly cancel the SIPG jump terms (jump = self - neighbor, and both
+    // sides would move identically), erasing precisely the penalty stiffness that dominates
+    // this operator's conditioning and is the reason unpreconditioned BiCGStab was observed to
+    // fail to converge (hitting the iteration cap) and in some cases diverge outright on
+    // meshes larger than the ~80-250 element scale the existing gtests happened to use.
+    ensure_element_coloring();
+    const int n_elem = static_cast<int>(u_n.size());
+    const int n_basis = static_cast<int>(u_n[0].rows());
+    const int n_vars = static_cast<int>(u_n[0].cols());
+    const int n_local = n_basis * n_vars;
+
+    std::vector<Eigen::MatrixXd> block(n_elem, Eigen::MatrixXd::Identity(n_local, n_local));
+    for (int c = 0; c < n_element_colors_; ++c) {
+        for (int j = 0; j < n_local; ++j) {
+            StateVector probe = sv_zero_like(u_n);
+            for (int e = 0; e < n_elem; ++e) {
+                if (element_colors_[e] == c) {
+                    probe[e](j % n_basis, j / n_basis) = 1.0;
+                }
+            }
+            StateVector response = A_op(probe);
+            for (int e = 0; e < n_elem; ++e) {
+                if (element_colors_[e] == c) {
+                    Eigen::Map<Eigen::VectorXd> col(response[e].data(), n_local);
+                    block[e].col(j) = col;
+                }
+            }
+        }
+    }
+
+    std::vector<Eigen::PartialPivLU<Eigen::MatrixXd>> block_lu(n_elem);
+    for (int e = 0; e < n_elem; ++e) {
+        block_lu[e].compute(block[e]);
+    }
+
+    auto Pinv = [&](const StateVector& v) -> StateVector {
+        StateVector result(v.size());
+        for (int e = 0; e < n_elem; ++e) {
+            Eigen::Map<const Eigen::VectorXd> flat(v[e].data(), n_local);
+            Eigen::VectorXd solved = block_lu[e].solve(flat);
+            result[e] = Eigen::Map<const Eigen::MatrixXd>(solved.data(), n_basis, n_vars);
+        }
+        return result;
+    };
+
+    int iters = 0;
+    bool converged = false;
+    double final_resid = 0.0;
+    StateVector dU = bicgstab(A_op, Pinv, rhs, 1.0e-7, 200, iters, converged, final_resid);
+
+    // Safety guard: never trust an unconverged or blown-up correction. If the (preconditioned)
+    // solve still failed to reach tolerance, or produced a correction far larger than the
+    // explicit residual it's supposed to only mildly correct, reject it and fall back to the
+    // plain explicit residual (equivalent to a bounded forward-Euler sub-step) instead of
+    // silently injecting garbage into the solution -- this is what let the earlier failure go
+    // undetected in the first place.
+    //
+    // The block-Jacobi preconditioner above is a *local* preconditioner: it captures each
+    // element's own SIPG penalty/viscous stiffness but not the coupling to its neighbors. That
+    // makes it very effective when dt*mu/h^2 is moderate (observed: 12-13 BiCGStab iterations
+    // to 1e-7 at dt=1e-3 on a dx=0.1 mesh with mu=0.05), but it can still fail to converge
+    // within the iteration cap if dt is pushed large enough that the implicit system is
+    // dominated by long-range (neighbor-to-neighbor) coupling a purely local preconditioner
+    // can't see (observed: non-convergence at dt=1e-2 on the same mesh, block norm ~8x
+    // larger). That's an inherent limitation of block-Jacobi, not a bug -- a fully robust fix
+    // for arbitrarily large dt would need a multigrid-type preconditioner. Until then, this
+    // guard is the backstop: it trades away the larger-dt benefit for that one step rather
+    // than risk correctness.
+    const double rhs_norm = sv_norm(rhs);
+    const double dU_norm = sv_norm(dU);
+    const bool blew_up = dU_norm > 10.0 * std::max(rhs_norm, 1e-30);
+    if (!converged || blew_up) {
+        std::ostringstream oss;
+        oss << "WARNING: IMEX viscous solve "
+            << (converged ? "converged but produced a suspiciously large correction"
+                          : "did not converge")
+            << " (iters=" << iters << ", relative residual=" << final_resid
+            << ", ||dU||/||rhs||=" << dU_norm / std::max(rhs_norm, 1e-30)
+            << "). Falling back to the explicit update for this step.";
+        log(Stage::TimeStep, oss.str());
+        dU = rhs;
+    }
+
+    return sv_lin(1.0, u_n, 1.0, dU);  // u_n + dU
 }
 
 double CompressibleDGSolverBase::compute_max_cfl(const StateVector& u_coeffs, double dt) const {
@@ -280,7 +544,7 @@ std::vector<Eigen::MatrixXd> CompressibleDGSolverBase::run_time_integration(
         }
 
         const auto step_start = std::chrono::high_resolution_clock::now();
-        u_current = time_step_ssp_rk3(u_current, dt);
+        u_current = use_imex_ ? imex_euler_step(u_current, dt) : time_step_ssp_rk3(u_current, dt);
         const auto step_end = std::chrono::high_resolution_clock::now();
         total_timestep_time += std::chrono::duration<double>(step_end - step_start).count();
         t += dt;

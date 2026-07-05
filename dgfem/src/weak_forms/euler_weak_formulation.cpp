@@ -258,8 +258,9 @@ Eigen::MatrixXd EulerWeakFormulation::boundary_face_residual(
                 U_R_q = U_L_q;
             }
         } else if (bc->get_type() == BCTypeEuler::OUTLET) {
-            const Eigen::Vector4d U_bc = bc->evaluate(x_q);
-            const Eigen::Vector4d W_bc = conserved_to_primitive(U_bc, gamma_);
+            // Convention: OUTLET prescribes the target state in PRIMITIVE variables
+            // [rho, u, v, p], consistent with INLET and NO_SLIP_WALL.
+            const Eigen::Vector4d W_bc = bc->evaluate(x_q);
 
             const double un_L = W_L_q[1] * normal[0] + W_L_q[2] * normal[1];
 
@@ -272,7 +273,7 @@ Eigen::MatrixXd EulerWeakFormulation::boundary_face_residual(
             } else {
                 // Incoming flow at the outlet: fall back to the prescribed exterior state so the
                 // boundary behaves like an inlet aligned with the far-field direction.
-                U_R_q = U_bc;
+                U_R_q = primitive_to_conserved(W_bc, gamma_);
             }
         } else if (bc->get_type() == BCTypeEuler::PERIODIC) {
             throw std::runtime_error("PERIODIC BC encountered in boundary_face_residual - periodic "

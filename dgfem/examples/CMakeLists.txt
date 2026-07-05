@@ -35,3 +35,11 @@ target_link_libraries(high_order_test dgfem)
 # von Kármán vortex street test example
 add_executable(von_karman_test von_karman_test.cpp)
 target_link_libraries(von_karman_test dgfem)
+
+# Viscous von Kármán vortex street (real no-slip separation, Re=100 benchmark)
+add_executable(von_karman_viscous_test von_karman_viscous_test.cpp)
+target_link_libraries(von_karman_viscous_test dgfem)
+
+# Viscous Taylor-Green vortex (genuine decay, validated IMEX physics, finer visualization mesh)
+add_executable(taylor_green_viscous_example taylor_green_viscous_example.cpp)
+target_link_libraries(taylor_green_viscous_example dgfem)

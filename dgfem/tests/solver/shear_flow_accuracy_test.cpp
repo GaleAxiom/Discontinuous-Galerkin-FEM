@@ -92,7 +92,7 @@ TEST_F(NavierStokesShearFlowAccuracyTest, MaintainsManufacturedShearProfile) {
     constexpr double gamma = 1.4;
     constexpr double mu = 5.0e-6;
     constexpr double prandtl = 0.72;
-    constexpr double penalty = 10000.0;
+    constexpr double penalty = 10.0;  // SIPG penalty prefactor (eta = penalty*mu*p^2/h)
 
     constexpr double dx = 0.05;
     constexpr int order = 2;

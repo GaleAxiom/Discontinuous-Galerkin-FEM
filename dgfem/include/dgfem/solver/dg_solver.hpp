@@ -226,6 +226,15 @@ public:
 
     [[nodiscard]] const Eigen::SparseMatrix<double>& get_system_matrix() const override;
 
+    /**
+     * @brief Enable IMEX time stepping: the (stiff, parabolic) viscous term is treated
+     *        implicitly while the convective term stays explicit. This removes the
+     *        dt ~ h^2 viscous stability restriction; dt is then limited only by the
+     *        (much milder) convective CFL. No effect on inviscid (Euler) solves.
+     */
+    void set_implicit_viscous(bool enable) noexcept { use_imex_ = enable; }
+    [[nodiscard]] bool implicit_viscous() const noexcept { return use_imex_; }
+
 protected:
     CompressibleDGSolverBase(std::shared_ptr<DGMesh> mesh,
                              std::shared_ptr<EulerWeakFormulation> weak_form,
@@ -237,6 +246,22 @@ protected:
     [[nodiscard]] StateVector
     project_initial_condition(std::function<Eigen::Vector4d(const Eigen::Vector2d&)> u0_func);
     [[nodiscard]] StateVector time_step_ssp_rk3(const StateVector& u_n, double dt) const;
+
+    /**
+     * @brief One linearly-implicit IMEX-Euler step. Solves
+     *        (I - dt * M^{-1} J_visc) dU = dt * M^{-1} R_full(u_n)
+     *        with the viscous Jacobian J_visc applied matrix-free (directional derivative
+     *        of the viscous residual) via BiCGStab. Returns u_n + dU.
+     */
+    [[nodiscard]] StateVector imex_euler_step(const StateVector& u_n, double dt) const;
+
+    /**
+     * @brief Lazily compute (and cache) a greedy graph coloring of the mesh elements, such
+     *        that no two face-neighboring elements (including periodic pairs) share a color.
+     *        Used to build a block-Jacobi preconditioner for imex_euler_step's BiCGStab solve.
+     */
+    void ensure_element_coloring() const;
+
     [[nodiscard]] double compute_max_cfl(const StateVector& u_coeffs, double dt) const;
     [[nodiscard]] std::vector<Eigen::MatrixXd>
     run_time_integration(std::function<Eigen::Vector4d(const Eigen::Vector2d&)> initial_condition,
@@ -251,6 +276,13 @@ private:
     std::vector<Eigen::MatrixXd> M_inv_blocks_;
     std::string solver_label_;
     mutable StateVector residual_buffer_;
+    bool use_imex_{false};
+    // Greedy graph coloring of mesh elements (no two face-neighbors share a color), used to
+    // build a block-Jacobi preconditioner for the IMEX viscous solve. Cached lazily on first
+    // use since it only depends on mesh connectivity (including periodic pairing), which is
+    // fixed once the mesh is fully configured.
+    mutable std::vector<int> element_colors_;
+    mutable int n_element_colors_{0};
 
     [[nodiscard]] std::vector<Eigen::MatrixXd>
     flatten_frames(const std::vector<StateVector>& frames) const;

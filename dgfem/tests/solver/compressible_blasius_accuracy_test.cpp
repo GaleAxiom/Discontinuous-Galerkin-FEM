@@ -10,8 +10,11 @@
 
 #include <algorithm>
 #include <array>
+#include <fstream>
 #include <iostream>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -206,7 +209,7 @@ TEST_F(NavierStokesBlasiusAccuracyTest, MaintainsCompressibleBlasiusProfile) {
     constexpr double gamma = 1.4;
     constexpr double mu = 5.0e-5;
     constexpr double prandtl = 0.72;
-    constexpr double penalty = 10000.0;
+    constexpr double penalty = 10.0;  // SIPG penalty prefactor (eta = penalty*mu*p^2/h)
     constexpr double mach_inf = 0.3;
     constexpr double T_inf = 1.0;
     constexpr double T_wall = 1.15;
@@ -222,16 +225,39 @@ TEST_F(NavierStokesBlasiusAccuracyTest, MaintainsCompressibleBlasiusProfile) {
     auto space = std::make_shared<DGSpace>(mesh->get_element_type(), order);
     mesh->initialize_dg_space(space, 4);
 
-    auto blasius_bc = std::make_shared<BoundaryConditionEuler>(
+    // Physical flat-plate boundary-layer conditions:
+    //   Bottom = no-slip isothermal wall, Left = inlet (Blasius profile),
+    //   Right = outlet, Top = free-stream edge (far-field).
+    // INLET/OUTLET/NO_SLIP_WALL take primitive [rho, u, v, p]; FAR_FIELD takes conserved.
+    auto inlet_bc = std::make_shared<BoundaryConditionEuler>(
+        BCTypeEuler::INLET, [exact](const Eigen::Vector2d& x) { return exact.primitive(x); });
+    auto outlet_bc = std::make_shared<BoundaryConditionEuler>(
+        BCTypeEuler::OUTLET, [exact](const Eigen::Vector2d& x) { return exact.primitive(x); });
+    auto wall_bc = std::make_shared<BoundaryConditionEuler>(
+        BCTypeEuler::NO_SLIP_WALL,
+        [exact](const Eigen::Vector2d& x) { return exact.primitive(x); });
+    auto top_bc = std::make_shared<BoundaryConditionEuler>(
         BCTypeEuler::FAR_FIELD, [exact](const Eigen::Vector2d& x) { return exact.conserved(x); });
 
-    for (const auto& [name, _] : mesh->get_boundary_tags()) {
-        mesh->set_boundary_condition_euler(name, blasius_bc);
-    }
+    const auto& tags = mesh->get_boundary_tags();
+    const auto set_bc_if_exists = [&](std::string_view tag,
+                                      const std::shared_ptr<BoundaryConditionEuler>& bc) {
+        auto it = tags.find(std::string(tag));
+        if (it != tags.end()) {
+            mesh->set_boundary_condition_euler(it->first, bc);
+        }
+    };
+
+    const auto apply_boundary_conditions = [&]() {
+        set_bc_if_exists("Left", inlet_bc);
+        set_bc_if_exists("Right", outlet_bc);
+        set_bc_if_exists("Bottom", wall_bc);
+        set_bc_if_exists("Top", top_bc);
+    };
+
+    apply_boundary_conditions();
     mesh->build_precomputed_faces();
-    for (const auto& [name, _] : mesh->get_boundary_tags()) {
-        mesh->set_boundary_condition_euler(name, blasius_bc);
-    }
+    apply_boundary_conditions();
 
     constexpr double dt = 2.0e-6;
     constexpr double T_final = 2.0e-4;
@@ -253,6 +279,52 @@ TEST_F(NavierStokesBlasiusAccuracyTest, MaintainsCompressibleBlasiusProfile) {
     } else {
         const std::filesystem::path vtk_base = output_dir / "compressible_blasius_profile";
         VTKWriter::write_euler_solution(mesh, final_frame, vtk_base.string(), gamma, 4);
+    }
+
+    // Dump the velocity profile at a mid-plate station so the Blasius shape can be inspected.
+    {
+        auto space = mesh->get_dg_space();
+        auto mapping = space->get_mapping();
+        const auto& phi = space->get_volume_basis_values();
+        const auto& quad_pts = space->get_volume_quad()->points;
+        const int n_basis = space->get_basis()->get_n_basis();
+        const double x_station = 0.30;
+        const double x_tol = 0.011;  // ~half an element in x
+        const double U_inf = mach_inf * std::sqrt(gamma * kGasConstant * T_inf);
+        const double nu_edge = mu / (p_inf / (kGasConstant * T_inf));
+
+        std::vector<std::array<double, 5>> samples;  // eta, y, u_num/U, u_exact/U, v_num
+        for (int elem = 0; elem < mesh->get_n_elements(); ++elem) {
+            Eigen::MatrixXd verts(mesh->get_elements().cols(), 2);
+            for (int i = 0; i < verts.rows(); ++i) {
+                verts.row(i) = mesh->get_vertices().row(mesh->get_elements()(elem, i));
+            }
+            for (int q = 0; q < quad_pts.rows(); ++q) {
+                Eigen::Vector2d xp = mapping->map_to_physical(verts, quad_pts.row(q));
+                if (std::abs(xp[0] - x_station) > x_tol) {
+                    continue;
+                }
+                Eigen::Vector4d U_num = Eigen::Vector4d::Zero();
+                for (int i = 0; i < n_basis; ++i) {
+                    for (int v = 0; v < 4; ++v) {
+                        U_num[v] += final_frame(elem, i * 4 + v) * phi(q, i);
+                    }
+                }
+                Eigen::Vector4d W_num = conserved_to_primitive(U_num, gamma);
+                Eigen::Vector4d W_ex = exact.primitive(xp);
+                double eta = xp[1] * std::sqrt(U_inf / (2.0 * nu_edge * xp[0]));
+                samples.push_back({eta, xp[1], W_num[1] / U_inf, W_ex[1] / U_inf, W_num[2]});
+            }
+        }
+        std::sort(samples.begin(), samples.end(),
+                  [](const auto& a, const auto& b) { return a[0] < b[0]; });
+        std::ofstream csv("blasius_profile.csv");
+        csv << "eta,y,u_num_over_Uinf,u_exact_over_Uinf,v_num\n";
+        for (const auto& s : samples) {
+            csv << s[0] << "," << s[1] << "," << s[2] << "," << s[3] << "," << s[4] << "\n";
+        }
+        std::cout << "Wrote blasius_profile.csv (" << samples.size()
+                  << " samples at x=" << x_station << ")" << std::endl;
     }
 
     std::array<double, 4> errors{};

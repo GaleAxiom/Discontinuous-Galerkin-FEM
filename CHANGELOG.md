@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Compressible Navier–Stokes solver** (`NavierStokesDGSolver`): viscous Newtonian
+  stress and Fourier heat conduction on top of the Euler convective operator,
+  discretized with a Symmetric Interior Penalty (SIPG) DG scheme
+  (`NavierStokesWeakFormulation`)
+- **IMEX time integration** for the compressible solvers: the stiff (parabolic)
+  viscous term can be treated implicitly while convection stays explicit, removing
+  the `dt ~ h^2` viscous stability restriction. Enabled via
+  `CompressibleDGSolverBase::set_implicit_viscous(true)`; the implicit solve is
+  matrix-free (viscous Jacobian applied by directional derivative) via BiCGStab
+- Viscous accuracy tests: compressible Blasius boundary layer, manufactured shear
+  flow, and viscous Taylor–Green vortex (kinetic-energy decay rate vs `4 nu`)
 - Comprehensive CI/CD pipeline with 10+ GitHub Actions workflows
 - Docker Compose configuration for easier local development
 - Multi-stage Dockerfile with development and production variants
@@ -30,7 +41,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Enhanced README with workflow badges and better structure
 
 ### Fixed
+- Euler `OUTLET` boundary condition now interprets `bc->evaluate()` as primitive
+  variables `[rho, u, v, p]`, consistent with `INLET` and `NO_SLIP_WALL`
 - Docker layer caching for improved build performance
+
+### Removed
+- Orphaned/duplicate test files (`aspect_ratio_test.cpp`, `test_vtk_writer.cpp`)
 
 ## Previous Versions
 

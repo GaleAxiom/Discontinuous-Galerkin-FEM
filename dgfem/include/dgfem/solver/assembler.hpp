@@ -59,6 +59,15 @@ public:
                                  std::vector<Eigen::MatrixXd>& residuals_out);
 
     /**
+     * @brief Assemble ONLY the viscous part of the residual (for IMEX time stepping).
+     *
+     * Returns zeros when the weak formulation has no viscous terms. Used to apply the
+     * viscous Jacobian matrix-free in the implicit viscous solve.
+     */
+    void assemble_viscous_residual(const std::vector<Eigen::MatrixXd>& u_coeffs,
+                                   std::vector<Eigen::MatrixXd>& residuals_out);
+
+    /**
      * @brief Get the weak formulation type
      */
     [[nodiscard]] std::string get_weak_form_type() const;

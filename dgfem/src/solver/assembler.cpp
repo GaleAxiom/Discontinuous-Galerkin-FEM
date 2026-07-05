@@ -278,4 +278,48 @@ void DGAssembler::assemble_euler_residual(const std::vector<Eigen::MatrixXd>& u_
     }
 }
 
+void DGAssembler::assemble_viscous_residual(const std::vector<Eigen::MatrixXd>& u_coeffs,
+                                            std::vector<Eigen::MatrixXd>& residuals_out) {
+    const int n_elem = mesh_->get_n_elements();
+    const int n_basis = dg_space_->get_basis()->get_n_basis();
+    const int n_vars = 4;
+
+    residuals_out.resize(n_elem);
+    for (int elem_id = 0; elem_id < n_elem; ++elem_id) {
+        auto& r = residuals_out[elem_id];
+        if (r.rows() != n_basis || r.cols() != n_vars) {
+            r.resize(n_basis, n_vars);
+        }
+        r.setZero();
+    }
+
+    if (!euler_weak_form_ || !euler_weak_form_->has_viscous_terms()) {
+        return;
+    }
+
+    for (int elem_id = 0; elem_id < n_elem; ++elem_id) {
+        const auto& elem_data = mesh_->get_element_data(elem_id);
+        residuals_out[elem_id] +=
+            euler_weak_form_->viscous_volume_residual(u_coeffs[elem_id], elem_data, dg_space_);
+    }
+
+    for (const auto& face : mesh_->get_interior_faces()) {
+        const auto& face_data_L = mesh_->get_element_face_data(face.elem_L, face.face_L);
+        const auto& face_data_R = mesh_->get_element_face_data(face.elem_R, face.face_R);
+        auto [R_visc_L, R_visc_R] = euler_weak_form_->viscous_interior_face_residual(
+            u_coeffs[face.elem_L], u_coeffs[face.elem_R], face_data_L, face_data_R, dg_space_,
+            face.permutation);
+        residuals_out[face.elem_L] += R_visc_L;
+        residuals_out[face.elem_R] += R_visc_R;
+    }
+
+    for (const auto& face : mesh_->get_boundary_face_data()) {
+        if (face.bc_euler) {
+            const auto& face_data = mesh_->get_element_face_data(face.elem_L, face.face_L);
+            residuals_out[face.elem_L] += euler_weak_form_->viscous_boundary_face_residual(
+                u_coeffs[face.elem_L], face_data, face.bc_euler, dg_space_);
+        }
+    }
+}
+
 }  // namespace dgfem
