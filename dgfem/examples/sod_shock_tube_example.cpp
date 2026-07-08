@@ -186,9 +186,9 @@ int main(int argc, char** argv) {
             std::cout << "  " << std::setw(3) << var_names[v] << " | " << std::scientific
                       << std::setprecision(4) << std::setw(13) << unlimited.l2_rel[v] << " | "
                       << std::setw(13) << old_minmod.l2_rel[v] << " | " << std::setw(16)
-                      << indicator_weno.l2_rel[v] << " | " << std::setw(12)
-                      << unlimited.max_err[v] << " | " << std::setw(14) << old_minmod.max_err[v]
-                      << " | " << std::setw(18) << indicator_weno.max_err[v] << std::endl;
+                      << indicator_weno.l2_rel[v] << " | " << std::setw(12) << unlimited.max_err[v]
+                      << " | " << std::setw(14) << old_minmod.max_err[v] << " | " << std::setw(18)
+                      << indicator_weno.max_err[v] << std::endl;
         }
         std::cout
             << "\n  (unlimited: no shock-capturing, so Gibbs oscillations near the shock/contact\n"

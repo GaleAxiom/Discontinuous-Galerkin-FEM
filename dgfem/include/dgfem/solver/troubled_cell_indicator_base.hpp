@@ -10,6 +10,7 @@
 #include "dgfem/solver/neighbor_connectivity.hpp"
 
 #include <cstdint>
+
 #include <string>
 #include <vector>
 
@@ -28,11 +29,9 @@ public:
     // indicator actually limits (this pass: x-extent).
     // Returns one flag per element (u.size() long); boundary elements (missing an interior
     // neighbor on the relevant axis) are always 0/untroubled.
-    [[nodiscard]] virtual std::vector<std::uint8_t>
-    detect_troubled_cells(const std::vector<DView2>& u,
-                         const NeighborConnectivity& neighbor_connectivity,
-                         const std::vector<double>& element_length, int n_vars,
-                         double gamma) const = 0;
+    [[nodiscard]] virtual std::vector<std::uint8_t> detect_troubled_cells(
+        const std::vector<DView2>& u, const NeighborConnectivity& neighbor_connectivity,
+        const std::vector<double>& element_length, int n_vars, double gamma) const = 0;
 };
 
 // Trivial indicator: flags every element that has both x-neighbors present, regardless of
@@ -42,11 +41,9 @@ public:
 class AlwaysTroubledIndicator : public TroubledCellIndicator {
 public:
     [[nodiscard]] std::string get_type() const override { return "AlwaysTroubled"; }
-    [[nodiscard]] std::vector<std::uint8_t>
-    detect_troubled_cells(const std::vector<DView2>& u,
-                         const NeighborConnectivity& neighbor_connectivity,
-                         const std::vector<double>& element_length, int n_vars,
-                         double gamma) const override;
+    [[nodiscard]] std::vector<std::uint8_t> detect_troubled_cells(
+        const std::vector<DView2>& u, const NeighborConnectivity& neighbor_connectivity,
+        const std::vector<double>& element_length, int n_vars, double gamma) const override;
 };
 
 }  // namespace dgfem

@@ -18,7 +18,11 @@
 #include <Kokkos_Core.hpp>
 #include <cmath>
 
+#include <algorithm>
+#include <array>
+#include <initializer_list>
 #include <stdexcept>
+#include <vector>
 
 namespace dgfem {
 
@@ -104,6 +108,128 @@ inline Vec4& operator-=(Vec4& a, const Vec4& b) {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
 }
 [[nodiscard]] inline double norm(const Vec4& a) {
+    return std::sqrt(dot(a, a));
+}
+
+// --- DynVec: small-buffer-optimized dynamic-width state vector ------------------------
+//
+// Generalizes Vec4's per-quadrature-point conserved/primitive tuple to a runtime width
+// n_vars = 4 + N (e.g. 6 for a k-omega SST state: [rho, rho*u, rho*v, E, rho*k, rho*omega]).
+// Same operator surface as Vec4 (+, -, scalar*, unary-, +=, -=, dot, norm) so call sites read
+// the same way; this is a drop-in replacement for Vec4 as the *outer* per-quadrature-point
+// container, not a new calling convention. Genuinely fixed-width-4 physics (the Euler flux
+// Jacobian, the primitive<->conserved conversion) keeps using Vec4 internally -- DynVec's job
+// is only to carry however many variables actually exist through the generic plumbing around
+// that fixed-4 core (quadrature-point interpolation, boundary conditions, the public IC/BC
+// callback signature), the same split cell_average_primitives() in euler_eigensystem.cpp
+// already uses one layer up (build a Vec4 from indices 0-3, run it through the unchanged
+// 4-wide conversion, loop v>=4 generically for passives).
+//
+// Deliberately NOT a plain std::vector<double>: every arithmetic op below would then
+// heap-allocate a fresh vector, and this type lives inside per-quadrature-point, per-RK-stage
+// hot loops (thousands to millions of evaluations per solve). Inline storage covers n_vars up
+// to kInlineCapacity (8: Euler's 4 + up to 4 extra transport scalars, comfortably covering
+// k-omega's 6) with zero heap allocation; only n_vars > 8 spills to a heap buffer, which no
+// currently-planned physics needs -- if you're hitting this, revisit kInlineCapacity rather
+// than silently taking the allocation hit in a hot loop.
+class DynVec {
+public:
+    static constexpr int kInlineCapacity = 8;
+
+    explicit DynVec(int n) : n_(n) {
+        if (n_ > kInlineCapacity) {
+            heap_.assign(n_, 0.0);
+        } else {
+            inline_.fill(0.0);
+        }
+    }
+
+    DynVec(std::initializer_list<double> vals) : DynVec(static_cast<int>(vals.size())) {
+        std::copy(vals.begin(), vals.end(), data());
+    }
+
+    // Deliberately implicit (not `explicit`): every existing call site across the codebase that
+    // builds a plain 4-variable Euler/NS state as `Vec4{rho, rho*u, rho*v, E}` -- boundary
+    // condition constructors, initial-condition callbacks -- keeps compiling unchanged once
+    // those signatures are generalized to take a DynVec, since the compiler performs this one
+    // user-defined conversion automatically at the call site. Widens a fixed-4 tuple to an
+    // n_vars=4 DynVec with no passive scalars; a caller that needs k-omega's extra rho*k/
+    // rho*omega entries constructs a DynVec directly instead.
+    DynVec(const Vec4& v) : DynVec(4) {  // NOLINT(google-explicit-constructor)
+        for (int i = 0; i < 4; ++i) {
+            (*this)[i] = v[i];
+        }
+    }
+
+    [[nodiscard]] int size() const noexcept { return n_; }
+    [[nodiscard]] double& operator[](int i) noexcept { return data()[i]; }
+    [[nodiscard]] double operator[](int i) const noexcept { return data()[i]; }
+
+private:
+    [[nodiscard]] double* data() noexcept {
+        return n_ > kInlineCapacity ? heap_.data() : inline_.data();
+    }
+    [[nodiscard]] const double* data() const noexcept {
+        return n_ > kInlineCapacity ? heap_.data() : inline_.data();
+    }
+
+    int n_;
+    std::array<double, kInlineCapacity> inline_{};
+    std::vector<double> heap_;  // only touched when n_ > kInlineCapacity
+};
+
+[[nodiscard]] inline DynVec operator+(const DynVec& a, const DynVec& b) {
+    DynVec r(a.size());
+    for (int i = 0; i < a.size(); ++i) {
+        r[i] = a[i] + b[i];
+    }
+    return r;
+}
+[[nodiscard]] inline DynVec operator-(const DynVec& a, const DynVec& b) {
+    DynVec r(a.size());
+    for (int i = 0; i < a.size(); ++i) {
+        r[i] = a[i] - b[i];
+    }
+    return r;
+}
+[[nodiscard]] inline DynVec operator*(double s, const DynVec& a) {
+    DynVec r(a.size());
+    for (int i = 0; i < a.size(); ++i) {
+        r[i] = s * a[i];
+    }
+    return r;
+}
+[[nodiscard]] inline DynVec operator*(const DynVec& a, double s) {
+    return s * a;
+}
+[[nodiscard]] inline DynVec operator-(const DynVec& a) {
+    DynVec r(a.size());
+    for (int i = 0; i < a.size(); ++i) {
+        r[i] = -a[i];
+    }
+    return r;
+}
+inline DynVec& operator+=(DynVec& a, const DynVec& b) {
+    for (int i = 0; i < a.size(); ++i) {
+        a[i] += b[i];
+    }
+    return a;
+}
+inline DynVec& operator-=(DynVec& a, const DynVec& b) {
+    for (int i = 0; i < a.size(); ++i) {
+        a[i] -= b[i];
+    }
+    return a;
+}
+
+[[nodiscard]] inline double dot(const DynVec& a, const DynVec& b) {
+    double s = 0.0;
+    for (int i = 0; i < a.size(); ++i) {
+        s += a[i] * b[i];
+    }
+    return s;
+}
+[[nodiscard]] inline double norm(const DynVec& a) {
     return std::sqrt(dot(a, a));
 }
 

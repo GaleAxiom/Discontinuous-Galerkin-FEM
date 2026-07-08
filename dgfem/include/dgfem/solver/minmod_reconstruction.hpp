@@ -29,10 +29,11 @@ public:
 
     [[nodiscard]] std::string get_type() const override { return "Minmod"; }
 
-    [[nodiscard]] std::vector<DView2>
-    apply(const std::vector<DView2>& u, const std::vector<std::uint8_t>& troubled_cells,
-         const NeighborConnectivity& neighbor_connectivity,
-         const std::vector<double>& element_length, int n_vars, double gamma) const override;
+    [[nodiscard]] std::vector<DView2> apply(const std::vector<DView2>& u,
+                                            const std::vector<std::uint8_t>& troubled_cells,
+                                            const NeighborConnectivity& neighbor_connectivity,
+                                            const std::vector<double>& element_length, int n_vars,
+                                            double gamma) const override;
 
 private:
     std::shared_ptr<const FluxEigensystemProvider> eigensystem_provider_;

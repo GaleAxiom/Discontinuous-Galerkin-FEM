@@ -34,7 +34,12 @@ add_executable(dgfem_tests
     solver/compressible_dg_solver_limiter_test.cpp
     solver/sod_shock_tube_test.cpp
     solver/smooth_advection_limiter_test.cpp
+    solver/n_vars_generalization_test.cpp
+    solver/wall_distance_test.cpp
+    solver/k_omega_sst_model_test.cpp
+    solver/k_omega_sst_weak_formulation_test.cpp
     boundary/boundary_conditions_test.cpp
+    utils/kokkos_math_test.cpp
     utils/mesh_creation_test.cpp
     utils/vtk_writer_test.cpp
     utils/gmsh_vtk_writer_test.cpp

@@ -33,8 +33,7 @@ protected:
         try {
             gmsh::clear();
             gmsh::finalize();
-        } catch (...) {
-        }
+        } catch (...) {}
         gmsh::initialize();
     }
 
@@ -42,23 +41,21 @@ protected:
         try {
             gmsh::clear();
             gmsh::finalize();
-        } catch (...) {
-        }
+        } catch (...) {}
     }
 
     // Small quasi-1D discontinuous IC (a mini Sod-like jump) on a thin strip, matching the
     // scope set_limiter_enabled() actually supports (order-1 quad).
     static std::shared_ptr<DGMesh> make_quad_order1_mesh() {
-        auto mesh = MeshCreator::create_rectangular_mesh(0.1, /*use_triangles=*/false, 0.0, 1.0,
-                                                          0.0, 0.1);
+        auto mesh =
+            MeshCreator::create_rectangular_mesh(0.1, /*use_triangles=*/false, 0.0, 1.0, 0.0, 0.1);
         auto space = std::make_shared<DGSpace>("quad", 1);
         mesh->initialize_dg_space(space, 4);
         return mesh;
     }
 
     static Vec4 jump_ic(const Vec2& x) {
-        Vec4 primitive =
-            (x[0] < 0.5) ? Vec4{1.0, 0.0, 0.0, 1.0} : Vec4{0.125, 0.0, 0.0, 0.1};
+        Vec4 primitive = (x[0] < 0.5) ? Vec4{1.0, 0.0, 0.0, 1.0} : Vec4{0.125, 0.0, 0.0, 0.1};
         return primitive_to_conserved(primitive, 1.4);
     }
 };
@@ -66,8 +63,8 @@ protected:
 }  // namespace
 
 TEST_F(CompressibleDGSolverLimiterTest, ThrowsOnTriangleMesh) {
-    auto mesh = MeshCreator::create_rectangular_mesh(0.2, /*use_triangles=*/true, 0.0, 1.0, 0.0,
-                                                     0.2);
+    auto mesh =
+        MeshCreator::create_rectangular_mesh(0.2, /*use_triangles=*/true, 0.0, 1.0, 0.0, 0.2);
     auto space = std::make_shared<DGSpace>("triangle", 1);
     mesh->initialize_dg_space(space, 4);
 
@@ -76,8 +73,8 @@ TEST_F(CompressibleDGSolverLimiterTest, ThrowsOnTriangleMesh) {
 }
 
 TEST_F(CompressibleDGSolverLimiterTest, ThrowsOnOrderTwoQuadMesh) {
-    auto mesh = MeshCreator::create_rectangular_mesh(0.2, /*use_triangles=*/false, 0.0, 1.0, 0.0,
-                                                     0.2);
+    auto mesh =
+        MeshCreator::create_rectangular_mesh(0.2, /*use_triangles=*/false, 0.0, 1.0, 0.0, 0.2);
     auto space = std::make_shared<DGSpace>("quad", 2);
     mesh->initialize_dg_space(space, 4);
 

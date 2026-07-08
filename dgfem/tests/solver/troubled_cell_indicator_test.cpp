@@ -105,10 +105,10 @@ TEST(PerssonPeraireIndicatorTest, ExtraYDirectionEntriesDoNotChangeResult) {
     std::vector<double> dx(3, 1.0);
     auto indicator = make_indicator();
 
-    auto flags_without_y =
-        indicator->detect_troubled_cells(u, make_three_in_a_row_connectivity(false), dx, kNVars, kGamma);
-    auto flags_with_y =
-        indicator->detect_troubled_cells(u, make_three_in_a_row_connectivity(true), dx, kNVars, kGamma);
+    auto flags_without_y = indicator->detect_troubled_cells(
+        u, make_three_in_a_row_connectivity(false), dx, kNVars, kGamma);
+    auto flags_with_y = indicator->detect_troubled_cells(u, make_three_in_a_row_connectivity(true),
+                                                         dx, kNVars, kGamma);
 
     EXPECT_EQ(flags_without_y[1], flags_with_y[1]);
     EXPECT_NE(flags_with_y[1], 0);

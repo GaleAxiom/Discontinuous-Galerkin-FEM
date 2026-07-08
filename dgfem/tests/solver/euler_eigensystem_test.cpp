@@ -4,12 +4,12 @@
  * indicator / reconstruction technique hierarchy.
  */
 
+#include <cmath>
 #include <dgfem/solver/euler_eigensystem.hpp>
 
-#include <cmath>
+#include <stdexcept>
 
 #include <gtest/gtest.h>
-#include <stdexcept>
 
 using namespace dgfem;
 using namespace testing;
@@ -36,8 +36,7 @@ double max_abs_diff_from_identity(const std::vector<std::vector<double>>& L,
 // (rho, u, p, gamma) via the standard closed form -- independent of EulerXDirectionEigensystem
 // itself, so this genuinely checks R's columns are eigenvectors rather than just checking
 // internal self-consistency.
-std::vector<std::vector<double>> build_flux_jacobian(double rho, double u, double p,
-                                                      double gamma) {
+std::vector<std::vector<double>> build_flux_jacobian(double rho, double u, double p, double gamma) {
     double c = std::sqrt(gamma * p / rho);
     double H = c * c / (gamma - 1.0) + 0.5 * u * u;
     (void)H;
@@ -57,8 +56,7 @@ void expect_eigenvector(const std::vector<std::vector<double>>& A,
                         const std::vector<std::vector<double>>& R, int col, double eigenvalue) {
     for (int i = 0; i < 3; ++i) {
         double Av_i = A[i][0] * R[0][col] + A[i][1] * R[1][col] + A[i][2] * R[2][col];
-        EXPECT_NEAR(Av_i, eigenvalue * R[i][col], 1e-9)
-            << "row " << i << ", col " << col;
+        EXPECT_NEAR(Av_i, eigenvalue * R[i][col], 1e-9) << "row " << i << ", col " << col;
     }
 }
 
@@ -71,11 +69,11 @@ struct EulerState {
 TEST(EulerEigensystemTest, LInverseOfRAcrossRepresentativeStates) {
     constexpr double gamma = 1.4;
     std::vector<EulerState> states = {
-        {1.0, 0.3, 1.0},     // subsonic
-        {1.0, 0.99, 1.0},    // near-sonic (u close to c=sqrt(1.4)~1.183)
-        {1.0, 2.5, 1.0},     // supersonic
-        {0.01, 0.1, 0.05},   // small rho
-        {0.7, -0.6, 0.8},    // negative velocity
+        {1.0, 0.3, 1.0},    // subsonic
+        {1.0, 0.99, 1.0},   // near-sonic (u close to c=sqrt(1.4)~1.183)
+        {1.0, 2.5, 1.0},    // supersonic
+        {0.01, 0.1, 0.05},  // small rho
+        {0.7, -0.6, 0.8},   // negative velocity
     };
 
     EulerXDirectionEigensystem provider(4);

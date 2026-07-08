@@ -28,18 +28,18 @@ public:
 
     [[nodiscard]] std::string get_type() const override { return "Weno"; }
 
-    [[nodiscard]] std::vector<DView2>
-    apply(const std::vector<DView2>& u, const std::vector<std::uint8_t>& troubled_cells,
-         const NeighborConnectivity& neighbor_connectivity,
-         const std::vector<double>& element_length, int n_vars, double gamma) const override;
+    [[nodiscard]] std::vector<DView2> apply(const std::vector<DView2>& u,
+                                            const std::vector<std::uint8_t>& troubled_cells,
+                                            const NeighborConnectivity& neighbor_connectivity,
+                                            const std::vector<double>& element_length, int n_vars,
+                                            double gamma) const override;
 
     // Pure WENO nonlinear-weight slope blend (own/left/right candidate slopes), independently
     // testable without any mesh/eigensystem/mode-map machinery. Linear weights are
     // (gamma_own, (1-gamma_own)/2, (1-gamma_own)/2); nonlinear weights
     // omega_i = linear_weight_i / (epsilon + dx^2*slope_i^2)^weno_power, normalized to sum 1.
-    [[nodiscard]] static double blend_slopes(double s_own, double s_left, double s_right,
-                                             double dx, double gamma_own, double epsilon,
-                                             double weno_power);
+    [[nodiscard]] static double blend_slopes(double s_own, double s_left, double s_right, double dx,
+                                             double gamma_own, double epsilon, double weno_power);
 
 private:
     std::shared_ptr<const FluxEigensystemProvider> eigensystem_provider_;

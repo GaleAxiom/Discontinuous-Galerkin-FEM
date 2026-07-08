@@ -33,12 +33,11 @@ double WenoReconstruction::blend_slopes(double s_own, double s_left, double s_ri
     return (w_own * s_own + w_left * s_left + w_right * s_right) / sum;
 }
 
-std::vector<DView2>
-WenoReconstruction::apply(const std::vector<DView2>& u,
-                         const std::vector<std::uint8_t>& troubled_cells,
-                         const NeighborConnectivity& neighbor_connectivity,
-                         const std::vector<double>& element_length, int n_vars,
-                         double gamma) const {
+std::vector<DView2> WenoReconstruction::apply(const std::vector<DView2>& u,
+                                              const std::vector<std::uint8_t>& troubled_cells,
+                                              const NeighborConnectivity& neighbor_connectivity,
+                                              const std::vector<double>& element_length, int n_vars,
+                                              double gamma) const {
     const CoupledFieldConfig& config = eigensystem_provider_->coupled_field_config();
     int n_coupled = static_cast<int>(config.coupled_indices.size());
     int n_elem = static_cast<int>(u.size());

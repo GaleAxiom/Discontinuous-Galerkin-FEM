@@ -145,7 +145,7 @@ TEST(MinmodReconstructionTest, ApplyMatchesPrefactorCharacteristicFormula) {
     // production default of 50.0 would leave every field within tolerance here, since these
     // slopes are all under 0.25 in magnitude -- this test wants to exercise minmod3 itself).
     MinmodReconstruction minmod(std::make_shared<EulerXDirectionEigensystem>(kNVars),
-                               std::make_shared<Order1QuadBasisModeMap>(), /*tvb_m=*/0.01);
+                                std::make_shared<Order1QuadBasisModeMap>(), /*tvb_m=*/0.01);
 
     auto result = minmod.apply(u, troubled, conn, dx, kNVars, kGamma);
 
@@ -187,9 +187,9 @@ TEST(WenoReconstructionTest, ApplyAtSonicStateMatchesHandDerivedBlend) {
     }
     // Own (element 1), left (element 0), right (element 2) OWN slopes (mode-1 coefficients;
     // physical slope = mode1*2/dx with dx=1).
-    double own_modes[3] = {0.1, 0.2, 0.05};      // physical slopes 0.2, 0.4, 0.1
-    double left_modes[3] = {0.05, 0.1, 0.02};    // physical slopes 0.1, 0.2, 0.04
-    double right_modes[3] = {-0.3, -0.1, -0.15}; // physical slopes -0.6, -0.2, -0.3
+    double own_modes[3] = {0.1, 0.2, 0.05};       // physical slopes 0.2, 0.4, 0.1
+    double left_modes[3] = {0.05, 0.1, 0.02};     // physical slopes 0.1, 0.2, 0.04
+    double right_modes[3] = {-0.3, -0.1, -0.15};  // physical slopes -0.6, -0.2, -0.3
     for (int k = 0; k < 3; ++k) {
         u[1](1, coupled[k]) = own_modes[k];
         u[0](1, coupled[k]) = left_modes[k];
@@ -201,7 +201,7 @@ TEST(WenoReconstructionTest, ApplyAtSonicStateMatchesHandDerivedBlend) {
     std::vector<double> dx(3, 1.0);
 
     WenoReconstruction weno(std::make_shared<EulerXDirectionEigensystem>(kNVars),
-                           std::make_shared<Order1QuadBasisModeMap>());
+                            std::make_shared<Order1QuadBasisModeMap>());
 
     auto result = weno.apply(u, troubled, conn, dx, kNVars, kGamma);
 
@@ -252,7 +252,7 @@ TEST(MinmodReconstructionTest, MockBasisModeMapChangesWhichModeIsReadAndZeroed) 
     // cell-average differences are both 0 -- mixed-sign against the 0.6 physical slope --
     // making minmod3 collapse the limited slope to exactly 0.
     MinmodReconstruction minmod(std::make_shared<EulerXDirectionEigensystem>(kNVars),
-                               std::make_shared<MockBasisModeMap>(), /*tvb_m=*/0.01);
+                                std::make_shared<MockBasisModeMap>(), /*tvb_m=*/0.01);
     auto result = minmod.apply(u, troubled, conn, dx, kNVars, kGamma);
 
     // Mode 2 (the mock's "linear mode") was read as the slope (0.3, i.e. 0.6 physical) and
@@ -290,7 +290,7 @@ TEST(WenoReconstructionTest, KOmegaShapedConfigLimitsExtraPassiveIndicesComponen
     std::vector<double> dx(3, 1.0);
 
     WenoReconstruction weno(std::make_shared<MockEigensystemProvider>(config),
-                           std::make_shared<Order1QuadBasisModeMap>());
+                            std::make_shared<Order1QuadBasisModeMap>());
     // Should not throw or crash despite the 5-wide, k-omega-shaped state.
     auto result = weno.apply(u, troubled, conn, dx, kNVarsWide, kGamma);
 

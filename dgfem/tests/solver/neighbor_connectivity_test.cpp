@@ -23,14 +23,13 @@ protected:
         try {
             gmsh::clear();
             gmsh::finalize();
-        } catch (...) {
-        }
+        } catch (...) {}
         gmsh::initialize();
         // 3x3 unit quads: domain [0,3]x[0,3], dx=1 -> 9 elements. The center cell (centroid
         // (1.5,1.5)) has a real interior neighbor on all 4 sides; a 2-row domain wouldn't give
         // any cell both a below AND an above neighbor.
-        mesh_ = MeshCreator::create_rectangular_mesh(1.0, /*use_triangles=*/false, 0.0, 3.0, 0.0,
-                                                     3.0);
+        mesh_ =
+            MeshCreator::create_rectangular_mesh(1.0, /*use_triangles=*/false, 0.0, 3.0, 0.0, 3.0);
         auto space = std::make_shared<DGSpace>("quad", 1);
         mesh_->initialize_dg_space(space, 4);
     }
@@ -39,8 +38,7 @@ protected:
         try {
             gmsh::clear();
             gmsh::finalize();
-        } catch (...) {
-        }
+        } catch (...) {}
     }
 
     std::shared_ptr<DGMesh> mesh_;
@@ -123,12 +121,15 @@ TEST_F(NeighborConnectivityTest, GetAxisNeighborsIgnoresOtherDirections) {
     // this is the property a future y- or z-direction consumer of the same structure relies
     // on without needing get_axis_neighbors itself to change.
     std::vector<ElementNeighbor> neighbors = {
-        {10, FaceDirection::XMinus}, {11, FaceDirection::XPlus}, {20, FaceDirection::YMinus},
+        {10, FaceDirection::XMinus}, {11, FaceDirection::XPlus},  {20, FaceDirection::YMinus},
         {21, FaceDirection::YPlus},  {30, FaceDirection::ZMinus}, {31, FaceDirection::ZPlus}};
 
-    NeighborPair x_pair = get_axis_neighbors(neighbors, FaceDirection::XMinus, FaceDirection::XPlus);
-    NeighborPair y_pair = get_axis_neighbors(neighbors, FaceDirection::YMinus, FaceDirection::YPlus);
-    NeighborPair z_pair = get_axis_neighbors(neighbors, FaceDirection::ZMinus, FaceDirection::ZPlus);
+    NeighborPair x_pair =
+        get_axis_neighbors(neighbors, FaceDirection::XMinus, FaceDirection::XPlus);
+    NeighborPair y_pair =
+        get_axis_neighbors(neighbors, FaceDirection::YMinus, FaceDirection::YPlus);
+    NeighborPair z_pair =
+        get_axis_neighbors(neighbors, FaceDirection::ZMinus, FaceDirection::ZPlus);
 
     EXPECT_EQ(x_pair.minus_id, 10);
     EXPECT_EQ(x_pair.plus_id, 11);
@@ -140,7 +141,8 @@ TEST_F(NeighborConnectivityTest, GetAxisNeighborsIgnoresOtherDirections) {
 
 TEST_F(NeighborConnectivityTest, MissingDirectionYieldsSentinel) {
     std::vector<ElementNeighbor> neighbors = {{10, FaceDirection::XMinus}};
-    NeighborPair x_pair = get_axis_neighbors(neighbors, FaceDirection::XMinus, FaceDirection::XPlus);
+    NeighborPair x_pair =
+        get_axis_neighbors(neighbors, FaceDirection::XMinus, FaceDirection::XPlus);
     EXPECT_EQ(x_pair.minus_id, 10);
     EXPECT_EQ(x_pair.plus_id, -1);
 }

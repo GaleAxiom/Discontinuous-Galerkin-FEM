@@ -42,14 +42,14 @@ double BoundaryCondition::evaluate(const Vec2& x) const {
 }
 
 // BoundaryConditionEuler implementations
-BoundaryConditionEuler::BoundaryConditionEuler(BCTypeEuler type, const Vec4& value)
+BoundaryConditionEuler::BoundaryConditionEuler(BCTypeEuler type, const DynVec& value)
     : type_(type), constant_value_(value), is_function_(false) {}
 
 BoundaryConditionEuler::BoundaryConditionEuler(BCTypeEuler type,
-                                               std::function<Vec4(const Vec2&)> func)
+                                               std::function<DynVec(const Vec2&)> func)
     : type_(type), function_value_(func), is_function_(true) {}
 
-Vec4 BoundaryConditionEuler::evaluate(const Vec2& x) const {
+DynVec BoundaryConditionEuler::evaluate(const Vec2& x) const {
     if (is_function_) {
         return function_value_(x);
     } else {

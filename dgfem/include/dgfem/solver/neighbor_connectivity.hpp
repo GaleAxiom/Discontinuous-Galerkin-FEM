@@ -53,7 +53,7 @@ struct NeighborPair {
 
 [[nodiscard]] inline NeighborPair
 get_axis_neighbors(const std::vector<ElementNeighbor>& elem_neighbors,
-                  FaceDirection minus_direction, FaceDirection plus_direction) {
+                   FaceDirection minus_direction, FaceDirection plus_direction) {
     NeighborPair result;
     for (const auto& n : elem_neighbors) {
         if (n.direction == minus_direction) {

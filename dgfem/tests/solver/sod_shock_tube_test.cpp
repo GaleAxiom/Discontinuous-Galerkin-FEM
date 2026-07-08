@@ -87,8 +87,7 @@ void run_sod_solve(LimiterMode mode, Fn&& consume, double kappa = 0.0,
     try {
         gmsh::clear();
         gmsh::finalize();
-    } catch (...) {
-    }
+    } catch (...) {}
     gmsh::initialize();
 
     auto mesh = MeshSetup::create_standard_mesh(
@@ -123,9 +122,9 @@ void run_sod_solve(LimiterMode mode, Fn&& consume, double kappa = 0.0,
     case LimiterMode::None:
         break;
     case LimiterMode::OldAlwaysOnMinmod:
-        solver.set_reconstruction_technique(
-            std::make_shared<AlwaysTroubledIndicator>(),
-            std::make_shared<MinmodReconstruction>(std::make_shared<EulerXDirectionEigensystem>(4)));
+        solver.set_reconstruction_technique(std::make_shared<AlwaysTroubledIndicator>(),
+                                            std::make_shared<MinmodReconstruction>(
+                                                std::make_shared<EulerXDirectionEigensystem>(4)));
         solver.set_limiter_enabled(true);
         break;
     case LimiterMode::DefaultIndicatorWeno:
@@ -146,8 +145,7 @@ void run_sod_solve(LimiterMode mode, Fn&& consume, double kappa = 0.0,
     try {
         gmsh::clear();
         gmsh::finalize();
-    } catch (...) {
-    }
+    } catch (...) {}
 }
 
 CaseErrors run_sod_case(const ExactRiemannSolution& exact, LimiterMode mode, double kappa = 0.0,
@@ -226,8 +224,7 @@ TEST(SodShockTubeTest, IndicatorWenoSurvivesNearVacuumWhereUnlimitedFails) {
         try {
             gmsh::clear();
             gmsh::finalize();
-        } catch (...) {
-        }
+        } catch (...) {}
         gmsh::initialize();
 
         auto mesh = MeshSetup::create_standard_mesh(false, 1, strong_dx, 4, 0.0, 1.0, 0.0, 0.02);
@@ -238,7 +235,7 @@ TEST(SodShockTubeTest, IndicatorWenoSurvivesNearVacuumWhereUnlimitedFails) {
         auto right_bc =
             std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, right_conserved);
         auto slip_bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::SLIP_WALL,
-                                                                 Vec4{1.0, 0.0, 0.0, 1.0});
+                                                                Vec4{1.0, 0.0, 0.0, 1.0});
         mesh->set_boundary_condition_euler("Left", left_bc);
         mesh->set_boundary_condition_euler("Right", right_bc);
         mesh->set_boundary_condition_euler("Bottom", slip_bc);
@@ -258,8 +255,7 @@ TEST(SodShockTubeTest, IndicatorWenoSurvivesNearVacuumWhereUnlimitedFails) {
         try {
             gmsh::clear();
             gmsh::finalize();
-        } catch (...) {
-        }
+        } catch (...) {}
         return {mesh, final_sol};
     };
 
@@ -287,7 +283,8 @@ TEST(SodShockTubeTest, ExactRiemannSolverMatchesPublishedReferenceStarState) {
 
 TEST(SodShockTubeTest, IndicatorWenoSuppressesDensityOvershootThatUnlimitedProduces) {
     double unlimited_overshoot = run_sod_max_density_overshoot(LimiterMode::None);
-    double indicator_weno_overshoot = run_sod_max_density_overshoot(LimiterMode::DefaultIndicatorWeno);
+    double indicator_weno_overshoot =
+        run_sod_max_density_overshoot(LimiterMode::DefaultIndicatorWeno);
 
     // Measured: unlimited=0.0233, old_minmod=0.00081, indicator_weno(kappa=0)=0.00875. Old
     // minmod suppresses oscillation even more aggressively than indicator+WENO here -- expected,

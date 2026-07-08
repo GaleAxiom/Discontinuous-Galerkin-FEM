@@ -42,10 +42,9 @@ void VTKWriter::write_vtk_file(std::shared_ptr<DGMesh> mesh, const DView2& vis_v
 // pair write_euler_solution itself uses, so every writer is built on the same mechanism that
 // already handles both element types and any order correctly -- then evaluates each named
 // raw field at those points and writes the file.
-void VTKWriter::write_point_data_fields(std::shared_ptr<DGMesh> mesh,
-                                       const std::vector<std::pair<std::string, DView1>>& raw_fields,
-                                       const std::string& filename, const std::string& title,
-                                       int resolution_factor) {
+void VTKWriter::write_point_data_fields(
+    std::shared_ptr<DGMesh> mesh, const std::vector<std::pair<std::string, DView1>>& raw_fields,
+    const std::string& filename, const std::string& title, int resolution_factor) {
     std::cout << "Writing VTK file: " << filename << ".vtk" << std::endl;
     std::cout << "  Elements: " << mesh->get_n_elements() << std::endl;
     std::cout << "  Resolution factor: " << resolution_factor << std::endl;
@@ -96,8 +95,9 @@ void VTKWriter::write_advection_solution(std::shared_ptr<DGMesh> mesh, const DVi
         throw std::invalid_argument(
             "write_advection_solution: expects a single scalar field (n_vars == 1); got "
             "n_vars=" +
-            std::to_string(n_vars) + ". Use write_flat_matrix_solution for multi-variable "
-                                     "flat-matrix solutions.");
+            std::to_string(n_vars) +
+            ". Use write_flat_matrix_solution for multi-variable "
+            "flat-matrix solutions.");
     }
     write_point_data_fields(mesh, {{"phi", solution}}, filename, "DGFEM Advection Solution",
                             resolution_factor);
@@ -228,7 +228,7 @@ void VTKWriter::write_euler_solution(std::shared_ptr<DGMesh> mesh, const DView2&
                                                                {"E", conserved_at_points[3]}};
 
     write_vtk_file(mesh, vis_vertices, vis_connectivity, data_arrays, filename,
-                  "DGFEM Euler Solution");
+                   "DGFEM Euler Solution");
     std::cout << "  Euler VTK file written successfully!" << std::endl;
 }
 
@@ -273,7 +273,7 @@ void VTKWriter::write_with_analytical(std::shared_ptr<DGMesh> mesh, const DView1
     std::vector<std::pair<std::string, DView1>> data_arrays = {
         {"numerical", numerical_values}, {"analytical", analytical_values}, {"error", error}};
     write_vtk_file(mesh, vis_vertices, vis_connectivity, data_arrays, filename,
-                  "DGFEM Solution with Analytical Comparison");
+                   "DGFEM Solution with Analytical Comparison");
 }
 
 void VTKWriter::generate_visualization_mesh(std::shared_ptr<DGMesh> mesh, int resolution_factor,

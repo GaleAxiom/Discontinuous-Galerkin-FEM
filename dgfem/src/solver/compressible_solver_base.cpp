@@ -68,7 +68,7 @@ CompressibleDGSolverBase::apply_mass_inv(const StateVector& vec) const {
 }
 
 CompressibleDGSolverBase::StateVector
-CompressibleDGSolverBase::project_initial_condition(std::function<Vec4(const Vec2&)> u0_func) {
+CompressibleDGSolverBase::project_initial_condition(std::function<DynVec(const Vec2&)> u0_func) {
     int n_elem = mesh_->get_n_elements();
     int n_basis = mesh_->get_dg_space()->get_basis()->get_n_basis();
     int n_vars = weak_form_->get_n_vars();
@@ -94,7 +94,7 @@ CompressibleDGSolverBase::project_initial_condition(std::function<Vec4(const Vec
         for (int q = 0; q < n_quad; ++q) {
             Vec2 xi_q = row2(dg_space->get_volume_quad()->points, q);
             Vec2 x_q = mapping->map_to_physical(vertices, xi_q);
-            Vec4 U_q = u0_func(x_q);
+            DynVec U_q = u0_func(x_q);
             double w_q = weights[q] * std::abs(J_det(q, 0));
 
             for (int i = 0; i < n_basis; ++i) {
@@ -273,7 +273,7 @@ CompressibleDGSolverBase::compute_density_range(const StateVector& u_coeffs) con
 }
 
 std::vector<DView2>
-CompressibleDGSolverBase::run_time_integration(std::function<Vec4(const Vec2&)> initial_condition,
+CompressibleDGSolverBase::run_time_integration(std::function<DynVec(const Vec2&)> initial_condition,
                                                double T_final, double dt, int save_every) {
     if (dt <= 0.0) {
         throw std::invalid_argument("Time step dt must be positive");

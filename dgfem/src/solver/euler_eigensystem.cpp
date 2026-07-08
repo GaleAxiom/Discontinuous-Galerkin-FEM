@@ -7,8 +7,9 @@
 
 #include "dgfem/weak_forms/euler_weak_formulation.hpp"
 
-#include <algorithm>
 #include <cmath>
+
+#include <algorithm>
 #include <stdexcept>
 
 namespace dgfem {
@@ -26,10 +27,9 @@ EulerXDirectionEigensystem::EulerXDirectionEigensystem(int n_vars) {
     }
 }
 
-LocalEigensystem
-EulerXDirectionEigensystem::build(const std::vector<double>& direction,
-                                  const std::vector<double>& cell_avg_primitives,
-                                  double gamma) const {
+LocalEigensystem EulerXDirectionEigensystem::build(const std::vector<double>& direction,
+                                                   const std::vector<double>& cell_avg_primitives,
+                                                   double gamma) const {
     if (direction.size() != 2 || direction[0] != 1.0 || direction[1] != 0.0) {
         throw std::invalid_argument(
             "EulerXDirectionEigensystem::build: only direction {1.0, 0.0} is supported "

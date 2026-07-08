@@ -71,9 +71,9 @@ int main(int argc, char** argv) {
         // Export and validate
         std::cout << "\n--- Exporting " << solutions.size() << " frames ---" << std::endl;
         for (size_t i = 0; i < solutions.size(); ++i) {
-            dgfem::VTKWriter::write_advection_solution(mesh, to_dview(solutions[i]),
-                                             "output/advection_solution_" +
-                                                 std::to_string(i) , /*refinement=*/1, /*n_vars=*/1);
+            dgfem::VTKWriter::write_advection_solution(
+                mesh, to_dview(solutions[i]), "output/advection_solution_" + std::to_string(i),
+                /*refinement=*/1, /*n_vars=*/1);
             if (i % 5 == 0 || i == solutions.size() - 1)
                 std::cout << "  Frame " << i << std::endl;
         }

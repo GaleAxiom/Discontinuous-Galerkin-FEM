@@ -32,6 +32,9 @@ target_link_libraries(shear_flow_example dgfem)
 add_executable(couette_flow_example couette_flow_example.cpp)
 target_link_libraries(couette_flow_example dgfem)
 
+add_executable(turbulent_couette_flow_example turbulent_couette_flow_example.cpp)
+target_link_libraries(turbulent_couette_flow_example dgfem)
+
 # Sod shock tube (inviscid Euler against the exact Riemann solution; robustness check for
 # the lack of a shock-capturing limiter)
 add_executable(sod_shock_tube_example sod_shock_tube_example.cpp)

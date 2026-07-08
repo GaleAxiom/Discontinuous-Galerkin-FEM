@@ -15,9 +15,9 @@
 
 namespace dgfem {
 
-/// Interpolates the 4-variable solution `U_q` at each volume quadrature point from
+/// Interpolates the n_vars-wide solution `U_q` at each volume quadrature point from
 /// `u_coeffs_elem` (via the existing `gemm` helper), calls `flux_fn(q, U_q) ->
-/// std::pair<Vec4, Vec4>` to get the physical-space flux pair `(F_q, G_q)`, and
+/// std::pair<DynVec, DynVec>` to get the physical-space flux pair `(F_q, G_q)`, and
 /// accumulates `sign * w * (dphidx*F_q[v] + dphidy*G_q[v])` into the returned
 /// `(n_basis x n_vars)` residual. `sign` is +1 for inviscid (Euler) terms and -1 for
 /// viscous (Navier-Stokes) terms, matching each formulation's existing convention.
@@ -36,7 +36,10 @@ DView2 accumulate_volume_residual(const DView2& u_coeffs_elem, const DView2& phi
     gemm('N', 'N', 1.0, phi, u_coeffs_elem, 0.0, U_quad);
 
     for (int q = 0; q < n_quad; ++q) {
-        const Vec4 U_q{U_quad(q, 0), U_quad(q, 1), U_quad(q, 2), U_quad(q, 3)};
+        DynVec U_q(n_vars);
+        for (int v = 0; v < n_vars; ++v) {
+            U_q[v] = U_quad(q, v);
+        }
         auto [F_q, G_q] = flux_fn(q, U_q);
         const double w = weights[q] * std::abs(J_det(q, 0));
 

@@ -910,17 +910,17 @@ TEST(EulerWeakFormulationTest, RusanovFlux) {
     EulerWeakFormulation weak_form(1.4);
 
     // Sod shock tube left/right states: E = p/(gamma-1) since u=v=0.
-    Vec4 U_L{1.0, 0.0, 0.0, 2.5};     // rho=1, u=v=0, p=1
-    Vec4 U_R{0.125, 0.0, 0.0, 0.25};  // rho=0.125, u=v=0, p=0.1
+    DynVec U_L{1.0, 0.0, 0.0, 2.5};     // rho=1, u=v=0, p=1
+    DynVec U_R{0.125, 0.0, 0.0, 0.25};  // rho=0.125, u=v=0, p=0.1
 
     Vec2 n{1.0, 0.0};  // x-direction normal
 
-    Vec4 flux = weak_form.rusanov_flux(U_L, U_R, n);
+    DynVec flux = weak_form.rusanov_flux(U_L, U_R, n);
 
     // A consistent numerical flux must satisfy F(U_L, U_R, n) = -F(U_R, U_L, -n): swapping
     // which side is "left" and reversing the face normal describes the same physical face.
     Vec2 neg_n{-1.0, 0.0};
-    Vec4 neg_flux = weak_form.rusanov_flux(U_R, U_L, neg_n);
+    DynVec neg_flux = weak_form.rusanov_flux(U_R, U_L, neg_n);
     for (int i = 0; i < 4; ++i) {
         EXPECT_NEAR(flux[i], -neg_flux[i], 1e-12);
     }

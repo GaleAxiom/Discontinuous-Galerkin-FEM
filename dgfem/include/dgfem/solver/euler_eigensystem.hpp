@@ -30,9 +30,9 @@ public:
     // WenoReconstruction) always pass exactly that, so this validates the contract rather than
     // silently producing wrong physics if some future caller passes something else before a
     // genuine multi-direction provider exists.
-    [[nodiscard]] LocalEigensystem
-    build(const std::vector<double>& direction, const std::vector<double>& cell_avg_primitives,
-         double gamma) const override;
+    [[nodiscard]] LocalEigensystem build(const std::vector<double>& direction,
+                                         const std::vector<double>& cell_avg_primitives,
+                                         double gamma) const override;
 
     [[nodiscard]] const CoupledFieldConfig& coupled_field_config() const override {
         return config_;

@@ -8,6 +8,7 @@
 #include "dgfem/solver/euler_eigensystem.hpp"
 
 #include <cmath>
+
 #include <stdexcept>
 
 namespace dgfem {

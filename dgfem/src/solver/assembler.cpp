@@ -182,7 +182,7 @@ void DGAssembler::assemble_euler_residual(const std::vector<DView2>& u_coeffs,
 
     int n_elem = mesh_->get_n_elements();
     int n_basis = dg_space_->get_basis()->get_n_basis();
-    int n_vars = 4;  // [rho, rho*u, rho*v, E]
+    int n_vars = euler_weak_form_->get_n_vars();
 
     residuals_out.resize(n_elem);
     for (int elem_id = 0; elem_id < n_elem; ++elem_id) {
@@ -199,7 +199,7 @@ void DGAssembler::assemble_euler_residual(const std::vector<DView2>& u_coeffs,
     Kokkos::parallel_for("assemble_volume_residual", n_elem, [&](const int elem_id) {
         const auto& elem_data = mesh_->get_element_data(elem_id);
         residuals_out[elem_id] =
-            euler_weak_form_->volume_residual(u_coeffs[elem_id], elem_data, dg_space_);
+            euler_weak_form_->volume_residual(elem_id, u_coeffs[elem_id], elem_data, dg_space_);
     });
 
     const bool has_viscous_terms = euler_weak_form_->has_viscous_terms();
@@ -207,8 +207,8 @@ void DGAssembler::assemble_euler_residual(const std::vector<DView2>& u_coeffs,
     if (has_viscous_terms) {
         Kokkos::parallel_for("assemble_viscous_volume_residual", n_elem, [&](const int elem_id) {
             const auto& elem_data = mesh_->get_element_data(elem_id);
-            DView2 R_visc =
-                euler_weak_form_->viscous_volume_residual(u_coeffs[elem_id], elem_data, dg_space_);
+            DView2 R_visc = euler_weak_form_->viscous_volume_residual(elem_id, u_coeffs[elem_id],
+                                                                      elem_data, dg_space_);
             axpy(residuals_out[elem_id], 1.0, R_visc);
         });
     }
@@ -223,8 +223,8 @@ void DGAssembler::assemble_euler_residual(const std::vector<DView2>& u_coeffs,
             const auto& face_data_R = mesh_->get_element_face_data(face.elem_R, face.face_R);
 
             auto [R_face_L, R_face_R] = euler_weak_form_->interior_face_residual(
-                u_coeffs[face.elem_L], u_coeffs[face.elem_R], face_data_L, face_data_R, dg_space_,
-                face.permutation);
+                face.elem_L, face.elem_R, u_coeffs[face.elem_L], u_coeffs[face.elem_R], face_data_L,
+                face_data_R, dg_space_, face.permutation);
 
             axpy(residuals_out[face.elem_L], 1.0, R_face_L);
             axpy(residuals_out[face.elem_R], 1.0, R_face_R);
@@ -239,8 +239,8 @@ void DGAssembler::assemble_euler_residual(const std::vector<DView2>& u_coeffs,
                 const auto& face_data_R = mesh_->get_element_face_data(face.elem_R, face.face_R);
 
                 auto [R_visc_L, R_visc_R] = euler_weak_form_->viscous_interior_face_residual(
-                    u_coeffs[face.elem_L], u_coeffs[face.elem_R], face_data_L, face_data_R,
-                    dg_space_, face.permutation);
+                    face.elem_L, face.elem_R, u_coeffs[face.elem_L], u_coeffs[face.elem_R],
+                    face_data_L, face_data_R, dg_space_, face.permutation);
                 axpy(residuals_out[face.elem_L], 1.0, R_visc_L);
                 axpy(residuals_out[face.elem_R], 1.0, R_visc_R);
             });
@@ -255,7 +255,7 @@ void DGAssembler::assemble_euler_residual(const std::vector<DView2>& u_coeffs,
             if (face.bc_euler) {
                 const auto& face_data = mesh_->get_element_face_data(face.elem_L, face.face_L);
                 DView2 R_face_bc = euler_weak_form_->boundary_face_residual(
-                    u_coeffs[face.elem_L], face_data, face.bc_euler, dg_space_);
+                    face.elem_L, u_coeffs[face.elem_L], face_data, face.bc_euler, dg_space_);
 
                 axpy(residuals_out[face.elem_L], 1.0, R_face_bc);
             }
@@ -269,7 +269,7 @@ void DGAssembler::assemble_euler_residual(const std::vector<DView2>& u_coeffs,
                 if (face.bc_euler) {
                     const auto& face_data = mesh_->get_element_face_data(face.elem_L, face.face_L);
                     DView2 R_visc_bc = euler_weak_form_->viscous_boundary_face_residual(
-                        u_coeffs[face.elem_L], face_data, face.bc_euler, dg_space_);
+                        face.elem_L, u_coeffs[face.elem_L], face_data, face.bc_euler, dg_space_);
                     axpy(residuals_out[face.elem_L], 1.0, R_visc_bc);
                 }
             });

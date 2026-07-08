@@ -114,11 +114,16 @@ struct AnalyticViscousFlux {
 
         Fv[1] = tau_xx;
         Fv[2] = tau_xy;
-        Fv[3] = u * tau_xx + v * tau_xy + q_x;
+        // The physical viscous energy flux is tau.u - q (Fourier's law's minus sign is already
+        // in q_x/q_y above; the flux vector needs a second minus sign) -- matching the fix in
+        // NavierStokesWeakFormulation::compute_viscous_fluxes (a "+q_x" here silently mirrored
+        // that implementation's own backwards-heat-conduction bug rather than independently
+        // verifying it, since this struct is otherwise a from-scratch reimplementation).
+        Fv[3] = u * tau_xx + v * tau_xy - q_x;
 
         Gv[1] = tau_xy;
         Gv[2] = tau_yy;
-        Gv[3] = u * tau_xy + v * tau_yy + q_y;
+        Gv[3] = u * tau_xy + v * tau_yy - q_y;
 
         return {Fv, Gv};
     }
@@ -268,7 +273,7 @@ TEST(NavierStokesWeakFormulationTest, UniformFlowHasZeroResidual) {
 
     for (int elem = 0; elem < n_elements; ++elem) {
         const auto& elem_data = mesh->get_element_data(elem);
-        DView2 R_vol = weak_form->viscous_volume_residual(u_coeffs[elem], elem_data, space);
+        DView2 R_vol = weak_form->viscous_volume_residual(elem, u_coeffs[elem], elem_data, space);
         for (int i = 0; i < static_cast<int>(R_vol.extent(0)); ++i) {
             for (int j = 0; j < static_cast<int>(R_vol.extent(1)); ++j) {
                 EXPECT_NEAR(R_vol(i, j), 0.0, 1e-12);
@@ -281,8 +286,8 @@ TEST(NavierStokesWeakFormulationTest, UniformFlowHasZeroResidual) {
         const auto& face_data_L = mesh->get_element_face_data(face.elem_L, face.face_L);
         const auto& face_data_R = mesh->get_element_face_data(face.elem_R, face.face_R);
         auto [R_L, R_R] = weak_form->viscous_interior_face_residual(
-            u_coeffs[face.elem_L], u_coeffs[face.elem_R], face_data_L, face_data_R, space,
-            face.permutation);
+            face.elem_L, face.elem_R, u_coeffs[face.elem_L], u_coeffs[face.elem_R], face_data_L,
+            face_data_R, space, face.permutation);
         for (int i = 0; i < static_cast<int>(R_L.extent(0)); ++i) {
             for (int j = 0; j < static_cast<int>(R_L.extent(1)); ++j) {
                 EXPECT_NEAR(R_L(i, j), 0.0, 1e-12);
@@ -294,8 +299,8 @@ TEST(NavierStokesWeakFormulationTest, UniformFlowHasZeroResidual) {
     // Boundary faces
     for (const auto& face : mesh->get_boundary_face_data()) {
         const auto& face_data = mesh->get_element_face_data(face.elem_L, face.face_L);
-        auto R_bc = weak_form->viscous_boundary_face_residual(u_coeffs[face.elem_L], face_data,
-                                                              face.bc_euler, space);
+        auto R_bc = weak_form->viscous_boundary_face_residual(face.elem_L, u_coeffs[face.elem_L],
+                                                              face_data, face.bc_euler, space);
         for (int i = 0; i < static_cast<int>(R_bc.extent(0)); ++i) {
             for (int j = 0; j < static_cast<int>(R_bc.extent(1)); ++j) {
                 EXPECT_NEAR(R_bc(i, j), 0.0, 1e-12);
@@ -330,7 +335,7 @@ TEST(NavierStokesWeakFormulationTest, UniformFlowHasZeroResidualDubinerBasis) {
 
     for (int elem = 0; elem < n_elements; ++elem) {
         const auto& elem_data = mesh->get_element_data(elem);
-        DView2 R_vol = weak_form->viscous_volume_residual(u_coeffs[elem], elem_data, space);
+        DView2 R_vol = weak_form->viscous_volume_residual(elem, u_coeffs[elem], elem_data, space);
         for (int i = 0; i < static_cast<int>(R_vol.extent(0)); ++i) {
             for (int j = 0; j < static_cast<int>(R_vol.extent(1)); ++j) {
                 EXPECT_NEAR(R_vol(i, j), 0.0, 1e-10);
@@ -342,8 +347,8 @@ TEST(NavierStokesWeakFormulationTest, UniformFlowHasZeroResidualDubinerBasis) {
         const auto& face_data_L = mesh->get_element_face_data(face.elem_L, face.face_L);
         const auto& face_data_R = mesh->get_element_face_data(face.elem_R, face.face_R);
         auto [R_L, R_R] = weak_form->viscous_interior_face_residual(
-            u_coeffs[face.elem_L], u_coeffs[face.elem_R], face_data_L, face_data_R, space,
-            face.permutation);
+            face.elem_L, face.elem_R, u_coeffs[face.elem_L], u_coeffs[face.elem_R], face_data_L,
+            face_data_R, space, face.permutation);
         for (int i = 0; i < static_cast<int>(R_L.extent(0)); ++i) {
             for (int j = 0; j < static_cast<int>(R_L.extent(1)); ++j) {
                 EXPECT_NEAR(R_L(i, j), 0.0, 1e-10);
@@ -354,8 +359,8 @@ TEST(NavierStokesWeakFormulationTest, UniformFlowHasZeroResidualDubinerBasis) {
 
     for (const auto& face : mesh->get_boundary_face_data()) {
         const auto& face_data = mesh->get_element_face_data(face.elem_L, face.face_L);
-        auto R_bc = weak_form->viscous_boundary_face_residual(u_coeffs[face.elem_L], face_data,
-                                                              face.bc_euler, space);
+        auto R_bc = weak_form->viscous_boundary_face_residual(face.elem_L, u_coeffs[face.elem_L],
+                                                              face_data, face.bc_euler, space);
         for (int i = 0; i < static_cast<int>(R_bc.extent(0)); ++i) {
             for (int j = 0; j < static_cast<int>(R_bc.extent(1)); ++j) {
                 EXPECT_NEAR(R_bc(i, j), 0.0, 1e-10);
@@ -381,7 +386,8 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowVolumeResidualMatchesAnalytic) {
     auto weak_form = std::make_shared<NavierStokesWeakFormulation>(gamma, mu, prandtl, 5.0);
     for (int elem = 0; elem < mesh->get_n_elements(); ++elem) {
         const auto& elem_data = mesh->get_element_data(elem);
-        DView2 computed = weak_form->viscous_volume_residual(u_coeffs[elem], elem_data, space);
+        DView2 computed =
+            weak_form->viscous_volume_residual(elem, u_coeffs[elem], elem_data, space);
 
         DView2 expected("expected", n_basis, 4);
         const DView2& J_det = elem_data.at("J_det_vol");
@@ -409,7 +415,7 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowVolumeResidualMatchesAnalytic) {
                 expected(i, 2) -= w_q * mu * grad_phi[0];
                 double grad_p_y = (gamma - 1.0) * (grad_E_y - y * grad_u_y);
                 double q_y = -kappa * grad_p_y;
-                double Gv_energy = mu * y + q_y;
+                double Gv_energy = mu * y - q_y;  // tau.u - q, see AnalyticViscousFlux's fix
                 expected(i, 3) -= w_q * Gv_energy * grad_phi[1];
             }
         }
@@ -447,7 +453,8 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowVolumeResidualMatchesAnalyticDubi
     auto weak_form = std::make_shared<NavierStokesWeakFormulation>(gamma, mu, prandtl, 5.0);
     for (int elem = 0; elem < mesh->get_n_elements(); ++elem) {
         const auto& elem_data = mesh->get_element_data(elem);
-        DView2 computed = weak_form->viscous_volume_residual(u_coeffs[elem], elem_data, space);
+        DView2 computed =
+            weak_form->viscous_volume_residual(elem, u_coeffs[elem], elem_data, space);
 
         DView2 expected("expected", n_basis, 4);
         const DView2& J_det = elem_data.at("J_det_vol");
@@ -475,7 +482,7 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowVolumeResidualMatchesAnalyticDubi
                 expected(i, 2) -= w_q * mu * grad_phi[0];
                 double grad_p_y = (gamma - 1.0) * (grad_E_y - y * grad_u_y);
                 double q_y = -kappa * grad_p_y;
-                double Gv_energy = mu * y + q_y;
+                double Gv_energy = mu * y - q_y;  // tau.u - q, see AnalyticViscousFlux's fix
                 expected(i, 3) -= w_q * Gv_energy * grad_phi[1];
             }
         }
@@ -506,8 +513,8 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowInteriorFaceResidualMatchesAnalyt
     const auto& face_data_R = mesh->get_element_face_data(face.elem_R, face.face_R);
 
     auto [computed_L, computed_R] = weak_form->viscous_interior_face_residual(
-        u_coeffs[face.elem_L], u_coeffs[face.elem_R], face_data_L, face_data_R, space,
-        face.permutation);
+        face.elem_L, face.elem_R, u_coeffs[face.elem_L], u_coeffs[face.elem_R], face_data_L,
+        face_data_R, space, face.permutation);
 
     DView2 expected_L("expected_L", computed_L.extent(0), computed_L.extent(1));
     DView2 expected_R("expected_R", computed_R.extent(0), computed_R.extent(1));
@@ -554,14 +561,16 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowInteriorFaceResidualMatchesAnalyt
         auto [Fv_L, Gv_L] = flux(U_L_q, grad_UL);
         auto [Fv_R, Gv_R] = flux(U_R_q, grad_UR);
 
-        Vec4 flux_avg = 0.5 * (Fv_L * normal[0] + Gv_L * normal[1]);
-        flux_avg = flux_avg + 0.5 * (Fv_R * (-normal[0]) + Gv_R * (-normal[1]));
+        // True average (both sides dotted with L's normal), matching the corrected
+        // NavierStokesWeakFormulation::viscous_interior_face_residual convention -- the previous
+        // Fv_R*(-normal) computed the jump, not the average, and vanished on this smooth field.
+        Vec4 flux_avg = 0.5 * ((Fv_L + Fv_R) * normal[0] + (Gv_L + Gv_R) * normal[1]);
         Vec4 Fn = flux_avg;
 
         for (int i = 0; i < n_basis_face; ++i) {
             for (int v = 0; v < 4; ++v) {
-                expected_L(i, v) -= w_q * phi_L(q, i) * Fn[v];
-                expected_R(i, v) += w_q * phi_R(qR, i) * Fn[v];
+                expected_L(i, v) += w_q * phi_L(q, i) * Fn[v];
+                expected_R(i, v) -= w_q * phi_R(qR, i) * Fn[v];
             }
         }
     }
@@ -594,8 +603,8 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowInteriorFaceResidualMatchesAnalyt
     const auto& face_data_R = mesh->get_element_face_data(face.elem_R, face.face_R);
 
     auto [computed_L, computed_R] = weak_form->viscous_interior_face_residual(
-        u_coeffs[face.elem_L], u_coeffs[face.elem_R], face_data_L, face_data_R, space,
-        face.permutation);
+        face.elem_L, face.elem_R, u_coeffs[face.elem_L], u_coeffs[face.elem_R], face_data_L,
+        face_data_R, space, face.permutation);
 
     DView2 expected_L("expected_L", computed_L.extent(0), computed_L.extent(1));
     DView2 expected_R("expected_R", computed_R.extent(0), computed_R.extent(1));
@@ -642,14 +651,16 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowInteriorFaceResidualMatchesAnalyt
         auto [Fv_L, Gv_L] = flux(U_L_q, grad_UL);
         auto [Fv_R, Gv_R] = flux(U_R_q, grad_UR);
 
-        Vec4 flux_avg = 0.5 * (Fv_L * normal[0] + Gv_L * normal[1]);
-        flux_avg = flux_avg + 0.5 * (Fv_R * (-normal[0]) + Gv_R * (-normal[1]));
+        // True average (both sides dotted with L's normal), matching the corrected
+        // NavierStokesWeakFormulation::viscous_interior_face_residual convention -- the previous
+        // Fv_R*(-normal) computed the jump, not the average, and vanished on this smooth field.
+        Vec4 flux_avg = 0.5 * ((Fv_L + Fv_R) * normal[0] + (Gv_L + Gv_R) * normal[1]);
         Vec4 Fn = flux_avg;
 
         for (int i = 0; i < n_basis_face; ++i) {
             for (int v = 0; v < 4; ++v) {
-                expected_L(i, v) -= w_q * phi_L(q, i) * Fn[v];
-                expected_R(i, v) += w_q * phi_R(qR, i) * Fn[v];
+                expected_L(i, v) += w_q * phi_L(q, i) * Fn[v];
+                expected_R(i, v) -= w_q * phi_R(qR, i) * Fn[v];
             }
         }
     }
@@ -685,8 +696,8 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowBoundaryFaceResidualMatchesAnalyt
 
     for (const auto& face : boundary_faces) {
         const auto& face_data = mesh->get_element_face_data(face.elem_L, face.face_L);
-        auto computed = weak_form->viscous_boundary_face_residual(u_coeffs[face.elem_L], face_data,
-                                                                  face.bc_euler, space);
+        auto computed = weak_form->viscous_boundary_face_residual(
+            face.elem_L, u_coeffs[face.elem_L], face_data, face.bc_euler, space);
 
         DView2 expected("expected", computed.extent(0), computed.extent(1));
         const DView2& weights = face_data.at("weights");
@@ -727,7 +738,8 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowBoundaryFaceResidualMatchesAnalyt
             Vec2 x_q = row2(quad_points, q);
             Vec4 U_bc = U_L_q;
             if (bc_ptr) {
-                Vec4 bc_data = bc_ptr->evaluate(x_q);
+                DynVec bc_data_dyn = bc_ptr->evaluate(x_q);
+                Vec4 bc_data{bc_data_dyn[0], bc_data_dyn[1], bc_data_dyn[2], bc_data_dyn[3]};
                 switch (bc_ptr->get_type()) {
                 case BCTypeEuler::NO_SLIP_WALL:
                     U_bc = primitive_to_conserved(bc_data, gamma);
@@ -741,11 +753,12 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowBoundaryFaceResidualMatchesAnalyt
                 }
             }
             Vec4 penalty = sigma * (U_bc - U_L_q);
-            Vec4 Fn = (Fv_L * normal[0] + Gv_L * normal[1]) - penalty;
+            // Same overall sign fix as the interior-face version above.
+            Vec4 Fn = (Fv_L * normal[0] + Gv_L * normal[1]) + penalty;
 
             for (int i = 0; i < n_face_basis; ++i) {
                 for (int v = 0; v < 4; ++v) {
-                    expected(i, v) -= w_q * phi(q, i) * Fn[v];
+                    expected(i, v) += w_q * phi(q, i) * Fn[v];
                 }
             }
         }
@@ -930,7 +943,7 @@ TEST(NavierStokesWeakFormulationTest, EulerVolumeResidualPerformance) {
     // otherwise still pass this test on timing alone.
     for (int elem = 0; elem < n_elements; ++elem) {
         const auto& elem_data = mesh->get_element_data(elem);
-        DView2 sample = weak_form->volume_residual(u_coeffs[elem], elem_data, space);
+        DView2 sample = weak_form->volume_residual(elem, u_coeffs[elem], elem_data, space);
         double sample_norm = frobenius_norm(sample);
         ASSERT_TRUE(std::isfinite(sample_norm));
         ASSERT_GT(sample_norm, 0.0);
@@ -943,7 +956,7 @@ TEST(NavierStokesWeakFormulationTest, EulerVolumeResidualPerformance) {
         const auto start = std::chrono::high_resolution_clock::now();
         for (int elem = 0; elem < n_elements; ++elem) {
             const auto& elem_data = mesh->get_element_data(elem);
-            (void)weak_form->volume_residual(u_coeffs[elem], elem_data, space);
+            (void)weak_form->volume_residual(elem, u_coeffs[elem], elem_data, space);
         }
         const auto end = std::chrono::high_resolution_clock::now();
         double elapsed = std::chrono::duration<double, std::micro>(end - start).count();
@@ -985,9 +998,9 @@ TEST(NavierStokesWeakFormulationTest, EulerInteriorFaceResidualPerformance) {
     for (const auto& face : interior_faces) {
         const auto& face_data_L = mesh->get_element_face_data(face.elem_L, face.face_L);
         const auto& face_data_R = mesh->get_element_face_data(face.elem_R, face.face_R);
-        auto [R_L, R_R] =
-            weak_form->interior_face_residual(u_coeffs[face.elem_L], u_coeffs[face.elem_R],
-                                              face_data_L, face_data_R, space, face.permutation);
+        auto [R_L, R_R] = weak_form->interior_face_residual(
+            face.elem_L, face.elem_R, u_coeffs[face.elem_L], u_coeffs[face.elem_R], face_data_L,
+            face_data_R, space, face.permutation);
         double norm_L = frobenius_norm(R_L);
         double norm_R = frobenius_norm(R_R);
         ASSERT_TRUE(std::isfinite(norm_L) && std::isfinite(norm_R));
@@ -1004,8 +1017,8 @@ TEST(NavierStokesWeakFormulationTest, EulerInteriorFaceResidualPerformance) {
             const auto& face_data_L = mesh->get_element_face_data(face.elem_L, face.face_L);
             const auto& face_data_R = mesh->get_element_face_data(face.elem_R, face.face_R);
             auto [R_face_L, R_face_R] = weak_form->interior_face_residual(
-                u_coeffs[face.elem_L], u_coeffs[face.elem_R], face_data_L, face_data_R, space,
-                face.permutation);
+                face.elem_L, face.elem_R, u_coeffs[face.elem_L], u_coeffs[face.elem_R], face_data_L,
+                face_data_R, space, face.permutation);
             sink += R_face_L(0, 0) + R_face_R(0, 0);
         }
         const auto end = std::chrono::high_resolution_clock::now();

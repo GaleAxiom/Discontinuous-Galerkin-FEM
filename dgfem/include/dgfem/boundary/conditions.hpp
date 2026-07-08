@@ -62,19 +62,40 @@ public:
 
 private:
     BCType type_;
-    double constant_value_;
+    double constant_value_ = 0.0;
     std::function<double(const Vec2&)> function_value_;
     bool is_function_;
     double robin_alpha_;
 };
 
 /**
- * @brief Boundary condition for Euler equations
+ * @brief Boundary condition for Euler equations. The state value is n_vars-wide (DynVec): the
+ * coupled 4-variable Euler/NS state plus any passively-advected extra transport scalars, e.g.
+ * k-omega's rho*k/rho*omega. Every existing call site that builds one with a plain Vec4{...}
+ * literal keeps compiling unchanged, since Vec4 converts implicitly to DynVec.
+ *
+ * IMPORTANT -- the stored/evaluated vector's unit convention is NOT uniform across BC types, and
+ * is enforced only by convention at each consumer (euler_weak_formulation.cpp's
+ * boundary_face_residual, navier_stokes_weak_formulation.cpp's viscous_boundary_face_residual),
+ * not by this class. Passing the wrong convention produces a plausible-looking but silently
+ * wrong ghost state (this happened twice in one session: a pre-converted vector passed to a
+ * NO_SLIP_WALL constructor). The conventions, as actually consumed today:
+ *   - FAR_FIELD: indices 0-3 are CONSERVED {rho, rho*u, rho*v, E}.
+ *   - NO_SLIP_WALL: indices 0-3 are read as PRIMITIVE {rho, u, v, p} for the primitive<->
+ *     conserved conversion, but only u,v (indices 1,2, the wall velocity) actually reach the
+ *     physics -- rho and p are ignored and extrapolated from the interior solution instead (a
+ *     solid wall doesn't have an externally-prescribed density/pressure). Indices >= 4 (e.g.
+ *     k-omega's rho*k/rho*omega) are CONSERVED, matching FAR_FIELD, though k-omega's own wall-
+ *     function boundary treatment overrides them anyway.
+ *   - SLIP_WALL: the stored value is ignored entirely; the ghost state is built by reflecting
+ *     the interior state's normal velocity component.
+ * When adding a new BC-consuming call site, match one of the two existing conventions above --
+ * do not introduce a third.
  */
 class BoundaryConditionEuler {
 public:
-    BoundaryConditionEuler(BCTypeEuler type, const Vec4& value);
-    BoundaryConditionEuler(BCTypeEuler type, std::function<Vec4(const Vec2&)> func);
+    BoundaryConditionEuler(BCTypeEuler type, const DynVec& value);
+    BoundaryConditionEuler(BCTypeEuler type, std::function<DynVec(const Vec2&)> func);
 
     virtual ~BoundaryConditionEuler() = default;
 
@@ -89,14 +110,14 @@ public:
     /**
      * @brief Evaluate boundary condition at point x
      */
-    [[nodiscard]] Vec4 evaluate(const Vec2& x) const;
+    [[nodiscard]] DynVec evaluate(const Vec2& x) const;
 
     [[nodiscard]] BCTypeEuler get_type() const noexcept { return type_; }
 
 private:
     BCTypeEuler type_;
-    Vec4 constant_value_;
-    std::function<Vec4(const Vec2&)> function_value_;
+    DynVec constant_value_ = DynVec(4);
+    std::function<DynVec(const Vec2&)> function_value_;
     bool is_function_;
 };
 

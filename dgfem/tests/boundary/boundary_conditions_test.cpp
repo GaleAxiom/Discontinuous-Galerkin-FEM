@@ -137,7 +137,7 @@ TEST(BoundaryConditionEulerTest, FarFieldConstantValue) {
     BoundaryConditionEuler bc(BCTypeEuler::FAR_FIELD, state);
 
     EXPECT_EQ(bc.get_type(), BCTypeEuler::FAR_FIELD);
-    Vec4 result = bc.evaluate(Vec2{0.0, 0.0});
+    DynVec result = bc.evaluate(Vec2{0.0, 0.0});
     EXPECT_DOUBLE_EQ(result[0], state[0]);
     EXPECT_DOUBLE_EQ(result[1], state[1]);
     EXPECT_DOUBLE_EQ(result[2], state[2]);
@@ -149,7 +149,7 @@ TEST(BoundaryConditionEulerTest, SlipWallConstantValue) {
     BoundaryConditionEuler bc(BCTypeEuler::SLIP_WALL, state);
 
     EXPECT_EQ(bc.get_type(), BCTypeEuler::SLIP_WALL);
-    Vec4 result = bc.evaluate(Vec2{1.0, 1.0});
+    DynVec result = bc.evaluate(Vec2{1.0, 1.0});
     EXPECT_DOUBLE_EQ(result[0], state[0]);
     EXPECT_DOUBLE_EQ(result[3], state[3]);
 }
@@ -159,7 +159,7 @@ TEST(BoundaryConditionEulerTest, NoSlipWallConstantValue) {
     BoundaryConditionEuler bc(BCTypeEuler::NO_SLIP_WALL, state);
 
     EXPECT_EQ(bc.get_type(), BCTypeEuler::NO_SLIP_WALL);
-    Vec4 result = bc.evaluate(Vec2{0.0, 0.0});
+    DynVec result = bc.evaluate(Vec2{0.0, 0.0});
     EXPECT_DOUBLE_EQ(result[1], 0.0);
     EXPECT_DOUBLE_EQ(result[2], 0.0);
 }
@@ -169,7 +169,7 @@ TEST(BoundaryConditionEulerTest, PeriodicConstantValue) {
     BoundaryConditionEuler bc(BCTypeEuler::PERIODIC, state);
 
     EXPECT_EQ(bc.get_type(), BCTypeEuler::PERIODIC);
-    Vec4 result = bc.evaluate(Vec2{0.0, 0.0});
+    DynVec result = bc.evaluate(Vec2{0.0, 0.0});
     EXPECT_DOUBLE_EQ(result[0], state[0]);
 }
 
@@ -178,7 +178,7 @@ TEST(BoundaryConditionEulerTest, FunctionValue) {
     BoundaryConditionEuler bc(BCTypeEuler::FAR_FIELD, func);
 
     EXPECT_EQ(bc.get_type(), BCTypeEuler::FAR_FIELD);
-    Vec4 result = bc.evaluate(Vec2{0.5, 1.5});
+    DynVec result = bc.evaluate(Vec2{0.5, 1.5});
     EXPECT_DOUBLE_EQ(result[0], 1.5);
     EXPECT_DOUBLE_EQ(result[1], 1.5);
     EXPECT_DOUBLE_EQ(result[2], 0.0);

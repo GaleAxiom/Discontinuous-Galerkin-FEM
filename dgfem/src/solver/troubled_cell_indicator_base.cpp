@@ -7,11 +7,9 @@
 
 namespace dgfem {
 
-std::vector<std::uint8_t>
-AlwaysTroubledIndicator::detect_troubled_cells(const std::vector<DView2>& u,
-                                               const NeighborConnectivity& neighbor_connectivity,
-                                               const std::vector<double>& element_length,
-                                               int n_vars, double gamma) const {
+std::vector<std::uint8_t> AlwaysTroubledIndicator::detect_troubled_cells(
+    const std::vector<DView2>& u, const NeighborConnectivity& neighbor_connectivity,
+    const std::vector<double>& element_length, int n_vars, double gamma) const {
     (void)element_length;
     (void)n_vars;
     (void)gamma;

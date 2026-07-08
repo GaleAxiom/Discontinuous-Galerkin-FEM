@@ -6,6 +6,9 @@
 #pragma once
 
 #include "dgfem/core/mesh.hpp"
+#include "dgfem/solver/neighbor_connectivity.hpp"
+#include "dgfem/solver/reconstruction_technique_base.hpp"
+#include "dgfem/solver/troubled_cell_indicator_base.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -20,9 +23,6 @@
 #include <vector>
 
 #include "assembler.hpp"
-#include "dgfem/solver/neighbor_connectivity.hpp"
-#include "dgfem/solver/reconstruction_technique_base.hpp"
-#include "dgfem/solver/troubled_cell_indicator_base.hpp"
 #include "trilinos_types.hpp"
 #include "weak_form.hpp"
 
@@ -299,11 +299,11 @@ protected:
     [[nodiscard]] StateVector assemble_residual(const StateVector& u_coeffs) const;
     void compute_mass_matrix_inverse_blocks();
     [[nodiscard]] StateVector apply_mass_inv(const StateVector& vec) const;
-    [[nodiscard]] StateVector project_initial_condition(std::function<Vec4(const Vec2&)> u0_func);
+    [[nodiscard]] StateVector project_initial_condition(std::function<DynVec(const Vec2&)> u0_func);
     [[nodiscard]] StateVector time_step_ssp_rk3(const StateVector& u_n, double dt) const;
     [[nodiscard]] double compute_max_cfl(const StateVector& u_coeffs, double dt) const;
     [[nodiscard]] std::vector<DView2>
-    run_time_integration(std::function<Vec4(const Vec2&)> initial_condition, double T_final,
+    run_time_integration(std::function<DynVec(const Vec2&)> initial_condition, double T_final,
                          double dt, int save_every);
     [[nodiscard]] std::pair<double, double>
     compute_density_range(const StateVector& u_coeffs) const;
@@ -342,7 +342,7 @@ public:
     EulerDGSolver(EulerDGSolver&&) noexcept = default;
     EulerDGSolver& operator=(EulerDGSolver&&) noexcept = default;
 
-    [[nodiscard]] std::vector<DView2> solve(std::function<Vec4(const Vec2&)> initial_condition,
+    [[nodiscard]] std::vector<DView2> solve(std::function<DynVec(const Vec2&)> initial_condition,
                                             double T_final, double dt, int save_every = 1);
 };
 
@@ -355,13 +355,18 @@ public:
                          double dynamic_viscosity = 1.0e-3, double prandtl = 0.72,
                          double penalty_prefactor = 5.0);
 
+    // Accepts any pre-built NavierStokesWeakFormulation-derived instance (e.g.
+    // KOmegaSSTWeakFormulation), mirroring EulerDGSolver's (mesh, weak_form) overload above.
+    NavierStokesDGSolver(std::shared_ptr<DGMesh> mesh,
+                         std::shared_ptr<NavierStokesWeakFormulation> weak_form);
+
     // Delete copy, default move
     NavierStokesDGSolver(const NavierStokesDGSolver&) = delete;
     NavierStokesDGSolver& operator=(const NavierStokesDGSolver&) = delete;
     NavierStokesDGSolver(NavierStokesDGSolver&&) noexcept = default;
     NavierStokesDGSolver& operator=(NavierStokesDGSolver&&) noexcept = default;
 
-    [[nodiscard]] std::vector<DView2> solve(std::function<Vec4(const Vec2&)> initial_condition,
+    [[nodiscard]] std::vector<DView2> solve(std::function<DynVec(const Vec2&)> initial_condition,
                                             double T_final, double dt, int save_every = 1);
 };
 

@@ -30,6 +30,7 @@
  * difference should be directly measurable here even though it wasn't on the Sod problem.
  */
 
+#include <cmath>
 #include <dgfem/boundary/conditions.hpp>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/solver/dg_solver.hpp>
@@ -38,8 +39,6 @@
 #include <dgfem/solver/troubled_cell_indicator_base.hpp>
 #include <dgfem/solver/weno_reconstruction.hpp>
 #include <dgfem/utils/example_helpers.hpp>
-
-#include <cmath>
 
 #include <memory>
 #include <utility>
@@ -87,8 +86,7 @@ void run_advection_solve(ReconMode mode, Fn&& consume) {
     try {
         gmsh::clear();
         gmsh::finalize();
-    } catch (...) {
-    }
+    } catch (...) {}
     gmsh::initialize();
 
     // Same quasi-1D trick as sod_shock_tube_test.cpp: thin strip, slip walls in y keep v == 0
@@ -130,8 +128,8 @@ void run_advection_solve(ReconMode mode, Fn&& consume) {
         solver.set_reconstruction_technique(
             std::make_shared<AlwaysTroubledIndicator>(),
             std::make_shared<MinmodReconstruction>(std::make_shared<EulerXDirectionEigensystem>(4),
-                                                    std::make_shared<Order1QuadBasisModeMap>(),
-                                                    /*tvb_m=*/0.0));
+                                                   std::make_shared<Order1QuadBasisModeMap>(),
+                                                   /*tvb_m=*/0.0));
         solver.set_limiter_enabled(true);
         break;
     case ReconMode::AlwaysWeno:
@@ -148,8 +146,7 @@ void run_advection_solve(ReconMode mode, Fn&& consume) {
     try {
         gmsh::clear();
         gmsh::finalize();
-    } catch (...) {
-    }
+    } catch (...) {}
 }
 
 CaseErrors run_advection_case(ReconMode mode) {

@@ -55,9 +55,9 @@ public:
     // cell_avg_primitives: this element's own cell-average primitive state, full length
     // (n_vars), so a provider can read whichever raw scalars its flux Jacobian needs (rho, u,
     // v, p, ...) regardless of how many passive fields are interleaved around them.
-    [[nodiscard]] virtual LocalEigensystem
-    build(const std::vector<double>& direction, const std::vector<double>& cell_avg_primitives,
-         double gamma) const = 0;
+    [[nodiscard]] virtual LocalEigensystem build(const std::vector<double>& direction,
+                                                 const std::vector<double>& cell_avg_primitives,
+                                                 double gamma) const = 0;
 
     [[nodiscard]] virtual const CoupledFieldConfig& coupled_field_config() const = 0;
 };

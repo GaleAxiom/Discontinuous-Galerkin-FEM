@@ -31,12 +31,11 @@ MinmodReconstruction::MinmodReconstruction(
     : eigensystem_provider_(std::move(eigensystem_provider)), mode_map_(std::move(mode_map)),
       tvb_m_(tvb_m) {}
 
-std::vector<DView2>
-MinmodReconstruction::apply(const std::vector<DView2>& u,
-                            const std::vector<std::uint8_t>& troubled_cells,
-                            const NeighborConnectivity& neighbor_connectivity,
-                            const std::vector<double>& element_length, int n_vars,
-                            double gamma) const {
+std::vector<DView2> MinmodReconstruction::apply(const std::vector<DView2>& u,
+                                                const std::vector<std::uint8_t>& troubled_cells,
+                                                const NeighborConnectivity& neighbor_connectivity,
+                                                const std::vector<double>& element_length,
+                                                int n_vars, double gamma) const {
     const CoupledFieldConfig& config = eigensystem_provider_->coupled_field_config();
     int n_coupled = static_cast<int>(config.coupled_indices.size());
     int n_elem = static_cast<int>(u.size());

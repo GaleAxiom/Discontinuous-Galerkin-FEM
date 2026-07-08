@@ -10,6 +10,7 @@
 #include "dgfem/solver/neighbor_connectivity.hpp"
 
 #include <cstdint>
+
 #include <string>
 #include <vector>
 
@@ -23,8 +24,8 @@ public:
     // Elements with troubled_cells[e] == 0 pass through byte-identical to the input.
     [[nodiscard]] virtual std::vector<DView2>
     apply(const std::vector<DView2>& u, const std::vector<std::uint8_t>& troubled_cells,
-         const NeighborConnectivity& neighbor_connectivity,
-         const std::vector<double>& element_length, int n_vars, double gamma) const = 0;
+          const NeighborConnectivity& neighbor_connectivity,
+          const std::vector<double>& element_length, int n_vars, double gamma) const = 0;
 };
 
 }  // namespace dgfem

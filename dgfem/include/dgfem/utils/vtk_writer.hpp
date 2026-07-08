@@ -152,10 +152,9 @@ private:
      *
      * @param raw_fields Name/raw-DOF-array pairs; each array has length n_elem * n_basis
      */
-    static void write_point_data_fields(std::shared_ptr<DGMesh> mesh,
-                                        const std::vector<std::pair<std::string, DView1>>& raw_fields,
-                                        const std::string& filename, const std::string& title,
-                                        int resolution_factor);
+    static void write_point_data_fields(
+        std::shared_ptr<DGMesh> mesh, const std::vector<std::pair<std::string, DView1>>& raw_fields,
+        const std::string& filename, const std::string& title, int resolution_factor);
 
     /**
      * @brief Shared file-writing tail: header + points + cells + point data, given an

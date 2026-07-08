@@ -89,7 +89,7 @@ struct ExactRiemannSolution {
         }
         p_star = p;
         u_star = 0.5 * (u_L + u_R) +
-                0.5 * (f_branch(p_star, rho_R, p_R, c_R) - f_branch(p_star, rho_L, p_L, c_L));
+                 0.5 * (f_branch(p_star, rho_R, p_R, c_R) - f_branch(p_star, rho_L, p_L, c_L));
     }
 
     // Returns (rho, u, p) at physical position x and time t > 0.
