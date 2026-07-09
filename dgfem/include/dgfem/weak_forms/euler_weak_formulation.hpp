@@ -8,6 +8,8 @@
 #include "dgfem/boundary/conditions.hpp"
 #include "dgfem/weak_forms/weak_formulation_base.hpp"
 
+#include <utility>
+
 namespace dgfem {
 
 /**
@@ -125,6 +127,52 @@ public:
 
     [[nodiscard]] virtual double compute_penalty_parameter(int /*p*/, double /*h*/) const {
         return 0.0;
+    }
+
+    /**
+     * @brief Per-element explicit-stability RATE (inverse timescale, 1/dt) for this element,
+     * for a correctly-normalized CFL number: CFL_elem = dt * compute_local_stability_rate(...).
+     * The base (inviscid Euler) implementation returns the advective/acoustic rate
+     * (2p+1)*(|u|+c)/h -- the (2p+1) RKDG stability constant (Cockburn & Shu), not just 1,
+     * matters even for pure advection (a factor of 3 at p=1). NavierStokesWeakFormulation
+     * overrides to add the viscous/SIPG-penalty rate on top (the dominant term once mu_t
+     * develops), and KOmegaSSTWeakFormulation adds its source-term (reaction) rate on top of
+     * that -- any formulation with a local source term must fold that term's linearized rate in
+     * here so the fully-explicit residual stays inside the stability budget.
+     * h_elem is passed in (not recomputed here) since only the caller (which owns the mesh) has
+     * cheap access to element geometry -- this function is purely the PHYSICS side of the
+     * estimate.
+     */
+    [[nodiscard]] virtual double compute_local_stability_rate(
+        int elem_id, const DView2& u_coeffs_elem, const std::map<std::string, DView2>& elem_data,
+        std::shared_ptr<DGSpace> dg_space, double h_elem) const;
+
+    /**
+     * @brief Diagnostic-only: the ACTUAL discrete x-momentum viscous flux at a wall-adjacent
+     * boundary face -- consistency term (Fv.n) plus the SIPG penalty term, exactly as computed
+     * inside viscous_boundary_face_residual, quadrature-averaged over the face. NOT used by
+     * residual assembly; exists purely so a caller can validate a computed wall-bounded flow's
+     * wall shear against a known exact value (e.g. a force-balance identity) using the discrete
+     * flux the solver actually enforces, instead of a naive pointwise mu*du/dy estimate -- the
+     * two need not agree closely at low polynomial order, and pointwise gradients say nothing
+     * about how much of the flux comes from genuine consistency vs. the SIPG penalty.
+     * Returns {consistency_flux, penalty_flux} (not summed) so the caller can also check the
+     * penalty's fractional contribution -- large at convergence indicates poor wall resolution
+     * or an oversized penalty prefactor, per independent review of this diagnostic's design.
+     * Sign convention: same as the residual (dU/dt = +div(F_visc)), so a physically outward
+     * (draining) momentum flux at either wall comes out NEGATIVE by construction -- callers
+     * should compare signed values, not magnitudes, to avoid masking a sign bug.
+     * Default: 0 (no viscous terms in Euler).
+     */
+    [[nodiscard]] virtual std::pair<double, double> compute_wall_momentum_flux_diagnostic(
+        int elem_id, const DView2& u_coeffs_elem, const std::map<std::string, DView2>& face_data,
+        std::shared_ptr<BoundaryConditionEuler> bc, std::shared_ptr<DGSpace> dg_space) const {
+        (void)elem_id;
+        (void)u_coeffs_elem;
+        (void)face_data;
+        (void)bc;
+        (void)dg_space;
+        return {0.0, 0.0};
     }
 
     [[nodiscard]] double get_gamma() const noexcept { return gamma_; }

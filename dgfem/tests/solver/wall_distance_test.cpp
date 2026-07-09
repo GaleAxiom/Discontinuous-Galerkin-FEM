@@ -105,6 +105,45 @@ TEST_F(WallDistanceTest, DistanceIncreasesMonotonicallyAwayFromTheWall) {
     }
 }
 
+TEST_F(WallDistanceTest, SublayerAdjacencyFlagsFirstLayerPlusDistanceBand) {
+    // 10x5 quad mesh over 1x0.5, Bottom = NO_SLIP_WALL. Rows sit at y-centroids 0.05, 0.15,
+    // 0.25, 0.35, 0.45. With sublayer_thickness = 0.2, the distance criterion flags rows 1-2
+    // (0.05, 0.15); the first-layer criterion independently flags row 1. Rows 3-5 stay unflagged.
+    auto mesh =
+        MeshCreator::create_rectangular_mesh(0.1, /*use_triangles=*/false, 0.0, 1.0, 0.0, 0.5);
+    auto space = std::make_shared<DGSpace>("quad", 1);
+    mesh->initialize_dg_space(space, 4);
+    mesh->build_precomputed_faces();
+    auto wall_bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
+                                                            Vec4{1.0, 0.0, 0.0, 1.0});
+    mesh->set_boundary_condition_euler("Bottom", wall_bc);
+
+    std::vector<double> distance = build_wall_distance(mesh);
+    std::vector<std::uint8_t> band = build_wall_adjacency(mesh, distance, 0.2);
+    ASSERT_EQ(static_cast<int>(band.size()), mesh->get_n_elements());
+
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        DView2 vertices = mesh->get_element_vertices(e);
+        int n_verts = static_cast<int>(vertices.extent(0));
+        double y_c = 0.0;
+        for (int i = 0; i < n_verts; ++i) {
+            y_c += vertices(i, 1);
+        }
+        y_c /= n_verts;
+        const bool expected = y_c <= 0.2;
+        EXPECT_EQ(band[e] != 0, expected)
+            << "element " << e << " at y_centroid=" << y_c << " (threshold 0.2)";
+    }
+
+    // The band overload must be a superset of the first-layer-only version.
+    std::vector<std::uint8_t> first_layer = build_wall_adjacency(mesh);
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        if (first_layer[e]) {
+            EXPECT_TRUE(band[e]) << "element " << e;
+        }
+    }
+}
+
 TEST_F(WallDistanceTest, ReturnsOnePerElement) {
     auto mesh =
         MeshCreator::create_rectangular_mesh(0.25, /*use_triangles=*/false, 0.0, 1.0, 0.0, 0.5);

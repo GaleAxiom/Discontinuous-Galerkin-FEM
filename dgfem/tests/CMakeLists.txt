@@ -38,6 +38,8 @@ add_executable(dgfem_tests
     solver/wall_distance_test.cpp
     solver/k_omega_sst_model_test.cpp
     solver/k_omega_sst_weak_formulation_test.cpp
+    solver/body_forced_k_omega_sst_weak_formulation_test.cpp
+    solver/local_stability_rate_test.cpp
     boundary/boundary_conditions_test.cpp
     utils/kokkos_math_test.cpp
     utils/mesh_creation_test.cpp

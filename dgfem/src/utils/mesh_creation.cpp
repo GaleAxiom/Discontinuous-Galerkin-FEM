@@ -49,7 +49,8 @@ void MeshCreator::finalize_gmsh() {
 
 std::shared_ptr<DGMesh> MeshCreator::create_rectangular_mesh(double dx, bool use_triangles,
                                                              double xmin, double xmax, double ymin,
-                                                             double ymax) {
+                                                             double ymax, MeshGrading y_grading,
+                                                             double y_grading_coef) {
     // Remove any existing models to prevent conflicts
     std::vector<std::string> existing_models;
     gmsh::model::list(existing_models);
@@ -62,7 +63,8 @@ std::shared_ptr<DGMesh> MeshCreator::create_rectangular_mesh(double dx, bool use
     gmsh::model::add("rectangular_mesh");
 
     // Setup geometry (transfinite only for quads)
-    setup_rectangular_geometry(xmin, xmax, ymin, ymax, dx, use_triangles);
+    setup_rectangular_geometry(xmin, xmax, ymin, ymax, dx, use_triangles, y_grading,
+                               y_grading_coef);
 
     // Configure mesh generation
     configure_mesh_generation(use_triangles);
@@ -212,7 +214,8 @@ std::shared_ptr<DGMesh> MeshCreator::create_dg_mesh_from_gmsh() {
 }
 
 void MeshCreator::setup_rectangular_geometry(double xmin, double xmax, double ymin, double ymax,
-                                             double dx, bool use_triangles) {
+                                             double dx, bool use_triangles, MeshGrading y_grading,
+                                             double y_grading_coef) {
     // Calculate number of divisions
     int nx = static_cast<int>((xmax - xmin) / dx);
     int ny = static_cast<int>((ymax - ymin) / dx);
@@ -223,23 +226,53 @@ void MeshCreator::setup_rectangular_geometry(double xmin, double xmax, double ym
     int p3 = gmsh::model::geo::addPoint(xmax, ymax, 0, dx);
     int p4 = gmsh::model::geo::addPoint(xmin, ymax, 0, dx);
 
-    // Add lines
+    // Add lines. l4 is deliberately built p1->p4 (ymin->ymax), the SAME direction as l2
+    // (p2->p3, also ymin->ymax) rather than the more natural loop-order p4->p1: giving both
+    // graded (vertical) curves identical parametrization direction lets them take the exact
+    // same transfinite coefficient and guarantees bit-identical y-node placement between the
+    // left and right edges. A reciprocal-coefficient trick to compensate for opposite curve
+    // directions was tried first and rejected -- it produced numerically inconsistent y-node
+    // placement between l2 and l4 (confirmed via a probe: different x-columns of the same
+    // structured mesh ended up with different y-coordinates, which should be impossible for a
+    // consistent rectangular grid). The curve loop below uses -l4 to get the correct p4->p1
+    // traversal for the closed loop while keeping l4's own transfinite parametrization at
+    // ymin->ymax.
     int l1 = gmsh::model::geo::addLine(p1, p2);  // Bottom
-    int l2 = gmsh::model::geo::addLine(p2, p3);  // Right
+    int l2 = gmsh::model::geo::addLine(p2, p3);  // Right, ymin -> ymax
     int l3 = gmsh::model::geo::addLine(p3, p4);  // Top
-    int l4 = gmsh::model::geo::addLine(p4, p1);  // Left
+    int l4 = gmsh::model::geo::addLine(p1, p4);  // Left, ALSO ymin -> ymax (see above)
 
     // Add curve loop and surface
-    int cl = gmsh::model::geo::addCurveLoop({l1, l2, l3, l4});
+    int cl = gmsh::model::geo::addCurveLoop({l1, l2, l3, -l4});
     int surf = gmsh::model::geo::addPlaneSurface({cl});
 
     // Use transfinite meshing for quads (structured mesh)
     // This avoids the crash-prone Frontal-Delaunay algorithm
     if (!use_triangles) {
         gmsh::model::geo::mesh::setTransfiniteCurve(l1, nx + 1);
-        gmsh::model::geo::mesh::setTransfiniteCurve(l2, ny + 1);
+        // Empirically (this GMSH version): "Bump" coefficients > 1 cluster toward the MIDDLE,
+        // not the ends -- so BilateralBump (wall clustering at both ends) needs coef < 1.
+        // "Progression" coefficients compound per-segment (coef^(ny-1) total ratio across the
+        // curve), so values must stay close to 1 for meshes with many y-divisions, or the
+        // geometric series numerically degenerates (confirmed via a probe: coef=2 with ny=40
+        // collapsed 39 of 40 points to within double-precision noise of y=0).
+        switch (y_grading) {
+            case MeshGrading::Uniform:
+                gmsh::model::geo::mesh::setTransfiniteCurve(l2, ny + 1);
+                gmsh::model::geo::mesh::setTransfiniteCurve(l4, ny + 1);
+                break;
+            case MeshGrading::ProgressionToBottom:
+                gmsh::model::geo::mesh::setTransfiniteCurve(l2, ny + 1, "Progression",
+                                                            1.0 / y_grading_coef);
+                gmsh::model::geo::mesh::setTransfiniteCurve(l4, ny + 1, "Progression",
+                                                            1.0 / y_grading_coef);
+                break;
+            case MeshGrading::BilateralBump:
+                gmsh::model::geo::mesh::setTransfiniteCurve(l2, ny + 1, "Bump", y_grading_coef);
+                gmsh::model::geo::mesh::setTransfiniteCurve(l4, ny + 1, "Bump", y_grading_coef);
+                break;
+        }
         gmsh::model::geo::mesh::setTransfiniteCurve(l3, nx + 1);
-        gmsh::model::geo::mesh::setTransfiniteCurve(l4, ny + 1);
         gmsh::model::geo::mesh::setTransfiniteSurface(surf);
         gmsh::model::geo::mesh::setRecombine(2, surf);
     }

@@ -1,0 +1,5 @@
+if(EXISTS "/Users/florentdistree/Documents/Uni/Discontinuous-Galerkin-FEM/tests/dgfem_tests[1]_tests.cmake")
+  include("/Users/florentdistree/Documents/Uni/Discontinuous-Galerkin-FEM/tests/dgfem_tests[1]_tests.cmake")
+else()
+  add_test(dgfem_tests_NOT_BUILT dgfem_tests_NOT_BUILT)
+endif()

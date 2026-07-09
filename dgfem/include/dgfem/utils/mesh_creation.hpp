@@ -20,6 +20,21 @@ namespace dgfem {
 class DGMesh;
 
 /**
+ * @brief Wall-normal (y-direction) mesh grading for create_rectangular_mesh/setup_rectangular_
+ * geometry, applied via GMSH's transfinite-curve mesh types on the Left/Right (vertical) curves
+ * -- the number of y-divisions stays exactly ny = (ymax-ymin)/dx (unchanged), only their
+ * distribution changes, so this is purely a clustering re-distribution, not a resolution
+ * increase in disguise.
+ */
+enum class MeshGrading {
+    Uniform,             ///< Equal spacing (existing behavior, the default everywhere)
+    ProgressionToBottom, ///< Geometric clustering toward ymin only (one no-slip wall at the
+                        ///< bottom, e.g. a flat-plate boundary layer)
+    BilateralBump        ///< Geometric clustering toward BOTH ymin and ymax (two no-slip walls,
+                        ///< e.g. channel flow), coarsest at the mid-height
+};
+
+/**
  * @brief GMSH mesh creation utilities
  */
 class MeshCreator {
@@ -32,11 +47,17 @@ public:
      * @param xmax Right boundary
      * @param ymin Bottom boundary
      * @param ymax Top boundary
+     * @param y_grading Wall-normal clustering mode (default: uniform, existing behavior)
+     * @param y_grading_coef Clustering strength for non-uniform y_grading (ratio of the
+     * largest to smallest transfinite-curve segment along the graded curve; 1.0 = uniform,
+     * larger = more aggressive clustering). Ignored when y_grading is Uniform.
      * @return Shared pointer to created DGMesh
      */
     [[nodiscard]] static std::shared_ptr<DGMesh>
     create_rectangular_mesh(double dx = 0.5, bool use_triangles = true, double xmin = 0.0,
-                            double xmax = 1.0, double ymin = 0.0, double ymax = 1.0);
+                            double xmax = 1.0, double ymin = 0.0, double ymax = 1.0,
+                            MeshGrading y_grading = MeshGrading::Uniform,
+                            double y_grading_coef = 1.0);
 
     /**
      * @brief Create a mesh for Euler equations (larger domain)
@@ -97,7 +118,9 @@ private:
      * @brief Set up rectangular geometry in GMSH
      */
     static void setup_rectangular_geometry(double xmin, double xmax, double ymin, double ymax,
-                                           double dx, bool use_triangles = false);
+                                           double dx, bool use_triangles = false,
+                                           MeshGrading y_grading = MeshGrading::Uniform,
+                                           double y_grading_coef = 1.0);
 
     /**
      * @brief Configure mesh generation (triangles vs quads)

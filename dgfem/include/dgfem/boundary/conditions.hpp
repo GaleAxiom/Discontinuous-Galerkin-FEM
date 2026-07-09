@@ -28,7 +28,10 @@ enum class BCTypeEuler {
     FAR_FIELD,     ///< Far-field BC
     SLIP_WALL,     ///< Slip wall BC
     NO_SLIP_WALL,  ///< No-slip wall BC (for future use)
-    PERIODIC       ///< Periodic BC
+    PERIODIC,      ///< Periodic BC
+    OUTFLOW        ///< Subsonic outflow: fixed static back-pressure, density/velocity/passive
+                   ///< scalars extrapolated (zero-gradient) from the interior -- see the class
+                   ///< doc comment below for the exact stored-vector convention.
 };
 
 /**
@@ -89,8 +92,11 @@ private:
  *     function boundary treatment overrides them anyway.
  *   - SLIP_WALL: the stored value is ignored entirely; the ghost state is built by reflecting
  *     the interior state's normal velocity component.
- * When adding a new BC-consuming call site, match one of the two existing conventions above --
- * do not introduce a third.
+ *   - OUTFLOW: only index 3 (PRIMITIVE back-pressure) is consumed; indices 0-2 and any
+ *     passive index >= 4 are ignored (the ghost state extrapolates density, velocity, and
+ *     passive scalars from the interior instead).
+ * When adding a new BC-consuming call site, match one of the existing conventions above -- do
+ * not introduce a new one without documenting it here.
  */
 class BoundaryConditionEuler {
 public:

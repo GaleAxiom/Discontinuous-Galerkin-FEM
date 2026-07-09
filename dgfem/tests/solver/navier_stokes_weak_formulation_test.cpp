@@ -803,6 +803,82 @@ TEST(NavierStokesWeakFormulationTest, NoSlipBoundaryGeneratesResidual) {
     EXPECT_GT(total_norm, 1e-6);
 }
 
+TEST(NavierStokesWeakFormulationTest,
+    WallMomentumFluxDiagnosticMatchesHandDerivedConsistencyAndPenalty) {
+    // Diagnostic-only compute_wall_momentum_flux_diagnostic, added to validate a computed wall-
+    // bounded flow's wall shear against the ACTUAL discrete SIPG flux (consistency + penalty)
+    // rather than a naive pointwise mu*du/dy estimate. Uniform interior velocity (u0, zero
+    // gradient everywhere) hitting a stationary NO_SLIP_WALL isolates the two terms cleanly:
+    // consistency (Fv.n, proportional to du/dy) must be EXACTLY zero (no shear anywhere in a
+    // spatially uniform field), while the penalty term is a simple, fully hand-computable
+    // sigma*(0 - rho*u0) (the wall BC's zero velocity minus the interior's rho*u0).
+    const double gamma = 1.4;
+    const double mu = 1.0e-3, prandtl = 0.72, sigma0 = 5.0;
+    const double rho0 = 1.0, u0 = 0.5, p0 = 1.0;
+
+    auto mesh = create_test_mesh();
+    // Explicit "monomial" override (phi_0 == 1): make_constant_coeffs's default phi0_value=1.0
+    // then reproduces a truly spatially-uniform field, needed for consistency=0 to hold exactly.
+    auto space = std::make_shared<DGSpace>(mesh->get_element_type(), 1, "monomial");
+    mesh->initialize_dg_space(space, 4);
+
+    Vec4 uniform_conserved = primitive_to_conserved(Vec4{rho0, u0, 0.0, p0}, gamma);
+    auto no_slip_bc = make_no_slip_bc(rho0, p0);
+    set_all_boundaries(mesh, no_slip_bc);
+
+    auto weak_form = std::make_shared<NavierStokesWeakFormulation>(gamma, mu, prandtl, sigma0);
+    int n_basis = space->get_basis()->get_n_basis();
+    DView2 u_coeffs = make_constant_coeffs(n_basis, uniform_conserved);
+
+    const auto& boundary_faces = mesh->get_boundary_face_data();
+    ASSERT_FALSE(boundary_faces.empty());
+
+    for (const auto& face : boundary_faces) {
+        const auto& face_data = mesh->get_element_face_data(face.elem_L, face.face_L);
+        auto [consistency_flux, penalty_flux] = weak_form->compute_wall_momentum_flux_diagnostic(
+            face.elem_L, u_coeffs, face_data, face.bc_euler, space);
+
+        EXPECT_NEAR(consistency_flux, 0.0, 1e-10)
+            << "zero shear expected everywhere in a spatially uniform field";
+
+        double face_length = face_data.at("length")(0, 0);
+        double sigma = weak_form->compute_penalty_parameter(space->get_order(), face_length);
+        double expected_penalty = sigma * (0.0 - rho0 * u0);
+        EXPECT_NEAR(penalty_flux, expected_penalty, 1e-10);
+        // Sign check per independent review: a moving interior fluid dragged to rest at the
+        // wall must show a NEGATIVE (outward-draining) momentum flux here, not merely a nonzero
+        // one -- confirms the sign convention, not just the magnitude.
+        EXPECT_LT(penalty_flux, 0.0);
+    }
+}
+
+TEST(NavierStokesWeakFormulationTest, WallMomentumFluxDiagnosticIsZeroForNonWallBoundaryCondition) {
+    // Only NO_SLIP_WALL is meaningful for this diagnostic (see its docs) -- FAR_FIELD (or any
+    // other BC type) must return {0, 0} rather than silently computing something misleading.
+    const double gamma = 1.4;
+    auto mesh = create_test_mesh();
+    auto space = std::make_shared<DGSpace>(mesh->get_element_type(), 1, "monomial");
+    mesh->initialize_dg_space(space, 4);
+
+    Vec4 uniform_conserved = primitive_to_conserved(Vec4{1.0, 0.5, 0.0, 1.0}, gamma);
+    auto far_field_bc = make_far_field_bc(uniform_conserved);
+    set_all_boundaries(mesh, far_field_bc);
+
+    auto weak_form = std::make_shared<NavierStokesWeakFormulation>(gamma, 1.0e-3, 0.72, 5.0);
+    int n_basis = space->get_basis()->get_n_basis();
+    DView2 u_coeffs = make_constant_coeffs(n_basis, uniform_conserved);
+
+    const auto& boundary_faces = mesh->get_boundary_face_data();
+    ASSERT_FALSE(boundary_faces.empty());
+    for (const auto& face : boundary_faces) {
+        const auto& face_data = mesh->get_element_face_data(face.elem_L, face.face_L);
+        auto [consistency_flux, penalty_flux] = weak_form->compute_wall_momentum_flux_diagnostic(
+            face.elem_L, u_coeffs, face_data, face.bc_euler, space);
+        EXPECT_EQ(consistency_flux, 0.0);
+        EXPECT_EQ(penalty_flux, 0.0);
+    }
+}
+
 TEST(NavierStokesWeakFormulationTest, FarFieldBoundaryGeneratesResidual) {
     const double gamma = 1.4;
     auto mesh = create_test_mesh();
@@ -1030,4 +1106,110 @@ TEST(NavierStokesWeakFormulationTest, EulerInteriorFaceResidualPerformance) {
     EXPECT_GT(avg_time_per_face, 0.0);
     std::cout << "[PERF] Euler interior face residual: order=" << poly_order
               << ", best_time_per_face_us=" << avg_time_per_face << ", sink=" << sink << std::endl;
+}
+
+namespace {
+
+// Single unit quad element on [0,1]^2 with named boundary edges -- quad elements get the
+// Legendre (tensor-product, orthogonal) basis, whose face quadrature points sit EXACTLY on the
+// reference-square edges xi/eta = +-1, the evaluation points where the Legendre endpoint-
+// derivative bug lived (see legendre.cpp). Triangle-based create_test_mesh() cannot exercise
+// that path.
+std::shared_ptr<DGMesh> create_single_quad_mesh() {
+    DView2 vertices("vertices", 4, 2);
+    set_row2(vertices, 0, Vec2{0.0, 0.0});
+    set_row2(vertices, 1, Vec2{1.0, 0.0});
+    set_row2(vertices, 2, Vec2{1.0, 1.0});
+    set_row2(vertices, 3, Vec2{0.0, 1.0});
+
+    IView2 elements("elements", 1, 4);
+    elements(0, 0) = 0;
+    elements(0, 1) = 1;
+    elements(0, 2) = 2;
+    elements(0, 3) = 3;
+
+    IView1 element_tags("element_tags", 1);
+    std::map<std::string, int> boundary_tags = {
+        {"bottom", 1}, {"right", 2}, {"top", 3}, {"left", 4}};
+    std::map<int, std::vector<std::pair<int, int>>> boundary_edges = {
+        {1, {{0, 1}}}, {2, {{1, 2}}}, {3, {{2, 3}}}, {4, {{0, 3}}}};
+    return std::make_shared<DGMesh>(vertices, elements, element_tags, boundary_tags,
+                                    boundary_edges);
+}
+
+}  // namespace
+
+TEST(NavierStokesWeakFormulationTest,
+     WallMomentumFluxDiagnosticMatchesLinearShearAtBothBottomAndTopWalls) {
+    // Genuinely SHEARED regression test for compute_wall_momentum_flux_diagnostic (the original
+    // unit test only covered a uniform, zero-shear state, whose consistency term is identically
+    // zero). Two hand-derived cases on a quad/Legendre element:
+    //   1. u = a*y with a NO_SLIP_WALL at the bottom (y=0, reference eta=-1): u=0 at the wall,
+    //      so penalty = 0 and consistency = tau_xy * n_y = (mu*a)*(-1) = -mu*a.
+    //   2. u = a*(1-y) with a NO_SLIP_WALL at the top (y=1, reference eta=+1): u=0 at the wall,
+    //      so penalty = 0 and consistency = (-mu*a)*(+1) = -mu*a.
+    // Both walls must report the SAME outward-draining (negative) flux -mu*a. Case 2 is the
+    // direct regression for the LegendreBasis endpoint-derivative sign bug: with P'_n(+1)
+    // wrong-signed for odd n, the eta=+1 face gradient flipped and the top wall reported +mu*a
+    // (momentum INJECTION) -- exactly the anti-drag observed at the turbulent channel example's
+    // top wall before the fix.
+    const double gamma = 1.4;
+    const double mu = 1.0e-3, prandtl = 0.72, sigma0 = 5.0;
+    const double rho0 = 1.0, p0 = 1.0, a = 0.3;
+
+    auto mesh = create_single_quad_mesh();
+    auto space = std::make_shared<DGSpace>("quad", 1);  // default quad basis: Legendre
+    mesh->initialize_dg_space(space, 4);
+    auto no_slip_bc = make_no_slip_bc(rho0, p0);
+    set_all_boundaries(mesh, no_slip_bc);
+
+    auto weak_form = std::make_shared<NavierStokesWeakFormulation>(gamma, mu, prandtl, sigma0);
+    auto basis = space->get_basis();
+    int n_basis = basis->get_n_basis();
+
+    // Build modal coefficients for rho*u = c_lo + c_hi*y (rho = rho0 uniform, E = p0/(gamma-1)
+    // mode-0 only; E's missing kinetic-energy contribution does not enter the x-momentum
+    // viscous flux, which depends only on the velocity gradient). Normalization-agnostic: solve
+    // the 2x2 system c0*phi0(eta) + c2*phi2(eta) = f(eta) at eta = -1, +1 using the basis's own
+    // evaluate() (Legendre mode ordering: idx 0 = const, idx 2 = eta mode).
+    auto make_linear_state = [&](double u_at_y0, double u_at_y1) {
+        DView2 coeffs("coeffs", n_basis, 4);
+        DView1 phi_bot = basis->evaluate(Vec2{0.0, -1.0});
+        DView1 phi_top = basis->evaluate(Vec2{0.0, 1.0});
+        // [phi0(bot) phi2(bot); phi0(top) phi2(top)] [c0; c2] = [rho0*u(y=0); rho0*u(y=1)]
+        double a11 = phi_bot[0], a12 = phi_bot[2], b1 = rho0 * u_at_y0;
+        double a21 = phi_top[0], a22 = phi_top[2], b2 = rho0 * u_at_y1;
+        double det = a11 * a22 - a12 * a21;
+        double c0 = (b1 * a22 - b2 * a12) / det;
+        double c2 = (a11 * b2 - a21 * b1) / det;
+        // rho constant: rho0 = c_rho * phi0 (phi0 = a11 is the same constant everywhere).
+        coeffs(0, 0) = rho0 / a11;
+        coeffs(0, 1) = c0;
+        coeffs(2, 1) = c2;
+        coeffs(0, 3) = (p0 / (gamma - 1.0)) / a11;
+        return coeffs;
+    };
+
+    DView2 state_bottom_wall = make_linear_state(0.0, a);  // u = a*y
+    DView2 state_top_wall = make_linear_state(a, 0.0);     // u = a*(1-y)
+
+    int n_checked = 0;
+    for (const auto& face : mesh->get_boundary_face_data()) {
+        const auto& face_data = mesh->get_element_face_data(face.elem_L, face.face_L);
+        const auto& nrm = face_data.at("normal");
+        bool is_bottom = nrm(1, 0) < -0.5;
+        bool is_top = nrm(1, 0) > 0.5;
+        if (!is_bottom && !is_top) {
+            continue;
+        }
+        const DView2& state = is_bottom ? state_bottom_wall : state_top_wall;
+        auto [consistency, penalty] = weak_form->compute_wall_momentum_flux_diagnostic(
+            face.elem_L, state, face_data, face.bc_euler, space);
+        EXPECT_NEAR(consistency, -mu * a, 1e-12)
+            << (is_bottom ? "bottom" : "top") << " wall consistency term";
+        EXPECT_NEAR(penalty, 0.0, 1e-12)
+            << (is_bottom ? "bottom" : "top") << " wall penalty term (u=0 at this wall)";
+        ++n_checked;
+    }
+    EXPECT_EQ(n_checked, 2);
 }

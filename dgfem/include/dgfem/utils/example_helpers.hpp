@@ -82,10 +82,10 @@ public:
      * @param dx Mesh spacing
      * @param n_vars Number of solution variables (default=1 for scalar)
      */
-    static std::shared_ptr<DGMesh> create_standard_mesh(bool use_triangles, int order, double dx,
-                                                        int n_vars = 1, double xmin = -1.0,
-                                                        double xmax = 1.0, double ymin = -1.0,
-                                                        double ymax = 1.0) {
+    static std::shared_ptr<DGMesh> create_standard_mesh(
+        bool use_triangles, int order, double dx, int n_vars = 1, double xmin = -1.0,
+        double xmax = 1.0, double ymin = -1.0, double ymax = 1.0,
+        MeshGrading y_grading = MeshGrading::Uniform, double y_grading_coef = 1.0) {
         // Initialize GMSH
         MeshCreator::initialize_gmsh();
 
@@ -100,7 +100,8 @@ public:
         config.ymax = ymax;
 
         // Create mesh
-        auto mesh = MeshCreator::create_rectangular_mesh(dx, use_triangles, xmin, xmax, ymin, ymax);
+        auto mesh = MeshCreator::create_rectangular_mesh(dx, use_triangles, xmin, xmax, ymin, ymax,
+                                                         y_grading, y_grading_coef);
 
         // Create DG space
         auto dg_space = std::make_shared<DGSpace>(mesh->get_element_type(), order);

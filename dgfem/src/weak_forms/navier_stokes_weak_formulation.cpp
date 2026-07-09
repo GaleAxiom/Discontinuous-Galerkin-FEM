@@ -239,8 +239,15 @@ std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_re
         // stiffness/CFL explanation).
         const double mu_tL = compute_local_mu_t(elem_L, U_L_q, grad_UL);
         const double mu_tR = compute_local_mu_t(elem_R, U_R_q, grad_UR);
-        const double sigma =
-            compute_penalty_parameter(order, face_length) * (1.0 + std::max(mu_tL, mu_tR) / mu_);
+        // Penalty length scale: h_perp (element extent perpendicular to the face), not the
+        // face's own length -- see penalty_length_scale's doc comment. Identical on isotropic
+        // quads; required for coercivity on anisotropic (wall-graded) cells. Confirmed via a
+        // diagnostic ablation NOT to be the driver of the flat-plate wall-shear regression
+        // (reverting this to face_length produced a bit-identical result), so this shape-robust
+        // formula is kept on its own SIPG-theory merits.
+        const double sigma = compute_penalty_parameter(
+                                 order, penalty_length_scale(face_data_L, face_data_R)) *
+                             (1.0 + std::max(mu_tL, mu_tR) / mu_);
 
         // True average of the two elements' physical viscous fluxes dotted with L's outward
         // normal (both sides evaluated against the SAME normal direction for consistency). The
@@ -320,9 +327,11 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
         }
 
         auto [Fv_L, Gv_L] = compute_viscous_fluxes(elem_id, U_L_q, grad_UL);
-        // Same turbulence-aware penalty scaling as the interior-face version above.
+        // Same turbulence-aware penalty scaling as the interior-face version above, and the same
+        // shape-robust h_perp length scale (see penalty_length_scale's doc comment).
         const double mu_tL = compute_local_mu_t(elem_id, U_L_q, grad_UL);
-        const double sigma = compute_penalty_parameter(order, face_length) * (1.0 + mu_tL / mu_);
+        const double sigma = compute_penalty_parameter(order, penalty_length_scale(face_data)) *
+                             (1.0 + mu_tL / mu_);
         // Default: interior value for every index (including any passives). BC ghost data below
         // overrides indices 0-3 for NO_SLIP_WALL/FAR_FIELD; any passive index >= 4 gets a generic
         // Dirichlet copy-through of whatever evaluate() supplied at FAR_FIELD/NO_SLIP_WALL (no
@@ -370,6 +379,14 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
                 // was previously a latent landmine that would have silently pinned the wall to
                 // whatever placeholder value a caller happened to store for it.)
                 break;
+            case BCTypeEuler::OUTFLOW:
+                // Fixed back-pressure only affects the INVISCID flux (see
+                // euler_weak_formulation.cpp's boundary_face_residual); the viscous flux
+                // naturally vanishes by leaving U_bc at its interior-copy default (above),
+                // matching SLIP_WALL's rationale -- imposing a Dirichlet viscous penalty
+                // against a ghost state that mostly just copies the interior anyway would be
+                // redundant, and there is no physical wall/shear to enforce at an outflow.
+                break;
             case BCTypeEuler::PERIODIC:
                 throw std::runtime_error(
                     "PERIODIC BC encountered in viscous_boundary_face_residual - periodic "
@@ -414,9 +431,123 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
     return R_face;
 }
 
+std::pair<double, double> NavierStokesWeakFormulation::compute_wall_momentum_flux_diagnostic(
+    int elem_id, const DView2& u_coeffs_elem, const std::map<std::string, DView2>& face_data,
+    std::shared_ptr<BoundaryConditionEuler> bc, std::shared_ptr<DGSpace> dg_space) const {
+    if (!bc || bc->get_type() != BCTypeEuler::NO_SLIP_WALL) {
+        return {0.0, 0.0};
+    }
+
+    int n_basis = dg_space->get_basis()->get_n_basis();
+    int n_vars = get_n_vars();
+
+    const DView2& weights = face_data.at("weights");
+    const DView2& phi = face_data.at("phi");
+    const DView2& grad_phi = face_data.at("dphi_dx_face");
+    Vec2 normal = to_vec2(face_data.at("normal"));
+    double face_length = face_data.at("length")(0, 0);
+    int order = dg_space->get_order();
+    int n_quad = static_cast<int>(weights.extent(0));
+
+    double sum_consistency = 0.0, sum_penalty = 0.0, sum_weight = 0.0;
+
+    for (int q = 0; q < n_quad; ++q) {
+        DynVec U_L_q(n_vars);
+        for (int i = 0; i < n_basis; ++i) {
+            double p = phi(q, i);
+            for (int v = 0; v < n_vars; ++v) {
+                U_L_q[v] += p * u_coeffs_elem(i, v);
+            }
+        }
+        GradUDyn grad_UL(n_vars, Vec2{0.0, 0.0});
+        for (int i = 0; i < n_basis; ++i) {
+            Vec2 grad_phi_i = row2(grad_phi, q * n_basis + i);
+            for (int v = 0; v < n_vars; ++v) {
+                grad_UL[v][0] += u_coeffs_elem(i, v) * grad_phi_i[0];
+                grad_UL[v][1] += u_coeffs_elem(i, v) * grad_phi_i[1];
+            }
+        }
+
+        auto [Fv_L, Gv_L] = compute_viscous_fluxes(elem_id, U_L_q, grad_UL);
+        const double mu_tL = compute_local_mu_t(elem_id, U_L_q, grad_UL);
+        // Mirrors viscous_boundary_face_residual's sigma exactly (h_perp length scale).
+        const double sigma = compute_penalty_parameter(order, penalty_length_scale(face_data)) *
+                             (1.0 + mu_tL / mu_);
+
+        Vec2 x_q = row2(face_data.at("quad_points"), q);
+        DynVec bc_data = bc->evaluate(x_q);
+        Vec4 bc_data4{bc_data[0], bc_data[1], bc_data[2], bc_data[3]};
+        Vec4 U_L4{U_L_q[0], U_L_q[1], U_L_q[2], U_L_q[3]};
+        Vec4 W_L4 = conserved_to_primitive(U_L4, get_gamma());
+        Vec4 W_bc4{W_L4[0], bc_data4[1], bc_data4[2], W_L4[3]};
+        Vec4 U_bc4 = primitive_to_conserved(W_bc4, get_gamma());
+
+        double consistency = Fv_L[1] * normal[0] + Gv_L[1] * normal[1];
+        double penalty = sigma * (U_bc4[1] - U_L_q[1]);
+
+        double w_q = weights(q, 0) * face_length * 0.5;
+        sum_consistency += w_q * consistency;
+        sum_penalty += w_q * penalty;
+        sum_weight += w_q;
+    }
+
+    if (sum_weight <= 0.0) {
+        return {0.0, 0.0};
+    }
+    return {sum_consistency / sum_weight, sum_penalty / sum_weight};
+}
+
 double NavierStokesWeakFormulation::compute_penalty_parameter(int p, double h) const {
     double h_safe = std::max(h, 1e-12);
     return sigma0_ * mu_ * (p + 1) * (p + 1) / h_safe;
+}
+
+double NavierStokesWeakFormulation::compute_local_stability_rate(
+    int elem_id, const DView2& u_coeffs_elem, const std::map<std::string, DView2>& elem_data,
+    std::shared_ptr<DGSpace> dg_space, double h_elem) const {
+    const double advective_rate =
+        EulerWeakFormulation::compute_local_stability_rate(elem_id, u_coeffs_elem, elem_data,
+                                                            dg_space, h_elem);
+
+    const int n_basis = dg_space->get_basis()->get_n_basis();
+    const int n_vars = static_cast<int>(u_coeffs_elem.extent(1));
+    const DView2& phi = dg_space->get_volume_basis_values();
+    const DView2& dphi_dx = elem_data.at("dphi_dx_vol");
+    const int n_quad = static_cast<int>(phi.extent(0));
+    const int p = dg_space->get_order();
+
+    double max_nu_eff = 0.0;
+    for (int q = 0; q < n_quad; ++q) {
+        DynVec U_q(n_vars);
+        GradUDyn grad_U(n_vars, Vec2{0.0, 0.0});
+        for (int i = 0; i < n_basis; ++i) {
+            const double phi_val = phi(q, i);
+            const Vec2 grad_phi_i{dphi_dx(q * n_basis + i, 0), dphi_dx(q * n_basis + i, 1)};
+            for (int v = 0; v < n_vars; ++v) {
+                U_q[v] += phi_val * u_coeffs_elem(i, v);
+                grad_U[v][0] += u_coeffs_elem(i, v) * grad_phi_i[0];
+                grad_U[v][1] += u_coeffs_elem(i, v) * grad_phi_i[1];
+            }
+        }
+        const double mu_t = compute_local_mu_t(elem_id, U_q, grad_U);
+        const double mu_eff = mu_ + mu_t;
+        const double rho_safe = std::max(U_q[0], 1e-12);
+        const double nu_momentum = (4.0 / 3.0) * mu_eff / rho_safe;
+        const double nu_energy =
+            get_gamma() * (mu_ / prandtl_ + mu_t / turbulent_prandtl_) / rho_safe;
+        max_nu_eff = std::max(max_nu_eff, std::max(nu_momentum, nu_energy));
+    }
+
+    // (p+1)^4 (not (p+1)^2): the SIPG penalty's own (p+1)^2/h scaling and the volume diffusion
+    // operator's (p+1)^2 polynomial-resolution stiffness are two distinct contributions of the
+    // same order that combine multiplicatively (Hesthaven & Warburton), not the same factor
+    // counted once. C_sigma folds in the penalty prefactor (sigma0_), floored at 1.
+    const double c_sigma = std::max(sigma0_, 1.0);
+    const double p1 = p + 1.0;
+    const double h_safe = std::max(h_elem, 1e-12);
+    const double viscous_rate = c_sigma * (p1 * p1 * p1 * p1) * max_nu_eff / (h_safe * h_safe);
+
+    return advective_rate + viscous_rate;
 }
 
 }  // namespace dgfem

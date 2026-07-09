@@ -172,12 +172,39 @@ DGSpace::compute_face_data(const DView2& vertices, int face_id,
         }
     }
 
+    // Element measure via the shoelace formula (vertices are stored in consistent winding
+    // order), for the shape-robust SIPG penalty length scale below.
+    double elem_area = 0.0;
+    const int n_poly = static_cast<int>(vertices.extent(0));
+    for (int i = 0; i < n_poly; ++i) {
+        const int j = (i + 1) % n_poly;
+        elem_area += vertices(i, 0) * vertices(j, 1) - vertices(j, 0) * vertices(i, 1);
+    }
+    elem_area = 0.5 * std::abs(elem_area);
+
     // Store face data
     DView2 normal_view("normal", 2, 1);
     normal_view(0, 0) = normal[0];
     normal_view(1, 0) = normal[1];
     data["normal"] = normal_view;
     data["length"] = scalar_view("length", edge_length);
+    // Shape-robust SIPG penalty length scale: h_perp = |element| / |face|, the element's extent
+    // PERPENDICULAR to this face. Equal to the edge length for squares/uniform quads (so this
+    // changes nothing on isotropic structured meshes), but very different from it on anisotropic
+    // cells: a graded near-wall quad of size dx x dy (dy << dx) has h_perp = dy for its long
+    // wall-parallel faces, and the SIPG coercivity requirement sigma >~ mu*(p+1)^2/h_perp scales
+    // with that PERPENDICULAR extent, not the face's own length -- using the face length there
+    // under-penalizes wall-normal diffusion by the full aspect ratio (confirmed: ~15x on the
+    // graded flat-plate mesh, the enforcement-deficit driver of its near-wall omega collapsing
+    // ~50x below the Wilcox wall value).
+    // Triangle height-from-an-edge is 2*Area/edge (Area = 0.5*base*height), not Area/edge --
+    // Area/edge is only the perpendicular extent for a rectangle/parallelogram-like quad. Using
+    // the quad formula unconditionally under-computed h_perp by exactly 2x on triangle meshes
+    // (confirmed: NavierStokesWeakFormulationTest.ShearFlowBoundaryFaceResidualMatchesAnalytic
+    // and WallMomentumFluxDiagnosticMatchesHandDerivedConsistencyAndPenalty both regressed with
+    // computed values exactly 2x their hand-derived expected values before this fix).
+    const double shape_factor = (n_poly == 3) ? 2.0 : 1.0;
+    data["h_perp"] = scalar_view("h_perp", shape_factor * elem_area / edge_length);
     data["quad_points"] = quad_points;
     data["neighbor_elem"] = scalar_view("neighbor_elem", neighbor_info.first);
     data["neighbor_face"] = scalar_view("neighbor_face", neighbor_info.second);

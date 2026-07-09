@@ -7,6 +7,7 @@
 
 #include "dgfem/weak_forms/euler_weak_formulation.hpp"
 
+#include <algorithm>
 #include <array>
 
 namespace dgfem {
@@ -53,6 +54,43 @@ public:
                                    std::shared_ptr<DGSpace> dg_space) const override;
 
     [[nodiscard]] double compute_penalty_parameter(int p, double h) const override;
+
+    // Shape-robust SIPG penalty length scale for a face: the adjacent element's extent
+    // PERPENDICULAR to the face, h_perp = |element|/|face| (precomputed in DGSpace::
+    // compute_face_data), falling back to the face length if a caller supplies a face_data map
+    // without it. Identical to the face length on isotropic quads (squares), but on anisotropic
+    // (e.g. wall-graded) cells SIPG coercivity requires the penalty ~ mu*(p+1)^2/h to use the
+    // perpendicular extent -- using the face's own length under-penalizes wall-normal diffusion
+    // by the cell aspect ratio. For an interior face, pass both sides' face_data and the min of
+    // the two h_perp values is used (standard conservative choice for nonconforming sizes).
+    [[nodiscard]] static double penalty_length_scale(const std::map<std::string, DView2>& fd) {
+        auto it = fd.find("h_perp");
+        return (it != fd.end()) ? it->second(0, 0) : fd.at("length")(0, 0);
+    }
+    [[nodiscard]] static double penalty_length_scale(const std::map<std::string, DView2>& fd_L,
+                                                     const std::map<std::string, DView2>& fd_R) {
+        return std::min(penalty_length_scale(fd_L), penalty_length_scale(fd_R));
+    }
+
+    // Adds the viscous/SIPG-penalty stability rate on top of the base (advective) rate --
+    // (p+1)^4 * nu_eff / h^2, where nu_eff = max((4/3)*mu_eff, gamma*(mu/Pr_L + mu_t/Pr_T))/rho.
+    // The (p+1)^4 (not (p+1)^2) accounts for the SIPG penalty's own (p+1)^2/h scaling and the
+    // volume diffusion operator's (p+1)^2 polynomial-resolution stiffness as two distinct,
+    // multiplicatively-combining effects (Hesthaven & Warburton), not the same factor twice.
+    // mu_eff = mu_ + mu_t reuses compute_local_mu_t so this stays consistent with whatever
+    // effective diffusivity the actual residual/penalty use, rather than re-deriving it.
+    [[nodiscard]] double compute_local_stability_rate(
+        int elem_id, const DView2& u_coeffs_elem, const std::map<std::string, DView2>& elem_data,
+        std::shared_ptr<DGSpace> dg_space, double h_elem) const override;
+
+    // Diagnostic-only wall-shear flux (consistency + penalty, see base class docs) -- real
+    // implementation, matching viscous_boundary_face_residual's NO_SLIP_WALL formula exactly
+    // (read-only re-derivation, doesn't touch or share state with the actual residual path).
+    // Returns {0, 0} for any boundary condition type other than NO_SLIP_WALL.
+    [[nodiscard]] std::pair<double, double> compute_wall_momentum_flux_diagnostic(
+        int elem_id, const DView2& u_coeffs_elem, const std::map<std::string, DView2>& face_data,
+        std::shared_ptr<BoundaryConditionEuler> bc,
+        std::shared_ptr<DGSpace> dg_space) const override;
 
     [[nodiscard]] double get_dynamic_viscosity() const noexcept { return mu_; }
     [[nodiscard]] double get_prandtl() const noexcept { return prandtl_; }

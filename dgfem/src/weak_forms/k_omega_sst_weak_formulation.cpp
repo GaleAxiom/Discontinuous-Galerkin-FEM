@@ -27,6 +27,80 @@ KOmegaSSTWeakFormulation::KOmegaSSTWeakFormulation(double gamma, double dynamic_
     }
 }
 
+double KOmegaSSTWeakFormulation::compute_local_stability_rate(
+    int elem_id, const DView2& u_coeffs_elem, const std::map<std::string, DView2>& elem_data,
+    std::shared_ptr<DGSpace> dg_space, double h_elem) const {
+    // Advective + viscous/SIPG rate from the base class (k/omega's own diffusivity
+    // (mu + sigma*mu_t) <= (4/3)*(mu + mu_t) is provably never tighter than the mean-flow
+    // viscous rate already included there).
+    const double base_rate = NavierStokesWeakFormulation::compute_local_stability_rate(
+        elem_id, u_coeffs_elem, elem_data, dg_space, h_elem);
+
+    // Source-term (reaction) stiffness on top: the destruction terms linearize to
+    //   d(-beta_star*rho*k*omega)/d(rho*k)   = -beta_star*omega        (k equation)
+    //   d(-beta*rho*omega^2)/d(rho*omega)    = -2*beta*omega           (omega equation)
+    // and the k-equation's production term is bounded by Menter's stagnation-point limiter,
+    // P_k <= min(mu_t*S^2, 10*beta_star*rho*k*omega), whose growth rate w.r.t. rho*k is at most
+    // min(S^2/omega, 10*beta_star*omega). All of these are finite, O(omega) rates -- large only
+    // where omega is large (the Wilcox near-wall BC), where they are still a modest addition to
+    // the (already dominant) viscous/SIPG rate on any wall-resolving mesh. Folding them into the
+    // explicit CFL budget keeps the WHOLE residual explicit, so the pseudo-steady state is the
+    // exact fixed point R(u)=0 of the discretized equations. (An earlier revision instead
+    // removed destruction from the residual and applied it as a post-RK-stage backward-Euler
+    // "point-implicit" correction; composing that correction with the SSP-RK3 stage blending
+    // integrates destruction with an effective weight of 11/6*dt per step vs exactly 1*dt for
+    // production, biasing the converged state toward over-destruction (~1.8x) -- confirmed as
+    // the driver of the turbulent channel flow case's spurious relaminarization -- so that
+    // mechanism was removed entirely.)
+    const int n_basis = dg_space->get_basis()->get_n_basis();
+    const int n_vars = static_cast<int>(u_coeffs_elem.extent(1));
+    const DView2& phi = dg_space->get_volume_basis_values();
+    const DView2& dphi_dx = elem_data.at("dphi_dx_vol");
+    const int n_quad = static_cast<int>(phi.extent(0));
+
+    const double beta_max = std::max(constants_.beta1, constants_.beta2);
+    double max_reaction_rate = 0.0;
+    for (int q = 0; q < n_quad; ++q) {
+        DynVec U_q(n_vars);
+        GradUDyn grad_U(n_vars, Vec2{0.0, 0.0});
+        for (int i = 0; i < n_basis; ++i) {
+            const double phi_val = phi(q, i);
+            const Vec2 grad_phi_i{dphi_dx(q * n_basis + i, 0), dphi_dx(q * n_basis + i, 1)};
+            for (int v = 0; v < n_vars; ++v) {
+                U_q[v] += phi_val * u_coeffs_elem(i, v);
+                grad_U[v][0] += u_coeffs_elem(i, v) * grad_phi_i[0];
+                grad_U[v][1] += u_coeffs_elem(i, v) * grad_phi_i[1];
+            }
+        }
+        Vec4 U4{U_q[0], U_q[1], U_q[2], U_q[3]};
+        GradU4 grad_U4{grad_U[0], grad_U[1], grad_U[2], grad_U[3]};
+        auto mean = compute_primitive_gradients(U4, grad_U4);
+        const double rho_safe = std::max(mean.rho, 1e-12);
+        const double omega = std::max(U_q[5] / rho_safe, 1e-8);
+        const double S = sst_strain_rate_magnitude(mean.grad_u[0], mean.grad_u[1],
+                                                   mean.grad_v[0], mean.grad_v[1]);
+
+        const double production_rate_k =
+            std::min(S * S / omega, 10.0 * constants_.beta_star * omega);
+        const double rate_k = constants_.beta_star * omega + production_rate_k;
+        const double rate_omega = 2.0 * beta_max * omega;
+        max_reaction_rate = std::max(max_reaction_rate, std::max(rate_k, rate_omega));
+    }
+
+    // First-cell omega wall treatment (see set_wall_adjacency): its relaxation rate lambda is a
+    // reaction-rate contribution exactly like destruction's, so fold it into the same explicit
+    // budget. Uses rho=1 for the nu estimate -- lambda's exact rho dependence (nu = mu/rho) is a
+    // near-1 factor here, and the relaxation coefficient itself, not this bound, is what the
+    // residual uses.
+    if (has_wall_omega_relaxation(elem_id)) {
+        const double y_w = wall_distance_[elem_id];
+        const double omega_t = 6.0 * get_dynamic_viscosity() / (constants_.beta1 * y_w * y_w);
+        max_reaction_rate += kOmegaWallRelaxC * constants_.beta1 * omega_t;
+    }
+
+    return base_rate + max_reaction_rate;
+}
+
 double KOmegaSSTWeakFormulation::get_turbulent_viscosity(int elem_id, double rho, double k,
                                                          double omega, double strain_rate) const {
     const double y = wall_distance_[elem_id];
@@ -103,12 +177,10 @@ KOmegaSSTWeakFormulation::viscous_volume_residual(int elem_id, const DView2& u_c
 
         const double sigma_k = sst_blend(f1, constants_.sigma_k1, constants_.sigma_k2);
         const double sigma_omega = sst_blend(f1, constants_.sigma_omega1, constants_.sigma_omega2);
-        const double beta = sst_blend(f1, constants_.beta1, constants_.beta2);
         const double gamma_c = sst_blend(f1, sst_gamma1(constants_), sst_gamma2(constants_));
 
         const double production =
             sst_production(mu_t, strain_rate, constants_.beta_star, mean.rho, k, omega);
-        const double destruction_k = constants_.beta_star * mean.rho * k * omega;
         // Omega equation's production term. The textbook SST form is P_omega = (gamma/nu_t)*P_k
         // = gamma*(rho/mu_t)*P_k; substituting the *uncapped* P_k = mu_t*S^2 makes the mu_t
         // cancel exactly, giving gamma*rho*S^2 -- so that division is only ever needed to
@@ -121,12 +193,46 @@ KOmegaSSTWeakFormulation::viscous_volume_residual(int elem_id, const DView2& u_c
         // the k-equation's own stagnation-point limiter -- is division-free and matches the
         // textbook form exactly whenever P_k isn't capped (the overwhelmingly common case).
         const double production_omega = gamma_c * mean.rho * strain_rate * strain_rate;
-        const double destruction_omega = beta * mean.rho * omega * omega;
-        const double cross_diff_source = sst_omega_cross_diffusion_source(
+        const double beta_blend = sst_blend(f1, constants_.beta1, constants_.beta2);
+        double cross_diff_source = sst_omega_cross_diffusion_source(
             f1, mean.rho, omega, grad_k_dot_grad_omega, constants_.sigma_omega2);
+        // Robustness clamp on the cross-diffusion source: |cd| <= 10 * beta * rho * omega^2
+        // (10x the local destruction term, evaluated at the realizability-CLIPPED omega). In any
+        // physical state this is far above the actual cd magnitude (log-layer equilibrium has
+        // grad_k ~ 0; even free-shear/wake balances keep cd at O(production) ~ O(destruction)),
+        // so the clamp is inert. It exists for transiently UNPHYSICAL states: a Gibbs-type
+        // negative omega undershoot clips to omega=1e-8, turning this term's 1/omega into a ~1e8
+        // amplifier of grad_k.grad_omega -- confirmed empirically as THE blowup path when the
+        // near-wall omega treatment drives steep P1 in-cell slopes on the graded flat-plate mesh
+        // (omega reached +5.8e12 / -4.2e11 in adjacent cells within ~15 pseudo-steps, seeded at
+        // exactly the quadrature points whose linear omega trace had gone negative). Since the
+        // clamp scales with omega^2 at the clip floor, it zeroes the term precisely in those
+        // states while leaving every healthy state untouched.
+        const double cd_cap = 10.0 * beta_blend * mean.rho * omega * omega;
+        cross_diff_source = std::clamp(cross_diff_source, -cd_cap, cd_cap);
 
+        // Destruction terms, fully explicit alongside production, so the residual is the TRUE
+        // residual of the model equations (R(u)=0 at pseudo-steady state is then exactly the
+        // discretized SST system, independent of dt). Their finite reaction rate (~beta*omega)
+        // is folded into the explicit CFL budget by this class's compute_local_stability_rate
+        // override -- see the extended rationale there for why the previous operator-split
+        // "point-implicit" post-stage treatment was removed (it systematically over-applied
+        // destruction by ~11/6 per SSP-RK3 step, relaminarizing the turbulent channel case).
+        const double destruction_k = constants_.beta_star * mean.rho * k * omega;
+        const double destruction_omega = beta_blend * mean.rho * omega * omega;
         const double source_k = production - destruction_k;
-        const double source_omega = production_omega - destruction_omega + cross_diff_source;
+        double source_omega = production_omega + cross_diff_source - destruction_omega;
+
+        // First-cell omega wall treatment (opt-in; see set_wall_adjacency's doc comment for the
+        // full rationale): stiff pointwise relaxation of the wall-adjacent cell's omega toward
+        // Menter's first-cell-center value 6*nu/(beta1*y_c^2). Uses the UNCLIPPED omega_raw so a
+        // transient negative undershoot is pulled back up at full strength.
+        if (has_wall_omega_relaxation(elem_id)) {
+            const double nu = mu / rho_safe;
+            const double omega_t = 6.0 * nu / (constants_.beta1 * y * y);
+            const double lambda = kOmegaWallRelaxC * constants_.beta1 * omega_t;
+            source_omega += lambda * (mean.rho * omega_t - U_q[5]);
+        }
 
         const double diff_k = mu + sigma_k * mu_t;
         const double diff_omega = mu + sigma_omega * mu_t;
@@ -175,6 +281,17 @@ std::tuple<DView2, DView2> KOmegaSSTWeakFormulation::viscous_interior_face_resid
     // fix in NavierStokesWeakFormulation -- k/omega's own diffusivity grows with mu_t just like
     // the mean flow's does, so reusing the fixed molecular-only sigma here has exactly the same
     // dt-independent under-penalization failure mode.
+    // NOTE: deliberately face_length, NOT the shape-robust h_perp scale the mean-flow SIPG
+    // penalties use. Strong (h_perp-scaled) k/omega penalties on the wall-graded anisotropic
+    // mesh make each thin cell chase its neighbor's TRACE value; since a P1 cell cannot
+    // represent omega's decade-per-cell near-wall decay without its far-side trace undershooting
+    // NEGATIVE, that chase locks in a persistent band of negative-omega cell means above the
+    // wall (confirmed empirically: means of -500..-1200 across the y+~2..7 layers, stable to
+    // 6000 pseudo-steps). The physically-important job -- holding the near-wall omega magnitude
+    // -- is done by the first-cell volume relaxation (see set_wall_adjacency), which propagates
+    // outward through these ordinary weak fluxes via the destruction balance without forcing
+    // steep in-cell slopes. (The principled alternative that would make strong scalar penalties
+    // safe is solving for ln(omega), as DG-RANS codes do -- out of scope here.)
     const double penalty_shape = compute_penalty_parameter(order, face_length) / mu;
 
     for (int q = 0; q < n_quad; ++q) {
@@ -296,8 +413,14 @@ DView2 KOmegaSSTWeakFormulation::viscous_boundary_face_residual(
     const Vec2 normal = to_vec2(face_data.at("normal"));
     const double face_length = face_data.at("length")(0, 0);
     const int order = dg_space->get_order();
+    // Shape-robust h_perp length scale, matching the mean-flow boundary-face penalty (see
+    // NavierStokesWeakFormulation::penalty_length_scale's doc comment). On the wall-graded
+    // flat-plate mesh this strengthens the wall-face penalty by the cell aspect ratio (~15x),
+    // which is what lets the omega wall condition below actually hold against the steep
+    // near-wall omega flux instead of collapsing ~50x under its target.
     const double penalty_shape =
-        compute_penalty_parameter(order, face_length) / get_dynamic_viscosity();
+        compute_penalty_parameter(order, penalty_length_scale(face_data)) /
+        get_dynamic_viscosity();
     const int n_quad = static_cast<int>(weights.extent(0));
     const double mu = get_dynamic_viscosity();
     const double y = wall_distance_[elem_id];
@@ -361,7 +484,18 @@ DView2 KOmegaSSTWeakFormulation::viscous_boundary_face_residual(
             // is deliberately out of scope for this pass).
             const double nu = mu / std::max(mean.rho, 1e-12);
             const double y_wall = std::max(y, 1e-10);
-            const double omega_wall = 6.0 * nu / (constants_.beta1 * y_wall * y_wall);
+            // Menter's recommended factor-10 inflation of the Wilcox asymptote (Menter 1994,
+            // eq. for the "smooth wall" omega BC: omega_wall = 10 * 6*nu/(beta1 * dy1^2), dy1 =
+            // distance to the first cell center). Two independent reasons it matters here:
+            // (1) physically, the sublayer solution is insensitive to omega_wall being TOO BIG
+            // (mu_t ~ k/omega -> 0 either way) but very sensitive to it being too small (leftover
+            // eddy viscosity INSIDE the viscous sublayer -> spurious extra wall shear -- exactly
+            // the +58% tau_wall observed on the wall-resolved graded flat-plate mesh before this
+            // factor); (2) numerically, this BC is enforced weakly (SIPG penalty), so the
+            // achieved face value always sits a flux/sigma deficit BELOW the target -- an
+            // inflated target keeps the achieved value at or above the true asymptote instead
+            // of far under it.
+            const double omega_wall = 10.0 * 6.0 * nu / (constants_.beta1 * y_wall * y_wall);
             k_bc = 0.0;
             omega_bc = mean.rho * omega_wall;
         } else if (bc && bc->get_type() == BCTypeEuler::FAR_FIELD) {

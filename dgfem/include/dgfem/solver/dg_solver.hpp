@@ -8,6 +8,8 @@
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/solver/neighbor_connectivity.hpp"
 #include "dgfem/solver/reconstruction_technique_base.hpp"
+#include "dgfem/solver/time_integrator_base.hpp"
+#include "dgfem/solver/timestep_controller_base.hpp"
 #include "dgfem/solver/troubled_cell_indicator_base.hpp"
 
 #include <cstdint>
@@ -291,6 +293,21 @@ public:
     void set_reconstruction_technique(std::shared_ptr<TroubledCellIndicator> indicator,
                                       std::shared_ptr<ReconstructionTechnique> technique);
 
+    /**
+     * @brief Inject the strategy used to advance the state given per-element dt(s). Defaults
+     * (lazily, if never called) to SSPRK3TimeIntegrator -- bit-identical behavior to before this
+     * setter existed for the time-accurate solve(...) path.
+     */
+    void set_time_integrator(std::shared_ptr<TimeIntegrator> integrator);
+
+    /**
+     * @brief Inject the strategy used to turn per-element stability rates into actual dt(s).
+     * Only consulted by solve_to_steady_state(...) -- the time-accurate solve(...) path always
+     * uses its own caller-supplied scalar dt, uniformly. Defaults (lazily, if never called) to
+     * LocalTimestepController for solve_to_steady_state.
+     */
+    void set_timestep_controller(std::shared_ptr<TimestepController> controller);
+
 protected:
     CompressibleDGSolverBase(std::shared_ptr<DGMesh> mesh,
                              std::shared_ptr<EulerWeakFormulation> weak_form,
@@ -302,9 +319,27 @@ protected:
     [[nodiscard]] StateVector project_initial_condition(std::function<DynVec(const Vec2&)> u0_func);
     [[nodiscard]] StateVector time_step_ssp_rk3(const StateVector& u_n, double dt) const;
     [[nodiscard]] double compute_max_cfl(const StateVector& u_coeffs, double dt) const;
+    // Per-element explicit-stability rate (1/dt), via the weak-form's compute_local_stability_
+    // rate virtual chain -- shared by compute_max_cfl (global) and TimestepController-based
+    // local time-stepping.
+    [[nodiscard]] std::vector<double> compute_local_stability_rates(
+        const StateVector& u_coeffs) const;
     [[nodiscard]] std::vector<DView2>
     run_time_integration(std::function<DynVec(const Vec2&)> initial_condition, double T_final,
                          double dt, int save_every);
+    /**
+     * @brief Pseudo-transient (local-time-stepping-friendly) solve for a RANS/steady-state
+     * calculation: no physical T_final, since local per-element dt gives every element a
+     * different notional "time" -- stops after max_steps or once the residual L2 norm drops
+     * below residual_tol, whichever comes first. Saves a frame every save_every steps (and
+     * always the first/last). target_cfl is the safety factor applied to the per-element
+     * stability-rate estimate (compute_local_stability_rates); the corrected rate formula
+     * empirically tolerates up to ~1.3 before any sign of instability, but 1.0 is the
+     * conservative default.
+     */
+    [[nodiscard]] std::vector<DView2>
+    solve_to_steady_state(std::function<DynVec(const Vec2&)> initial_condition, int max_steps,
+                         double residual_tol, int save_every = 1, double target_cfl = 1.0);
     [[nodiscard]] std::pair<double, double>
     compute_density_range(const StateVector& u_coeffs) const;
 
@@ -320,6 +355,9 @@ private:
     bool limiter_enabled_{false};
     NeighborConnectivity neighbor_connectivity_;
     std::vector<double> element_dx_;
+
+    mutable std::shared_ptr<TimeIntegrator> time_integrator_;
+    std::shared_ptr<TimestepController> timestep_controller_;
     std::shared_ptr<TroubledCellIndicator> troubled_cell_indicator_;
     std::shared_ptr<ReconstructionTechnique> reconstruction_technique_;
 
@@ -344,6 +382,8 @@ public:
 
     [[nodiscard]] std::vector<DView2> solve(std::function<DynVec(const Vec2&)> initial_condition,
                                             double T_final, double dt, int save_every = 1);
+
+    using CompressibleDGSolverBase::solve_to_steady_state;
 };
 
 /**
@@ -368,6 +408,8 @@ public:
 
     [[nodiscard]] std::vector<DView2> solve(std::function<DynVec(const Vec2&)> initial_condition,
                                             double T_final, double dt, int save_every = 1);
+
+    using CompressibleDGSolverBase::solve_to_steady_state;
 };
 
 }  // namespace dgfem

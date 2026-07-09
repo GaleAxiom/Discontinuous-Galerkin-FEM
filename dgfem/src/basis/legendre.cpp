@@ -28,12 +28,23 @@ double LegendreBasis::legendre_derivative(int n, double x) const noexcept {
     if (n == 0)
         return 0.0;
 
-    // Handle endpoints where x^2 - 1 = 0
+    // Handle endpoints where x^2 - 1 = 0 (the recurrence formula below divides by it).
+    // Exact identities: P'_n(+1) = n(n+1)/2 (positive for ALL n), and P'_n(-1) =
+    // (-1)^(n+1) * n(n+1)/2. The previous version applied the (-1)^n parity factor at BOTH
+    // endpoints, flipping the sign of every odd-degree derivative at x = +1 (e.g. P'_1(1)
+    // returned -1 instead of +1). Faces of a quad element lying on the reference xi=+1 or
+    // eta=+1 edges evaluate basis gradients exactly at this endpoint, so every such face's
+    // "dphi_dx_face" carried wrong-signed odd-mode gradients -- confirmed as the root cause of
+    // the top-wall viscous boundary flux in the turbulent channel example INJECTING x-momentum
+    // (anti-drag) instead of draining it, while the bottom wall (eta=-1, where the old formula
+    // happened to be correct) behaved fine.
     constexpr double eps = 1e-12;
     if (std::abs(std::abs(x) - 1.0) < eps) {
-        double sign = (x > 0) ? 1.0 : -1.0;
-        double parity = (n % 2 == 0) ? 1.0 : -1.0;
-        return 0.5 * n * (n + 1) * parity * sign;
+        const double endpoint_magnitude = 0.5 * n * (n + 1);
+        if (x > 0) {
+            return endpoint_magnitude;
+        }
+        return ((n % 2 == 0) ? -1.0 : 1.0) * endpoint_magnitude;
     }
 
     // Use formula: P'_n(x) = n * (x * P_n(x) - P_{n-1}(x)) / (x^2 - 1)

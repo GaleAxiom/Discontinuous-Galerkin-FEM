@@ -19,6 +19,42 @@ namespace dgfem {
 EulerWeakFormulation::EulerWeakFormulation(double gamma)
     : gamma_(gamma), gamma_minus_one_(gamma - 1.0) {}
 
+double EulerWeakFormulation::compute_local_stability_rate(
+    int /*elem_id*/, const DView2& u_coeffs_elem,
+    const std::map<std::string, DView2>& /*elem_data*/, std::shared_ptr<DGSpace> dg_space,
+    double h_elem) const {
+    const DView2& phi = dg_space->get_volume_basis_values();
+    const int n_quad = static_cast<int>(phi.extent(0));
+    const int n_basis = static_cast<int>(phi.extent(1));
+    const int p = dg_space->get_order();
+
+    double max_wave_speed = 0.0;
+    for (int q = 0; q < n_quad; ++q) {
+        double rho = 0.0, rho_u = 0.0, rho_v = 0.0, E = 0.0;
+        for (int i = 0; i < n_basis; ++i) {
+            const double phi_val = phi(q, i);
+            rho += phi_val * u_coeffs_elem(i, 0);
+            rho_u += phi_val * u_coeffs_elem(i, 1);
+            rho_v += phi_val * u_coeffs_elem(i, 2);
+            E += phi_val * u_coeffs_elem(i, 3);
+        }
+        const double rho_safe = std::max(rho, 1e-12);
+        const double u = rho_u / rho_safe;
+        const double v = rho_v / rho_safe;
+        const double kinetic = 0.5 * (u * u + v * v);
+        const double pressure = std::max((gamma_ - 1.0) * (E - rho * kinetic), 0.0);
+        const double c = std::sqrt(gamma_ * pressure / rho_safe);
+        max_wave_speed = std::max(max_wave_speed, std::sqrt(u * u + v * v) + c);
+    }
+
+    // (2p+1) is the correct RKDG advective stability constant (Cockburn & Shu), not 1 -- a
+    // factor of 3 at p=1 alone. Confirmed via direct empirical testing this session: the
+    // previous dt*(|u|+c)/h formula (missing both this factor and any viscous contribution,
+    // see NavierStokesWeakFormulation's override) under-reported the true CFL by ~70-100x.
+    const double h_safe = std::max(h_elem, 1e-12);
+    return (2.0 * p + 1.0) * max_wave_speed / h_safe;
+}
+
 // Helper struct to avoid redundant conversions. F/G are n_vars-wide (DynVec); W is the coupled
 // 4-variable primitive state only (rho, u, v, p) -- nothing beyond it is read by any caller
 // (wave speed / normal velocity below only ever touch indices 0-3), so it stays the genuinely
@@ -246,6 +282,15 @@ DView2 EulerWeakFormulation::boundary_face_residual(int /*elem_id*/, const DView
             for (int v = 4; v < n_vars; ++v) {
                 U_R_q[v] = bc_full[v];
             }
+        } else if (bc->get_type() == BCTypeEuler::OUTFLOW) {
+            // Subsonic outflow: fix static pressure only (the one piece of information that
+            // must come from outside for a well-posed subsonic exit), extrapolate density and
+            // velocity from the interior. Passive scalars (k-omega's rho*k/rho*omega, if any)
+            // stay at their U_R_q default (already = U_L_q, set above) -- also extrapolated.
+            DynVec bc_full = bc->evaluate(x_q);
+            double p_back = bc_full[3];
+            Vec4 W_bc{W_L_q[0], W_L_q[1], W_L_q[2], p_back};
+            U_R_q4 = primitive_to_conserved(W_bc, gamma_);
         } else if (bc->get_type() == BCTypeEuler::PERIODIC) {
             throw std::runtime_error("PERIODIC BC encountered in boundary_face_residual - periodic "
                                      "boundaries should be treated as interior faces");

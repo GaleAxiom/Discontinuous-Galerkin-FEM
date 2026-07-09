@@ -32,8 +32,14 @@ target_link_libraries(shear_flow_example dgfem)
 add_executable(couette_flow_example couette_flow_example.cpp)
 target_link_libraries(couette_flow_example dgfem)
 
-add_executable(turbulent_couette_flow_example turbulent_couette_flow_example.cpp)
-target_link_libraries(turbulent_couette_flow_example dgfem)
+add_executable(turbulent_channel_flow_example turbulent_channel_flow_example.cpp)
+target_link_libraries(turbulent_channel_flow_example dgfem)
+
+add_executable(turbulent_flat_plate_example turbulent_flat_plate_example.cpp)
+target_link_libraries(turbulent_flat_plate_example dgfem)
+
+add_executable(scratch_flat_plate_graded_probe scratch_flat_plate_graded_probe.cpp)
+target_link_libraries(scratch_flat_plate_graded_probe dgfem)
 
 # Sod shock tube (inviscid Euler against the exact Riemann solution; robustness check for
 # the lack of a shock-capturing limiter)

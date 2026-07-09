@@ -189,3 +189,55 @@ TEST(LegendreBasisTest, NumericalGradientVerification) {
             << "y-gradient mismatch for basis " << i;
     }
 }
+
+TEST(LegendreBasisTest, GradientAtDomainEdgesMatchesExactEndpointDerivatives) {
+    // Regression test for a wrong-signed endpoint branch in legendre_derivative: the exact
+    // identities are P'_n(+1) = n(n+1)/2 (positive for ALL n) and P'_n(-1) =
+    // (-1)^(n+1)*n(n+1)/2. The old code applied the parity factor at BOTH endpoints, flipping
+    // every odd-degree derivative at x = +1 (P'_1(1) returned -1 instead of +1). Face
+    // quadrature points of a quad element lie exactly on xi = +-1 / eta = +-1, so this
+    // corrupted the sign of "dphi_dx_face" for every face on the reference xi=+1/eta=+1 edges
+    // -- confirmed as the root cause of the turbulent channel flow example's top-wall viscous
+    // flux INJECTING momentum (anti-drag) instead of draining it.
+    //
+    // Checked through the public evaluate_gradient interface at points on the domain edges,
+    // against one-sided numerical differentiation from the interior.
+    LegendreBasis basis(3);
+    int n_basis = basis.compute_n_basis();
+    double h = 1e-7;
+
+    for (Vec2 edge_point : {Vec2{0.3, 1.0}, Vec2{0.3, -1.0}, Vec2{1.0, -0.2}, Vec2{-1.0, -0.2}}) {
+        DView2 grad_analytical = basis.evaluate_gradient(edge_point);
+        for (int i = 0; i < n_basis; ++i) {
+            for (int d = 0; d < 2; ++d) {
+                // One-sided (interior-pointing) finite difference, second order.
+                Vec2 step{0.0, 0.0};
+                step[d] = (edge_point[d] > 0.5 || edge_point[d] < -0.5)
+                              ? ((edge_point[d] > 0) ? -h : h)
+                              : h;
+                // Use a symmetric difference along d if the point is interior in d.
+                double numerical;
+                if (std::abs(edge_point[d]) < 0.999) {
+                    Vec2 dp{0.0, 0.0};
+                    dp[d] = h;
+                    numerical = (basis.evaluate(edge_point + dp)(i) -
+                                 basis.evaluate(edge_point - dp)(i)) /
+                                (2 * h);
+                } else {
+                    // Second-order one-sided difference into the domain.
+                    double s = (edge_point[d] > 0) ? -1.0 : 1.0;
+                    Vec2 d1{0.0, 0.0}, d2{0.0, 0.0};
+                    d1[d] = s * h;
+                    d2[d] = 2 * s * h;
+                    double f0 = basis.evaluate(edge_point)(i);
+                    double f1 = basis.evaluate(edge_point + d1)(i);
+                    double f2 = basis.evaluate(edge_point + d2)(i);
+                    numerical = s * (-3.0 * f0 + 4.0 * f1 - f2) / (2 * h);
+                }
+                EXPECT_NEAR(grad_analytical(i, d), numerical, 1e-4)
+                    << "gradient mismatch for basis " << i << " direction " << d << " at edge ("
+                    << edge_point[0] << "," << edge_point[1] << ")";
+            }
+        }
+    }
+}

@@ -67,4 +67,31 @@ std::vector<double> build_wall_distance(const std::shared_ptr<DGMesh>& mesh) {
     return distance;
 }
 
+std::vector<std::uint8_t> build_wall_adjacency(const std::shared_ptr<DGMesh>& mesh) {
+    std::vector<std::uint8_t> adjacent(mesh->get_n_elements(), 0);
+    for (const auto& face : mesh->get_boundary_face_data()) {
+        if (face.bc_euler && face.bc_euler->get_type() == BCTypeEuler::NO_SLIP_WALL) {
+            adjacent[face.elem_L] = 1;
+        }
+    }
+    return adjacent;
+}
+
+std::vector<std::uint8_t> build_wall_adjacency(const std::shared_ptr<DGMesh>& mesh,
+                                               const std::vector<double>& wall_distance,
+                                               double sublayer_thickness) {
+    // Union of the first-cell layer (always treated, whatever its size -- this is Menter's
+    // baseline first-cell-center prescription) and every cell whose centroid sits inside the
+    // caller-specified sublayer band (see the header doc for why the whole band must be
+    // prescribed, not solved, on wall-resolved meshes).
+    std::vector<std::uint8_t> adjacent = build_wall_adjacency(mesh);
+    const int n_elem = mesh->get_n_elements();
+    for (int e = 0; e < n_elem && e < static_cast<int>(wall_distance.size()); ++e) {
+        if (wall_distance[e] <= sublayer_thickness) {
+            adjacent[e] = 1;
+        }
+    }
+    return adjacent;
+}
+
 }  // namespace dgfem

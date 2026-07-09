@@ -17,6 +17,24 @@
 
 namespace dgfem {
 
+namespace {
+
+// This project's Release build uses -ffast-math (see dgfem/CMakeLists.txt), which implies
+// -ffinite-math-only: the compiler is then permitted to assume no NaN/Inf ever occurs, and can
+// legally miscompile ANY NaN-sensitive check -- not just std::isfinite/isnan, but even the
+// classic `x != x` idiom (GCC's own docs for -ffinite-math-only say as much). A diverged
+// solve_to_steady_state state (residual_norm == NaN) must never be allowed to silently satisfy
+// `residual_norm < residual_tol` and get reported as "Converged" -- empirically observed to
+// happen before this fix was added. `#pragma clang optimize off` disables optimization
+// (including fast-math) for this one function, making its floating-point comparisons behave
+// per strict IEEE-754 semantics regardless of the rest of the project's build flags.
+#pragma clang optimize off
+bool is_finite_strict(double x) { return x == x && x != std::numeric_limits<double>::infinity() &&
+                                         x != -std::numeric_limits<double>::infinity(); }
+#pragma clang optimize on
+
+}  // namespace
+
 using Stage = DGSolverBase::Stage;
 
 CompressibleDGSolverBase::CompressibleDGSolverBase(std::shared_ptr<DGMesh> mesh,
@@ -125,7 +143,142 @@ CompressibleDGSolverBase::time_step_ssp_rk3(const StateVector& u_n, double dt) c
                                                     element_dx_, n_vars, gamma_);
         };
     }
-    return SSP_RK::step_rk3<StateVector>(u_n, dt, rhs_func, limiter_func);
+    // Delegates through the (lazily-defaulted) TimeIntegrator with a uniform per-element dt --
+    // ONE implementation of the RK3 update formula shared by this scalar-dt time-accurate path
+    // and the new local-dt solve_to_steady_state path below, rather than two that could drift
+    // apart. Bit-identical to the previous direct SSP_RK::step_rk3 call.
+    if (!time_integrator_) {
+        time_integrator_ = std::make_shared<SSPRK3TimeIntegrator>();
+    }
+    std::vector<double> dt_uniform(u_n.size(), dt);
+    return time_integrator_->step(u_n, dt_uniform, rhs_func, limiter_func);
+}
+
+void CompressibleDGSolverBase::set_time_integrator(std::shared_ptr<TimeIntegrator> integrator) {
+    time_integrator_ = std::move(integrator);
+}
+
+void CompressibleDGSolverBase::set_timestep_controller(
+    std::shared_ptr<TimestepController> controller) {
+    timestep_controller_ = std::move(controller);
+}
+
+std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
+    std::function<DynVec(const Vec2&)> initial_condition, int max_steps, double residual_tol,
+    int save_every, double target_cfl) {
+    if (!time_integrator_) {
+        time_integrator_ = std::make_shared<SSPRK3TimeIntegrator>();
+    }
+    if (!timestep_controller_) {
+        timestep_controller_ = std::make_shared<LocalTimestepController>();
+    }
+
+    compute_mass_matrix_inverse_blocks();
+    StateVector u_current = project_initial_condition(std::move(initial_condition));
+    std::vector<DView2> saved_frames;
+    saved_frames.push_back(flatten_frames({u_current})[0]);
+
+    std::function<StateVector(const StateVector&)> rhs_func = [this](const StateVector& u) {
+        return apply_mass_inv(assemble_residual(u));
+    };
+    std::function<StateVector(const StateVector&)> limiter_func = nullptr;
+    if (limiter_enabled_) {
+        limiter_func = [this](const StateVector& u) {
+            int n_vars = weak_form_->get_n_vars();
+            auto troubled = troubled_cell_indicator_->detect_troubled_cells(
+                u, neighbor_connectivity_, element_dx_, n_vars, gamma_);
+            return reconstruction_technique_->apply(u, troubled, neighbor_connectivity_,
+                                                    element_dx_, n_vars, gamma_);
+        };
+    }
+
+    // Per-equation normalized residuals (diagnostic only -- the combined residual_norm below,
+    // derived from these, remains the sole convergence/divergence gate, so this cannot change
+    // stopping behavior). A single combined L2 norm across variables of wildly different raw
+    // scale (e.g. k-omega SST's rho*omega ~ O(10-100) near a wall vs rho*k ~ O(1e-3)) is
+    // dominated by whichever variable happens to have the largest absolute magnitude, and says
+    // nothing about whether the OTHER equations have actually converged -- confirmed via
+    // external review as the standard reason production RANS codes report per-equation
+    // normalized residuals rather than one raw combined number. residual_ref[v] is the max of
+    // variable v's own raw residual over the first kReferenceWindowSteps steps (not just step 0),
+    // robust to whatever an initial condition happens to produce; kReferenceFloor prevents a
+    // near-zero reference (e.g. rho*v in a shear-free IC) from making that variable's normalized
+    // residual meaningless/exploding.
+    const int n_vars = weak_form_->get_n_vars();
+    constexpr int kReferenceWindowSteps = 10;
+    constexpr double kReferenceFloor = 1e-12;
+    std::vector<double> residual_ref(n_vars, 0.0);
+
+    for (int step = 0; step < max_steps; ++step) {
+        std::vector<double> rates = compute_local_stability_rates(u_current);
+        std::vector<double> dt_local = timestep_controller_->compute_dt(rates, target_cfl);
+
+        StateVector residual = assemble_residual(u_current);
+        std::vector<double> residual_norm_per_var(n_vars, 0.0);
+        for (const auto& r_elem : residual) {
+            for (int i = 0; i < static_cast<int>(r_elem.extent(0)); ++i) {
+                for (int v = 0; v < n_vars; ++v) {
+                    residual_norm_per_var[v] += r_elem(i, v) * r_elem(i, v);
+                }
+            }
+        }
+        double residual_norm = 0.0;
+        for (int v = 0; v < n_vars; ++v) {
+            residual_norm_per_var[v] = std::sqrt(residual_norm_per_var[v]);
+            residual_norm += residual_norm_per_var[v] * residual_norm_per_var[v];
+        }
+        residual_norm = std::sqrt(residual_norm);
+
+        if (step < kReferenceWindowSteps) {
+            for (int v = 0; v < n_vars; ++v) {
+                residual_ref[v] = std::max(residual_ref[v], residual_norm_per_var[v]);
+            }
+        }
+
+        if ((step % std::max(save_every, 1)) == 0) {
+            std::ostringstream oss;
+            oss << "Pseudo-step " << step << " / " << max_steps
+               << ", residual_norm = " << residual_norm
+               << ", min_dt = " << *std::min_element(dt_local.begin(), dt_local.end())
+               << ", max_dt = " << *std::max_element(dt_local.begin(), dt_local.end());
+            log(Stage::TimeStep, oss.str());
+
+            std::ostringstream oss_norm;
+            oss_norm << "  normalized per-var residuals (var[v] / max over first "
+                     << kReferenceWindowSteps << " steps): ";
+            for (int v = 0; v < n_vars; ++v) {
+                double ref = std::max(residual_ref[v], kReferenceFloor);
+                oss_norm << "var[" << v << "]=" << (residual_norm_per_var[v] / ref);
+                if (v + 1 < n_vars) {
+                    oss_norm << ", ";
+                }
+            }
+            log(Stage::TimeStep, oss_norm.str());
+
+            saved_frames.push_back(flatten_frames({u_current})[0]);
+        }
+
+        if (!is_finite_strict(residual_norm)) {
+            // See is_finite_strict's comment: without this explicit (fast-math-immune) check, a
+            // diverged (NaN) residual_norm could otherwise be miscompiled into satisfying
+            // `residual_norm < residual_tol` below and get reported as false convergence.
+            throw std::runtime_error(
+                "solve_to_steady_state: residual_norm is not finite (state has diverged) at "
+                "step " +
+                std::to_string(step) + " -- not converged.");
+        }
+
+        if (residual_norm < residual_tol) {
+            log(Stage::TimeStep, "Converged: residual_norm below residual_tol at step " +
+                                     std::to_string(step) + ".");
+            break;
+        }
+
+        u_current = time_integrator_->step(u_current, dt_local, rhs_func, limiter_func);
+    }
+
+    saved_frames.push_back(flatten_frames({u_current})[0]);
+    return saved_frames;
 }
 
 void CompressibleDGSolverBase::set_limiter_enabled(bool enabled) {
@@ -163,78 +316,82 @@ void CompressibleDGSolverBase::build_neighbor_connectivity() {
     element_dx_ = std::move(result.element_dx);
 }
 
-double CompressibleDGSolverBase::compute_max_cfl(const StateVector& u_coeffs, double dt) const {
+std::vector<double> CompressibleDGSolverBase::compute_local_stability_rates(
+    const StateVector& u_coeffs) const {
     int n_elem = mesh_->get_n_elements();
+    auto dg_space = mesh_->get_dg_space();
+    std::vector<double> rates(n_elem);
 
+    // Not parallelized (unlike the old compute_max_cfl): compute_local_stability_rate calls
+    // through the weak-form virtual chain, which isn't currently guaranteed thread-safe/const
+    // across all overrides the way the tight numeric loop it replaces was. Called once per RK
+    // step (not per RK stage), so the cost is small relative to the residual assembly it's
+    // paired with.
+    for (int elem_id = 0; elem_id < n_elem; ++elem_id) {
+        DView2 vertices = mesh_->get_element_vertices(elem_id);
+        int n_verts = static_cast<int>(vertices.extent(0));
+
+        double h_elem = std::numeric_limits<double>::max();
+        for (int i = 0; i < n_verts; ++i) {
+            for (int j = i + 1; j < n_verts; ++j) {
+                double dist = norm(row2(vertices, i) - row2(vertices, j));
+                h_elem = std::min(h_elem, dist);
+            }
+        }
+
+        const auto& elem_data = mesh_->get_element_data(elem_id);
+        rates[elem_id] = weak_form_->compute_local_stability_rate(elem_id, u_coeffs[elem_id],
+                                                                   elem_data, dg_space, h_elem);
+    }
+    return rates;
+}
+
+double CompressibleDGSolverBase::compute_max_cfl(const StateVector& u_coeffs, double dt) const {
+    // Density/pressure validity check kept as its own fast parallel pass (the old
+    // compute_max_cfl's short-circuit-to-infinity behavior on a non-finite/negative state,
+    // needed before compute_local_stability_rate's own quadrature-point evaluations would
+    // otherwise produce NaN rates silently).
+    int n_elem = mesh_->get_n_elements();
     auto dg_space = mesh_->get_dg_space();
     const DView2& phi = dg_space->get_volume_basis_values();
     int n_quad = static_cast<int>(phi.extent(0));
-
-    double max_cfl = 0.0;
     int invalid_found = 0;
 
-    // Two reduction targets in one parallel_reduce: the CFL max, and a flag for
-    // "invalid density/pressure encountered" -- the original code short-circuited with
-    // `return infinity` from inside the per-element loop, which a reduce lambda can't do
-    // (it can only return from itself, not the enclosing function), so the invalid case
-    // is tracked as a second reduced value and checked once the reduce completes.
     Kokkos::parallel_reduce(
-        "compute_max_cfl", n_elem,
-        [&](const int elem_id, double& local_max, int& local_invalid) {
-            DView2 vertices = mesh_->get_element_vertices(elem_id);
-            int n_verts = static_cast<int>(vertices.extent(0));
-
-            double h_elem = std::numeric_limits<double>::max();
-            for (int i = 0; i < n_verts; ++i) {
-                for (int j = i + 1; j < n_verts; ++j) {
-                    double dist = norm(row2(vertices, i) - row2(vertices, j));
-                    h_elem = std::min(h_elem, dist);
-                }
-            }
-
-            double max_wave_speed = 0.0;
+        "compute_max_cfl_validity", n_elem,
+        [&](const int elem_id, int& local_invalid) {
             const DView2& u_elem = u_coeffs[elem_id];
             DView2 U_quad("U_quad", n_quad, static_cast<int>(u_elem.extent(1)));
             gemm('N', 'N', 1.0, phi, u_elem, 0.0, U_quad);
-
             for (int q = 0; q < n_quad; ++q) {
                 double rho = U_quad(q, 0);
                 double rho_u = U_quad(q, 1);
                 double rho_v = U_quad(q, 2);
                 double E = U_quad(q, 3);
-
                 if (rho <= 0.0 || !std::isfinite(rho)) {
                     local_invalid = 1;
                     return;
                 }
-
-                double u = rho_u / rho;
-                double v = rho_v / rho;
-                double kinetic = 0.5 * (u * u + v * v);
+                double kinetic = 0.5 * ((rho_u * rho_u + rho_v * rho_v) / (rho * rho));
                 double p = (gamma_ - 1.0) * (E - rho * kinetic);
-
                 if (p <= 0.0 || !std::isfinite(p)) {
                     local_invalid = 1;
                     return;
                 }
-
-                double c = std::sqrt(std::max(gamma_ * p / rho, 0.0));
-                double vel_mag = std::sqrt(u * u + v * v);
-                double wave_speed = vel_mag + c;
-
-                max_wave_speed = std::max(max_wave_speed, wave_speed);
             }
-
-            double cfl_elem = dt * max_wave_speed / h_elem;
-            local_max = std::max(local_max, cfl_elem);
         },
-        Kokkos::Max<double, Kokkos::HostSpace>(max_cfl),
         Kokkos::Sum<int, Kokkos::HostSpace>(invalid_found));
 
     if (invalid_found > 0) {
         return std::numeric_limits<double>::infinity();
     }
-    return max_cfl;
+
+    std::vector<double> rates = compute_local_stability_rates(u_coeffs);
+    double max_rate = 0.0;
+    for (double rate : rates) {
+        max_rate = std::max(max_rate, rate);
+    }
+    return dt * max_rate;
 }
 
 std::pair<double, double>
