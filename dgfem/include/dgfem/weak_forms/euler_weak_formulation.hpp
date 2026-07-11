@@ -212,6 +212,32 @@ public:
 protected:
     double gamma_;            ///< Ratio of specific heats
     double gamma_minus_one_;  ///< Cached gamma - 1.0 for performance
+
+private:
+    // Reused scratch buffers for volume_residual/interior_face_residual/boundary_face_residual,
+    // instead of a fresh Kokkos::View allocation on every call (confirmed via profiling to be a
+    // dominant per-step cost -- see kokkos_math.hpp's ensure_zeroed_scratch doc comment). Public
+    // signature is unchanged (still returns DView2 by value -- a Kokkos::View copy is a cheap
+    // shared-pointer-style rebind, not a data copy) so every caller/test is unaffected; only the
+    // buffer's LIFETIME changed, not the math. Only correct under Kokkos::Serial (one mutable
+    // buffer per instance, no per-call isolation) -- same constraint as assembler.cpp's
+    // static_assert on the interior-face write hazard; a future threaded Kokkos backend would
+    // need per-thread scratch here instead.
+    //
+    // CALLER CONTRACT (the exact hazard that caused a real, confirmed NaN regression the first
+    // time this was added): the returned DView2 IS the scratch buffer, not a copy of it. A caller
+    // that plainly ASSIGNS the result somewhere and expects it to stay valid past the next call
+    // on this same instance (e.g. `residuals_out[e] = weak_form->volume_residual(...)`) will see
+    // that slot silently aliased/overwritten by the next element's call. Callers must either (a)
+    // consume the result immediately (e.g. axpy into an independently-owned accumulator, as every
+    // face-residual call site in DGAssembler does), or (b) Kokkos::deep_copy it into an
+    // independently-owned buffer before this instance computes another residual (as
+    // DGAssembler::assemble_euler_residual's volume-residual loop does).
+    mutable DView2 scratch_r_vol_;
+    mutable DView2 scratch_u_quad_;
+    mutable DView2 scratch_r_face_l_;
+    mutable DView2 scratch_r_face_r_;
+    mutable DView2 scratch_r_face_bc_;
 };
 
 // Utility functions for Euler equations

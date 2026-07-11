@@ -357,6 +357,34 @@ inline void set_row2(DView2& m, int i, const Vec2& v) {
     return c;
 }
 
+/// Resizes `buf` to (rows, cols) if its shape doesn't already match, else zeros it in place --
+/// the "reuse a persistent scratch buffer instead of allocating fresh every call" pattern.
+/// Confirmed via profiling (real wall-clock instrumentation + call-tree tracing) that
+/// Kokkos::View construction is a dominant per-step cost in the residual-assembly hot path: each
+/// named View allocation goes through a real aligned heap allocation plus Kokkos' own
+/// reference-counted allocation-record bookkeeping. Mirrors DGAssembler::assemble_euler_residual's
+/// own pre-existing resize-or-zero pattern for its output buffers. Only correct when the caller
+/// holds ONE such buffer reused across calls under Kokkos::Serial execution (no per-call/
+/// per-thread isolation) -- see assembler.cpp's static_assert on the analogous interior-face
+/// write hazard for the same constraint; any caller of this on a class whose methods could run
+/// concurrently under a future threaded Kokkos backend needs its own per-thread scratch instead.
+inline void ensure_zeroed_scratch(DView2& buf, int rows, int cols) {
+    if (static_cast<int>(buf.extent(0)) != rows || static_cast<int>(buf.extent(1)) != cols) {
+        buf = DView2("scratch", rows, cols);
+        return;
+    }
+    // Manual zero-fill, not Kokkos::deep_copy: these buffers are tiny (n_basis x n_vars, a few
+    // dozen doubles) and this is called on every residual-function call -- profiling showed
+    // deep_copy's generic dispatch allocates/frees a small internal functor on every call even
+    // when the View itself isn't resized, reintroducing per-call allocation churn on the exact
+    // hot path this scratch-buffer caching was meant to eliminate.
+    for (int i = 0; i < rows; ++i) {
+        for (int j = 0; j < cols; ++j) {
+            buf(i, j) = 0.0;
+        }
+    }
+}
+
 /// Element-wise M += alpha * X (replaces Eigen's `M += X` on same-shaped matrices).
 inline void axpy(DView2& M, double alpha, const DView2& X) {
     for (int i = 0; i < static_cast<int>(M.extent(0)); ++i) {

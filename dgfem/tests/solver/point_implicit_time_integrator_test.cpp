@@ -45,6 +45,7 @@ TEST(PointImplicitTimeIntegratorTest, MatchesSSPRK3ExactlyWhenJacobianHookIsAbse
         return R;
     };
     // source_jacobian_diag_func left unset (nullptr).
+    ctx.rhs_at_u_n = ctx.rhs_func(u_n);  // mandatory (ResidualContext's doc comment)
 
     auto result_pi = point_implicit.step(u_n, dt, ctx);
     auto result_ssp = ssp_rk3.step(u_n, dt, ctx);
@@ -69,6 +70,7 @@ TEST(PointImplicitTimeIntegratorTest, MatchesSSPRK3ExactlyWhenJacobianHookReturn
         (void)u;
         return J;
     };
+    ctx.rhs_at_u_n = ctx.rhs_func(u_n);  // mandatory (ResidualContext's doc comment)
 
     auto result_pi = point_implicit.step(u_n, dt, ctx);
     auto result_ssp = ssp_rk3.step(u_n, dt, ctx);
@@ -93,6 +95,7 @@ TEST(PointImplicitTimeIntegratorTest, ExactNoOpAtFixedPointForArbitraryDtAndJaco
         (void)u;
         return J;
     };
+    ctx.rhs_at_u_n = ctx.rhs_func(u_n);  // mandatory (ResidualContext's doc comment)
 
     auto result = integrator.step(u_n, dt, ctx);
     EXPECT_NEAR(result[0](0, 0), 42.0, 1e-9);
@@ -126,6 +129,7 @@ TEST(PointImplicitTimeIntegratorTest,
         (void)u;
         return J;
     };
+    ctx.rhs_at_u_n = ctx.rhs_func(u_n);  // mandatory (ResidualContext's doc comment)
 
     auto result = integrator.step(u_n, dt, ctx);
 
@@ -169,6 +173,7 @@ TEST(PointImplicitTimeIntegratorTest, NonStiffAndStiffVariablesAreIndependentWit
         (void)u;
         return J;
     };
+    ctx.rhs_at_u_n = ctx.rhs_func(u_n);  // mandatory (ResidualContext's doc comment)
 
     auto result = integrator.step(u_n, dt, ctx);
     EXPECT_NEAR(result[0](0, 0), 10.0 + dt_val * 2.0, 1e-12);
@@ -197,6 +202,7 @@ TEST(PointImplicitTimeIntegratorTest, LimiterFuncAppliedAfterEachOfTheThreeStage
         (void)u;
         return R;
     };
+    ctx.rhs_at_u_n = ctx.rhs_func(u_n);  // mandatory (ResidualContext's doc comment)
     int limiter_calls = 0;
     ctx.limiter_func = [&limiter_calls](const std::vector<DView2>& u) {
         ++limiter_calls;

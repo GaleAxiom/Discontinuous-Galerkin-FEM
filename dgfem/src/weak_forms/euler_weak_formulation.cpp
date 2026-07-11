@@ -132,9 +132,11 @@ DView2 EulerWeakFormulation::volume_residual(int /*elem_id*/, const DView2& u_co
     const DView2& phi = dg_space->get_volume_basis_values();
     const DView2& dphi_dx = elem_data.at("dphi_dx_vol");
 
-    return accumulate_volume_residual(
+    accumulate_volume_residual(
         u_coeffs_elem, phi, dphi_dx, weights, J_det, /*sign=*/1.0,
-        [this](int /*q*/, const DynVec& U_q) { return get_fluxes(U_q); });
+        [this](int /*q*/, const DynVec& U_q) { return get_fluxes(U_q); }, scratch_r_vol_,
+        scratch_u_quad_);
+    return scratch_r_vol_;
 }
 
 std::tuple<DView2, DView2> EulerWeakFormulation::interior_face_residual(
@@ -145,8 +147,10 @@ std::tuple<DView2, DView2> EulerWeakFormulation::interior_face_residual(
     // --- Setup is the same ---
     const int n_basis = dg_space->get_basis()->get_n_basis();
     const int n_vars = static_cast<int>(u_coeffs_L.extent(1));  // This will be 4
-    DView2 R_face_L("R_face_L", n_basis, n_vars);
-    DView2 R_face_R("R_face_R", n_basis, n_vars);
+    ensure_zeroed_scratch(scratch_r_face_l_, n_basis, n_vars);
+    ensure_zeroed_scratch(scratch_r_face_r_, n_basis, n_vars);
+    DView2& R_face_L = scratch_r_face_l_;
+    DView2& R_face_R = scratch_r_face_r_;
 
     const DView2& weights = face_data_L.at("weights");
     const DView2& phi_L = face_data_L.at("phi");
@@ -200,7 +204,8 @@ DView2 EulerWeakFormulation::boundary_face_residual(int /*elem_id*/, const DView
                                                     std::shared_ptr<DGSpace> dg_space) const {
     const int n_basis = dg_space->get_basis()->get_n_basis();
     const int n_vars = static_cast<int>(u_coeffs.extent(1));
-    DView2 R_face_bc("R_face_bc", n_basis, n_vars);
+    ensure_zeroed_scratch(scratch_r_face_bc_, n_basis, n_vars);
+    DView2& R_face_bc = scratch_r_face_bc_;
 
     const DView2& weights = face_data.at("weights");
     const DView2& phi = face_data.at("phi");

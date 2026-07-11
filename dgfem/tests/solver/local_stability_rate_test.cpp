@@ -507,6 +507,7 @@ TEST(TimeIntegratorTest, SSPRK3WithUniformDtMatchesHandComputedForwardEulerFirst
         result[0](0, 0) = 5.0;  // constant residual: du/dt = 5
         return result;
     };
+    ctx.rhs_at_u_n = ctx.rhs_func(u_n);  // mandatory (ResidualContext's doc comment)
 
     auto result = integrator.step(u_n, dt, ctx);
     // Exact for a CONSTANT rhs (all three RK3 stages reduce to the same linear combination for

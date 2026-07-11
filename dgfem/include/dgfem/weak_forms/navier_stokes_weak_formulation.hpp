@@ -182,6 +182,19 @@ private:
     double turbulent_prandtl_;
     double sigma0_;
     double gas_constant_;
+
+    // Reused scratch buffers for viscous_volume_residual/viscous_interior_face_residual/
+    // viscous_boundary_face_residual, mirroring EulerWeakFormulation's own scratch members (see
+    // that class's private section doc comment for the full rationale/caveats/caller contract --
+    // same Kokkos::Serial-only constraint applies here). Safe for every derived override
+    // (KOmegaSST* variants, SpalartAllmaras) since each calls the corresponding Base:: function
+    // exactly once, modifies the result in place, and returns -- never calls another
+    // scratch-touching method on `this` in between.
+    mutable DView2 scratch_r_visc_vol_;
+    mutable DView2 scratch_u_quad_visc_;
+    mutable DView2 scratch_r_visc_face_l_;
+    mutable DView2 scratch_r_visc_face_r_;
+    mutable DView2 scratch_r_visc_face_bc_;
 };
 
 }  // namespace dgfem

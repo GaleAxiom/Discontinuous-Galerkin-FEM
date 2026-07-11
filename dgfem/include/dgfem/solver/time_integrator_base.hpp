@@ -55,6 +55,16 @@ struct ResidualContext {
     /// info available" -- any integrator that wants it MUST treat a null function identically to
     /// one that returns all-zero, so this field being unset is always backward-compatible.
     std::function<std::vector<DynVec>(const std::vector<DView2>&)> source_jacobian_diag_func;
+
+    /// Mandatory: rhs_func(u_n)'s result, computed by the caller BEFORE calling
+    /// TimeIntegrator::step -- every integrator's stage-1 residual, by construction of SSP-RK3
+    /// (and point-implicit SSP-RK3), is rhs_func evaluated at u_n, so the caller always has (or
+    /// can cheaply produce) this value already. Residual assembly is the dominant per-step cost
+    /// (confirmed via direct wall-clock profiling), so this is a HARD requirement, not an
+    /// optional fast path: no integrator implementation may call rhs_func(u_n) itself for its
+    /// first stage -- that would silently reintroduce the exact redundant assembly this field
+    /// exists to eliminate. Every ResidualContext-building call site must set this explicitly.
+    std::vector<DView2> rhs_at_u_n;
 };
 
 class TimeIntegrator {

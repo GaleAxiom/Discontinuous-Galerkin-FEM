@@ -74,10 +74,11 @@ std::vector<DView2> PointImplicitTimeIntegrator::step(const std::vector<DView2>&
         return jac_func ? jac_func(u) : std::vector<DynVec>{};
     };
 
-    // Stage 1: u^(1) = u^n + dt*L(u^n), corrected in place at THIS stage's own dt.
-    std::vector<DView2> R1 = rhs_func(u_n);
+    // Stage 1: u^(1) = u^n + dt*L(u^n), corrected in place at THIS stage's own dt. ctx.rhs_at_u_n
+    // is mandatory (see ResidualContext's doc comment): the caller always supplies rhs_func(u_n)
+    // already computed, so stage 1 never redundantly re-assembles it.
     std::vector<DynVec> J1 = jacobian_at(u_n);
-    std::vector<DView2> u1 = apply_post_stage(corrected_sub_step(u_n, dt, R1, J1));
+    std::vector<DView2> u1 = apply_post_stage(corrected_sub_step(u_n, dt, ctx.rhs_at_u_n, J1));
 
     // Stage 2: u^(2) = 3/4*u^n + 1/4*u^(1) + 1/4*dt*L(u^(1)), corrected at stage dt/4.
     std::vector<DView2> R2 = rhs_func(u1);

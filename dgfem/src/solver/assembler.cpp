@@ -195,11 +195,15 @@ void DGAssembler::assemble_euler_residual(const std::vector<DView2>& u_coeffs,
         }
     }
 
-    // Volume contributions
+    // Volume contributions. Deep-copy (not `=`) into the pre-sized slot: `volume_residual`
+    // returns a scratch buffer reused across every element/call, so a plain View assignment
+    // would alias every residuals_out[elem_id] to that same shared storage, silently corrupting
+    // all but the last-computed element once the loop finishes.
     Kokkos::parallel_for("assemble_volume_residual", n_elem, [&](const int elem_id) {
         const auto& elem_data = mesh_->get_element_data(elem_id);
-        residuals_out[elem_id] =
-            euler_weak_form_->volume_residual(elem_id, u_coeffs[elem_id], elem_data, dg_space_);
+        Kokkos::deep_copy(
+            residuals_out[elem_id],
+            euler_weak_form_->volume_residual(elem_id, u_coeffs[elem_id], elem_data, dg_space_));
     });
 
     const bool has_viscous_terms = euler_weak_form_->has_viscous_terms();

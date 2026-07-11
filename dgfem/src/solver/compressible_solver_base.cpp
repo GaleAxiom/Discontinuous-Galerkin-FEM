@@ -146,6 +146,9 @@ CompressibleDGSolverBase::time_step_ssp_rk3(const StateVector& u_n, double dt) c
     ctx.source_jacobian_diag_func = [this](const StateVector& u) {
         return compute_source_jacobian_diag(u);
     };
+    // ctx.rhs_at_u_n is mandatory (ResidualContext's doc comment) -- this IS stage 1's residual,
+    // computed once here rather than redundantly inside step().
+    ctx.rhs_at_u_n = ctx.rhs_func(u_n);
     // Delegates through the (lazily-defaulted) TimeIntegrator with a uniform per-element dt --
     // ONE implementation of the RK3 update formula shared by this scalar-dt time-accurate path
     // and the new local-dt solve_to_steady_state path below, rather than two that could drift
@@ -282,6 +285,12 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
             break;
         }
 
+        // `residual` above is exactly assemble_residual(u_current) -- the same, expensive
+        // assembly every integrator's own first stage needs as rhs_func(u_current). ctx.rhs_at_u_n
+        // is mandatory (ResidualContext's doc comment); mass-inverting the already-assembled
+        // residual (cheap: small per-element dense solves, not another quadrature-loop assembly)
+        // avoids a redundant full residual assembly every single step.
+        ctx.rhs_at_u_n = apply_mass_inv(residual);
         u_current = time_integrator_->step(u_current, dt_local, ctx);
     }
 

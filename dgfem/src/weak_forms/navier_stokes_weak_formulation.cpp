@@ -163,7 +163,7 @@ NavierStokesWeakFormulation::viscous_volume_residual(int elem_id, const DView2& 
     // Unlike Euler's inviscid flux (a pure function of U_q), the viscous flux also
     // needs grad(U) at each quad point, so the functor closes over dphi_dx/u_coeffs_elem
     // and rebuilds it from `q` before calling compute_viscous_fluxes.
-    return accumulate_volume_residual(
+    accumulate_volume_residual(
         u_coeffs_elem, phi, dphi_dx, weights, detJ, /*sign=*/-1.0,
         [this, elem_id, &dphi_dx, &u_coeffs_elem, n_basis, n_vars](int q, const DynVec& U_q) {
             GradUDyn grad_U(n_vars, Vec2{0.0, 0.0});
@@ -175,7 +175,9 @@ NavierStokesWeakFormulation::viscous_volume_residual(int elem_id, const DView2& 
                 }
             }
             return compute_viscous_fluxes(elem_id, U_q, grad_U);
-        });
+        },
+        scratch_r_visc_vol_, scratch_u_quad_visc_);
+    return scratch_r_visc_vol_;
 }
 
 std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_residual(
@@ -185,8 +187,10 @@ std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_re
     const IView1& permutation) const {
     int n_basis = dg_space->get_basis()->get_n_basis();
     int n_vars = get_n_vars();
-    DView2 R_face_L("R_face_L", n_basis, n_vars);
-    DView2 R_face_R("R_face_R", n_basis, n_vars);
+    ensure_zeroed_scratch(scratch_r_visc_face_l_, n_basis, n_vars);
+    ensure_zeroed_scratch(scratch_r_visc_face_r_, n_basis, n_vars);
+    DView2& R_face_L = scratch_r_visc_face_l_;
+    DView2& R_face_R = scratch_r_visc_face_r_;
 
     const DView2& weights = face_data_L.at("weights");
     const DView2& phi_L = face_data_L.at("phi");
@@ -297,7 +301,8 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
     std::shared_ptr<BoundaryConditionEuler> bc, std::shared_ptr<DGSpace> dg_space) const {
     int n_basis = dg_space->get_basis()->get_n_basis();
     int n_vars = get_n_vars();
-    DView2 R_face("R_face", n_basis, n_vars);
+    ensure_zeroed_scratch(scratch_r_visc_face_bc_, n_basis, n_vars);
+    DView2& R_face = scratch_r_visc_face_bc_;
 
     const DView2& weights = face_data.at("weights");
     const DView2& phi = face_data.at("phi");
