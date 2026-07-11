@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "dgfem/core/mesh_data.hpp"
 #include "dgfem/kokkos_math.hpp"
 
 #include <optional>
@@ -59,20 +60,18 @@ public:
     /**
      * @brief Get element data (computed by DG space)
      */
-    [[nodiscard]] const std::map<std::string, DView2>& get_element_data(int elem_id) const;
+    [[nodiscard]] const ElementData& get_element_data(int elem_id) const;
 
     /**
      * @brief Get face data for specific element face
      */
-    [[nodiscard]] const std::map<std::string, DView2>& get_element_face_data(int elem_id,
-                                                                             int face_id) const;
+    [[nodiscard]] const FaceData& get_element_face_data(int elem_id, int face_id) const;
 
     /**
      * @brief Alias for get_element_face_data(); both map types were unified during the
      * Eigen->Kokkos migration, so there's no longer a distinction to preserve.
      */
-    [[nodiscard]] const std::map<std::string, DView2>& get_face_data(int elem_id,
-                                                                     int face_id) const {
+    [[nodiscard]] const FaceData& get_face_data(int elem_id, int face_id) const {
         return get_element_face_data(elem_id, face_id);
     }
 
@@ -221,8 +220,8 @@ private:
     std::shared_ptr<DGSolution> solution_;
 
     // Element and face data computed by DG space
-    std::vector<std::map<std::string, DView2>> element_data_;
-    std::vector<std::vector<std::map<std::string, DView2>>> face_data_;
+    std::vector<ElementData> element_data_;
+    std::vector<std::vector<FaceData>> face_data_;
 
     // Boundary conditions
     std::map<std::string, std::shared_ptr<BoundaryCondition>> boundary_conditions_;

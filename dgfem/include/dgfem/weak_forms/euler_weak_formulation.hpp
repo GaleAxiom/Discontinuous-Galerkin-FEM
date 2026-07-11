@@ -38,7 +38,7 @@ public:
     /**
      * @brief Not used for Euler (residual-based formulation)
      */
-    [[nodiscard]] DView2 compute_volume_integral(const std::map<std::string, DView2>& elem_data,
+    [[nodiscard]] DView2 compute_volume_integral(const ElementData& elem_data,
                                                  std::shared_ptr<DGSpace> dg_space) const override {
         throw std::runtime_error("Euler formulation uses residual assembly, not matrix assembly");
     }
@@ -70,26 +70,27 @@ public:
      * can look up per-element auxiliary data without a separate stateful lookup mechanism.
      */
     [[nodiscard]] virtual DView2 volume_residual(int elem_id, const DView2& u_coeffs_elem,
-                                                 const std::map<std::string, DView2>& elem_data,
+                                                 const ElementData& elem_data,
                                                  std::shared_ptr<DGSpace> dg_space) const;
 
     /**
      * @brief Compute interior face residual using Rusanov flux. elem_L/elem_R identify the two
      * elements sharing this face, for the same reason volume_residual takes elem_id.
      */
-    [[nodiscard]] virtual std::tuple<DView2, DView2> interior_face_residual(
-        int elem_L, int elem_R, const DView2& u_coeffs_L, const DView2& u_coeffs_R,
-        const std::map<std::string, DView2>& face_data_L,
-        const std::map<std::string, DView2>& face_data_R, std::shared_ptr<DGSpace> dg_space,
-        const IView1& permutation = IView1()) const;
+    [[nodiscard]] virtual std::tuple<DView2, DView2>
+    interior_face_residual(int elem_L, int elem_R, const DView2& u_coeffs_L,
+                           const DView2& u_coeffs_R, const FaceData& face_data_L,
+                           const FaceData& face_data_R, std::shared_ptr<DGSpace> dg_space,
+                           const IView1& permutation = IView1()) const;
 
     /**
      * @brief Compute boundary face residual. elem_id identifies the (single) interior element
      * on this boundary face, for the same reason volume_residual takes elem_id.
      */
-    [[nodiscard]] virtual DView2 boundary_face_residual(
-        int elem_id, const DView2& u_coeffs, const std::map<std::string, DView2>& face_data,
-        std::shared_ptr<BoundaryConditionEuler> bc, std::shared_ptr<DGSpace> dg_space) const;
+    [[nodiscard]] virtual DView2 boundary_face_residual(int elem_id, const DView2& u_coeffs,
+                                                        const FaceData& face_data,
+                                                        std::shared_ptr<BoundaryConditionEuler> bc,
+                                                        std::shared_ptr<DGSpace> dg_space) const;
 
     /**
      * @brief Get flux vectors F and G from conserved variables. U is n_vars-wide (the coupled
@@ -110,20 +111,20 @@ public:
 
     [[nodiscard]] virtual bool has_viscous_terms() const noexcept { return false; }
 
+    [[nodiscard]] virtual DView2 viscous_volume_residual(int elem_id, const DView2& u_coeffs_elem,
+                                                         const ElementData& elem_data,
+                                                         std::shared_ptr<DGSpace> dg_space) const;
+
+    [[nodiscard]] virtual std::tuple<DView2, DView2>
+    viscous_interior_face_residual(int elem_L, int elem_R, const DView2& u_coeffs_L,
+                                   const DView2& u_coeffs_R, const FaceData& face_data_L,
+                                   const FaceData& face_data_R, std::shared_ptr<DGSpace> dg_space,
+                                   const IView1& permutation = IView1()) const;
+
     [[nodiscard]] virtual DView2
-    viscous_volume_residual(int elem_id, const DView2& u_coeffs_elem,
-                            const std::map<std::string, DView2>& elem_data,
-                            std::shared_ptr<DGSpace> dg_space) const;
-
-    [[nodiscard]] virtual std::tuple<DView2, DView2> viscous_interior_face_residual(
-        int elem_L, int elem_R, const DView2& u_coeffs_L, const DView2& u_coeffs_R,
-        const std::map<std::string, DView2>& face_data_L,
-        const std::map<std::string, DView2>& face_data_R, std::shared_ptr<DGSpace> dg_space,
-        const IView1& permutation = IView1()) const;
-
-    [[nodiscard]] virtual DView2 viscous_boundary_face_residual(
-        int elem_id, const DView2& u_coeffs, const std::map<std::string, DView2>& face_data,
-        std::shared_ptr<BoundaryConditionEuler> bc, std::shared_ptr<DGSpace> dg_space) const;
+    viscous_boundary_face_residual(int elem_id, const DView2& u_coeffs, const FaceData& face_data,
+                                   std::shared_ptr<BoundaryConditionEuler> bc,
+                                   std::shared_ptr<DGSpace> dg_space) const;
 
     [[nodiscard]] virtual double compute_penalty_parameter(int /*p*/, double /*h*/) const {
         return 0.0;
@@ -143,10 +144,11 @@ public:
      * cheap access to element geometry -- this function is purely the PHYSICS side of the
      * estimate.
      */
-    [[nodiscard]] virtual double
-    compute_local_stability_rate(int elem_id, const DView2& u_coeffs_elem,
-                                 const std::map<std::string, DView2>& elem_data,
-                                 std::shared_ptr<DGSpace> dg_space, double h_elem) const;
+    [[nodiscard]] virtual double compute_local_stability_rate(int elem_id,
+                                                              const DView2& u_coeffs_elem,
+                                                              const ElementData& elem_data,
+                                                              std::shared_ptr<DGSpace> dg_space,
+                                                              double h_elem) const;
 
     /**
      * @brief Per-element diagonal linearization d(source_v)/d(u_v) of THIS formulation's OWN
@@ -174,7 +176,7 @@ public:
      */
     [[nodiscard]] virtual DynVec
     compute_source_jacobian_diag(int /*elem_id*/, const DView2& u_coeffs_elem,
-                                 const std::map<std::string, DView2>& /*elem_data*/,
+                                 const ElementData& /*elem_data*/,
                                  std::shared_ptr<DGSpace> /*dg_space*/) const {
         return DynVec(static_cast<int>(u_coeffs_elem.extent(1)));
     }
@@ -197,7 +199,7 @@ public:
      * Default: 0 (no viscous terms in Euler).
      */
     [[nodiscard]] virtual std::pair<double, double> compute_wall_momentum_flux_diagnostic(
-        int elem_id, const DView2& u_coeffs_elem, const std::map<std::string, DView2>& face_data,
+        int elem_id, const DView2& u_coeffs_elem, const FaceData& face_data,
         std::shared_ptr<BoundaryConditionEuler> bc, std::shared_ptr<DGSpace> dg_space) const {
         (void)elem_id;
         (void)u_coeffs_elem;

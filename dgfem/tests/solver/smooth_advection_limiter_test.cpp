@@ -162,7 +162,7 @@ CaseErrors run_advection_case(ReconMode mode) {
         double error_sq = 0.0, norm_sq = 0.0, max_error = 0.0;
         for (int elem = 0; elem < mesh->get_n_elements(); ++elem) {
             const auto& elem_data = mesh->get_element_data(elem);
-            const DView2& J_det = elem_data.at("J_det_vol");
+            const DView2& J_det = elem_data.J_det_vol;
             DView2 vertices = mesh->get_element_vertices(elem);
 
             for (int q = 0; q < static_cast<int>(quad_wts.size()); ++q) {

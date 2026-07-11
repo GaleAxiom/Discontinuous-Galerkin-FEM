@@ -65,7 +65,7 @@ double compute_variable_error(const std::shared_ptr<dgfem::DGMesh>& mesh,
 
     for (int elem = 0; elem < mesh->get_n_elements(); ++elem) {
         const auto& elem_data = mesh->get_element_data(elem);
-        const dgfem::DView2& J_det = elem_data.at("J_det_vol");
+        const dgfem::DView2& J_det = elem_data.J_det_vol;
 
         dgfem::DView2 vertices = mesh->get_element_vertices(elem);
 

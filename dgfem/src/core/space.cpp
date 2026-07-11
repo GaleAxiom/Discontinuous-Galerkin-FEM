@@ -76,10 +76,10 @@ DGSpace::DGSpace(std::string_view element_type, int order, std::string_view basi
     precompute_basis_values();
 }
 
-std::map<std::string, DView2>
+ElementData
 DGSpace::compute_element_data(const DView2& vertices,
                               const std::vector<std::pair<int, int>>& face_neighbors) const {
-    std::map<std::string, DView2> data;
+    ElementData data;
 
     int n_vol_quad = volume_quad_->size();
     int n_basis = basis_->get_n_basis();
@@ -112,18 +112,17 @@ DGSpace::compute_element_data(const DView2& vertices,
         }
     });
 
-    data["vertices"] = vertices;
-    data["J_det_vol"] = J_det_vol;
-    data["dphi_dx_vol"] = dphi_dx_vol;
-    data["quad_points_vol"] = quad_points_vol;
+    data.vertices = vertices;
+    data.J_det_vol = J_det_vol;
+    data.dphi_dx_vol = dphi_dx_vol;
+    data.quad_points_vol = quad_points_vol;
 
     return data;
 }
 
-std::map<std::string, DView2>
-DGSpace::compute_face_data(const DView2& vertices, int face_id,
-                           const std::pair<int, int>& neighbor_info) const {
-    std::map<std::string, DView2> data;
+FaceData DGSpace::compute_face_data(const DView2& vertices, int face_id,
+                                    const std::pair<int, int>& neighbor_info) const {
+    FaceData data;
 
     // Get face vertex indices
     auto [v1_idx, v2_idx] = ref_element_->edge_vertices(face_id);
@@ -194,8 +193,8 @@ DGSpace::compute_face_data(const DView2& vertices, int face_id,
     DView2 normal_view("normal", 2, 1);
     normal_view(0, 0) = normal[0];
     normal_view(1, 0) = normal[1];
-    data["normal"] = normal_view;
-    data["length"] = scalar_view("length", edge_length);
+    data.normal = normal_view;
+    data.length = scalar_view("length", edge_length);
     // Shape-robust SIPG penalty length scale: h_perp = |element| / |face|, the element's extent
     // PERPENDICULAR to this face. Equal to the edge length for squares/uniform quads (so this
     // changes nothing on isotropic structured meshes), but very different from it on anisotropic
@@ -212,12 +211,12 @@ DGSpace::compute_face_data(const DView2& vertices, int face_id,
     // and WallMomentumFluxDiagnosticMatchesHandDerivedConsistencyAndPenalty both regressed with
     // computed values exactly 2x their hand-derived expected values before this fix).
     const double shape_factor = (n_poly == 3) ? 2.0 : 1.0;
-    data["h_perp"] = scalar_view("h_perp", shape_factor * elem_area / edge_length);
-    data["quad_points"] = quad_points;
-    data["neighbor_elem"] = scalar_view("neighbor_elem", neighbor_info.first);
-    data["neighbor_face"] = scalar_view("neighbor_face", neighbor_info.second);
-    data["is_boundary"] = scalar_view("is_boundary", (neighbor_info.first < 0) ? 1.0 : 0.0);
-    data["dphi_dx_face"] = dphi_dx_face;
+    data.h_perp = scalar_view("h_perp", shape_factor * elem_area / edge_length);
+    data.quad_points = quad_points;
+    data.neighbor_elem = scalar_view("neighbor_elem", neighbor_info.first);
+    data.neighbor_face = scalar_view("neighbor_face", neighbor_info.second);
+    data.is_boundary = scalar_view("is_boundary", (neighbor_info.first < 0) ? 1.0 : 0.0);
+    data.dphi_dx_face = dphi_dx_face;
 
     return data;
 }

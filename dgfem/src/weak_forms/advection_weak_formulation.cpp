@@ -17,15 +17,14 @@ namespace dgfem {
 
 AdvectionWeakFormulation::AdvectionWeakFormulation(const Vec2& velocity) : beta_(velocity) {}
 
-DView2
-AdvectionWeakFormulation::compute_volume_integral(const std::map<std::string, DView2>& elem_data,
-                                                  std::shared_ptr<DGSpace> dg_space) const {
+DView2 AdvectionWeakFormulation::compute_volume_integral(const ElementData& elem_data,
+                                                         std::shared_ptr<DGSpace> dg_space) const {
     int n_basis = dg_space->get_basis()->get_n_basis();
     DView2 L_vol("L_vol", n_basis, n_basis);
 
     const DView1& weights = dg_space->get_volume_quad()->weights;
-    const DView2& J_det_vals = elem_data.at("J_det_vol");
-    const DView2& dphi_dx_vals = elem_data.at("dphi_dx_vol");
+    const DView2& J_det_vals = elem_data.J_det_vol;
+    const DView2& dphi_dx_vals = elem_data.dphi_dx_vol;
     const DView2& phi_vals = dg_space->get_volume_basis_values();
 
     int n_quad = weights.extent(0);
@@ -61,8 +60,8 @@ AdvectionWeakFormulation::compute_interior_face_integral(int elem_L, int face_L,
 
     // Get face data
     const auto& face_L_data = mesh->get_face_data(elem_L, face_L);
-    Vec2 nL = to_vec2(face_L_data.at("normal"));
-    double hF = scalar_of(face_L_data.at("length"));
+    Vec2 nL = to_vec2(face_L_data.normal);
+    double hF = scalar_of(face_L_data.length);
 
     double beta_n_L = dot(beta_, nL);
 
@@ -126,8 +125,8 @@ std::tuple<DView2, DView1> AdvectionWeakFormulation::compute_boundary_face_integ
 
     // Get face data
     const auto& face_data = mesh->get_face_data(elem_id, face_id);
-    Vec2 n = to_vec2(face_data.at("normal"));
-    double h_F = scalar_of(face_data.at("length"));
+    Vec2 n = to_vec2(face_data.normal);
+    double h_F = scalar_of(face_data.length);
 
     const std::vector<DView2>& phi_face = dg_space->get_face_basis_values();
     const DView1& weights = dg_space->get_face_quad()->weights;

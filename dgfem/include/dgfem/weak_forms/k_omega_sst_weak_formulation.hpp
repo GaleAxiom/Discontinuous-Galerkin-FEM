@@ -40,18 +40,17 @@ public:
     [[nodiscard]] int get_n_vars() const override { return 6; }
 
     [[nodiscard]] DView2 viscous_volume_residual(int elem_id, const DView2& u_coeffs_elem,
-                                                 const std::map<std::string, DView2>& elem_data,
+                                                 const ElementData& elem_data,
                                                  std::shared_ptr<DGSpace> dg_space) const override;
 
-    [[nodiscard]] std::tuple<DView2, DView2> viscous_interior_face_residual(
-        int elem_L, int elem_R, const DView2& u_coeffs_L, const DView2& u_coeffs_R,
-        const std::map<std::string, DView2>& face_data_L,
-        const std::map<std::string, DView2>& face_data_R, std::shared_ptr<DGSpace> dg_space,
-        const IView1& permutation = IView1()) const override;
+    [[nodiscard]] std::tuple<DView2, DView2>
+    viscous_interior_face_residual(int elem_L, int elem_R, const DView2& u_coeffs_L,
+                                   const DView2& u_coeffs_R, const FaceData& face_data_L,
+                                   const FaceData& face_data_R, std::shared_ptr<DGSpace> dg_space,
+                                   const IView1& permutation = IView1()) const override;
 
     [[nodiscard]] DView2
-    viscous_boundary_face_residual(int elem_id, const DView2& u_coeffs,
-                                   const std::map<std::string, DView2>& face_data,
+    viscous_boundary_face_residual(int elem_id, const DView2& u_coeffs, const FaceData& face_data,
                                    std::shared_ptr<BoundaryConditionEuler> bc,
                                    std::shared_ptr<DGSpace> dg_space) const override;
 
@@ -93,10 +92,10 @@ public:
     // always (max sigma is sigma_k2=1.0), so it is provably never tighter than the mean-flow
     // viscous rate the base class already includes. See the .cpp for why the previous
     // operator-split point-implicit destruction treatment was removed.
-    [[nodiscard]] double
-    compute_local_stability_rate(int elem_id, const DView2& u_coeffs_elem,
-                                 const std::map<std::string, DView2>& elem_data,
-                                 std::shared_ptr<DGSpace> dg_space, double h_elem) const override;
+    [[nodiscard]] double compute_local_stability_rate(int elem_id, const DView2& u_coeffs_elem,
+                                                      const ElementData& elem_data,
+                                                      std::shared_ptr<DGSpace> dg_space,
+                                                      double h_elem) const override;
 
     // d(source_v)/d(u_v) for the k/omega destruction terms: diag[4] = -beta_star*omega,
     // diag[5] = -2*beta_max*omega (beta_max = max(beta1,beta2), the same conservative bound
@@ -107,7 +106,7 @@ public:
     // 0-3 (mean flow) are always 0 -- Euler/NS have no reactive source of their own.
     [[nodiscard]] DynVec
     compute_source_jacobian_diag(int elem_id, const DView2& u_coeffs_elem,
-                                 const std::map<std::string, DView2>& elem_data,
+                                 const ElementData& elem_data,
                                  std::shared_ptr<DGSpace> dg_space) const override;
 
     /**

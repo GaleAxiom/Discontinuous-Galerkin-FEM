@@ -201,7 +201,7 @@ AdvectionDGSolver::project_initial_condition(std::function<double(const Vec2&)> 
         const DView2& phi = dg_space->get_volume_basis_values();
         const DView1& weights = dg_space->get_volume_quad()->weights;
         const auto& elem_data = mesh_->get_element_data(elem_id);
-        const DView2& J_det = elem_data.at("J_det_vol");
+        const DView2& J_det = elem_data.J_det_vol;
 
         int n_quad = weights.extent(0);
         DView1 F_local("F_local", n_basis);

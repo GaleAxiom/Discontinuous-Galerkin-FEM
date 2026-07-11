@@ -36,8 +36,8 @@ namespace {
 double compute_cell_average_dudy(const std::shared_ptr<DGSpace>& dg_space, const DView2& vertices,
                                  const DView2& sol, int elem_id, int n_vars) {
     auto elem_data = dg_space->compute_element_data(vertices);
-    const DView2& dphi_dx = elem_data.at("dphi_dx_vol");
-    const DView2& J_det = elem_data.at("J_det_vol");
+    const DView2& dphi_dx = elem_data.dphi_dx_vol;
+    const DView2& J_det = elem_data.J_det_vol;
     const DView2& phi = dg_space->get_volume_basis_values();
     auto quad = dg_space->get_volume_quad();
     const int n_quad = quad->size();
@@ -141,8 +141,8 @@ compute_channel_wall_shear(const std::shared_ptr<DGMesh>& mesh,
 
         DView2 R_inv = weak_form->boundary_face_residual(face.elem_L, u_coeffs_elem, face_data,
                                                          face.bc_euler, dg_space);
-        const double phi0 = face_data.at("phi")(0, 0);
-        const double face_length = face_data.at("length")(0, 0);
+        const double phi0 = face_data.phi(0, 0);
+        const double face_length = face_data.length(0, 0);
         sum_inviscid_flux += R_inv(0, 1) / (phi0 * face_length);
         ++n_wall_faces;
     }

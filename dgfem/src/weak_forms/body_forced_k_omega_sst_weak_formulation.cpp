@@ -20,14 +20,14 @@ BodyForcedKOmegaSSTWeakFormulation::BodyForcedKOmegaSSTWeakFormulation(
 
 DView2
 BodyForcedKOmegaSSTWeakFormulation::volume_residual(int elem_id, const DView2& u_coeffs_elem,
-                                                    const std::map<std::string, DView2>& elem_data,
+                                                    const ElementData& elem_data,
                                                     std::shared_ptr<DGSpace> dg_space) const {
     DView2 R =
         KOmegaSSTWeakFormulation::volume_residual(elem_id, u_coeffs_elem, elem_data, dg_space);
 
     const int n_basis = dg_space->get_basis()->get_n_basis();
     const DView1& weights = dg_space->get_volume_quad()->weights;
-    const DView2& J_det = elem_data.at("J_det_vol");
+    const DView2& J_det = elem_data.J_det_vol;
     const DView2& phi = dg_space->get_volume_basis_values();
     const int n_quad = static_cast<int>(weights.extent(0));
 

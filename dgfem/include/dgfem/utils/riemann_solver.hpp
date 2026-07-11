@@ -181,7 +181,7 @@ compute_riemann_solution_error(const std::shared_ptr<DGMesh>& mesh, const DView2
 
     for (int elem = 0; elem < mesh->get_n_elements(); ++elem) {
         const auto& elem_data = mesh->get_element_data(elem);
-        const DView2& J_det = elem_data.at("J_det_vol");
+        const DView2& J_det = elem_data.J_det_vol;
         DView2 vertices = mesh->get_element_vertices(elem);
 
         for (int q = 0; q < static_cast<int>(quad_wts.size()); ++q) {

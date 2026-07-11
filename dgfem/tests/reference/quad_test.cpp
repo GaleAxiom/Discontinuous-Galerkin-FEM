@@ -250,8 +250,8 @@ TEST_F(QuadDGSpaceTest, FaceNormals) {
     // Check face normals for first element
     for (int face = 0; face < 4; ++face) {
         const auto& face_data = mesh->get_face_data(0, face);
-        Vec2 normal = to_vec2(face_data.at("normal"));
-        double length = scalar_of(face_data.at("length"));
+        Vec2 normal = to_vec2(face_data.normal);
+        double length = scalar_of(face_data.length);
 
         // Normal should be unit length
         EXPECT_NEAR(norm(normal), 1.0, 1e-6) << "Face " << face;

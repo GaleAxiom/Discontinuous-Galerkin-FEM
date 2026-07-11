@@ -107,30 +107,6 @@ void TimeIndependentWeakFormulation::assemble(DGAssembler& assembler,
     assembler.finalize_assembly();
 }
 
-DView1 TimeIndependentWeakFormulation::compute_source_integral(
-    int elem_id, std::function<double(const Vec2&)> source_func,
-    std::shared_ptr<DGMesh> mesh) const {
-    auto dg_space = mesh->get_dg_space();
-    int n_basis = dg_space->get_basis()->get_n_basis();
-    DView1 F("source_integral", n_basis);
-
-    const auto& elem_data = mesh->get_element_data(elem_id);
-    const DView2& phi = elem_data.at("phi");
-    const DView2& xy = elem_data.at("xy");
-    const DView2& weights = elem_data.at("weights");
-    double jac_det = elem_data.at("jac_det")(0, 0);
-
-    for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
-        Vec2 pt = row2(xy, q);
-        double f_val = source_func(pt);
-        for (int i = 0; i < n_basis; ++i) {
-            F(i) += weights(q, 0) * jac_det * f_val * phi(q, i);
-        }
-    }
-
-    return F;
-}
-
 // ============================================================================
 // TimeDependentWeakFormulation implementation
 // ============================================================================
@@ -198,14 +174,14 @@ void TimeDependentWeakFormulation::assemble(DGAssembler& assembler,
 }
 
 DView2
-TimeDependentWeakFormulation::compute_mass_integral(const std::map<std::string, DView2>& elem_data,
+TimeDependentWeakFormulation::compute_mass_integral(const ElementData& elem_data,
                                                     std::shared_ptr<DGSpace> dg_space) const {
     int n_basis = dg_space->get_basis()->get_n_basis();
     DView2 M("mass_integral", n_basis, n_basis);
 
     const DView1& weights = dg_space->get_volume_quad()->weights;
     const DView2& phi = dg_space->get_volume_basis_values();
-    const DView2& J_det = elem_data.at("J_det_vol");
+    const DView2& J_det = elem_data.J_det_vol;
 
     int n_quad = weights.extent(0);
 

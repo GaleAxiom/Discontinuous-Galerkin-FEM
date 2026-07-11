@@ -27,9 +27,11 @@ KOmegaSSTWeakFormulation::KOmegaSSTWeakFormulation(double gamma, double dynamic_
     }
 }
 
-double KOmegaSSTWeakFormulation::compute_local_stability_rate(
-    int elem_id, const DView2& u_coeffs_elem, const std::map<std::string, DView2>& elem_data,
-    std::shared_ptr<DGSpace> dg_space, double h_elem) const {
+double KOmegaSSTWeakFormulation::compute_local_stability_rate(int elem_id,
+                                                              const DView2& u_coeffs_elem,
+                                                              const ElementData& elem_data,
+                                                              std::shared_ptr<DGSpace> dg_space,
+                                                              double h_elem) const {
     // Advective + viscous/SIPG rate from the base class (k/omega's own diffusivity
     // (mu + sigma*mu_t) <= (4/3)*(mu + mu_t) is provably never tighter than the mean-flow
     // viscous rate already included there).
@@ -55,7 +57,7 @@ double KOmegaSSTWeakFormulation::compute_local_stability_rate(
     const int n_basis = dg_space->get_basis()->get_n_basis();
     const int n_vars = static_cast<int>(u_coeffs_elem.extent(1));
     const DView2& phi = dg_space->get_volume_basis_values();
-    const DView2& dphi_dx = elem_data.at("dphi_dx_vol");
+    const DView2& dphi_dx = elem_data.dphi_dx_vol;
     const int n_quad = static_cast<int>(phi.extent(0));
 
     const double beta_max = std::max(constants_.beta1, constants_.beta2);
@@ -113,15 +115,16 @@ double KOmegaSSTWeakFormulation::compute_local_stability_rate(
     return base_rate + max_reaction_rate;
 }
 
-DynVec KOmegaSSTWeakFormulation::compute_source_jacobian_diag(
-    int elem_id, const DView2& u_coeffs_elem, const std::map<std::string, DView2>& elem_data,
-    std::shared_ptr<DGSpace> dg_space) const {
+DynVec
+KOmegaSSTWeakFormulation::compute_source_jacobian_diag(int elem_id, const DView2& u_coeffs_elem,
+                                                       const ElementData& elem_data,
+                                                       std::shared_ptr<DGSpace> dg_space) const {
     const int n_vars = static_cast<int>(u_coeffs_elem.extent(1));
     DynVec diag(n_vars);  // zero-initialized; indices 0-3 stay 0 (no mean-flow reactive source).
 
     const int n_basis = dg_space->get_basis()->get_n_basis();
     const DView2& phi = dg_space->get_volume_basis_values();
-    const DView2& dphi_dx = elem_data.at("dphi_dx_vol");
+    const DView2& dphi_dx = elem_data.dphi_dx_vol;
     const int n_quad = static_cast<int>(phi.extent(0));
 
     const double beta_max = std::max(constants_.beta1, constants_.beta2);
@@ -170,10 +173,9 @@ double KOmegaSSTWeakFormulation::get_turbulent_viscosity(int elem_id, double rho
     return sst_eddy_viscosity(rho, k, omega, strain_rate, f2, constants_.a1);
 }
 
-DView2
-KOmegaSSTWeakFormulation::viscous_volume_residual(int elem_id, const DView2& u_coeffs_elem,
-                                                  const std::map<std::string, DView2>& elem_data,
-                                                  std::shared_ptr<DGSpace> dg_space) const {
+DView2 KOmegaSSTWeakFormulation::viscous_volume_residual(int elem_id, const DView2& u_coeffs_elem,
+                                                         const ElementData& elem_data,
+                                                         std::shared_ptr<DGSpace> dg_space) const {
     // Base class handles the mean-flow (indices 0-3) viscous stress/heat flux, with mu_eff =
     // mu + get_turbulent_viscosity(...) automatically picked up via the virtual hook above --
     // and sizes/zeroes indices 4,5, which this override now fills in.
@@ -184,8 +186,8 @@ KOmegaSSTWeakFormulation::viscous_volume_residual(int elem_id, const DView2& u_c
     const int n_vars = static_cast<int>(u_coeffs_elem.extent(1));
     const DView1& weights = dg_space->get_volume_quad()->weights;
     const DView2& phi = dg_space->get_volume_basis_values();
-    const DView2& dphi_dx = elem_data.at("dphi_dx_vol");
-    const DView2& J_det = elem_data.at("J_det_vol");
+    const DView2& dphi_dx = elem_data.dphi_dx_vol;
+    const DView2& J_det = elem_data.J_det_vol;
     const int n_quad = static_cast<int>(weights.size());
 
     const double mu = get_dynamic_viscosity();
@@ -326,21 +328,20 @@ KOmegaSSTWeakFormulation::viscous_volume_residual(int elem_id, const DView2& u_c
 
 std::tuple<DView2, DView2> KOmegaSSTWeakFormulation::viscous_interior_face_residual(
     int elem_L, int elem_R, const DView2& u_coeffs_L, const DView2& u_coeffs_R,
-    const std::map<std::string, DView2>& face_data_L,
-    const std::map<std::string, DView2>& face_data_R, std::shared_ptr<DGSpace> dg_space,
+    const FaceData& face_data_L, const FaceData& face_data_R, std::shared_ptr<DGSpace> dg_space,
     const IView1& permutation) const {
     auto [R_L, R_R] = NavierStokesWeakFormulation::viscous_interior_face_residual(
         elem_L, elem_R, u_coeffs_L, u_coeffs_R, face_data_L, face_data_R, dg_space, permutation);
 
     const int n_basis = dg_space->get_basis()->get_n_basis();
     const int n_vars = get_n_vars();
-    const DView2& weights = face_data_L.at("weights");
-    const DView2& phi_L = face_data_L.at("phi");
-    const DView2& phi_R = face_data_R.at("phi");
-    const DView2& grad_phi_L = face_data_L.at("dphi_dx_face");
-    const DView2& grad_phi_R = face_data_R.at("dphi_dx_face");
-    const Vec2 normal = to_vec2(face_data_L.at("normal"));
-    const double face_length = face_data_L.at("length")(0, 0);
+    const DView2& weights = face_data_L.weights;
+    const DView2& phi_L = face_data_L.phi;
+    const DView2& phi_R = face_data_R.phi;
+    const DView2& grad_phi_L = face_data_L.dphi_dx_face;
+    const DView2& grad_phi_R = face_data_R.dphi_dx_face;
+    const Vec2 normal = to_vec2(face_data_L.normal);
+    const double face_length = face_data_L.length(0, 0);
     const int n_quad = static_cast<int>(weights.extent(0));
     const int order = dg_space->get_order();
     const double mu = get_dynamic_viscosity();
@@ -470,18 +471,19 @@ std::tuple<DView2, DView2> KOmegaSSTWeakFormulation::viscous_interior_face_resid
 }
 
 DView2 KOmegaSSTWeakFormulation::viscous_boundary_face_residual(
-    int elem_id, const DView2& u_coeffs, const std::map<std::string, DView2>& face_data,
+    int elem_id, const DView2& u_coeffs, const FaceData& face_data,
     std::shared_ptr<BoundaryConditionEuler> bc, std::shared_ptr<DGSpace> dg_space) const {
     DView2 R = NavierStokesWeakFormulation::viscous_boundary_face_residual(elem_id, u_coeffs,
                                                                            face_data, bc, dg_space);
 
     const int n_basis = dg_space->get_basis()->get_n_basis();
     const int n_vars = get_n_vars();
-    const DView2& weights = face_data.at("weights");
-    const DView2& phi = face_data.at("phi");
-    const DView2& grad_phi = face_data.at("dphi_dx_face");
-    const Vec2 normal = to_vec2(face_data.at("normal"));
-    const double face_length = face_data.at("length")(0, 0);
+    const DView2& weights = face_data.weights;
+    const DView2& phi = face_data.phi;
+    const DView2& grad_phi = face_data.dphi_dx_face;
+    const DView2& quad_points = face_data.quad_points;
+    const Vec2 normal = to_vec2(face_data.normal);
+    const double face_length = face_data.length(0, 0);
     const int order = dg_space->get_order();
     // Shape-robust h_perp length scale, matching the mean-flow boundary-face penalty (see
     // NavierStokesWeakFormulation::penalty_length_scale's doc comment). On the wall-graded
@@ -568,7 +570,7 @@ DView2 KOmegaSSTWeakFormulation::viscous_boundary_face_residual(
             k_bc = 0.0;
             omega_bc = mean.rho * omega_wall;
         } else if (bc && bc->get_type() == BCTypeEuler::FAR_FIELD) {
-            DynVec bc_full = bc->evaluate(row2(face_data.at("quad_points"), q));
+            DynVec bc_full = bc->evaluate(row2(quad_points, q));
             k_bc = bc_full[4];
             omega_bc = bc_full[5];
         }

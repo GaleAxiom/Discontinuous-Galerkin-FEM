@@ -39,7 +39,7 @@ public:
     /**
      * @brief Volume integral contribution (implements base class method)
      */
-    [[nodiscard]] DView2 compute_volume_integral(const std::map<std::string, DView2>& elem_data,
+    [[nodiscard]] DView2 compute_volume_integral(const ElementData& elem_data,
                                                  std::shared_ptr<DGSpace> dg_space) const override;
 
     /**
@@ -74,9 +74,8 @@ public:
     /**
      * @brief Helper function to interpolate gradients to face quadrature points
      */
-    [[nodiscard]] DView2
-    interpolate_gradient_to_face(const std::map<std::string, DView2>& elem_data, int face_id,
-                                 std::shared_ptr<DGSpace> dg_space) const;
+    [[nodiscard]] DView2 interpolate_gradient_to_face(const ElementData& elem_data, int face_id,
+                                                      std::shared_ptr<DGSpace> dg_space) const;
 
 private:
     double sigma_0_;  ///< Base penalty parameter

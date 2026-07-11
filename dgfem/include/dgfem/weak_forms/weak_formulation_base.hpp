@@ -5,10 +5,10 @@
 
 #pragma once
 
+#include "dgfem/core/mesh_data.hpp"
 #include "dgfem/kokkos_math.hpp"
 
 #include <functional>
-#include <map>
 #include <memory>
 #include <string>
 
@@ -71,7 +71,7 @@ public:
      * @brief Volume integral contribution - must be implemented by derived classes
      */
     [[nodiscard]] virtual DView2
-    compute_volume_integral(const std::map<std::string, DView2>& elem_data,
+    compute_volume_integral(const ElementData& elem_data,
                             std::shared_ptr<DGSpace> dg_space) const = 0;
 
     /**
@@ -97,11 +97,13 @@ public:
                                   std::shared_ptr<BoundaryCondition> bc) const = 0;
 
     /**
-     * @brief Source integral contribution - common implementation
+     * @brief Source integral contribution -- no common implementation across subclasses (each
+     * elem_data-consuming formulation has its own quadrature/basis-value needs), so this is
+     * pure virtual, matching compute_boundary_rhs_integral above.
      */
     [[nodiscard]] virtual DView1
     compute_source_integral(int elem_id, std::function<double(const Vec2&)> source_func,
-                            std::shared_ptr<DGMesh> mesh) const;
+                            std::shared_ptr<DGMesh> mesh) const = 0;
 };
 
 /**
@@ -120,14 +122,14 @@ public:
     /**
      * @brief Common mass matrix integral for all time-dependent problems
      */
-    [[nodiscard]] DView2 compute_mass_integral(const std::map<std::string, DView2>& elem_data,
+    [[nodiscard]] DView2 compute_mass_integral(const ElementData& elem_data,
                                                std::shared_ptr<DGSpace> dg_space) const;
 
     /**
      * @brief Volume (stiffness) integral contribution - must be implemented by derived classes
      */
     [[nodiscard]] virtual DView2
-    compute_volume_integral(const std::map<std::string, DView2>& elem_data,
+    compute_volume_integral(const ElementData& elem_data,
                             std::shared_ptr<DGSpace> dg_space) const = 0;
 
     /**

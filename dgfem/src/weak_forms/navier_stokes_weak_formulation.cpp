@@ -151,14 +151,14 @@ NavierStokesWeakFormulation::compute_viscous_fluxes(int elem_id, const DynVec& U
 
 DView2
 NavierStokesWeakFormulation::viscous_volume_residual(int elem_id, const DView2& u_coeffs_elem,
-                                                     const std::map<std::string, DView2>& elem_data,
+                                                     const ElementData& elem_data,
                                                      std::shared_ptr<DGSpace> dg_space) const {
     const int n_basis = dg_space->get_basis()->get_n_basis();
     const int n_vars = static_cast<int>(u_coeffs_elem.extent(1));
     const DView1& weights = dg_space->get_volume_quad()->weights;
     const DView2& phi = dg_space->get_volume_basis_values();
-    const DView2& dphi_dx = elem_data.at("dphi_dx_vol");
-    const DView2& detJ = elem_data.at("J_det_vol");
+    const DView2& dphi_dx = elem_data.dphi_dx_vol;
+    const DView2& detJ = elem_data.J_det_vol;
 
     // Unlike Euler's inviscid flux (a pure function of U_q), the viscous flux also
     // needs grad(U) at each quad point, so the functor closes over dphi_dx/u_coeffs_elem
@@ -182,8 +182,7 @@ NavierStokesWeakFormulation::viscous_volume_residual(int elem_id, const DView2& 
 
 std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_residual(
     int elem_L, int elem_R, const DView2& u_coeffs_L, const DView2& u_coeffs_R,
-    const std::map<std::string, DView2>& face_data_L,
-    const std::map<std::string, DView2>& face_data_R, std::shared_ptr<DGSpace> dg_space,
+    const FaceData& face_data_L, const FaceData& face_data_R, std::shared_ptr<DGSpace> dg_space,
     const IView1& permutation) const {
     int n_basis = dg_space->get_basis()->get_n_basis();
     int n_vars = get_n_vars();
@@ -192,13 +191,13 @@ std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_re
     DView2& R_face_L = scratch_r_visc_face_l_;
     DView2& R_face_R = scratch_r_visc_face_r_;
 
-    const DView2& weights = face_data_L.at("weights");
-    const DView2& phi_L = face_data_L.at("phi");
-    const DView2& phi_R = face_data_R.at("phi");
-    const DView2& grad_phi_L = face_data_L.at("dphi_dx_face");
-    const DView2& grad_phi_R = face_data_R.at("dphi_dx_face");
-    Vec2 normal = to_vec2(face_data_L.at("normal"));
-    double face_length = face_data_L.at("length")(0, 0);
+    const DView2& weights = face_data_L.weights;
+    const DView2& phi_L = face_data_L.phi;
+    const DView2& phi_R = face_data_R.phi;
+    const DView2& grad_phi_L = face_data_L.dphi_dx_face;
+    const DView2& grad_phi_R = face_data_R.dphi_dx_face;
+    Vec2 normal = to_vec2(face_data_L.normal);
+    double face_length = face_data_L.length(0, 0);
 
     int n_quad = static_cast<int>(weights.extent(0));
     int order = dg_space->get_order();
@@ -297,18 +296,19 @@ std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_re
 }
 
 DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
-    int elem_id, const DView2& u_coeffs, const std::map<std::string, DView2>& face_data,
+    int elem_id, const DView2& u_coeffs, const FaceData& face_data,
     std::shared_ptr<BoundaryConditionEuler> bc, std::shared_ptr<DGSpace> dg_space) const {
     int n_basis = dg_space->get_basis()->get_n_basis();
     int n_vars = get_n_vars();
     ensure_zeroed_scratch(scratch_r_visc_face_bc_, n_basis, n_vars);
     DView2& R_face = scratch_r_visc_face_bc_;
 
-    const DView2& weights = face_data.at("weights");
-    const DView2& phi = face_data.at("phi");
-    const DView2& grad_phi = face_data.at("dphi_dx_face");
-    Vec2 normal = to_vec2(face_data.at("normal"));
-    double face_length = face_data.at("length")(0, 0);
+    const DView2& weights = face_data.weights;
+    const DView2& phi = face_data.phi;
+    const DView2& grad_phi = face_data.dphi_dx_face;
+    const DView2& quad_points = face_data.quad_points;
+    Vec2 normal = to_vec2(face_data.normal);
+    double face_length = face_data.length(0, 0);
 
     int order = dg_space->get_order();
     int n_quad = static_cast<int>(weights.extent(0));
@@ -344,7 +344,7 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
         // deferred to Phase 3), or stays at the interior copy-through default for SLIP_WALL.
         DynVec U_bc = U_L_q;
         if (bc) {
-            Vec2 x_q = row2(face_data.at("quad_points"), q);
+            Vec2 x_q = row2(quad_points, q);
 
             DynVec bc_data = bc->evaluate(x_q);
             Vec4 bc_data4{bc_data[0], bc_data[1], bc_data[2], bc_data[3]};
@@ -449,7 +449,7 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
 }
 
 std::pair<double, double> NavierStokesWeakFormulation::compute_wall_momentum_flux_diagnostic(
-    int elem_id, const DView2& u_coeffs_elem, const std::map<std::string, DView2>& face_data,
+    int elem_id, const DView2& u_coeffs_elem, const FaceData& face_data,
     std::shared_ptr<BoundaryConditionEuler> bc, std::shared_ptr<DGSpace> dg_space) const {
     if (!bc || bc->get_type() != BCTypeEuler::NO_SLIP_WALL) {
         return {0.0, 0.0};
@@ -458,11 +458,12 @@ std::pair<double, double> NavierStokesWeakFormulation::compute_wall_momentum_flu
     int n_basis = dg_space->get_basis()->get_n_basis();
     int n_vars = get_n_vars();
 
-    const DView2& weights = face_data.at("weights");
-    const DView2& phi = face_data.at("phi");
-    const DView2& grad_phi = face_data.at("dphi_dx_face");
-    Vec2 normal = to_vec2(face_data.at("normal"));
-    double face_length = face_data.at("length")(0, 0);
+    const DView2& weights = face_data.weights;
+    const DView2& phi = face_data.phi;
+    const DView2& grad_phi = face_data.dphi_dx_face;
+    const DView2& quad_points = face_data.quad_points;
+    Vec2 normal = to_vec2(face_data.normal);
+    double face_length = face_data.length(0, 0);
     int order = dg_space->get_order();
     int n_quad = static_cast<int>(weights.extent(0));
 
@@ -491,7 +492,7 @@ std::pair<double, double> NavierStokesWeakFormulation::compute_wall_momentum_flu
         const double sigma =
             compute_penalty_parameter(order, penalty_length_scale(face_data)) * (1.0 + mu_tL / mu_);
 
-        Vec2 x_q = row2(face_data.at("quad_points"), q);
+        Vec2 x_q = row2(quad_points, q);
         DynVec bc_data = bc->evaluate(x_q);
         Vec4 bc_data4{bc_data[0], bc_data[1], bc_data[2], bc_data[3]};
         Vec4 U_L4{U_L_q[0], U_L_q[1], U_L_q[2], U_L_q[3]};
@@ -519,16 +520,18 @@ double NavierStokesWeakFormulation::compute_penalty_parameter(int p, double h) c
     return sigma0_ * mu_ * (p + 1) * (p + 1) / h_safe;
 }
 
-double NavierStokesWeakFormulation::compute_local_stability_rate(
-    int elem_id, const DView2& u_coeffs_elem, const std::map<std::string, DView2>& elem_data,
-    std::shared_ptr<DGSpace> dg_space, double h_elem) const {
+double NavierStokesWeakFormulation::compute_local_stability_rate(int elem_id,
+                                                                 const DView2& u_coeffs_elem,
+                                                                 const ElementData& elem_data,
+                                                                 std::shared_ptr<DGSpace> dg_space,
+                                                                 double h_elem) const {
     const double advective_rate = EulerWeakFormulation::compute_local_stability_rate(
         elem_id, u_coeffs_elem, elem_data, dg_space, h_elem);
 
     const int n_basis = dg_space->get_basis()->get_n_basis();
     const int n_vars = static_cast<int>(u_coeffs_elem.extent(1));
     const DView2& phi = dg_space->get_volume_basis_values();
-    const DView2& dphi_dx = elem_data.at("dphi_dx_vol");
+    const DView2& dphi_dx = elem_data.dphi_dx_vol;
     const int n_quad = static_cast<int>(phi.extent(0));
     const int p = dg_space->get_order();
 

@@ -390,8 +390,8 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowVolumeResidualMatchesAnalytic) {
             weak_form->viscous_volume_residual(elem, u_coeffs[elem], elem_data, space);
 
         DView2 expected("expected", n_basis, 4);
-        const DView2& J_det = elem_data.at("J_det_vol");
-        const DView2& dphi_dx = elem_data.at("dphi_dx_vol");
+        const DView2& J_det = elem_data.J_det_vol;
+        const DView2& dphi_dx = elem_data.dphi_dx_vol;
         Vec2 grad_rhou{0.0, 0.0};
         Vec2 grad_E{0.0, 0.0};
         for (int i = 0; i < n_basis; ++i) {
@@ -457,8 +457,8 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowVolumeResidualMatchesAnalyticDubi
             weak_form->viscous_volume_residual(elem, u_coeffs[elem], elem_data, space);
 
         DView2 expected("expected", n_basis, 4);
-        const DView2& J_det = elem_data.at("J_det_vol");
-        const DView2& dphi_dx = elem_data.at("dphi_dx_vol");
+        const DView2& J_det = elem_data.J_det_vol;
+        const DView2& dphi_dx = elem_data.dphi_dx_vol;
         Vec2 grad_rhou{0.0, 0.0};
         Vec2 grad_E{0.0, 0.0};
         for (int i = 0; i < n_basis; ++i) {
@@ -518,13 +518,13 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowInteriorFaceResidualMatchesAnalyt
 
     DView2 expected_L("expected_L", computed_L.extent(0), computed_L.extent(1));
     DView2 expected_R("expected_R", computed_R.extent(0), computed_R.extent(1));
-    const DView2& phi_L = face_data_L.at("phi");
-    const DView2& phi_R = face_data_R.at("phi");
-    const DView2& grad_phi_L = face_data_L.at("dphi_dx_face");
-    const DView2& grad_phi_R = face_data_R.at("dphi_dx_face");
-    const DView2& weights = face_data_L.at("weights");
-    Vec2 normal = to_vec2(face_data_L.at("normal"));
-    double face_length = face_data_L.at("length")(0, 0);
+    const DView2& phi_L = face_data_L.phi;
+    const DView2& phi_R = face_data_R.phi;
+    const DView2& grad_phi_L = face_data_L.dphi_dx_face;
+    const DView2& grad_phi_R = face_data_R.dphi_dx_face;
+    const DView2& weights = face_data_L.weights;
+    Vec2 normal = to_vec2(face_data_L.normal);
+    double face_length = face_data_L.length(0, 0);
     int n_quad = static_cast<int>(weights.extent(0));
     int n_basis_face = static_cast<int>(phi_L.extent(1));
     int n_basis = space->get_basis()->get_n_basis();
@@ -608,13 +608,13 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowInteriorFaceResidualMatchesAnalyt
 
     DView2 expected_L("expected_L", computed_L.extent(0), computed_L.extent(1));
     DView2 expected_R("expected_R", computed_R.extent(0), computed_R.extent(1));
-    const DView2& phi_L = face_data_L.at("phi");
-    const DView2& phi_R = face_data_R.at("phi");
-    const DView2& grad_phi_L = face_data_L.at("dphi_dx_face");
-    const DView2& grad_phi_R = face_data_R.at("dphi_dx_face");
-    const DView2& weights = face_data_L.at("weights");
-    Vec2 normal = to_vec2(face_data_L.at("normal"));
-    double face_length = face_data_L.at("length")(0, 0);
+    const DView2& phi_L = face_data_L.phi;
+    const DView2& phi_R = face_data_R.phi;
+    const DView2& grad_phi_L = face_data_L.dphi_dx_face;
+    const DView2& grad_phi_R = face_data_R.dphi_dx_face;
+    const DView2& weights = face_data_L.weights;
+    Vec2 normal = to_vec2(face_data_L.normal);
+    double face_length = face_data_L.length(0, 0);
     int n_quad = static_cast<int>(weights.extent(0));
     int n_basis_face = static_cast<int>(phi_L.extent(1));
     int n_basis = space->get_basis()->get_n_basis();
@@ -700,12 +700,12 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowBoundaryFaceResidualMatchesAnalyt
             face.elem_L, u_coeffs[face.elem_L], face_data, face.bc_euler, space);
 
         DView2 expected("expected", computed.extent(0), computed.extent(1));
-        const DView2& weights = face_data.at("weights");
-        const DView2& phi = face_data.at("phi");
-        const DView2& grad_phi = face_data.at("dphi_dx_face");
-        Vec2 normal = to_vec2(face_data.at("normal"));
-        double face_length = face_data.at("length")(0, 0);
-        const DView2& quad_points = face_data.at("quad_points");
+        const DView2& weights = face_data.weights;
+        const DView2& phi = face_data.phi;
+        const DView2& grad_phi = face_data.dphi_dx_face;
+        Vec2 normal = to_vec2(face_data.normal);
+        double face_length = face_data.length(0, 0);
+        const DView2& quad_points = face_data.quad_points;
         int n_quad = static_cast<int>(weights.extent(0));
 
         int n_face_basis = static_cast<int>(phi.extent(1));
@@ -871,13 +871,13 @@ TEST(NavierStokesWeakFormulationTest,
         const auto& face_data = mesh->get_element_face_data(face.elem_L, face.face_L);
         auto residual = weak_form->viscous_boundary_face_residual(face.elem_L, u_coeffs, face_data,
                                                                   face.bc_euler, space);
-        double face_length = face_data.at("length")(0, 0);
+        double face_length = face_data.length(0, 0);
         double sigma = weak_form->compute_penalty_parameter(space->get_order(), face_length);
         double expected_penalty3 = sigma * (E_target - U3_interior);
         ASSERT_NE(expected_penalty3, 0.0) << "test must exercise a genuinely nonzero target";
 
-        const DView2& weights = face_data.at("weights");
-        const DView2& phi = face_data.at("phi");
+        const DView2& weights = face_data.weights;
+        const DView2& phi = face_data.phi;
         int n_quad = static_cast<int>(weights.extent(0));
         for (int i = 0; i < n_basis; ++i) {
             double expected = 0.0;
@@ -928,7 +928,7 @@ TEST(NavierStokesWeakFormulationTest,
         EXPECT_NEAR(consistency_flux, 0.0, 1e-10)
             << "zero shear expected everywhere in a spatially uniform field";
 
-        double face_length = face_data.at("length")(0, 0);
+        double face_length = face_data.length(0, 0);
         double sigma = weak_form->compute_penalty_parameter(space->get_order(), face_length);
         double expected_penalty = sigma * (0.0 - rho0 * u0);
         EXPECT_NEAR(penalty_flux, expected_penalty, 1e-10);
@@ -1283,7 +1283,7 @@ TEST(NavierStokesWeakFormulationTest,
     int n_checked = 0;
     for (const auto& face : mesh->get_boundary_face_data()) {
         const auto& face_data = mesh->get_element_face_data(face.elem_L, face.face_L);
-        const auto& nrm = face_data.at("normal");
+        const auto& nrm = face_data.normal;
         bool is_bottom = nrm(1, 0) < -0.5;
         bool is_top = nrm(1, 0) > 0.5;
         if (!is_bottom && !is_top) {

@@ -47,18 +47,17 @@ public:
     [[nodiscard]] int get_n_vars() const override { return 5; }
 
     [[nodiscard]] DView2 viscous_volume_residual(int elem_id, const DView2& u_coeffs_elem,
-                                                 const std::map<std::string, DView2>& elem_data,
+                                                 const ElementData& elem_data,
                                                  std::shared_ptr<DGSpace> dg_space) const override;
 
-    [[nodiscard]] std::tuple<DView2, DView2> viscous_interior_face_residual(
-        int elem_L, int elem_R, const DView2& u_coeffs_L, const DView2& u_coeffs_R,
-        const std::map<std::string, DView2>& face_data_L,
-        const std::map<std::string, DView2>& face_data_R, std::shared_ptr<DGSpace> dg_space,
-        const IView1& permutation = IView1()) const override;
+    [[nodiscard]] std::tuple<DView2, DView2>
+    viscous_interior_face_residual(int elem_L, int elem_R, const DView2& u_coeffs_L,
+                                   const DView2& u_coeffs_R, const FaceData& face_data_L,
+                                   const FaceData& face_data_R, std::shared_ptr<DGSpace> dg_space,
+                                   const IView1& permutation = IView1()) const override;
 
     [[nodiscard]] DView2
-    viscous_boundary_face_residual(int elem_id, const DView2& u_coeffs,
-                                   const std::map<std::string, DView2>& face_data,
+    viscous_boundary_face_residual(int elem_id, const DView2& u_coeffs, const FaceData& face_data,
                                    std::shared_ptr<BoundaryConditionEuler> bc,
                                    std::shared_ptr<DGSpace> dg_space) const override;
 
@@ -73,10 +72,10 @@ public:
     // linearized reaction rate 2*cw1*fw*nu_tilde/d^2 (analogous to k-omega's beta_star*omega
     // linearization -- production stays explicit/uncapped-rate here, matching how k-omega's own
     // production growth rate is folded in).
-    [[nodiscard]] double
-    compute_local_stability_rate(int elem_id, const DView2& u_coeffs_elem,
-                                 const std::map<std::string, DView2>& elem_data,
-                                 std::shared_ptr<DGSpace> dg_space, double h_elem) const override;
+    [[nodiscard]] double compute_local_stability_rate(int elem_id, const DView2& u_coeffs_elem,
+                                                      const ElementData& elem_data,
+                                                      std::shared_ptr<DGSpace> dg_space,
+                                                      double h_elem) const override;
 
     // d(source)/d(rho*nu_tilde) for the destruction term only (production stays explicit, per
     // PointImplicitTimeIntegrator's design contract -- see that class's doc comment): diag[4] =
@@ -84,7 +83,7 @@ public:
     // term uses. Indices 0-3 stay 0 (no mean-flow reactive source).
     [[nodiscard]] DynVec
     compute_source_jacobian_diag(int elem_id, const DView2& u_coeffs_elem,
-                                 const std::map<std::string, DView2>& elem_data,
+                                 const ElementData& elem_data,
                                  std::shared_ptr<DGSpace> dg_space) const override;
 
 protected:

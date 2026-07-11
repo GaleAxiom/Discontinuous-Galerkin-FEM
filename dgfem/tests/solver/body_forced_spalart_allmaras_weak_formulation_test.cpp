@@ -109,7 +109,7 @@ TEST_F(BodyForcedSpalartAllmarasWeakFormulationTest,
 
     for (int elem = 0; elem < mesh->get_n_elements(); ++elem) {
         const auto& elem_data = mesh->get_element_data(elem);
-        const DView2& J_det = elem_data.at("J_det_vol");
+        const DView2& J_det = elem_data.J_det_vol;
         DView2 R_base = base_wf.volume_residual(elem, u_coeffs, elem_data, space);
         DView2 R_forced = forced_wf.volume_residual(elem, u_coeffs, elem_data, space);
 

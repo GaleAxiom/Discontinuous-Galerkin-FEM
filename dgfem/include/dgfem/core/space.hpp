@@ -6,11 +6,11 @@
 #pragma once
 
 #include "dgfem/basis/orthogonal.hpp"
+#include "dgfem/core/mesh_data.hpp"
 #include "dgfem/quadrature/factory.hpp"
 #include "dgfem/reference/elements.hpp"
 #include "dgfem/reference/mapping.hpp"
 
-#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -44,16 +44,16 @@ public:
      * @param face_neighbors Neighbor information for each face
      * @return Element data dictionary
      */
-    [[nodiscard]] std::map<std::string, DView2>
+    [[nodiscard]] ElementData
     compute_element_data(const DView2& vertices,
                          const std::vector<std::pair<int, int>>& face_neighbors = {}) const;
 
     /**
      * @brief Compute face data for element face
      */
-    [[nodiscard]] std::map<std::string, DView2>
-    compute_face_data(const DView2& vertices, int face_id,
-                      const std::pair<int, int>& neighbor_info = {-1, -1}) const;
+    [[nodiscard]] FaceData compute_face_data(const DView2& vertices, int face_id,
+                                             const std::pair<int, int>& neighbor_info = {-1,
+                                                                                         -1}) const;
 
     /**
      * @brief Get precomputed basis values at volume quadrature points

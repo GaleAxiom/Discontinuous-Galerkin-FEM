@@ -29,7 +29,7 @@ public:
     /**
      * @brief Volume (stiffness) integral (implements base class method)
      */
-    [[nodiscard]] DView2 compute_volume_integral(const std::map<std::string, DView2>& elem_data,
+    [[nodiscard]] DView2 compute_volume_integral(const ElementData& elem_data,
                                                  std::shared_ptr<DGSpace> dg_space) const override;
 
     /**

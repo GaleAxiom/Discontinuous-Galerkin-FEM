@@ -58,25 +58,24 @@ public:
     [[nodiscard]] std::string get_type() const override { return "KOmegaSSTLog"; }
 
     [[nodiscard]] DView2 viscous_volume_residual(int elem_id, const DView2& u_coeffs_elem,
-                                                 const std::map<std::string, DView2>& elem_data,
+                                                 const ElementData& elem_data,
                                                  std::shared_ptr<DGSpace> dg_space) const override;
 
-    [[nodiscard]] std::tuple<DView2, DView2> viscous_interior_face_residual(
-        int elem_L, int elem_R, const DView2& u_coeffs_L, const DView2& u_coeffs_R,
-        const std::map<std::string, DView2>& face_data_L,
-        const std::map<std::string, DView2>& face_data_R, std::shared_ptr<DGSpace> dg_space,
-        const IView1& permutation = IView1()) const override;
+    [[nodiscard]] std::tuple<DView2, DView2>
+    viscous_interior_face_residual(int elem_L, int elem_R, const DView2& u_coeffs_L,
+                                   const DView2& u_coeffs_R, const FaceData& face_data_L,
+                                   const FaceData& face_data_R, std::shared_ptr<DGSpace> dg_space,
+                                   const IView1& permutation = IView1()) const override;
 
     [[nodiscard]] DView2
-    viscous_boundary_face_residual(int elem_id, const DView2& u_coeffs,
-                                   const std::map<std::string, DView2>& face_data,
+    viscous_boundary_face_residual(int elem_id, const DView2& u_coeffs, const FaceData& face_data,
                                    std::shared_ptr<BoundaryConditionEuler> bc,
                                    std::shared_ptr<DGSpace> dg_space) const override;
 
-    [[nodiscard]] double
-    compute_local_stability_rate(int elem_id, const DView2& u_coeffs_elem,
-                                 const std::map<std::string, DView2>& elem_data,
-                                 std::shared_ptr<DGSpace> dg_space, double h_elem) const override;
+    [[nodiscard]] double compute_local_stability_rate(int elem_id, const DView2& u_coeffs_elem,
+                                                      const ElementData& elem_data,
+                                                      std::shared_ptr<DGSpace> dg_space,
+                                                      double h_elem) const override;
 
     // Self-contained (NOT "call base then halve diag[5]"): the base class's diag[5] may include
     // a has_wall_omega_relaxation() term this class never uses (its wall treatment is the SIPG
@@ -90,7 +89,7 @@ public:
     // hook matches that same deliberate choice rather than deriving away from it.
     [[nodiscard]] DynVec
     compute_source_jacobian_diag(int elem_id, const DView2& u_coeffs_elem,
-                                 const std::map<std::string, DView2>& elem_data,
+                                 const ElementData& elem_data,
                                  std::shared_ptr<DGSpace> dg_space) const override;
 
     /**

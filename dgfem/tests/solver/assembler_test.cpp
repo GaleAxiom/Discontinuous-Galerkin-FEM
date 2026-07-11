@@ -49,8 +49,7 @@ DView1 make_linspaced(int n, double lo, double hi) {
 // Mock classes for testing
 class MockLaplaceWeakFormulation : public LaplaceWeakFormulation {
 public:
-    MOCK_METHOD(DView2, compute_volume_integral,
-                ((const std::map<std::string, DView2>&), std::shared_ptr<DGSpace>),
+    MOCK_METHOD(DView2, compute_volume_integral, ((const ElementData&), std::shared_ptr<DGSpace>),
                 (const, override));
     MOCK_METHOD(DView1, compute_source_integral,
                 (int, (std::function<double(const Vec2&)>), std::shared_ptr<DGMesh>),

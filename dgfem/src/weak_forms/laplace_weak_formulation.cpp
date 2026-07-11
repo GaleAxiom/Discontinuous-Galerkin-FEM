@@ -30,14 +30,13 @@ double LaplaceWeakFormulation::compute_penalty_parameter(int p, double h) const 
     return sigma_0_ * (p + 1) * (p + 1) / h;
 }
 
-DView2
-LaplaceWeakFormulation::compute_volume_integral(const std::map<std::string, DView2>& elem_data,
-                                                std::shared_ptr<DGSpace> dg_space) const {
+DView2 LaplaceWeakFormulation::compute_volume_integral(const ElementData& elem_data,
+                                                       std::shared_ptr<DGSpace> dg_space) const {
     int n_basis = dg_space->get_basis()->get_n_basis();
     DView2 K_vol("K_vol", n_basis, n_basis);
 
-    const DView2& J_det_vals = elem_data.at("J_det_vol");
-    const DView2& dphi_dx_vals = elem_data.at("dphi_dx_vol");
+    const DView2& J_det_vals = elem_data.J_det_vol;
+    const DView2& dphi_dx_vals = elem_data.dphi_dx_vol;
     const DView1& weights = dg_space->get_volume_quad()->weights;
 
     int n_quad = weights.extent(0);
@@ -72,8 +71,8 @@ LaplaceWeakFormulation::compute_interior_face_integral(int elem_L, int face_L, i
     // Get face data
     const auto& face_L_data = mesh->get_face_data(elem_L, face_L);
 
-    Vec2 normal = to_vec2(face_L_data.at("normal"));
-    double face_length = scalar_of(face_L_data.at("length"));
+    Vec2 normal = to_vec2(face_L_data.normal);
+    double face_length = scalar_of(face_L_data.length);
 
     // Get face basis values
     const std::vector<DView2>& phi_face = dg_space->get_face_basis_values();
@@ -157,8 +156,8 @@ DView2 LaplaceWeakFormulation::compute_boundary_face_integral(
     // Get face data
     const auto& face_data = mesh->get_face_data(elem_id, face_id);
 
-    Vec2 normal = to_vec2(face_data.at("normal"));
-    double face_length = scalar_of(face_data.at("length"));
+    Vec2 normal = to_vec2(face_data.normal);
+    double face_length = scalar_of(face_data.length);
 
     // Get face basis values
     const std::vector<DView2>& phi_face = dg_space->get_face_basis_values();
@@ -231,7 +230,7 @@ LaplaceWeakFormulation::compute_source_integral(int elem_id,
 
     // Get element data
     const auto& elem_data = mesh->get_element_data(elem_id);
-    const DView2& J_det_vals = elem_data.at("J_det_vol");
+    const DView2& J_det_vals = elem_data.J_det_vol;
     const DView1& weights = dg_space->get_volume_quad()->weights;
     const DView2& vol_basis = dg_space->get_volume_basis_values();
 
@@ -256,14 +255,13 @@ LaplaceWeakFormulation::compute_source_integral(int elem_id,
 }
 
 DView2
-LaplaceWeakFormulation::interpolate_gradient_to_face(const std::map<std::string, DView2>& elem_data,
-                                                     int face_id,
+LaplaceWeakFormulation::interpolate_gradient_to_face(const ElementData& elem_data, int face_id,
                                                      std::shared_ptr<DGSpace> dg_space) const {
     int n_face_quad = dg_space->get_face_quad()->weights.extent(0);
     int n_basis = dg_space->get_basis()->get_n_basis();
     DView2 dphi_dx_face("dphi_dx_face", n_face_quad * n_basis, 2);
 
-    const DView2& elem_vertices = elem_data.at("vertices");
+    const DView2& elem_vertices = elem_data.vertices;
     const DView2& face_quad_points = dg_space->get_face_quad()->points;
 
     auto mapping = dg_space->get_mapping();
@@ -296,8 +294,8 @@ LaplaceWeakFormulation::compute_boundary_rhs_integral(int elem_id, int face_id,
 
     if (bc->get_type() == BCType::DIRICHLET) {
         const auto& face_data = mesh->get_face_data(elem_id, face_id);
-        double face_length = scalar_of(face_data.at("length"));
-        Vec2 normal = to_vec2(face_data.at("normal"));
+        double face_length = scalar_of(face_data.length);
+        Vec2 normal = to_vec2(face_data.normal);
 
         const std::vector<DView2>& phi_face = dg_space->get_face_basis_values();
         const DView1& face_weights = dg_space->get_face_quad()->weights;
@@ -335,7 +333,7 @@ LaplaceWeakFormulation::compute_boundary_rhs_integral(int elem_id, int face_id,
         // ∫ g*v ds; no gradient/penalty terms are involved since there's no weak enforcement
         // of a trace value here.
         const auto& face_data = mesh->get_face_data(elem_id, face_id);
-        double face_length = scalar_of(face_data.at("length"));
+        double face_length = scalar_of(face_data.length);
 
         const std::vector<DView2>& phi_face = dg_space->get_face_basis_values();
         const DView1& face_weights = dg_space->get_face_quad()->weights;

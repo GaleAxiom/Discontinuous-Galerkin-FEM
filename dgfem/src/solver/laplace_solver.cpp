@@ -89,9 +89,9 @@ LaplaceDGSolver::compute_error(std::function<double(const Vec2&)> exact_solution
         DView2 vertices = mesh_->get_element_vertices(elem_id);
 
         const DView1& weights = dg_space->get_volume_quad()->weights;
-        const DView2& J_det = elem_data.at("J_det_vol");
+        const DView2& J_det = elem_data.J_det_vol;
         const DView2& phi = dg_space->get_volume_basis_values();
-        const DView2& dphi_dx = elem_data.at("dphi_dx_vol");
+        const DView2& dphi_dx = elem_data.dphi_dx_vol;
 
         int n_quad = weights.extent(0);
         int n_basis = dg_space->get_basis()->get_n_basis();

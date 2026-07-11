@@ -19,10 +19,11 @@ namespace dgfem {
 EulerWeakFormulation::EulerWeakFormulation(double gamma)
     : gamma_(gamma), gamma_minus_one_(gamma - 1.0) {}
 
-double EulerWeakFormulation::compute_local_stability_rate(
-    int /*elem_id*/, const DView2& u_coeffs_elem,
-    const std::map<std::string, DView2>& /*elem_data*/, std::shared_ptr<DGSpace> dg_space,
-    double h_elem) const {
+double EulerWeakFormulation::compute_local_stability_rate(int /*elem_id*/,
+                                                          const DView2& u_coeffs_elem,
+                                                          const ElementData& /*elem_data*/,
+                                                          std::shared_ptr<DGSpace> dg_space,
+                                                          double h_elem) const {
     const DView2& phi = dg_space->get_volume_basis_values();
     const int n_quad = static_cast<int>(phi.extent(0));
     const int n_basis = static_cast<int>(phi.extent(1));
@@ -125,12 +126,12 @@ DynVec EulerWeakFormulation::rusanov_flux(const DynVec& U_L, const DynVec& U_R,
 }
 
 DView2 EulerWeakFormulation::volume_residual(int /*elem_id*/, const DView2& u_coeffs_elem,
-                                             const std::map<std::string, DView2>& elem_data,
+                                             const ElementData& elem_data,
                                              std::shared_ptr<DGSpace> dg_space) const {
     const DView1& weights = dg_space->get_volume_quad()->weights;
-    const DView2& J_det = elem_data.at("J_det_vol");
+    const DView2& J_det = elem_data.J_det_vol;
     const DView2& phi = dg_space->get_volume_basis_values();
-    const DView2& dphi_dx = elem_data.at("dphi_dx_vol");
+    const DView2& dphi_dx = elem_data.dphi_dx_vol;
 
     accumulate_volume_residual(
         u_coeffs_elem, phi, dphi_dx, weights, J_det, /*sign=*/1.0,
@@ -141,8 +142,7 @@ DView2 EulerWeakFormulation::volume_residual(int /*elem_id*/, const DView2& u_co
 
 std::tuple<DView2, DView2> EulerWeakFormulation::interior_face_residual(
     int /*elem_L*/, int /*elem_R*/, const DView2& u_coeffs_L, const DView2& u_coeffs_R,
-    const std::map<std::string, DView2>& face_data_L,
-    const std::map<std::string, DView2>& face_data_R, std::shared_ptr<DGSpace> dg_space,
+    const FaceData& face_data_L, const FaceData& face_data_R, std::shared_ptr<DGSpace> dg_space,
     const IView1& permutation) const {
     // --- Setup is the same ---
     const int n_basis = dg_space->get_basis()->get_n_basis();
@@ -152,11 +152,11 @@ std::tuple<DView2, DView2> EulerWeakFormulation::interior_face_residual(
     DView2& R_face_L = scratch_r_face_l_;
     DView2& R_face_R = scratch_r_face_r_;
 
-    const DView2& weights = face_data_L.at("weights");
-    const DView2& phi_L = face_data_L.at("phi");
-    const DView2& phi_R = face_data_R.at("phi");
-    const Vec2 normal = to_vec2(face_data_L.at("normal"));
-    const double hF = face_data_L.at("length")(0, 0);
+    const DView2& weights = face_data_L.weights;
+    const DView2& phi_L = face_data_L.phi;
+    const DView2& phi_R = face_data_R.phi;
+    const Vec2 normal = to_vec2(face_data_L.normal);
+    const double hF = face_data_L.length(0, 0);
     const int n_quad = static_cast<int>(weights.extent(0));
 
     for (int q = 0; q < n_quad; ++q) {
@@ -199,7 +199,7 @@ std::tuple<DView2, DView2> EulerWeakFormulation::interior_face_residual(
 }
 
 DView2 EulerWeakFormulation::boundary_face_residual(int /*elem_id*/, const DView2& u_coeffs,
-                                                    const std::map<std::string, DView2>& face_data,
+                                                    const FaceData& face_data,
                                                     std::shared_ptr<BoundaryConditionEuler> bc,
                                                     std::shared_ptr<DGSpace> dg_space) const {
     const int n_basis = dg_space->get_basis()->get_n_basis();
@@ -207,11 +207,11 @@ DView2 EulerWeakFormulation::boundary_face_residual(int /*elem_id*/, const DView
     ensure_zeroed_scratch(scratch_r_face_bc_, n_basis, n_vars);
     DView2& R_face_bc = scratch_r_face_bc_;
 
-    const DView2& weights = face_data.at("weights");
-    const DView2& phi = face_data.at("phi");
-    const Vec2 normal = to_vec2(face_data.at("normal"));
-    const double hF = face_data.at("length")(0, 0);
-    const DView2& quad_points = face_data.at("quad_points");
+    const DView2& weights = face_data.weights;
+    const DView2& phi = face_data.phi;
+    const Vec2 normal = to_vec2(face_data.normal);
+    const double hF = face_data.length(0, 0);
+    const DView2& quad_points = face_data.quad_points;
 
     const int n_quad = static_cast<int>(weights.extent(0));
 
@@ -369,25 +369,23 @@ Vec4 conserved_to_primitive(const Vec4& conserved, double gamma) {
     return primitive;
 }
 
-DView2
-EulerWeakFormulation::viscous_volume_residual(int /*elem_id*/, const DView2& u_coeffs_elem,
-                                              const std::map<std::string, DView2>& /*elem_data*/,
-                                              std::shared_ptr<DGSpace> dg_space) const {
+DView2 EulerWeakFormulation::viscous_volume_residual(int /*elem_id*/, const DView2& u_coeffs_elem,
+                                                     const ElementData& /*elem_data*/,
+                                                     std::shared_ptr<DGSpace> dg_space) const {
     return DView2("R", dg_space->get_basis()->get_n_basis(), get_n_vars());
 }
 
 std::tuple<DView2, DView2> EulerWeakFormulation::viscous_interior_face_residual(
     int /*elem_L*/, int /*elem_R*/, const DView2& u_coeffs_L, const DView2& u_coeffs_R,
-    const std::map<std::string, DView2>& /*face_data_L*/,
-    const std::map<std::string, DView2>& /*face_data_R*/, std::shared_ptr<DGSpace> dg_space,
-    const IView1& /*permutation*/) const {
+    const FaceData& /*face_data_L*/, const FaceData& /*face_data_R*/,
+    std::shared_ptr<DGSpace> dg_space, const IView1& /*permutation*/) const {
     int n_basis = dg_space->get_basis()->get_n_basis();
     int n_vars = static_cast<int>(u_coeffs_L.extent(1));
     return {DView2("R_L", n_basis, n_vars), DView2("R_R", n_basis, n_vars)};
 }
 
 DView2 EulerWeakFormulation::viscous_boundary_face_residual(
-    int /*elem_id*/, const DView2& /*u_coeffs*/, const std::map<std::string, DView2>& /*face_data*/,
+    int /*elem_id*/, const DView2& /*u_coeffs*/, const FaceData& /*face_data*/,
     std::shared_ptr<BoundaryConditionEuler> /*bc*/, std::shared_ptr<DGSpace> dg_space) const {
     return DView2("R", dg_space->get_basis()->get_n_basis(), get_n_vars());
 }

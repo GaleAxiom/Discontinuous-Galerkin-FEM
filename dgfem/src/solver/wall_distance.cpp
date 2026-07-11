@@ -28,7 +28,7 @@ std::vector<double> build_wall_distance(const std::shared_ptr<DGMesh>& mesh) {
             continue;
         }
         const auto& face_data = mesh->get_element_face_data(face.elem_L, face.face_L);
-        const DView2& quad_points = face_data.at("quad_points");
+        const DView2& quad_points = face_data.quad_points;
         const int n_quad = static_cast<int>(quad_points.extent(0));
         Vec2 mid{0.0, 0.0};
         for (int q = 0; q < n_quad; ++q) {

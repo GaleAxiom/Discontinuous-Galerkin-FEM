@@ -106,7 +106,7 @@ CompressibleDGSolverBase::project_initial_condition(std::function<DynVec(const V
 
         const DView1& weights = dg_space->get_volume_quad()->weights;
         const DView2& phi = dg_space->get_volume_basis_values();
-        const DView2& J_det = elem_data.at("J_det_vol");
+        const DView2& J_det = elem_data.J_det_vol;
 
         int n_quad = static_cast<int>(weights.size());
         DView2 F_local("F_local", n_basis, n_vars);

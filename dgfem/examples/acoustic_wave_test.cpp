@@ -276,7 +276,7 @@ std::map<std::string, double> compute_errors(const std::shared_ptr<dgfem::DGMesh
 
     for (int e = 0; e < n_elem; ++e) {
         const auto& elem_data = mesh->get_element_data(e);
-        const dgfem::DView2& J_det = elem_data.at("J_det_vol");
+        const dgfem::DView2& J_det = elem_data.J_det_vol;
 
         dgfem::DView2 vertices = mesh->get_element_vertices(e);
 

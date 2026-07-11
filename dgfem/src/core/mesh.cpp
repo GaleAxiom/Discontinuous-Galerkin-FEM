@@ -83,8 +83,26 @@ void DGMesh::initialize_dg_space(std::shared_ptr<DGSpace> dg_space, int n_variab
                                                ? neighbors[face_id]
                                                : std::make_pair(-1, -1);
 
-            face_data_[elem_id][face_id] =
-                dg_space_->compute_face_data(elem_vertices, face_id, neighbor);
+            FaceData fd = dg_space_->compute_face_data(elem_vertices, face_id, neighbor);
+            // phi/weights depend only on dg_space_ (already fully constructed --
+            // precompute_basis_values() ran in its own constructor before this function was
+            // ever called), not on anything computed later, so they're populated here directly
+            // instead of lazily on first access (get_element_face_data used to do this via a
+            // const_cast + find()-on-first-access, since a std::map could be extended after the
+            // fact -- a struct's fields are all populated up front instead).
+            const auto& phi_face_all = dg_space_->get_face_basis_values();
+            if (face_id < static_cast<int>(phi_face_all.size())) {
+                fd.phi = phi_face_all[face_id];
+            }
+            const auto& face_quad = dg_space_->get_face_quad();
+            int n_quad = face_quad->weights.extent(0);
+            DView2 weights_mat("weights", n_quad, 1);
+            for (int q = 0; q < n_quad; ++q) {
+                weights_mat(q, 0) = face_quad->weights[q];
+            }
+            fd.weights = weights_mat;
+
+            face_data_[elem_id][face_id] = fd;
         }
     });
 
@@ -118,7 +136,7 @@ DView2 DGMesh::get_element_vertices(int elem_id) const {
     return verts;
 }
 
-const std::map<std::string, DView2>& DGMesh::get_element_data(int elem_id) const {
+const ElementData& DGMesh::get_element_data(int elem_id) const {
     if (!dg_space_) {
         throw std::runtime_error("DG space not initialized");
     }
@@ -128,7 +146,7 @@ const std::map<std::string, DView2>& DGMesh::get_element_data(int elem_id) const
     return element_data_[elem_id];
 }
 
-const std::map<std::string, DView2>& DGMesh::get_element_face_data(int elem_id, int face_id) const {
+const FaceData& DGMesh::get_element_face_data(int elem_id, int face_id) const {
     if (!dg_space_) {
         std::cerr << "ERROR [get_element_face_data]: DG space not initialized!" << std::endl;
         throw std::runtime_error("DG space not initialized");
@@ -142,26 +160,6 @@ const std::map<std::string, DView2>& DGMesh::get_element_face_data(int elem_id, 
     if (elem_id >= static_cast<int>(face_data_.size()) ||
         face_id >= static_cast<int>(face_data_[elem_id].size())) {
         throw std::out_of_range("face_data_ not properly sized");
-    }
-
-    // face_data_ already holds "phi"/"weights" once precompute_basis_values() has run on the
-    // DGSpace, EXCEPT this per-face-instance map (from compute_face_data) doesn't include
-    // those two DGSpace-level (not per-instance) precomputed values -- add them once, lazily,
-    // matching what the old Eigen VectorXd->MatrixXd conversion cache used to bolt on.
-    auto& face_map = const_cast<DGMesh*>(this)->face_data_[elem_id][face_id];
-    if (face_map.find("phi") == face_map.end()) {
-        const auto& phi_face_all = dg_space_->get_face_basis_values();
-        if (face_id < static_cast<int>(phi_face_all.size())) {
-            face_map["phi"] = phi_face_all[face_id];
-        }
-
-        const auto& face_quad = dg_space_->get_face_quad();
-        int n_quad = face_quad->weights.extent(0);
-        DView2 weights_mat("weights", n_quad, 1);
-        for (int q = 0; q < n_quad; ++q) {
-            weights_mat(q, 0) = face_quad->weights[q];
-        }
-        face_map["weights"] = weights_mat;
     }
 
     return face_data_[elem_id][face_id];

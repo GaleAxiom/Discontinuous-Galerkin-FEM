@@ -38,18 +38,17 @@ public:
     [[nodiscard]] bool has_viscous_terms() const noexcept override { return true; }
 
     [[nodiscard]] DView2 viscous_volume_residual(int elem_id, const DView2& u_coeffs_elem,
-                                                 const std::map<std::string, DView2>& elem_data,
+                                                 const ElementData& elem_data,
                                                  std::shared_ptr<DGSpace> dg_space) const override;
 
-    [[nodiscard]] std::tuple<DView2, DView2> viscous_interior_face_residual(
-        int elem_L, int elem_R, const DView2& u_coeffs_L, const DView2& u_coeffs_R,
-        const std::map<std::string, DView2>& face_data_L,
-        const std::map<std::string, DView2>& face_data_R, std::shared_ptr<DGSpace> dg_space,
-        const IView1& permutation = IView1()) const override;
+    [[nodiscard]] std::tuple<DView2, DView2>
+    viscous_interior_face_residual(int elem_L, int elem_R, const DView2& u_coeffs_L,
+                                   const DView2& u_coeffs_R, const FaceData& face_data_L,
+                                   const FaceData& face_data_R, std::shared_ptr<DGSpace> dg_space,
+                                   const IView1& permutation = IView1()) const override;
 
     [[nodiscard]] DView2
-    viscous_boundary_face_residual(int elem_id, const DView2& u_coeffs,
-                                   const std::map<std::string, DView2>& face_data,
+    viscous_boundary_face_residual(int elem_id, const DView2& u_coeffs, const FaceData& face_data,
                                    std::shared_ptr<BoundaryConditionEuler> bc,
                                    std::shared_ptr<DGSpace> dg_space) const override;
 
@@ -63,12 +62,10 @@ public:
     // perpendicular extent -- using the face's own length under-penalizes wall-normal diffusion
     // by the cell aspect ratio. For an interior face, pass both sides' face_data and the min of
     // the two h_perp values is used (standard conservative choice for nonconforming sizes).
-    [[nodiscard]] static double penalty_length_scale(const std::map<std::string, DView2>& fd) {
-        auto it = fd.find("h_perp");
-        return (it != fd.end()) ? it->second(0, 0) : fd.at("length")(0, 0);
+    [[nodiscard]] static double penalty_length_scale(const FaceData& fd) {
+        return (fd.h_perp.extent(0) > 0) ? fd.h_perp(0, 0) : fd.length(0, 0);
     }
-    [[nodiscard]] static double penalty_length_scale(const std::map<std::string, DView2>& fd_L,
-                                                     const std::map<std::string, DView2>& fd_R) {
+    [[nodiscard]] static double penalty_length_scale(const FaceData& fd_L, const FaceData& fd_R) {
         return std::min(penalty_length_scale(fd_L), penalty_length_scale(fd_R));
     }
 
@@ -79,10 +76,10 @@ public:
     // multiplicatively-combining effects (Hesthaven & Warburton), not the same factor twice.
     // mu_eff = mu_ + mu_t reuses compute_local_mu_t so this stays consistent with whatever
     // effective diffusivity the actual residual/penalty use, rather than re-deriving it.
-    [[nodiscard]] double
-    compute_local_stability_rate(int elem_id, const DView2& u_coeffs_elem,
-                                 const std::map<std::string, DView2>& elem_data,
-                                 std::shared_ptr<DGSpace> dg_space, double h_elem) const override;
+    [[nodiscard]] double compute_local_stability_rate(int elem_id, const DView2& u_coeffs_elem,
+                                                      const ElementData& elem_data,
+                                                      std::shared_ptr<DGSpace> dg_space,
+                                                      double h_elem) const override;
 
     // Diagnostic-only wall-shear flux (consistency + penalty, see base class docs) -- real
     // implementation, matching viscous_boundary_face_residual's NO_SLIP_WALL formula exactly
@@ -90,7 +87,7 @@ public:
     // Returns {0, 0} for any boundary condition type other than NO_SLIP_WALL.
     [[nodiscard]] std::pair<double, double>
     compute_wall_momentum_flux_diagnostic(int elem_id, const DView2& u_coeffs_elem,
-                                          const std::map<std::string, DView2>& face_data,
+                                          const FaceData& face_data,
                                           std::shared_ptr<BoundaryConditionEuler> bc,
                                           std::shared_ptr<DGSpace> dg_space) const override;
 

@@ -26,7 +26,7 @@ public:
                                              SAModelConstants constants = SAModelConstants());
 
     [[nodiscard]] DView2 volume_residual(int elem_id, const DView2& u_coeffs_elem,
-                                         const std::map<std::string, DView2>& elem_data,
+                                         const ElementData& elem_data,
                                          std::shared_ptr<DGSpace> dg_space) const override;
 
     [[nodiscard]] double get_force_x() const noexcept { return force_x_; }
