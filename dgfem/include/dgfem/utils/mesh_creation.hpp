@@ -27,11 +27,11 @@ class DGMesh;
  * increase in disguise.
  */
 enum class MeshGrading {
-    Uniform,             ///< Equal spacing (existing behavior, the default everywhere)
-    ProgressionToBottom, ///< Geometric clustering toward ymin only (one no-slip wall at the
-                        ///< bottom, e.g. a flat-plate boundary layer)
-    BilateralBump        ///< Geometric clustering toward BOTH ymin and ymax (two no-slip walls,
-                        ///< e.g. channel flow), coarsest at the mid-height
+    Uniform,              ///< Equal spacing (existing behavior, the default everywhere)
+    ProgressionToBottom,  ///< Geometric clustering toward ymin only (one no-slip wall at the
+                          ///< bottom, e.g. a flat-plate boundary layer)
+    BilateralBump         ///< Geometric clustering toward BOTH ymin and ymax (two no-slip walls,
+                          ///< e.g. channel flow), coarsest at the mid-height
 };
 
 /**
@@ -91,6 +91,35 @@ public:
                                  double dx_cylinder = 0.02, bool use_triangles = true);
 
     /**
+     * @brief Create a flat-plate-with-leading-edge mesh: a solid no-slip wall spanning only
+     * [x_le, x_te] along y=0, with symmetry (inviscid slip) regions immediately upstream
+     * ([xmin, x_le]) and downstream ([x_te, xmax]) of it on the SAME y=0 edge -- the standard
+     * NASA Turbulence Modeling Resource 2D zero-pressure-gradient flat-plate topology (see
+     * https://tmbwg.github.io/turbmodels/flatplate.html), as opposed to
+     * create_rectangular_mesh's single uniform-type bottom edge. Six boundary tags are produced:
+     * "UpstreamSymmetry", "Wall", "DownstreamSymmetry" (all on y=0, left to right), "Right",
+     * "Top", "Left" (matching create_rectangular_mesh's naming for the other three sides).
+     * @param x_le Leading edge x-coordinate (wall starts here)
+     * @param x_te Trailing edge x-coordinate (wall ends here)
+     * @param xmin Domain left boundary (upstream of the leading edge)
+     * @param xmax Domain right boundary (downstream of the trailing edge)
+     * @param ymax Domain height (ymin is always 0, the plate/symmetry plane)
+     * @param dx_upstream Target streamwise element size over [xmin, x_le]
+     * @param dx_wall Target streamwise element size over [x_le, x_te] (the wall itself)
+     * @param dx_downstream Target streamwise element size over [x_te, xmax]
+     * @param n_y Number of wall-normal (y-direction) element divisions
+     * @param y_grading_coef Wall-normal "Progression" clustering ratio toward y=0 (largest to
+     * smallest cell height ratio across the graded curve; 1.0 = uniform, larger = more
+     * aggressive clustering toward the wall) -- same convention as create_rectangular_mesh's
+     * MeshGrading::ProgressionToBottom.
+     * @return Shared pointer to created DGMesh
+     */
+    [[nodiscard]] static std::shared_ptr<DGMesh>
+    create_flat_plate_leading_edge_mesh(double x_le, double x_te, double xmin, double xmax,
+                                        double ymax, double dx_upstream, double dx_wall,
+                                        double dx_downstream, int n_y, double y_grading_coef);
+
+    /**
      * @brief Create DGMesh from current GMSH model
      * @return Shared pointer to created DGMesh
      */
@@ -121,6 +150,17 @@ private:
                                            double dx, bool use_triangles = false,
                                            MeshGrading y_grading = MeshGrading::Uniform,
                                            double y_grading_coef = 1.0);
+
+    /**
+     * @brief Set up the flat-plate-with-leading-edge geometry (see
+     * create_flat_plate_leading_edge_mesh) in GMSH -- always quads/transfinite, no triangle
+     * option (this topology's 6-curve transfinite surface only makes sense as a structured
+     * quad mesh).
+     */
+    static void setup_flat_plate_leading_edge_geometry(double x_le, double x_te, double xmin,
+                                                       double xmax, double ymax, double dx_upstream,
+                                                       double dx_wall, double dx_downstream,
+                                                       int n_y, double y_grading_coef);
 
     /**
      * @brief Configure mesh generation (triangles vs quads)

@@ -143,9 +143,41 @@ public:
      * cheap access to element geometry -- this function is purely the PHYSICS side of the
      * estimate.
      */
-    [[nodiscard]] virtual double compute_local_stability_rate(
-        int elem_id, const DView2& u_coeffs_elem, const std::map<std::string, DView2>& elem_data,
-        std::shared_ptr<DGSpace> dg_space, double h_elem) const;
+    [[nodiscard]] virtual double
+    compute_local_stability_rate(int elem_id, const DView2& u_coeffs_elem,
+                                 const std::map<std::string, DView2>& elem_data,
+                                 std::shared_ptr<DGSpace> dg_space, double h_elem) const;
+
+    /**
+     * @brief Per-element diagonal linearization d(source_v)/d(u_v) of THIS formulation's OWN
+     * pointwise (non-gradient) source terms, one entry per variable, for use by
+     * PointImplicitTimeIntegrator's stiff-source correction (via ResidualContext::
+     * source_jacobian_diag_func). Deliberately excludes any gradient-dependent term (diffusive
+     * flux, cross-diffusion) -- those have no simple per-DOF algebraic Jacobian in this sense and
+     * are left fully explicit, exactly as compute_local_stability_rate's own reaction-rate
+     * augmentation already does. Deliberately excludes PRODUCTION-side growth too (unlike
+     * compute_local_stability_rate's rate_k, which conservatively bounds BOTH production and
+     * destruction for CFL safety): only genuinely DISSIPATIVE (destruction-like, <= 0) terms
+     * belong here, since production is the non-stiff forcing term a point-implicit IMEX split
+     * must keep explicit.
+     *
+     * Default (Euler, plain NavierStokes -- neither has a volumetric reactive source term): all
+     * zero, i.e. an integrator using this hook degenerates to a plain explicit update for every
+     * variable -- zero behavior change for either class.
+     *
+     * Mirrors compute_local_stability_rate's per-element-scalar granularity (a single
+     * representative value per element, not per quadrature point or per basis mode): a
+     * point-implicit scheme's CONSISTENCY does not depend on this estimate's accuracy (it is
+     * exact at any true fixed point for any Jacobian value, including 0 -- see
+     * PointImplicitTimeIntegrator's doc comment for the proof), only its EFFECTIVENESS per step,
+     * so the cheapest safe granularity is the right choice here too.
+     */
+    [[nodiscard]] virtual DynVec
+    compute_source_jacobian_diag(int /*elem_id*/, const DView2& u_coeffs_elem,
+                                 const std::map<std::string, DView2>& /*elem_data*/,
+                                 std::shared_ptr<DGSpace> /*dg_space*/) const {
+        return DynVec(static_cast<int>(u_coeffs_elem.extent(1)));
+    }
 
     /**
      * @brief Diagnostic-only: the ACTUAL discrete x-momentum viscous flux at a wall-adjacent

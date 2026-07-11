@@ -29,16 +29,14 @@ protected:
         try {
             gmsh::clear();
             gmsh::finalize();
-        } catch (...) {
-        }
+        } catch (...) {}
         gmsh::initialize();
     }
     void TearDown() override {
         try {
             gmsh::clear();
             gmsh::finalize();
-        } catch (...) {
-        }
+        } catch (...) {}
     }
 };
 
@@ -82,7 +80,7 @@ TEST_F(BodyForcedKOmegaSSTWeakFormulationTest, ZeroForceMatchesBaseClassExactly)
 }
 
 TEST_F(BodyForcedKOmegaSSTWeakFormulationTest,
-      AddsExpectedMomentumForceAndEnergyWorkTermFromIndependentQuadrature) {
+       AddsExpectedMomentumForceAndEnergyWorkTermFromIndependentQuadrature) {
     constexpr double gamma = 1.4;
     constexpr double rho0 = 1.0, u0 = 0.3, p0 = 1.0;
     constexpr double k0 = 0.01, omega0 = 10.0;

@@ -245,9 +245,9 @@ std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_re
         // diagnostic ablation NOT to be the driver of the flat-plate wall-shear regression
         // (reverting this to face_length produced a bit-identical result), so this shape-robust
         // formula is kept on its own SIPG-theory merits.
-        const double sigma = compute_penalty_parameter(
-                                 order, penalty_length_scale(face_data_L, face_data_R)) *
-                             (1.0 + std::max(mu_tL, mu_tR) / mu_);
+        const double sigma =
+            compute_penalty_parameter(order, penalty_length_scale(face_data_L, face_data_R)) *
+            (1.0 + std::max(mu_tL, mu_tR) / mu_);
 
         // True average of the two elements' physical viscous fluxes dotted with L's outward
         // normal (both sides evaluated against the SAME normal direction for consistency). The
@@ -330,8 +330,8 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
         // Same turbulence-aware penalty scaling as the interior-face version above, and the same
         // shape-robust h_perp length scale (see penalty_length_scale's doc comment).
         const double mu_tL = compute_local_mu_t(elem_id, U_L_q, grad_UL);
-        const double sigma = compute_penalty_parameter(order, penalty_length_scale(face_data)) *
-                             (1.0 + mu_tL / mu_);
+        const double sigma =
+            compute_penalty_parameter(order, penalty_length_scale(face_data)) * (1.0 + mu_tL / mu_);
         // Default: interior value for every index (including any passives). BC ghost data below
         // overrides indices 0-3 for NO_SLIP_WALL/FAR_FIELD; any passive index >= 4 gets a generic
         // Dirichlet copy-through of whatever evaluate() supplied at FAR_FIELD/NO_SLIP_WALL (no
@@ -405,13 +405,25 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
             penalty[v] = sigma * (U_bc[v] - U_L_q[v]);
         }
         if (bc && bc->get_type() == BCTypeEuler::NO_SLIP_WALL) {
-            // Density has no diffusive/viscous term at all in the compressible NS equations,
-            // and this wall is implicitly adiabatic (no heat source/sink modeled) -- the
-            // physically correct condition there is zero heat flux (Neumann), not a Dirichlet-
-            // fixed energy/temperature value. Confirmed (alongside the ghost-state fix above)
-            // as the dominant root cause of a penalty- and dt-independent growing instability.
+            // Density has no diffusive/viscous term at all in the compressible NS equations.
             penalty[0] = 0.0;
-            penalty[3] = 0.0;
+            if (auto T_wall = bc->get_isothermal_wall_temperature()) {
+                // Opt-in isothermal wall: target energy built from the wall's own (extrapolated)
+                // density and prescribed velocity -- already encoded in U_bc[0..2] above -- plus
+                // the prescribed wall temperature, giving a genuine heat sink instead of the
+                // adiabatic default below.
+                const double rho_bc = std::max(U_bc[0], 1e-12);
+                const double e_internal = rho_bc * gas_constant_ * (*T_wall) / (get_gamma() - 1.0);
+                const double e_kinetic = 0.5 * (U_bc[1] * U_bc[1] + U_bc[2] * U_bc[2]) / rho_bc;
+                penalty[3] = sigma * (e_internal + e_kinetic - U_L_q[3]);
+            } else {
+                // Implicitly adiabatic (no heat source/sink modeled) -- the physically correct
+                // condition there is zero heat flux (Neumann), not a Dirichlet-fixed energy/
+                // temperature value. Confirmed (alongside the ghost-state fix above) as the
+                // dominant root cause of a penalty- and dt-independent growing instability in
+                // long-duration viscous wall-bounded flows.
+                penalty[3] = 0.0;
+            }
         }
         // Same overall sign convention fix as the interior-face version above: dU/dt =
         // +div(F_visc) needs "R += Fn" (not "-="), with the penalty added (not subtracted) into
@@ -471,8 +483,8 @@ std::pair<double, double> NavierStokesWeakFormulation::compute_wall_momentum_flu
         auto [Fv_L, Gv_L] = compute_viscous_fluxes(elem_id, U_L_q, grad_UL);
         const double mu_tL = compute_local_mu_t(elem_id, U_L_q, grad_UL);
         // Mirrors viscous_boundary_face_residual's sigma exactly (h_perp length scale).
-        const double sigma = compute_penalty_parameter(order, penalty_length_scale(face_data)) *
-                             (1.0 + mu_tL / mu_);
+        const double sigma =
+            compute_penalty_parameter(order, penalty_length_scale(face_data)) * (1.0 + mu_tL / mu_);
 
         Vec2 x_q = row2(face_data.at("quad_points"), q);
         DynVec bc_data = bc->evaluate(x_q);
@@ -505,9 +517,8 @@ double NavierStokesWeakFormulation::compute_penalty_parameter(int p, double h) c
 double NavierStokesWeakFormulation::compute_local_stability_rate(
     int elem_id, const DView2& u_coeffs_elem, const std::map<std::string, DView2>& elem_data,
     std::shared_ptr<DGSpace> dg_space, double h_elem) const {
-    const double advective_rate =
-        EulerWeakFormulation::compute_local_stability_rate(elem_id, u_coeffs_elem, elem_data,
-                                                            dg_space, h_elem);
+    const double advective_rate = EulerWeakFormulation::compute_local_stability_rate(
+        elem_id, u_coeffs_elem, elem_data, dg_space, h_elem);
 
     const int n_basis = dg_space->get_basis()->get_n_basis();
     const int n_vars = static_cast<int>(u_coeffs_elem.extent(1));

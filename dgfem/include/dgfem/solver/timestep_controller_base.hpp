@@ -24,8 +24,8 @@ public:
     // true stability limit (empirically, SSP-RK3 here tolerates up to ~CFL 1.3 before any sign
     // of instability, but 1.0 is the standard, conservative target).
     // Returns one dt per element, same length as local_rates.
-    [[nodiscard]] virtual std::vector<double>
-    compute_dt(const std::vector<double>& local_rates, double target_cfl) const = 0;
+    [[nodiscard]] virtual std::vector<double> compute_dt(const std::vector<double>& local_rates,
+                                                         double target_cfl) const = 0;
 };
 
 // Today's behavior: every element gets the SAME dt, set by the single most-restrictive element

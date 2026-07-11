@@ -220,9 +220,9 @@ TEST(LegendreBasisTest, GradientAtDomainEdgesMatchesExactEndpointDerivatives) {
                 if (std::abs(edge_point[d]) < 0.999) {
                     Vec2 dp{0.0, 0.0};
                     dp[d] = h;
-                    numerical = (basis.evaluate(edge_point + dp)(i) -
-                                 basis.evaluate(edge_point - dp)(i)) /
-                                (2 * h);
+                    numerical =
+                        (basis.evaluate(edge_point + dp)(i) - basis.evaluate(edge_point - dp)(i)) /
+                        (2 * h);
                 } else {
                     // Second-order one-sided difference into the domain.
                     double s = (edge_point[d] > 0) ? -1.0 : 1.0;

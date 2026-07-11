@@ -87,15 +87,22 @@ DGSpace::compute_element_data(const DView2& vertices,
     // Storage for Jacobian determinants and transformed gradients
     DView2 J_det_vol("J_det_vol", n_vol_quad, 1);
     DView2 dphi_dx_vol("dphi_dx_vol", n_vol_quad * n_basis, 2);
+    // Physical coordinates of each volume quadrature point -- needed by any volume source term
+    // that depends on true geometric position rather than a single per-element average (e.g.
+    // a wall-distance-dependent target evaluated at its ACTUAL local y instead of the cell's
+    // one wall_distance_[elem_id] value, which is exact at the centroid only). MappingData
+    // already computes this (x_phys); it just wasn't previously threaded out of this function.
+    DView2 quad_points_vol("quad_points_vol", n_vol_quad, 2);
 
     // Compute at each volume quadrature point (independent across q, writes disjoint
-    // rows of J_det_vol/dphi_dx_vol).
+    // rows of J_det_vol/dphi_dx_vol/quad_points_vol).
     Kokkos::parallel_for("compute_element_data", n_vol_quad, [&](const int q) {
         Vec2 xi = row2(volume_quad_->points, q);
 
         // Compute mapping
         MappingData mapping_data = mapping_->compute_mapping(vertices, xi);
         J_det_vol(q, 0) = mapping_data.J_T_det;
+        set_row2(quad_points_vol, q, mapping_data.x_phys);
 
         // Transform basis gradients
         for (int i = 0; i < n_basis; ++i) {
@@ -108,6 +115,7 @@ DGSpace::compute_element_data(const DView2& vertices,
     data["vertices"] = vertices;
     data["J_det_vol"] = J_det_vol;
     data["dphi_dx_vol"] = dphi_dx_vol;
+    data["quad_points_vol"] = quad_points_vol;
 
     return data;
 }

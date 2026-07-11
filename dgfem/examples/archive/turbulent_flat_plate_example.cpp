@@ -58,9 +58,11 @@ std::vector<ProfilePoint> extract_profile_at_x(const std::shared_ptr<DGMesh>& me
         DView2 vertices = mesh->get_element_vertices(e);
         int n_verts = static_cast<int>(vertices.extent(0));
         double x_c = 0.0;
-        for (int i = 0; i < n_verts; ++i) x_c += vertices(i, 0);
+        for (int i = 0; i < n_verts; ++i)
+            x_c += vertices(i, 0);
         x_c /= n_verts;
-        if (std::abs(x_c - target_x) < std::abs(best_x - target_x)) best_x = x_c;
+        if (std::abs(x_c - target_x) < std::abs(best_x - target_x))
+            best_x = x_c;
     }
     std::vector<ProfilePoint> profile;
     for (int e = 0; e < mesh->get_n_elements(); ++e) {
@@ -73,7 +75,8 @@ std::vector<ProfilePoint> extract_profile_at_x(const std::shared_ptr<DGMesh>& me
         }
         x_c /= n_verts;
         y_c /= n_verts;
-        if (std::abs(x_c - best_x) > 1e-9) continue;
+        if (std::abs(x_c - best_x) > 1e-9)
+            continue;
         double rho = sol(e, 0);
         double u = sol(e, 1) / rho;
         double k = sol(e, 4) / rho;
@@ -144,8 +147,8 @@ int main(int argc, char** argv) {
         // the ~11-length-unit scale a full diffusive relaxation would need, but long enough to
         // show a real, non-re-pinned trend instead of none at all.
         constexpr double dx = 0.025;
-        constexpr double length = 0.5;   // streamwise extent
-        constexpr double height = 1.0;   // >> delta_in, so Top is a clean far-field region
+        constexpr double length = 0.5;  // streamwise extent
+        constexpr double height = 1.0;  // >> delta_in, so Top is a clean far-field region
 
         // Wall-normal mesh grading: clusters elements toward the bottom (no-slip) wall only,
         // same number of y-divisions as a uniform mesh at this dx (ny unchanged), just
@@ -198,14 +201,13 @@ int main(int argc, char** argv) {
             double omega = std::max(omega_log, omega_asym);
 
             Vec4 mean_conserved = primitive_to_conserved(Vec4{1.0, u, 0.0, 1.0}, gamma);
-            return DynVec{mean_conserved[0], mean_conserved[1], mean_conserved[2],
-                         mean_conserved[3], mean_conserved[0] * k_val,
-                         mean_conserved[0] * omega};
+            return DynVec{mean_conserved[0], mean_conserved[1],         mean_conserved[2],
+                          mean_conserved[3], mean_conserved[0] * k_val, mean_conserved[0] * omega};
         };
 
         DynVec wall_state{1.0, 0.0, 0.0, 1.0, 0.0, 0.0};
-        auto wall_bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
-                                                                 wall_state);
+        auto wall_bc =
+            std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL, wall_state);
         auto far_field_bc = std::make_shared<BoundaryConditionEuler>(
             BCTypeEuler::FAR_FIELD, std::function<DynVec(const Vec2&)>(profile_fn));
         auto far_field_bc_top = std::make_shared<BoundaryConditionEuler>(
@@ -225,8 +227,8 @@ int main(int argc, char** argv) {
         mesh->set_boundary_condition_euler("Right", outflow_bc);
 
         std::vector<double> wall_distance = build_wall_distance(mesh);
-        auto weak_form = std::make_shared<KOmegaSSTWeakFormulation>(gamma, mu, prandtl, penalty,
-                                                                    wall_distance);
+        auto weak_form =
+            std::make_shared<KOmegaSSTWeakFormulation>(gamma, mu, prandtl, penalty, wall_distance);
         // Sublayer-band omega wall treatment (Menter's prescribe-omega-in-the-sublayer practice
         // as a stiff relaxation source; see set_wall_adjacency and the band overload's doc
         // comments). The band covers every cell with centroid y+ <~ 6, NOT just the first cell:
@@ -262,16 +264,16 @@ int main(int argc, char** argv) {
                   << ", target_cfl = " << target_cfl << std::endl;
 
         Timer solve_timer("Flat-plate boundary layer solve");
-        auto solutions =
-            solver.solve_to_steady_state(profile_fn, max_steps, residual_tol, save_every,
-                                         target_cfl);
+        auto solutions = solver.solve_to_steady_state(profile_fn, max_steps, residual_tol,
+                                                      save_every, target_cfl);
         if (solutions.empty()) {
             throw std::runtime_error("Solver did not return any solution frames.");
         }
         DView2 current_state = solutions.back();
 
-        std::cout << "\n--- Per-saved-frame convergence diagnostics (inflow vs. outflow station) ---"
-                  << std::endl;
+        std::cout
+            << "\n--- Per-saved-frame convergence diagnostics (inflow vs. outflow station) ---"
+            << std::endl;
         for (size_t f = 0; f < solutions.size(); ++f) {
             auto inflow_profile = extract_profile_at_x(mesh, solutions[f], 0.0);
             auto outflow_profile = extract_profile_at_x(mesh, solutions[f], length);
@@ -300,8 +302,9 @@ int main(int argc, char** argv) {
                 }
             }
             const auto& face_data = mesh->get_face_data(face.elem_L, face.face_L);
-            auto [consistency_flux, penalty_flux] = weak_form->compute_wall_momentum_flux_diagnostic(
-                face.elem_L, u_coeffs_elem, face_data, face.bc_euler, dg_space);
+            auto [consistency_flux, penalty_flux] =
+                weak_form->compute_wall_momentum_flux_diagnostic(
+                    face.elem_L, u_coeffs_elem, face_data, face.bc_euler, dg_space);
             sum_visc_flux += (consistency_flux + penalty_flux);
             sum_penalty_flux += penalty_flux;
 
@@ -340,8 +343,9 @@ int main(int argc, char** argv) {
                   << "  (inflow target = " << u_tau_target << ")" << std::endl;
         std::cout << "  y        y+         u          u+ (computed)   u+ (log-law)" << std::endl;
         for (const auto& p : outflow_profile) {
-            if (p.y > delta_in * 1.5) break;  // only print the boundary-layer region, not the
-                                              // uniform far-field padding above it
+            if (p.y > delta_in * 1.5)
+                break;  // only print the boundary-layer region, not the
+                        // uniform far-field padding above it
             double y_plus = p.y * u_tau_out / mu;
             double u_plus_computed = p.u / u_tau_out;
             double u_plus_loglaw = std::log(std::max(y_plus, 1e-6)) / karman + b_log;

@@ -77,8 +77,8 @@ double KOmegaSSTWeakFormulation::compute_local_stability_rate(
         auto mean = compute_primitive_gradients(U4, grad_U4);
         const double rho_safe = std::max(mean.rho, 1e-12);
         const double omega = std::max(U_q[5] / rho_safe, 1e-8);
-        const double S = sst_strain_rate_magnitude(mean.grad_u[0], mean.grad_u[1],
-                                                   mean.grad_v[0], mean.grad_v[1]);
+        const double S = sst_strain_rate_magnitude(mean.grad_u[0], mean.grad_u[1], mean.grad_v[0],
+                                                   mean.grad_v[1]);
 
         const double production_rate_k =
             std::min(S * S / omega, 10.0 * constants_.beta_star * omega);
@@ -94,11 +94,73 @@ double KOmegaSSTWeakFormulation::compute_local_stability_rate(
     // residual uses.
     if (has_wall_omega_relaxation(elem_id)) {
         const double y_w = wall_distance_[elem_id];
-        const double omega_t = 6.0 * get_dynamic_viscosity() / (constants_.beta1 * y_w * y_w);
+        // 10x Menter inflation, matching the SIPG wall-face target (viscous_boundary_face_
+        // residual's omega_wall) exactly -- these two mechanisms previously targeted DIFFERENT
+        // values (this one, the bare Wilcox asymptote; that one, its 10x-inflated form), a real
+        // inconsistency that let near-wall omega settle ~10x too low wherever the volume
+        // relaxation dominated, confirmed (via Opus review) as a root cause of a k-equation
+        // production-cap runaway in the SST-V variant's much-higher-Reynolds-number validation
+        // case: an anomalously low omega there pushes vorticity/omega past the cap's ~1.3-x
+        // threshold, and once capped, k's source term becomes linear-in-k with a POSITIVE
+        // eigenvalue that no amount of explicit timestep tightening can stabilize (only a
+        // correct near-wall omega, keeping the model out of the capped regime in the first
+        // place, actually fixes it).
+        const double omega_t =
+            10.0 * 6.0 * get_dynamic_viscosity() / (constants_.beta1 * y_w * y_w);
         max_reaction_rate += kOmegaWallRelaxC * constants_.beta1 * omega_t;
     }
 
     return base_rate + max_reaction_rate;
+}
+
+DynVec KOmegaSSTWeakFormulation::compute_source_jacobian_diag(
+    int elem_id, const DView2& u_coeffs_elem, const std::map<std::string, DView2>& elem_data,
+    std::shared_ptr<DGSpace> dg_space) const {
+    const int n_vars = static_cast<int>(u_coeffs_elem.extent(1));
+    DynVec diag(n_vars);  // zero-initialized; indices 0-3 stay 0 (no mean-flow reactive source).
+
+    const int n_basis = dg_space->get_basis()->get_n_basis();
+    const DView2& phi = dg_space->get_volume_basis_values();
+    const DView2& dphi_dx = elem_data.at("dphi_dx_vol");
+    const int n_quad = static_cast<int>(phi.extent(0));
+
+    const double beta_max = std::max(constants_.beta1, constants_.beta2);
+    double max_beta_star_omega = 0.0;
+    double max_beta_max_omega = 0.0;
+    for (int q = 0; q < n_quad; ++q) {
+        DynVec U_q(n_vars);
+        GradUDyn grad_U(n_vars, Vec2{0.0, 0.0});
+        for (int i = 0; i < n_basis; ++i) {
+            const double phi_val = phi(q, i);
+            const Vec2 grad_phi_i{dphi_dx(q * n_basis + i, 0), dphi_dx(q * n_basis + i, 1)};
+            for (int v = 0; v < n_vars; ++v) {
+                U_q[v] += phi_val * u_coeffs_elem(i, v);
+                grad_U[v][0] += u_coeffs_elem(i, v) * grad_phi_i[0];
+                grad_U[v][1] += u_coeffs_elem(i, v) * grad_phi_i[1];
+            }
+        }
+        Vec4 U4{U_q[0], U_q[1], U_q[2], U_q[3]};
+        GradU4 grad_U4{grad_U[0], grad_U[1], grad_U[2], grad_U[3]};
+        auto mean = compute_primitive_gradients(U4, grad_U4);
+        const double rho_safe = std::max(mean.rho, 1e-12);
+        const double omega = std::max(U_q[5] / rho_safe, 1e-8);
+
+        max_beta_star_omega = std::max(max_beta_star_omega, constants_.beta_star * omega);
+        max_beta_max_omega = std::max(max_beta_max_omega, beta_max * omega);
+    }
+    diag[4] = -max_beta_star_omega;       // d(-beta_star*rho*k*omega)/d(rho*k)
+    diag[5] = -2.0 * max_beta_max_omega;  // d(-beta_blend*rho*omega^2)/d(rho*omega), beta_max bound
+
+    // Same first-cell wall-omega relaxation contribution compute_local_stability_rate folds in,
+    // as an additional (negative) diagonal term on omega -- see that function's rationale.
+    if (has_wall_omega_relaxation(elem_id)) {
+        const double y_w = wall_distance_[elem_id];
+        const double omega_t =
+            10.0 * 6.0 * get_dynamic_viscosity() / (constants_.beta1 * y_w * y_w);
+        diag[5] -= kOmegaWallRelaxC * constants_.beta1 * omega_t;
+    }
+
+    return diag;
 }
 
 double KOmegaSSTWeakFormulation::get_turbulent_viscosity(int elem_id, double rho, double k,
@@ -163,7 +225,10 @@ KOmegaSSTWeakFormulation::viscous_volume_residual(int elem_id, const DView2& u_c
         // (not the gradient, which must stay consistent with the true DG representation for
         // correct diffusive transport) is the standard, universal "bounded" treatment production
         // RANS codes use for exactly this failure mode.
-        const double k = std::max(k_raw, 0.0);
+        // Floor (unconditional realizability) AND ceiling (see set_k_ceiling's doc comment --
+        // default effectively infinite/inert unless a caller opts in) on the pointwise k value
+        // fed into the source terms below.
+        const double k = std::min(std::max(k_raw, 0.0), k_ceiling_);
         const double omega = std::max(omega_raw, 1e-8);
 
         const double strain_rate = sst_strain_rate_magnitude(mean.grad_u[0], mean.grad_u[1],
@@ -181,18 +246,17 @@ KOmegaSSTWeakFormulation::viscous_volume_residual(int elem_id, const DView2& u_c
 
         const double production =
             sst_production(mu_t, strain_rate, constants_.beta_star, mean.rho, k, omega);
-        // Omega equation's production term. The textbook SST form is P_omega = (gamma/nu_t)*P_k
-        // = gamma*(rho/mu_t)*P_k; substituting the *uncapped* P_k = mu_t*S^2 makes the mu_t
-        // cancel exactly, giving gamma*rho*S^2 -- so that division is only ever needed to
-        // reproduce the *capped* branch's value, and doing it explicitly divides by mu_t, which
-        // can be arbitrarily small (a cold-start or momentarily near-laminar state) while P_k's
-        // cap is independent of mu_t, causing an unbounded blowup (confirmed: this exact
-        // division caused the turbulent Couette flow example to diverge to NaN before this fix).
-        // Using gamma*rho*S^2 directly -- the standard simplified form several practical RANS
-        // implementations use unconditionally, decoupling the omega equation's production from
-        // the k-equation's own stagnation-point limiter -- is division-free and matches the
-        // textbook form exactly whenever P_k isn't capped (the overwhelmingly common case).
-        const double production_omega = gamma_c * mean.rho * strain_rate * strain_rate;
+        // Omega equation's production term, CAPPED via sst_production_omega -- matches
+        // OpenFOAM's kOmegaSSTBase.C exactly (its omegaEqn production term uses
+        // min(GbyNu, (c1/a1)*betaStar*omega*max(a1*omega, F23*sqrt(S2)))). This directly caps
+        // S^2 with no division by mu_t anywhere, so it carries none of the division-by-near-zero
+        // blowup risk that a naive gamma*(rho/mu_t)*P_k re-derivation would (that alternative
+        // formula, using the ALREADY-capped P_k and dividing by mu_t, was tried previously and
+        // caused a confirmed NaN blowup in the turbulent Couette flow example -- this is not
+        // that; it is the actual, direct formula OpenFOAM implements, not a manual re-derivation
+        // of it from P_k).
+        const double production_omega =
+            sst_production_omega(gamma_c, mean.rho, strain_rate, omega, f2, constants_);
         const double beta_blend = sst_blend(f1, constants_.beta1, constants_.beta2);
         double cross_diff_source = sst_omega_cross_diffusion_source(
             f1, mean.rho, omega, grad_k_dot_grad_omega, constants_.sigma_omega2);
@@ -225,11 +289,15 @@ KOmegaSSTWeakFormulation::viscous_volume_residual(int elem_id, const DView2& u_c
 
         // First-cell omega wall treatment (opt-in; see set_wall_adjacency's doc comment for the
         // full rationale): stiff pointwise relaxation of the wall-adjacent cell's omega toward
-        // Menter's first-cell-center value 6*nu/(beta1*y_c^2). Uses the UNCLIPPED omega_raw so a
-        // transient negative undershoot is pulled back up at full strength.
+        // Menter's first-cell-center value 10*6*nu/(beta1*y_c^2) -- the SAME 10x-inflated target
+        // the SIPG wall-face penalty uses (see viscous_boundary_face_residual's omega_wall);
+        // previously this used the bare (non-inflated) asymptote, a real inconsistency between
+        // the two wall-enforcement mechanisms (see the matching fix/comment in
+        // compute_local_stability_rate above). Uses the UNCLIPPED omega_raw so a transient
+        // negative undershoot is pulled back up at full strength.
         if (has_wall_omega_relaxation(elem_id)) {
             const double nu = mu / rho_safe;
-            const double omega_t = 6.0 * nu / (constants_.beta1 * y * y);
+            const double omega_t = 10.0 * 6.0 * nu / (constants_.beta1 * y * y);
             const double lambda = kOmegaWallRelaxC * constants_.beta1 * omega_t;
             source_omega += lambda * (mean.rho * omega_t - U_q[5]);
         }
@@ -334,7 +402,9 @@ std::tuple<DView2, DView2> KOmegaSSTWeakFormulation::viscous_interior_face_resid
         const Vec2 grad_kR = (grad_UR[4] - kR_raw * meanR.grad_rho) * (1.0 / rhoR);
         const Vec2 grad_omegaR = (grad_UR[5] - omegaR_raw * meanR.grad_rho) * (1.0 / rhoR);
         // Realizability clip -- see the matching comment in viscous_volume_residual.
-        const double kL = std::max(kL_raw, 0.0), kR = std::max(kR_raw, 0.0);
+        // Floor and ceiling -- see set_k_ceiling's doc comment.
+        const double kL = std::min(std::max(kL_raw, 0.0), k_ceiling_);
+        const double kR = std::min(std::max(kR_raw, 0.0), k_ceiling_);
         const double omegaL = std::max(omegaL_raw, 1e-8), omegaR = std::max(omegaR_raw, 1e-8);
 
         const double SL = sst_strain_rate_magnitude(meanL.grad_u[0], meanL.grad_u[1],
@@ -419,8 +489,7 @@ DView2 KOmegaSSTWeakFormulation::viscous_boundary_face_residual(
     // which is what lets the omega wall condition below actually hold against the steep
     // near-wall omega flux instead of collapsing ~50x under its target.
     const double penalty_shape =
-        compute_penalty_parameter(order, penalty_length_scale(face_data)) /
-        get_dynamic_viscosity();
+        compute_penalty_parameter(order, penalty_length_scale(face_data)) / get_dynamic_viscosity();
     const int n_quad = static_cast<int>(weights.extent(0));
     const double mu = get_dynamic_viscosity();
     const double y = wall_distance_[elem_id];
@@ -451,8 +520,8 @@ DView2 KOmegaSSTWeakFormulation::viscous_boundary_face_residual(
         const double omega_raw = U_L_q[5] / rho_safe;
         const Vec2 grad_k = (grad_UL[4] - k_raw * mean.grad_rho) * (1.0 / rho_safe);
         const Vec2 grad_omega = (grad_UL[5] - omega_raw * mean.grad_rho) * (1.0 / rho_safe);
-        // Realizability clip -- see the matching comment in viscous_volume_residual.
-        const double k = std::max(k_raw, 0.0);
+        // Floor and ceiling -- see set_k_ceiling's doc comment / viscous_volume_residual.
+        const double k = std::min(std::max(k_raw, 0.0), k_ceiling_);
         const double omega = std::max(omega_raw, 1e-8);
 
         const double S = sst_strain_rate_magnitude(mean.grad_u[0], mean.grad_u[1], mean.grad_v[0],

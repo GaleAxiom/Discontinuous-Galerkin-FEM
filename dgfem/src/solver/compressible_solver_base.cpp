@@ -29,8 +29,10 @@ namespace {
 // (including fast-math) for this one function, making its floating-point comparisons behave
 // per strict IEEE-754 semantics regardless of the rest of the project's build flags.
 #pragma clang optimize off
-bool is_finite_strict(double x) { return x == x && x != std::numeric_limits<double>::infinity() &&
-                                         x != -std::numeric_limits<double>::infinity(); }
+bool is_finite_strict(double x) {
+    return x == x && x != std::numeric_limits<double>::infinity() &&
+           x != -std::numeric_limits<double>::infinity();
+}
 #pragma clang optimize on
 
 }  // namespace
@@ -130,12 +132,10 @@ CompressibleDGSolverBase::project_initial_condition(std::function<DynVec(const V
 
 CompressibleDGSolverBase::StateVector
 CompressibleDGSolverBase::time_step_ssp_rk3(const StateVector& u_n, double dt) const {
-    std::function<StateVector(const StateVector&)> rhs_func = [this](const StateVector& u) {
-        return apply_mass_inv(assemble_residual(u));
-    };
-    std::function<StateVector(const StateVector&)> limiter_func = nullptr;
+    ResidualContext ctx;
+    ctx.rhs_func = [this](const StateVector& u) { return apply_mass_inv(assemble_residual(u)); };
     if (limiter_enabled_) {
-        limiter_func = [this](const StateVector& u) {
+        ctx.limiter_func = [this](const StateVector& u) {
             int n_vars = weak_form_->get_n_vars();
             auto troubled = troubled_cell_indicator_->detect_troubled_cells(
                 u, neighbor_connectivity_, element_dx_, n_vars, gamma_);
@@ -143,6 +143,9 @@ CompressibleDGSolverBase::time_step_ssp_rk3(const StateVector& u_n, double dt) c
                                                     element_dx_, n_vars, gamma_);
         };
     }
+    ctx.source_jacobian_diag_func = [this](const StateVector& u) {
+        return compute_source_jacobian_diag(u);
+    };
     // Delegates through the (lazily-defaulted) TimeIntegrator with a uniform per-element dt --
     // ONE implementation of the RK3 update formula shared by this scalar-dt time-accurate path
     // and the new local-dt solve_to_steady_state path below, rather than two that could drift
@@ -151,7 +154,7 @@ CompressibleDGSolverBase::time_step_ssp_rk3(const StateVector& u_n, double dt) c
         time_integrator_ = std::make_shared<SSPRK3TimeIntegrator>();
     }
     std::vector<double> dt_uniform(u_n.size(), dt);
-    return time_integrator_->step(u_n, dt_uniform, rhs_func, limiter_func);
+    return time_integrator_->step(u_n, dt_uniform, ctx);
 }
 
 void CompressibleDGSolverBase::set_time_integrator(std::shared_ptr<TimeIntegrator> integrator) {
@@ -178,12 +181,10 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
     std::vector<DView2> saved_frames;
     saved_frames.push_back(flatten_frames({u_current})[0]);
 
-    std::function<StateVector(const StateVector&)> rhs_func = [this](const StateVector& u) {
-        return apply_mass_inv(assemble_residual(u));
-    };
-    std::function<StateVector(const StateVector&)> limiter_func = nullptr;
+    ResidualContext ctx;
+    ctx.rhs_func = [this](const StateVector& u) { return apply_mass_inv(assemble_residual(u)); };
     if (limiter_enabled_) {
-        limiter_func = [this](const StateVector& u) {
+        ctx.limiter_func = [this](const StateVector& u) {
             int n_vars = weak_form_->get_n_vars();
             auto troubled = troubled_cell_indicator_->detect_troubled_cells(
                 u, neighbor_connectivity_, element_dx_, n_vars, gamma_);
@@ -191,6 +192,9 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
                                                     element_dx_, n_vars, gamma_);
         };
     }
+    ctx.source_jacobian_diag_func = [this](const StateVector& u) {
+        return compute_source_jacobian_diag(u);
+    };
 
     // Per-equation normalized residuals (diagnostic only -- the combined residual_norm below,
     // derived from these, remains the sole convergence/divergence gate, so this cannot change
@@ -229,6 +233,10 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
         }
         residual_norm = std::sqrt(residual_norm);
 
+        if (residual_callback_) {
+            residual_callback_(step, residual_norm, residual_norm_per_var);
+        }
+
         if (step < kReferenceWindowSteps) {
             for (int v = 0; v < n_vars; ++v) {
                 residual_ref[v] = std::max(residual_ref[v], residual_norm_per_var[v]);
@@ -238,9 +246,9 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
         if ((step % std::max(save_every, 1)) == 0) {
             std::ostringstream oss;
             oss << "Pseudo-step " << step << " / " << max_steps
-               << ", residual_norm = " << residual_norm
-               << ", min_dt = " << *std::min_element(dt_local.begin(), dt_local.end())
-               << ", max_dt = " << *std::max_element(dt_local.begin(), dt_local.end());
+                << ", residual_norm = " << residual_norm
+                << ", min_dt = " << *std::min_element(dt_local.begin(), dt_local.end())
+                << ", max_dt = " << *std::max_element(dt_local.begin(), dt_local.end());
             log(Stage::TimeStep, oss.str());
 
             std::ostringstream oss_norm;
@@ -274,7 +282,7 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
             break;
         }
 
-        u_current = time_integrator_->step(u_current, dt_local, rhs_func, limiter_func);
+        u_current = time_integrator_->step(u_current, dt_local, ctx);
     }
 
     saved_frames.push_back(flatten_frames({u_current})[0]);
@@ -316,8 +324,8 @@ void CompressibleDGSolverBase::build_neighbor_connectivity() {
     element_dx_ = std::move(result.element_dx);
 }
 
-std::vector<double> CompressibleDGSolverBase::compute_local_stability_rates(
-    const StateVector& u_coeffs) const {
+std::vector<double>
+CompressibleDGSolverBase::compute_local_stability_rates(const StateVector& u_coeffs) const {
     int n_elem = mesh_->get_n_elements();
     auto dg_space = mesh_->get_dg_space();
     std::vector<double> rates(n_elem);
@@ -341,9 +349,23 @@ std::vector<double> CompressibleDGSolverBase::compute_local_stability_rates(
 
         const auto& elem_data = mesh_->get_element_data(elem_id);
         rates[elem_id] = weak_form_->compute_local_stability_rate(elem_id, u_coeffs[elem_id],
-                                                                   elem_data, dg_space, h_elem);
+                                                                  elem_data, dg_space, h_elem);
     }
     return rates;
+}
+
+std::vector<DynVec>
+CompressibleDGSolverBase::compute_source_jacobian_diag(const StateVector& u_coeffs) const {
+    int n_elem = mesh_->get_n_elements();
+    auto dg_space = mesh_->get_dg_space();
+    std::vector<DynVec> diag;
+    diag.reserve(n_elem);
+    for (int elem_id = 0; elem_id < n_elem; ++elem_id) {
+        const auto& elem_data = mesh_->get_element_data(elem_id);
+        diag.push_back(weak_form_->compute_source_jacobian_diag(elem_id, u_coeffs[elem_id],
+                                                                elem_data, dg_space));
+    }
+    return diag;
 }
 
 double CompressibleDGSolverBase::compute_max_cfl(const StateVector& u_coeffs, double dt) const {

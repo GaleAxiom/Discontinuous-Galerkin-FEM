@@ -22,8 +22,8 @@ namespace dgfem {
 class BodyForcedKOmegaSSTWeakFormulation : public KOmegaSSTWeakFormulation {
 public:
     BodyForcedKOmegaSSTWeakFormulation(double gamma, double dynamic_viscosity, double prandtl,
-                                       double penalty_prefactor,
-                                       std::vector<double> wall_distance, double force_x,
+                                       double penalty_prefactor, std::vector<double> wall_distance,
+                                       double force_x,
                                        SSTModelConstants constants = SSTModelConstants());
 
     [[nodiscard]] DView2 volume_residual(int elem_id, const DView2& u_coeffs_elem,

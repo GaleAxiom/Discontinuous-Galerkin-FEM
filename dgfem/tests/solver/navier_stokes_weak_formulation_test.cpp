@@ -803,8 +803,95 @@ TEST(NavierStokesWeakFormulationTest, NoSlipBoundaryGeneratesResidual) {
     EXPECT_GT(total_norm, 1e-6);
 }
 
+TEST(NavierStokesWeakFormulationTest, NoSlipWallDefaultAdiabaticGivesZeroEnergyPenalty) {
+    // Default (opt-out) isothermal-wall temperature: the energy row's penalty must stay exactly
+    // zero, matching the pre-existing adiabatic (zero heat flux) wall treatment -- confirms the
+    // new opt-in mechanism changes nothing unless a caller explicitly requests it.
+    const double gamma = 1.4;
+    const double mu = 1.0e-3, prandtl = 0.72, sigma0 = 5.0;
+    const double rho0 = 1.0, u0 = 0.5, p0 = 1.0;
+
+    auto mesh = create_test_mesh();
+    auto space = std::make_shared<DGSpace>(mesh->get_element_type(), 1, "monomial");
+    mesh->initialize_dg_space(space, 4);
+
+    Vec4 uniform_conserved = primitive_to_conserved(Vec4{rho0, u0, 0.0, p0}, gamma);
+    auto no_slip_bc = make_no_slip_bc(rho0, p0);
+    set_all_boundaries(mesh, no_slip_bc);
+
+    auto weak_form = std::make_shared<NavierStokesWeakFormulation>(gamma, mu, prandtl, sigma0);
+    int n_basis = space->get_basis()->get_n_basis();
+    DView2 u_coeffs = make_constant_coeffs(n_basis, uniform_conserved);
+
+    const auto& boundary_faces = mesh->get_boundary_face_data();
+    ASSERT_FALSE(boundary_faces.empty());
+
+    for (const auto& face : boundary_faces) {
+        const auto& face_data = mesh->get_element_face_data(face.elem_L, face.face_L);
+        auto residual = weak_form->viscous_boundary_face_residual(face.elem_L, u_coeffs, face_data,
+                                                                  face.bc_euler, space);
+        for (int i = 0; i < static_cast<int>(residual.extent(0)); ++i) {
+            EXPECT_NEAR(residual(i, 3), 0.0, 1e-10);
+        }
+    }
+}
+
 TEST(NavierStokesWeakFormulationTest,
-    WallMomentumFluxDiagnosticMatchesHandDerivedConsistencyAndPenalty) {
+     NoSlipWallIsothermalTemperatureDrivesEnergyPenaltyToHandDerivedTarget) {
+    // Opt-in isothermal wall: the energy row should target rho_bc*R*T_wall (wall velocity is
+    // pinned to 0 by the no-slip BC, so the kinetic term vanishes) instead of a zeroed penalty --
+    // confirms the mechanism actually engages and matches the hand-derived formula exactly.
+    const double gamma = 1.4;
+    const double mu = 1.0e-3, prandtl = 0.72, sigma0 = 5.0;
+    const double rho0 = 1.0, u0 = 0.5, p0 = 1.0;
+    const double T_wall = 2.0;  // deliberately far from the interior's own temperature
+
+    auto mesh = create_test_mesh();
+    auto space = std::make_shared<DGSpace>(mesh->get_element_type(), 1, "monomial");
+    mesh->initialize_dg_space(space, 4);
+
+    Vec4 uniform_conserved = primitive_to_conserved(Vec4{rho0, u0, 0.0, p0}, gamma);
+    auto no_slip_bc = make_no_slip_bc(rho0, p0);
+    no_slip_bc->set_isothermal_wall_temperature(T_wall);
+    set_all_boundaries(mesh, no_slip_bc);
+
+    auto weak_form = std::make_shared<NavierStokesWeakFormulation>(gamma, mu, prandtl, sigma0);
+    int n_basis = space->get_basis()->get_n_basis();
+    DView2 u_coeffs = make_constant_coeffs(n_basis, uniform_conserved);
+
+    const auto& boundary_faces = mesh->get_boundary_face_data();
+    ASSERT_FALSE(boundary_faces.empty());
+
+    const double gas_constant = weak_form->get_gas_constant();
+    const double rho_bc = rho0;  // density extrapolated from the (uniform) interior
+    const double E_target = rho_bc * gas_constant * T_wall / (gamma - 1.0);  // zero kinetic term
+    const double U3_interior = uniform_conserved[3];
+
+    for (const auto& face : boundary_faces) {
+        const auto& face_data = mesh->get_element_face_data(face.elem_L, face.face_L);
+        auto residual = weak_form->viscous_boundary_face_residual(face.elem_L, u_coeffs, face_data,
+                                                                  face.bc_euler, space);
+        double face_length = face_data.at("length")(0, 0);
+        double sigma = weak_form->compute_penalty_parameter(space->get_order(), face_length);
+        double expected_penalty3 = sigma * (E_target - U3_interior);
+        ASSERT_NE(expected_penalty3, 0.0) << "test must exercise a genuinely nonzero target";
+
+        const DView2& weights = face_data.at("weights");
+        const DView2& phi = face_data.at("phi");
+        int n_quad = static_cast<int>(weights.extent(0));
+        for (int i = 0; i < n_basis; ++i) {
+            double expected = 0.0;
+            for (int q = 0; q < n_quad; ++q) {
+                double w_q = weights(q, 0) * face_length * 0.5;
+                expected += w_q * phi(q, i) * expected_penalty3;
+            }
+            EXPECT_NEAR(residual(i, 3), expected, 1e-10);
+        }
+    }
+}
+
+TEST(NavierStokesWeakFormulationTest,
+     WallMomentumFluxDiagnosticMatchesHandDerivedConsistencyAndPenalty) {
     // Diagnostic-only compute_wall_momentum_flux_diagnostic, added to validate a computed wall-
     // bounded flow's wall shear against the ACTUAL discrete SIPG flux (consistency + penalty)
     // rather than a naive pointwise mu*du/dy estimate. Uniform interior velocity (u0, zero

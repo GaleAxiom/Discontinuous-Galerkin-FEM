@@ -18,9 +18,10 @@ BodyForcedKOmegaSSTWeakFormulation::BodyForcedKOmegaSSTWeakFormulation(
                                std::move(wall_distance), constants),
       force_x_(force_x) {}
 
-DView2 BodyForcedKOmegaSSTWeakFormulation::volume_residual(
-    int elem_id, const DView2& u_coeffs_elem, const std::map<std::string, DView2>& elem_data,
-    std::shared_ptr<DGSpace> dg_space) const {
+DView2
+BodyForcedKOmegaSSTWeakFormulation::volume_residual(int elem_id, const DView2& u_coeffs_elem,
+                                                    const std::map<std::string, DView2>& elem_data,
+                                                    std::shared_ptr<DGSpace> dg_space) const {
     DView2 R =
         KOmegaSSTWeakFormulation::volume_residual(elem_id, u_coeffs_elem, elem_data, dg_space);
 

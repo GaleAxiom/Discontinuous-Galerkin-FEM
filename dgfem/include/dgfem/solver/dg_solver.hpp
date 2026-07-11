@@ -308,6 +308,23 @@ public:
      */
     void set_timestep_controller(std::shared_ptr<TimestepController> controller);
 
+    /**
+     * @brief Optional per-step observer for solve_to_steady_state(...)'s residual history:
+     * fired every pseudo-step (not throttled by save_every, which is far too coarse for a
+     * genuine residual-decay analysis -- e.g. exponential-vs-power-law classification needs a
+     * dense, evenly-spaced history) right after residual_norm is computed, before the existing
+     * save_every-gated logging/frame-saving. Default nullptr -- zero behavior change for every
+     * existing caller that doesn't opt in. Exists so external validation code (see
+     * dgfem/solver/channel_flow_diagnostics.hpp's classify_residual_decay) can capture the
+     * history without solve_to_steady_state itself needing to know about storage/subsampling
+     * policy -- that's the callback body's job.
+     */
+    using ResidualStepCallback = std::function<void(
+        int step, double residual_norm, const std::vector<double>& residual_norm_per_var)>;
+    void set_residual_callback(ResidualStepCallback callback) {
+        residual_callback_ = std::move(callback);
+    }
+
 protected:
     CompressibleDGSolverBase(std::shared_ptr<DGMesh> mesh,
                              std::shared_ptr<EulerWeakFormulation> weak_form,
@@ -322,8 +339,14 @@ protected:
     // Per-element explicit-stability rate (1/dt), via the weak-form's compute_local_stability_
     // rate virtual chain -- shared by compute_max_cfl (global) and TimestepController-based
     // local time-stepping.
-    [[nodiscard]] std::vector<double> compute_local_stability_rates(
-        const StateVector& u_coeffs) const;
+    [[nodiscard]] std::vector<double>
+    compute_local_stability_rates(const StateVector& u_coeffs) const;
+    // Per-element diagonal source-term linearization, via the weak-form's
+    // compute_source_jacobian_diag virtual chain -- feeds ResidualContext::
+    // source_jacobian_diag_func for PointImplicitTimeIntegrator (and any future scheme that
+    // wants it). Structurally identical to compute_local_stability_rates above.
+    [[nodiscard]] std::vector<DynVec>
+    compute_source_jacobian_diag(const StateVector& u_coeffs) const;
     [[nodiscard]] std::vector<DView2>
     run_time_integration(std::function<DynVec(const Vec2&)> initial_condition, double T_final,
                          double dt, int save_every);
@@ -339,7 +362,7 @@ protected:
      */
     [[nodiscard]] std::vector<DView2>
     solve_to_steady_state(std::function<DynVec(const Vec2&)> initial_condition, int max_steps,
-                         double residual_tol, int save_every = 1, double target_cfl = 1.0);
+                          double residual_tol, int save_every = 1, double target_cfl = 1.0);
     [[nodiscard]] std::pair<double, double>
     compute_density_range(const StateVector& u_coeffs) const;
 
@@ -358,6 +381,7 @@ private:
 
     mutable std::shared_ptr<TimeIntegrator> time_integrator_;
     std::shared_ptr<TimestepController> timestep_controller_;
+    ResidualStepCallback residual_callback_;
     std::shared_ptr<TroubledCellIndicator> troubled_cell_indicator_;
     std::shared_ptr<ReconstructionTechnique> reconstruction_technique_;
 

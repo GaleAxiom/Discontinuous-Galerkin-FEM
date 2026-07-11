@@ -97,3 +97,44 @@ TEST(KOmegaSSTModelTest, OmegaCrossDiffusionSourceMatchesHandComputedValue) {
     // f1=1.0 (fully inner/near-wall) must zero the cross-diffusion term entirely.
     EXPECT_NEAR(sst_omega_cross_diffusion_source(1.0, 1.0, 2.0, 3.0, 0.856), 0.0, 1e-12);
 }
+
+// --- SST-V (vorticity source term) variant, matching NASA's Turbulence Modeling Resource:
+// https://tmbwg.github.io/turbmodels/sst.html#sst-v ---
+
+TEST(KOmegaSSTModelTest, VorticityMagnitudeDistinguishesRotationFromPureStraining) {
+    // Pure shear du/dy=2, dv/dx=0: Omega=|0-2|=2 (same du/dy as
+    // StrainRateMagnitudePureShearAndPureExtension's S=2 case -- simple shear has S==Omega,
+    // the classic case where the two formulations coincide).
+    EXPECT_NEAR(sst_vorticity_magnitude(2.0, 0.0), 2.0, 1e-12);
+    // Rigid-body rotation du/dy=1, dv/dx=-1 (S_xy=0, so strain rate S=0 entirely): vorticity is
+    // nonzero, Omega=|-1-1|=2 -- the key qualitative difference from strain rate this variant is
+    // built around.
+    EXPECT_NEAR(sst_vorticity_magnitude(1.0, -1.0), 2.0, 1e-12);
+    // Pure straining du/dy=1, dv/dx=1 (S_xy=1, nonzero strain rate): vorticity is exactly zero,
+    // Omega=|1-1|=0 -- the mirror-image case.
+    EXPECT_NEAR(sst_vorticity_magnitude(1.0, 1.0), 0.0, 1e-12);
+}
+
+TEST(KOmegaSSTModelTest, ProductionVUsesTwentyXCapNotTenX) {
+    // mu_t=100, vorticity=10 -> raw P=100*100=10000. NASA's documented cap is
+    // 20*beta_star*rho*k*omega = 20*0.09*1*1*1 = 1.8 -- clamped there, NOT to
+    // sst_production's 10x cap (0.9) for the same inputs (confirmed below to differ).
+    EXPECT_NEAR(sst_production_v(100.0, 10.0, 0.09, 1.0, 1.0, 1.0), 1.8, 1e-12);
+    EXPECT_NEAR(sst_production(100.0, 10.0, 0.09, 1.0, 1.0, 1.0), 0.9, 1e-12);
+
+    // Below the cap: mu_t=0.1, vorticity=2 -> P=0.1*4=0.4; limit=20*0.09*1*1*10=18.0 ->
+    // unclamped, matches the raw value exactly.
+    EXPECT_NEAR(sst_production_v(0.1, 2.0, 0.09, 1.0, 1.0, 10.0), 0.4, 1e-12);
+}
+
+TEST(KOmegaSSTModelTest, ProductionOmegaVIsUncappedUnlikeTheDefaultClassFormula) {
+    // gamma=0.5, rho=1, vorticity=3: P_omega = 0.5*1*9 = 4.5, exactly, regardless of magnitude
+    // (NASA's page: "the omega-equation uses the full production term without explicit
+    // capping") -- contrast with sst_production_omega, which WOULD cap an equivalently large
+    // strain-rate-based production term.
+    EXPECT_NEAR(sst_production_omega_v(0.5, 1.0, 3.0), 4.5, 1e-12);
+
+    // A huge vorticity must NOT be capped (this is the point of the test): P_omega scales
+    // exactly as gamma*rho*Omega^2 with no upper bound.
+    EXPECT_NEAR(sst_production_omega_v(0.5, 1.0, 1000.0), 0.5 * 1000.0 * 1000.0, 1e-6);
+}

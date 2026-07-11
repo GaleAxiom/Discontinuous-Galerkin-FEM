@@ -36,10 +36,19 @@ add_executable(dgfem_tests
     solver/smooth_advection_limiter_test.cpp
     solver/n_vars_generalization_test.cpp
     solver/wall_distance_test.cpp
+    solver/dns_reference_data_test.cpp
+    solver/channel_flow_diagnostics_test.cpp
     solver/k_omega_sst_model_test.cpp
     solver/k_omega_sst_weak_formulation_test.cpp
+    solver/k_omega_sst_log_weak_formulation_test.cpp
+    solver/k_omega_sst_v_weak_formulation_test.cpp
     solver/body_forced_k_omega_sst_weak_formulation_test.cpp
     solver/local_stability_rate_test.cpp
+    solver/point_implicit_time_integrator_test.cpp
+    solver/convergence_analysis_test.cpp
+    solver/spalart_allmaras_model_test.cpp
+    solver/spalart_allmaras_weak_formulation_test.cpp
+    solver/body_forced_spalart_allmaras_weak_formulation_test.cpp
     boundary/boundary_conditions_test.cpp
     utils/kokkos_math_test.cpp
     utils/mesh_creation_test.cpp

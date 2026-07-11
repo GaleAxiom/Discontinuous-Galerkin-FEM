@@ -59,10 +59,11 @@ std::vector<DView2> scale(double alpha, const std::vector<DView2>& a) {
 
 }  // namespace
 
-std::vector<DView2> SSPRK3TimeIntegrator::step(
-    const std::vector<DView2>& u_n, const std::vector<double>& dt,
-    std::function<std::vector<DView2>(const std::vector<DView2>&)> rhs_func,
-    std::function<std::vector<DView2>(const std::vector<DView2>&)> limiter_func) const {
+std::vector<DView2> SSPRK3TimeIntegrator::step(const std::vector<DView2>& u_n,
+                                               const std::vector<double>& dt,
+                                               const ResidualContext& ctx) const {
+    const auto& rhs_func = ctx.rhs_func;
+    const auto& limiter_func = ctx.limiter_func;
     auto apply_post_stage = [&](const std::vector<DView2>& u) {
         return limiter_func ? limiter_func(u) : u;
     };

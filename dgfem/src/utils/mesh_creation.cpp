@@ -9,6 +9,7 @@
 
 #include <optional>
 
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 
@@ -200,6 +201,104 @@ std::shared_ptr<DGMesh> MeshCreator::create_cylinder_channel_mesh(double length,
     return create_dg_mesh_from_gmsh();
 }
 
+std::shared_ptr<DGMesh> MeshCreator::create_flat_plate_leading_edge_mesh(
+    double x_le, double x_te, double xmin, double xmax, double ymax, double dx_upstream,
+    double dx_wall, double dx_downstream, int n_y, double y_grading_coef) {
+    std::vector<std::string> existing_models;
+    gmsh::model::list(existing_models);
+    if (!existing_models.empty()) {
+        gmsh::clear();
+    }
+
+    gmsh::model::add("flat_plate_leading_edge_mesh");
+
+    setup_flat_plate_leading_edge_geometry(x_le, x_te, xmin, xmax, ymax, dx_upstream, dx_wall,
+                                           dx_downstream, n_y, y_grading_coef);
+
+    configure_mesh_generation(false);
+    gmsh::model::mesh::generate(2);
+
+    return create_dg_mesh_from_gmsh();
+}
+
+void MeshCreator::setup_flat_plate_leading_edge_geometry(double x_le, double x_te, double xmin,
+                                                         double xmax, double ymax,
+                                                         double dx_upstream, double dx_wall,
+                                                         double dx_downstream, int n_y,
+                                                         double y_grading_coef) {
+    const int nx_up = std::max(1, static_cast<int>((x_le - xmin) / dx_upstream));
+    const int nx_wall = std::max(1, static_cast<int>((x_te - x_le) / dx_wall));
+    const int nx_down = std::max(1, static_cast<int>((xmax - x_te) / dx_downstream));
+    const int nx_total = nx_up + nx_wall + nx_down;
+
+    // Six corner/junction points, ymin fixed at 0 (the plate/symmetry plane).
+    int p1 = gmsh::model::geo::addPoint(xmin, 0.0, 0, dx_upstream);
+    int p2 = gmsh::model::geo::addPoint(x_le, 0.0, 0, dx_wall);
+    int p3 = gmsh::model::geo::addPoint(x_te, 0.0, 0, dx_wall);
+    int p4 = gmsh::model::geo::addPoint(xmax, 0.0, 0, dx_downstream);
+    int p5 = gmsh::model::geo::addPoint(xmax, ymax, 0, dx_downstream);
+    int p6 = gmsh::model::geo::addPoint(xmin, ymax, 0, dx_upstream);
+
+    // Bottom edge split into three physically-distinct segments (upstream symmetry / wall /
+    // downstream symmetry), left to right -- unlike setup_rectangular_geometry's single Bottom
+    // curve, this is the whole point of this geometry.
+    int l_up = gmsh::model::geo::addLine(p1, p2);     // UpstreamSymmetry
+    int l_wall = gmsh::model::geo::addLine(p2, p3);   // Wall (no-slip)
+    int l_down = gmsh::model::geo::addLine(p3, p4);   // DownstreamSymmetry
+    int l_right = gmsh::model::geo::addLine(p4, p5);  // Right (outflow), ymin -> ymax
+    int l_top = gmsh::model::geo::addLine(p5, p6);    // Top (symmetry)
+    // Left is ALSO built ymin -> ymax (p1->p6), the SAME direction as l_right, then traversed
+    // as -l_left in the curve loop below -- matching setup_rectangular_geometry's established,
+    // verified convention exactly. That function's own comment documents why: a "reciprocal
+    // coefficient on the reversed curve" trick was tried first for this exact opposite-direction
+    // scenario and produced numerically inconsistent y-node placement between the two graded
+    // verticals; giving both curves identical parametrization direction and coefficient is the
+    // only confirmed-correct way to get bit-identical y-node placement on both sides.
+    int l_left = gmsh::model::geo::addLine(p1, p6);  // Left (inflow), ymin -> ymax
+
+    int cl = gmsh::model::geo::addCurveLoop({l_up, l_wall, l_down, l_right, l_top, -l_left});
+    int surf = gmsh::model::geo::addPlaneSurface({cl});
+
+    // Streamwise (bottom + top) divisions -- top must carry the SAME total division count as
+    // the three bottom segments combined for the transfinite surface to close consistently.
+    gmsh::model::geo::mesh::setTransfiniteCurve(l_up, nx_up + 1);
+    gmsh::model::geo::mesh::setTransfiniteCurve(l_wall, nx_wall + 1);
+    gmsh::model::geo::mesh::setTransfiniteCurve(l_down, nx_down + 1);
+    gmsh::model::geo::mesh::setTransfiniteCurve(l_top, nx_total + 1);
+
+    // Wall-normal divisions, clustered toward y=0 -- both curves go ymin->ymax, so the SAME
+    // "Progression" 1/y_grading_coef clusters toward ymin identically on both sides.
+    gmsh::model::geo::mesh::setTransfiniteCurve(l_right, n_y + 1, "Progression",
+                                                1.0 / y_grading_coef);
+    gmsh::model::geo::mesh::setTransfiniteCurve(l_left, n_y + 1, "Progression",
+                                                1.0 / y_grading_coef);
+
+    // Six boundary curves -> explicit 4 logical corners needed for the transfinite surface
+    // (p1->p4 via the three bottom curves is treated as ONE logical side).
+    gmsh::model::geo::mesh::setTransfiniteSurface(surf, "Left", {p1, p4, p5, p6});
+    gmsh::model::geo::mesh::setRecombine(2, surf);
+
+    gmsh::model::geo::synchronize();
+
+    gmsh::model::addPhysicalGroup(2, {surf}, 1);
+    gmsh::model::addPhysicalGroup(1, {l_up}, 2);
+    gmsh::model::addPhysicalGroup(1, {l_wall}, 3);
+    gmsh::model::addPhysicalGroup(1, {l_down}, 4);
+    gmsh::model::addPhysicalGroup(1, {l_right}, 5);
+    gmsh::model::addPhysicalGroup(1, {l_top}, 6);
+    gmsh::model::addPhysicalGroup(1, {l_left}, 7);
+
+    gmsh::model::setPhysicalName(2, 1, "Domain");
+    gmsh::model::setPhysicalName(1, 2, "UpstreamSymmetry");
+    gmsh::model::setPhysicalName(1, 3, "Wall");
+    gmsh::model::setPhysicalName(1, 4, "DownstreamSymmetry");
+    gmsh::model::setPhysicalName(1, 5, "Right");
+    gmsh::model::setPhysicalName(1, 6, "Top");
+    gmsh::model::setPhysicalName(1, 7, "Left");
+
+    gmsh::model::geo::synchronize();
+}
+
 std::shared_ptr<DGMesh> MeshCreator::create_dg_mesh_from_gmsh() {
     DView2 vertices;
     IView2 elements;
@@ -257,20 +356,20 @@ void MeshCreator::setup_rectangular_geometry(double xmin, double xmax, double ym
         // geometric series numerically degenerates (confirmed via a probe: coef=2 with ny=40
         // collapsed 39 of 40 points to within double-precision noise of y=0).
         switch (y_grading) {
-            case MeshGrading::Uniform:
-                gmsh::model::geo::mesh::setTransfiniteCurve(l2, ny + 1);
-                gmsh::model::geo::mesh::setTransfiniteCurve(l4, ny + 1);
-                break;
-            case MeshGrading::ProgressionToBottom:
-                gmsh::model::geo::mesh::setTransfiniteCurve(l2, ny + 1, "Progression",
-                                                            1.0 / y_grading_coef);
-                gmsh::model::geo::mesh::setTransfiniteCurve(l4, ny + 1, "Progression",
-                                                            1.0 / y_grading_coef);
-                break;
-            case MeshGrading::BilateralBump:
-                gmsh::model::geo::mesh::setTransfiniteCurve(l2, ny + 1, "Bump", y_grading_coef);
-                gmsh::model::geo::mesh::setTransfiniteCurve(l4, ny + 1, "Bump", y_grading_coef);
-                break;
+        case MeshGrading::Uniform:
+            gmsh::model::geo::mesh::setTransfiniteCurve(l2, ny + 1);
+            gmsh::model::geo::mesh::setTransfiniteCurve(l4, ny + 1);
+            break;
+        case MeshGrading::ProgressionToBottom:
+            gmsh::model::geo::mesh::setTransfiniteCurve(l2, ny + 1, "Progression",
+                                                        1.0 / y_grading_coef);
+            gmsh::model::geo::mesh::setTransfiniteCurve(l4, ny + 1, "Progression",
+                                                        1.0 / y_grading_coef);
+            break;
+        case MeshGrading::BilateralBump:
+            gmsh::model::geo::mesh::setTransfiniteCurve(l2, ny + 1, "Bump", y_grading_coef);
+            gmsh::model::geo::mesh::setTransfiniteCurve(l4, ny + 1, "Bump", y_grading_coef);
+            break;
         }
         gmsh::model::geo::mesh::setTransfiniteCurve(l3, nx + 1);
         gmsh::model::geo::mesh::setTransfiniteSurface(surf);

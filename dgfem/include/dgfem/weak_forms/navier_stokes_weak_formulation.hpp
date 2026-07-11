@@ -79,22 +79,37 @@ public:
     // multiplicatively-combining effects (Hesthaven & Warburton), not the same factor twice.
     // mu_eff = mu_ + mu_t reuses compute_local_mu_t so this stays consistent with whatever
     // effective diffusivity the actual residual/penalty use, rather than re-deriving it.
-    [[nodiscard]] double compute_local_stability_rate(
-        int elem_id, const DView2& u_coeffs_elem, const std::map<std::string, DView2>& elem_data,
-        std::shared_ptr<DGSpace> dg_space, double h_elem) const override;
+    [[nodiscard]] double
+    compute_local_stability_rate(int elem_id, const DView2& u_coeffs_elem,
+                                 const std::map<std::string, DView2>& elem_data,
+                                 std::shared_ptr<DGSpace> dg_space, double h_elem) const override;
 
     // Diagnostic-only wall-shear flux (consistency + penalty, see base class docs) -- real
     // implementation, matching viscous_boundary_face_residual's NO_SLIP_WALL formula exactly
     // (read-only re-derivation, doesn't touch or share state with the actual residual path).
     // Returns {0, 0} for any boundary condition type other than NO_SLIP_WALL.
-    [[nodiscard]] std::pair<double, double> compute_wall_momentum_flux_diagnostic(
-        int elem_id, const DView2& u_coeffs_elem, const std::map<std::string, DView2>& face_data,
-        std::shared_ptr<BoundaryConditionEuler> bc,
-        std::shared_ptr<DGSpace> dg_space) const override;
+    [[nodiscard]] std::pair<double, double>
+    compute_wall_momentum_flux_diagnostic(int elem_id, const DView2& u_coeffs_elem,
+                                          const std::map<std::string, DView2>& face_data,
+                                          std::shared_ptr<BoundaryConditionEuler> bc,
+                                          std::shared_ptr<DGSpace> dg_space) const override;
 
     [[nodiscard]] double get_dynamic_viscosity() const noexcept { return mu_; }
     [[nodiscard]] double get_prandtl() const noexcept { return prandtl_; }
     [[nodiscard]] double get_turbulent_prandtl() const noexcept { return turbulent_prandtl_; }
+    [[nodiscard]] double get_gas_constant() const noexcept { return gas_constant_; }
+
+    // Diagnostic-only public accessor for the (possibly-overridden) eddy-viscosity hook, needed
+    // by external validation code that must reproduce mu_t at a point without reaching into
+    // private residual-assembly machinery. Ordinary virtual dispatch: returns 0 for plain
+    // NavierStokesWeakFormulation, the real Menter mu_t for KOmegaSSTWeakFormulation and its
+    // subclasses. Same "diagnostic-only re-derivation" idiom as
+    // compute_wall_momentum_flux_diagnostic above.
+    [[nodiscard]] double compute_turbulent_viscosity_diagnostic(int elem_id, double rho, double k,
+                                                                double omega,
+                                                                double strain_rate) const {
+        return get_turbulent_viscosity(elem_id, rho, k, omega, strain_rate);
+    }
 
 protected:
     struct PrimitiveGradientData {
@@ -153,8 +168,14 @@ private:
     // genuine, dt-independent SIPG stability violation -- confirmed as the root cause of the
     // turbulent Couette flow example's t~0.59 divergence (halving dt barely delayed onset,
     // ruling out a stiffness/CFL explanation).
-    [[nodiscard]] double compute_local_mu_t(int elem_id, const DynVec& U,
-                                            const GradUDyn& grad_U) const;
+    //
+    // virtual (no override anywhere yet -- zero behavior change for every existing caller/
+    // subclass): a log-space k-omega SST variant needs to reinterpret index 5 as rho*ln(omega)
+    // rather than rho*omega before computing mu_t, since this base implementation reads U[5]
+    // directly as rho*omega. Making the seam virtual here is far less invasive than duplicating
+    // the entire mean-flow viscous-stress path in that variant.
+    [[nodiscard]] virtual double compute_local_mu_t(int elem_id, const DynVec& U,
+                                                    const GradUDyn& grad_U) const;
 
     double mu_;
     double prandtl_;

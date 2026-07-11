@@ -10,8 +10,9 @@
 #include "dgfem/weak_forms/navier_stokes_weak_formulation.hpp"
 
 #include <cmath>
-
 #include <cstdint>
+
+#include <limits>
 #include <vector>
 
 namespace dgfem {
@@ -92,9 +93,38 @@ public:
     // always (max sigma is sigma_k2=1.0), so it is provably never tighter than the mean-flow
     // viscous rate the base class already includes. See the .cpp for why the previous
     // operator-split point-implicit destruction treatment was removed.
-    [[nodiscard]] double compute_local_stability_rate(
-        int elem_id, const DView2& u_coeffs_elem, const std::map<std::string, DView2>& elem_data,
-        std::shared_ptr<DGSpace> dg_space, double h_elem) const override;
+    [[nodiscard]] double
+    compute_local_stability_rate(int elem_id, const DView2& u_coeffs_elem,
+                                 const std::map<std::string, DView2>& elem_data,
+                                 std::shared_ptr<DGSpace> dg_space, double h_elem) const override;
+
+    // d(source_v)/d(u_v) for the k/omega destruction terms: diag[4] = -beta_star*omega,
+    // diag[5] = -2*beta_max*omega (beta_max = max(beta1,beta2), the same conservative bound
+    // compute_local_stability_rate uses for its rate_omega), plus the wall-omega-relaxation
+    // lambda term folded into diag[5] wherever has_wall_omega_relaxation is set -- the exact same
+    // quadrature-point reduction compute_local_stability_rate already performs, just keeping the
+    // k/omega contributions separate instead of combining them into one scalar CFL rate. Indices
+    // 0-3 (mean flow) are always 0 -- Euler/NS have no reactive source of their own.
+    [[nodiscard]] DynVec
+    compute_source_jacobian_diag(int elem_id, const DView2& u_coeffs_elem,
+                                 const std::map<std::string, DView2>& elem_data,
+                                 std::shared_ptr<DGSpace> dg_space) const override;
+
+    /**
+     * @brief Upper ceiling on the pointwise k value read by every source-term evaluation,
+     * alongside the existing realizability FLOOR (k=max(k_raw,0), unconditional, unaffected by
+     * this). Default: effectively no ceiling (std::numeric_limits<double>::max()), zero behavior
+     * change unless a caller opts in -- see KOmegaSSTVWeakFormulation::set_k_ceiling's fuller
+     * doc comment for the complete rationale (a real, Opus-reviewed fix for a positive-eigenvalue
+     * k-production-cap runaway confirmed on the NASA flat-plate case's leading-edge singularity).
+     * This class's OWN production cap is 10x (not SST-V's 20x, see sst_production), giving a
+     * gentler but still-positive +9*beta_star*rho*omega*k capped-regime source -- the same
+     * mechanism, confirmed reproducing (at a higher Reynolds number than this class had
+     * previously been stress-tested at) on a periodic channel-flow validation case with NO
+     * leading edge or other geometric singularity at all, i.e. this vulnerability is generic to
+     * the capped-production formula itself, not specific to a BC singularity.
+     */
+    void set_k_ceiling(double ceiling) { k_ceiling_ = ceiling; }
 
 protected:
     // Menter eddy viscosity mu_t = rho*a1*k / max(a1*omega, S*F2) -- overrides the base class's
@@ -104,9 +134,22 @@ protected:
     [[nodiscard]] double get_turbulent_viscosity(int elem_id, double rho, double k, double omega,
                                                  double strain_rate) const override;
 
-private:
+    // protected (not private): a log-space (psi = ln(omega)) SST variant subclasses this class
+    // specifically to reuse wall_distance_/constants_/get_turbulent_viscosity unchanged, only
+    // overriding the residual-assembly functions that touch omega's own state representation.
+    // Zero behavior change for this class itself (still only reachable via this class's own
+    // methods, exactly as before).
     std::vector<double> wall_distance_;
     SSTModelConstants constants_;
+    double k_ceiling_ = std::numeric_limits<double>::max();
+
+    // protected (not private): the SST-V variant (KOmegaSSTVWeakFormulation) subclasses this
+    // class specifically to reuse this exact first-cell wall-omega relaxation mechanism
+    // unchanged -- it is, byte-for-byte, the same prescription NASA's Turbulence Modeling
+    // Resource documents for SST-V's wall boundary condition (omega_wall = 10*(6*nu)/
+    // (beta1*Delta_d1^2), see https://tmbwg.github.io/turbmodels/sst.html#sst-v), so there is no
+    // reason to reimplement it. Zero behavior change for this class itself.
+    //
     // Wall-adjacent element flags for the first-cell omega treatment (see set_wall_adjacency);
     // empty = treatment disabled.
     std::vector<std::uint8_t> wall_adjacent_;

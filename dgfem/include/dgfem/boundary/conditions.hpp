@@ -7,6 +7,8 @@
 
 #include "dgfem/kokkos_math.hpp"
 
+#include <optional>
+
 #include <functional>
 #include <memory>
 
@@ -120,11 +122,22 @@ public:
 
     [[nodiscard]] BCTypeEuler get_type() const noexcept { return type_; }
 
+    // Opt-in isothermal-wall target, consumed only by NavierStokesWeakFormulation::
+    // viscous_boundary_face_residual's NO_SLIP_WALL branch. Unset by default, which preserves
+    // today's adiabatic (zero heat flux) wall treatment for every existing construction site --
+    // set this to give the energy equation's SIPG penalty a genuine Dirichlet target
+    // (rho_interior*R*T_wall + wall kinetic energy) instead of a zeroed penalty.
+    void set_isothermal_wall_temperature(double temperature) { wall_temperature_ = temperature; }
+    [[nodiscard]] std::optional<double> get_isothermal_wall_temperature() const noexcept {
+        return wall_temperature_;
+    }
+
 private:
     BCTypeEuler type_;
     DynVec constant_value_ = DynVec(4);
     std::function<DynVec(const Vec2&)> function_value_;
     bool is_function_;
+    std::optional<double> wall_temperature_;
 };
 
 // Convenience factory functions

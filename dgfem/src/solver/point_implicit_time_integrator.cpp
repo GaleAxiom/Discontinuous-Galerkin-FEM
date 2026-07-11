@@ -1,0 +1,100 @@
+/**
+ * @file point_implicit_time_integrator.cpp
+ * @brief Implementation of PointImplicitTimeIntegrator (point-implicit SSP-RK3).
+ */
+
+#include "dgfem/solver/point_implicit_time_integrator.hpp"
+
+#include <algorithm>
+
+namespace dgfem {
+
+namespace {
+
+// One point-implicit-corrected Shu-Osher sub-step: result = prev + dt_local[e]*R[e]/denom,
+// where denom = max(1 - dt_local[e]*J[e][v], 1.0) per (element, variable) -- J empty means "no
+// Jacobian info", i.e. denom == 1 everywhere, which makes this identical to plain
+// prev + dt_local*R (the same add_scaled_local time_integrator_base.cpp's SSP-RK3 uses).
+std::vector<DView2> corrected_sub_step(const std::vector<DView2>& prev,
+                                       const std::vector<double>& dt_local,
+                                       const std::vector<DView2>& R, const std::vector<DynVec>& J) {
+    std::vector<DView2> result(prev.size());
+    for (size_t e = 0; e < prev.size(); ++e) {
+        const int n_basis = static_cast<int>(prev[e].extent(0));
+        const int n_vars = static_cast<int>(prev[e].extent(1));
+        result[e] = DView2("pi_tmp", n_basis, n_vars);
+        for (int v = 0; v < n_vars; ++v) {
+            const double j_v = J.empty() ? 0.0 : J[e][v];
+            const double denom = std::max(1.0 - dt_local[e] * j_v, 1.0);
+            for (int i = 0; i < n_basis; ++i) {
+                result[e](i, v) = prev[e](i, v) + dt_local[e] * R[e](i, v) / denom;
+            }
+        }
+    }
+    return result;
+}
+
+// result = alpha*a + beta*b, per element (plain scalar Shu-Osher blend coefficients -- NOT
+// timestep-related, must stay uniform regardless of local vs. global dt, exactly matching
+// time_integrator_base.cpp's add_scaled_scalar).
+std::vector<DView2> blend(double alpha, const std::vector<DView2>& a, double beta,
+                          const std::vector<DView2>& b) {
+    std::vector<DView2> result(a.size());
+    for (size_t e = 0; e < a.size(); ++e) {
+        result[e] = DView2("pi_tmp", a[e].extent(0), a[e].extent(1));
+        for (int i = 0; i < static_cast<int>(a[e].extent(0)); ++i) {
+            for (int j = 0; j < static_cast<int>(a[e].extent(1)); ++j) {
+                result[e](i, j) = alpha * a[e](i, j) + beta * b[e](i, j);
+            }
+        }
+    }
+    return result;
+}
+
+std::vector<double> scale_dt(double alpha, const std::vector<double>& dt) {
+    std::vector<double> result(dt.size());
+    for (size_t e = 0; e < dt.size(); ++e) {
+        result[e] = alpha * dt[e];
+    }
+    return result;
+}
+
+}  // namespace
+
+std::vector<DView2> PointImplicitTimeIntegrator::step(const std::vector<DView2>& u_n,
+                                                      const std::vector<double>& dt,
+                                                      const ResidualContext& ctx) const {
+    const auto& rhs_func = ctx.rhs_func;
+    const auto& limiter_func = ctx.limiter_func;
+    const auto& jac_func = ctx.source_jacobian_diag_func;
+    auto apply_post_stage = [&](const std::vector<DView2>& u) {
+        return limiter_func ? limiter_func(u) : u;
+    };
+    auto jacobian_at = [&](const std::vector<DView2>& u) -> std::vector<DynVec> {
+        return jac_func ? jac_func(u) : std::vector<DynVec>{};
+    };
+
+    // Stage 1: u^(1) = u^n + dt*L(u^n), corrected in place at THIS stage's own dt.
+    std::vector<DView2> R1 = rhs_func(u_n);
+    std::vector<DynVec> J1 = jacobian_at(u_n);
+    std::vector<DView2> u1 = apply_post_stage(corrected_sub_step(u_n, dt, R1, J1));
+
+    // Stage 2: u^(2) = 3/4*u^n + 1/4*u^(1) + 1/4*dt*L(u^(1)), corrected at stage dt/4.
+    std::vector<DView2> R2 = rhs_func(u1);
+    std::vector<DynVec> J2 = jacobian_at(u1);
+    std::vector<double> dt_quarter = scale_dt(0.25, dt);
+    std::vector<DView2> u_blend2 = blend(0.75, u_n, 0.25, u1);
+    std::vector<DView2> u2 = apply_post_stage(corrected_sub_step(u_blend2, dt_quarter, R2, J2));
+
+    // Stage 3: u^(n+1) = 1/3*u^n + 2/3*u^(2) + 2/3*dt*L(u^(2)), corrected at stage 2/3*dt.
+    std::vector<DView2> R3 = rhs_func(u2);
+    std::vector<DynVec> J3 = jacobian_at(u2);
+    std::vector<double> dt_two_thirds = scale_dt(2.0 / 3.0, dt);
+    std::vector<DView2> u_blend3 = blend(1.0 / 3.0, u_n, 2.0 / 3.0, u2);
+    std::vector<DView2> u_np1 =
+        apply_post_stage(corrected_sub_step(u_blend3, dt_two_thirds, R3, J3));
+
+    return u_np1;
+}
+
+}  // namespace dgfem
