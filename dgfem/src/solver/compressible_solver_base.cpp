@@ -310,7 +310,8 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
         if ((step % std::max(save_every, 1)) == 0) {
             if (auto diag = time_integrator_->last_step_diagnostics()) {
                 std::ostringstream oss_diag;
-                oss_diag << "  [integrator diagnostics] converged=" << (diag->converged ? "true" : "false")
+                oss_diag << "  [integrator diagnostics] converged="
+                         << (diag->converged ? "true" : "false")
                          << ", newton_iters=" << diag->newton_iters
                          << ", min_line_search_alpha=" << diag->min_line_search_alpha;
                 log(Stage::TimeStep, oss_diag.str());

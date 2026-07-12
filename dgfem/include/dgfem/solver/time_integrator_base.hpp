@@ -14,8 +14,9 @@
 
 #include "dgfem/kokkos_math.hpp"
 
-#include <functional>
 #include <optional>
+
+#include <functional>
 #include <string>
 #include <vector>
 

@@ -88,7 +88,8 @@ TEST(ImplicitEulerNewtonTimeIntegratorTest, ConvergesLinearImplicitSystemInVeryF
     EXPECT_LE(diag->newton_iters, 2);
 }
 
-TEST(ImplicitEulerNewtonTimeIntegratorTest, FdProbeNeverEvaluatesResidualAtInfeasibleTurbulenceState) {
+TEST(ImplicitEulerNewtonTimeIntegratorTest,
+     FdProbeNeverEvaluatesResidualAtInfeasibleTurbulenceState) {
     // Core regression test: var 1 starts at a near-zero value, mimicking Spalart-Allmaras's
     // nu_tilde right at the wall BC. max_physical_step enforces var1 >= 0. rhs_func asserts
     // (via a captured flag) that it is NEVER called with var1 < 0 -- neither by the FD probe nor
@@ -187,6 +188,108 @@ TEST(ImplicitEulerNewtonTimeIntegratorTest, LineSearchRejectsAResidualIncreasing
     auto diag = integrator.last_step_diagnostics();
     ASSERT_TRUE(diag.has_value());
     EXPECT_LT(diag->min_line_search_alpha, 1.0);
+}
+
+TEST(ImplicitEulerNewtonTimeIntegratorTest, ToleranceFloorUsesReferenceFromEarlierSteps) {
+    // Regression test for the tolerance-floor fix (jacobian_noise_floor_rel*g0_norm_reference_,
+    // see the header's doc comment): g0_norm_reference_ must be the LARGEST ||G(u_0)|| seen
+    // across EARLIER step() calls on this instance, updated AFTER (not before) each step's own
+    // tol is computed. A first step establishes a large reference; a second step with a much
+    // smaller residual should then converge in ZERO Newton iterations, because its own G0_norm is
+    // already below the reference-scaled floor. This is IMPOSSIBLE under the old bare
+    // newton_tol_rel*G0_norm formula alone: that term is, by construction, always strictly less
+    // than G0_norm itself for G0_norm>0, so it can never trigger an immediate zero-iteration
+    // convergence -- only the reference-scaled floor (using an EARLIER, larger step's residual)
+    // can.
+    constexpr double lambda = 1.0e6;
+    ImplicitEulerNewtonTimeIntegrator integrator;  // default config: jacobian_noise_floor_rel=1e-7
+    std::vector<double> dt{1.0};
+
+    ResidualContext ctx;
+    ctx.rhs_func = [](const std::vector<DView2>& u) {
+        std::vector<DView2> R(1, DView2("R", 1, 1));
+        R[0](0, 0) = -lambda * u[0](0, 0);
+        return R;
+    };
+
+    // Step 1: G0_norm = lambda*3.0 = 3e6 -- establishes g0_norm_reference_=3e6, so
+    // jacobian_noise_floor_rel*g0_norm_reference_ = 1e-7*3e6 = 0.3 for all FUTURE steps.
+    auto u_n1 = make_state({3.0});
+    ctx.rhs_at_u_n = ctx.rhs_func(u_n1);
+    auto result1 = integrator.step(u_n1, dt, ctx);
+    (void)result1;
+
+    // Step 2: G0_norm = lambda*1e-8 = 0.01, well below the 0.3 floor from step 1, but (trivially)
+    // always above newton_tol_rel*G0_norm itself (1e-4*0.01=1e-6) -- only converges in 0
+    // iterations if the reference-scaled floor is actually the binding term.
+    auto u_n2 = make_state({1e-8});
+    ctx.rhs_at_u_n = ctx.rhs_func(u_n2);
+    auto result2 = integrator.step(u_n2, dt, ctx);
+    (void)result2;
+
+    auto diag2 = integrator.last_step_diagnostics();
+    ASSERT_TRUE(diag2.has_value());
+    EXPECT_TRUE(diag2->converged);
+    EXPECT_EQ(diag2->newton_iters, 0);
+}
+
+TEST(ImplicitEulerNewtonTimeIntegratorTest,
+     NearBoundaryDofProbesBothDirectionsForCentralDifference) {
+    // Regression test for Fix 2 (central-difference near-wall Jacobian accuracy, mirroring SA's
+    // nu_tilde pinned near its wall BC): when choose_feasible_eps finds neither pure +eps nor
+    // -eps feasible, the Jacobian assembly must probe BOTH directions and central-difference
+    // across them, not shrink to one side and discard the other's information (the pre-fix
+    // behavior). Verified via EXACT expected probe values (not a magnitude heuristic, which would
+    // be ambiguous against real Newton/line-search steps that this tight synthetic feasibility
+    // box also constrains to a similarly tiny scale): a symmetric box forces alpha_plus=
+    // alpha_minus=0.5 exactly for the nominal fd_eps_rel=1e-8 probe at u_n=1.0, so the two probed
+    // values are analytically predictable to full double precision -- 1.0*(1 +- 0.5*0.99*1e-8) --
+    // and essentially impossible for an unrelated (real Newton/line-search) call to coincide with.
+    ImplicitEulerNewtonTimeIntegrator integrator;
+    auto u_n = make_state({1.0});
+    std::vector<double> dt{1.0};
+
+    constexpr double kU0 = 1.0;
+    constexpr double kFdEpsRel = 1.0e-8;  // matches Config::fd_eps_rel's default
+    constexpr double kNominalEps = kFdEpsRel * kU0;
+    constexpr double kBoxHalf = 0.5 * kNominalEps;
+    constexpr double kExpectedEpsFwd = kNominalEps * 0.5 * 0.99;
+    constexpr double kExpectedEpsBwd = -kNominalEps * 0.5 * 0.99;
+
+    bool saw_fwd_probe = false;
+    bool saw_bwd_probe = false;
+
+    ResidualContext ctx;
+    ctx.rhs_func = [&](const std::vector<DView2>& u) {
+        const double val = u[0](0, 0);
+        if (std::abs(val - (kU0 + kExpectedEpsFwd)) < 1e-15) {
+            saw_fwd_probe = true;
+        }
+        if (std::abs(val - (kU0 + kExpectedEpsBwd)) < 1e-15) {
+            saw_bwd_probe = true;
+        }
+        std::vector<DView2> R(1, DView2("R", 1, 1));
+        R[0](0, 0) = -0.5 * val;
+        return R;
+    };
+    ctx.rhs_at_u_n = ctx.rhs_func(u_n);
+    ctx.max_physical_step = [](const std::vector<DView2>& u, const std::vector<DView2>& delta) {
+        const double v0 = u[0](0, 0);
+        const double d0 = delta[0](0, 0);
+        if (d0 == 0.0) {
+            return 1.0;
+        }
+        // Symmetric box [kU0-kBoxHalf, kU0+kBoxHalf] -- tighter than the nominal FD eps on both
+        // sides, forcing choose_feasible_eps's central branch for probes near kU0.
+        const double room = (d0 > 0.0) ? (kU0 + kBoxHalf - v0) : (kU0 - kBoxHalf - v0);
+        const double alpha = room / d0;
+        return std::max(0.0, std::min(1.0, alpha));
+    };
+
+    auto result = integrator.step(u_n, dt, ctx);
+    (void)result;
+    EXPECT_TRUE(saw_fwd_probe);
+    EXPECT_TRUE(saw_bwd_probe);
 }
 
 TEST(ImplicitEulerNewtonTimeIntegratorTest, GetTypeReturnsImplicitEulerNewton) {

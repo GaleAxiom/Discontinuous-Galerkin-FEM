@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
         std::cout << "=== DGFEM Spalart-Allmaras Turbulent Channel Flow Example ===" << std::endl;
         std::cout << "  time_integrator = "
                   << (implicit_newton ? "ImplicitEulerNewton"
-                                     : (point_implicit ? "PointImplicit" : "SSPRK3 (default)"))
+                                      : (point_implicit ? "PointImplicit" : "SSPRK3 (default)"))
                   << std::endl;
 
         constexpr double gamma = 1.4;
