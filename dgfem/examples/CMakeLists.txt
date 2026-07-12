@@ -32,23 +32,13 @@ target_link_libraries(shear_flow_example dgfem)
 add_executable(couette_flow_example couette_flow_example.cpp)
 target_link_libraries(couette_flow_example dgfem)
 
-add_executable(turbulent_channel_flow_example turbulent_channel_flow_example.cpp)
-target_link_libraries(turbulent_channel_flow_example dgfem)
-
 # Wolf Dynamics "Guided Tutorial 1: Laminar-Turbulent Pipe" reproduced as a 2D planar periodic
 # channel (this codebase has no axisymmetric equation set) at the same Re=100 (laminar) and
 # Re=10000 (turbulent) targets.
 add_executable(pipe_gt1_laminar_example pipe_gt1_laminar_example.cpp)
 target_link_libraries(pipe_gt1_laminar_example dgfem)
 
-# Turbulent counterpart, at Re_tau=300 (derived from Re_bulk=10000 via Dean's correlation) using
-# the default (2003-revision, matching GT1's own printed OpenFOAM constants) KOmegaSSTWeakFormulation.
-# Confirmed converged: residual to ~5e-6, u+/y+ profile tracks the log-law closely in the log
-# layer (e.g. u+=15.12 vs log-law 15.17 at y+~60).
-add_executable(pipe_gt1_turbulent_example pipe_gt1_turbulent_example.cpp)
-target_link_libraries(pipe_gt1_turbulent_example dgfem)
-
-# Spalart-Allmaras (SA-noft2) counterpart of turbulent_channel_flow_example.cpp -- same Re_tau=180
+# Spalart-Allmaras (SA-noft2) counterpart of the (archived) turbulent_channel_flow_example -- same Re_tau=180
 # target, same mesh/BCs, for a direct comparison against the k-omega SST (raw and log-omega)
 # results already on record for that exact case.
 add_executable(pipe_gt1_sa_turbulent_example pipe_gt1_sa_turbulent_example.cpp)
@@ -60,5 +50,6 @@ target_link_libraries(euler_vortex_test dgfem)
 
 # Archived examples (taylor_green_test, von_karman_vortices_example, sod_shock_tube_example,
 # turbulent_flat_plate_example, scratch_flat_plate_graded_probe,
-# EXPERIMENTAL_nasa_flatplate_validation_example) live under examples/archive/ and are
+# EXPERIMENTAL_nasa_flatplate_validation_example, and the k-omega SST cases
+# turbulent_channel_flow_example, pipe_gt1_turbulent_example) live under examples/archive/ and are
 # intentionally not built.

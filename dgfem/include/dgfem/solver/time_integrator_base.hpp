@@ -15,6 +15,7 @@
 #include "dgfem/kokkos_math.hpp"
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -65,6 +66,43 @@ struct ResidualContext {
     /// first stage -- that would silently reintroduce the exact redundant assembly this field
     /// exists to eliminate. Every ResidualContext-building call site must set this explicitly.
     std::vector<DView2> rhs_at_u_n;
+
+    /// Optional: given a base state u and a proposed increment delta, return the largest
+    /// alpha in [0,1] such that (u + alpha*delta) stays physically realizable (rho>0, p>0,
+    /// k>=0, omega>0, nu_tilde>=0, ...) with a fraction-to-boundary margin, evaluated at every
+    /// quadrature point -- not just at the coefficients themselves, since a DG polynomial can
+    /// violate a bound strictly between nodes. nullptr (default) means "no limiter available",
+    /// which must be treated as "always returns 1.0" (no limiting) by any consumer -- so every
+    /// existing integrator that doesn't read this field is completely unaffected. Exists because
+    /// the SOLVER (which owns quadrature/reconstruction) can evaluate this; the integrator
+    /// cannot and should not duplicate that machinery. See CompressibleDGSolverBase::
+    /// compute_max_physical_step for the implementation.
+    std::function<double(const std::vector<DView2>& u, const std::vector<DView2>& delta)>
+        max_physical_step;
+
+    /// Optional: element_adjacency[e] lists e's direct face-neighbor element indices (periodic
+    /// wraparounds included, boundary/self entries excluded) -- the same single-hop coupling the
+    /// residual assembly itself uses (confirmed: interior-face residual terms only ever touch
+    /// elem_L/elem_R, never a neighbor-of-neighbor). Empty (default) means "not available": any
+    /// consumer must fall back to its non-colored path. Exists so an FD-Jacobian-based integrator
+    /// can build a distance-2 graph coloring of elements and perturb structurally-independent
+    /// DOFs simultaneously, cutting the number of full residual evaluations needed to assemble
+    /// one Jacobian from O(n_dofs) down to O(n_basis*n_vars*n_colors) -- the integrator has no
+    /// mesh access of its own, so the solver (which owns get_element_neighbors) populates this.
+    std::vector<std::vector<int>> element_adjacency;
+};
+
+/// Diagnostics an integrator MAY report about its most recently completed step(), for a caller
+/// (e.g. an adaptive CFL controller) that wants to react to how hard that step actually was --
+/// not just whether the residual dropped. Optional and additive: TimeIntegrator::
+/// last_step_diagnostics() defaults to std::nullopt, so any caller that doesn't ask for
+/// diagnostics (or any integrator, like SSPRK3TimeIntegrator, that doesn't produce them) is
+/// unaffected.
+struct StepDiagnostics {
+    bool converged = false;
+    int newton_iters = 0;
+    double min_line_search_alpha = 1.0;
+    double final_linear_residual = 0.0;
 };
 
 class TimeIntegrator {
@@ -78,6 +116,14 @@ public:
     [[nodiscard]] virtual std::vector<DView2> step(const std::vector<DView2>& u_n,
                                                    const std::vector<double>& dt,
                                                    const ResidualContext& ctx) const = 0;
+
+    // Diagnostics for the step() call just made, if the integrator has any to report (see
+    // StepDiagnostics's doc comment). Default nullopt -- SSPRK3TimeIntegrator/
+    // PointImplicitTimeIntegrator don't override this, so any caller checking it sees "no
+    // diagnostics available" and falls back to its existing (pre-this-feature) behavior.
+    [[nodiscard]] virtual std::optional<StepDiagnostics> last_step_diagnostics() const {
+        return std::nullopt;
+    }
 };
 
 class SSPRK3TimeIntegrator : public TimeIntegrator {

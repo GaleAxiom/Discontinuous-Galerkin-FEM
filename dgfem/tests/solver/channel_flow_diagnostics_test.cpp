@@ -14,7 +14,6 @@
 #include <dgfem/solver/channel_flow_diagnostics.hpp>
 #include <dgfem/solver/dg_solver.hpp>
 #include <dgfem/solver/dns_reference_data.hpp>
-#include <dgfem/weak_forms/k_omega_sst_weak_formulation.hpp>
 #include <dgfem/weak_forms/navier_stokes_weak_formulation.hpp>
 #include <dgfem/weak_forms/spalart_allmaras_weak_formulation.hpp>
 
@@ -295,93 +294,6 @@ TEST(ChannelFlowDiagnosticsTest, ZeroUTauIsHandledGracefully) {
     auto profile = make_profile_from_dns_table(0.018, 1.0e-4);
     auto result = compare_profile_to_dns(profile, 0.0, 1.0e-4, 1.0, 180.0);
     EXPECT_EQ(result.n_points_compared, 0);
-}
-
-// --- compute_turbulence_structure_diagnostics ---
-
-namespace {
-// Closed-form log-law-equilibrium k-omega SST profile (the same formulas used as ICs in
-// turbulent_channel_flow_example.cpp/pipe_gt1_turbulent_example.cpp): u from the log law,
-// k = u_tau^2/sqrt(beta_star) (constant equilibrium value), omega from the equilibrium relation
-// u_tau/(sqrt(beta_star)*karman*y). Used to validate the checker's arithmetic against known
-// closed-form equilibrium values, independent of any actual solve.
-std::vector<ChannelProfilePoint> make_equilibrium_profile(double u_tau, double mu, double delta,
-                                                          int n_points) {
-    constexpr double beta_star = 0.09;
-    constexpr double karman = 0.41;
-    constexpr double b_log = 5.2;
-    const double k0 = u_tau * u_tau / std::sqrt(beta_star);
-
-    std::vector<ChannelProfilePoint> profile;
-    for (int i = 0; i < n_points; ++i) {
-        double y = delta * (i + 0.5) / n_points;
-        double y_plus = y * u_tau / mu;
-        double u_plus = (y_plus < 11.0) ? y_plus : std::log(y_plus) / karman + b_log;
-        // Exact derivative of u_plus's own piecewise definition: d(u_tau*y_plus)/dy = u_tau^2/mu
-        // in the linear sublayer branch, d(u_tau*ln(y_plus)/karman)/dy = u_tau/(karman*y) in the
-        // log branch (b_log's derivative is 0).
-        double dudy = (y_plus < 11.0) ? (u_tau * u_tau / mu) : (u_tau / (karman * y));
-        ChannelProfilePoint pt;
-        pt.elem_id = i;
-        pt.y = y;
-        pt.rho = 1.0;
-        pt.u = u_tau * u_plus;
-        pt.dudy = dudy;
-        pt.k = k0;
-        pt.omega = u_tau / (std::sqrt(beta_star) * karman * y);
-        profile.push_back(pt);
-    }
-    return profile;
-}
-}  // namespace
-
-TEST(ChannelFlowDiagnosticsTest, EquilibriumProfileRecoversExpectedTurbulenceStructure) {
-    constexpr double mu = 1.0e-4;
-    constexpr double delta = 0.5;
-    constexpr double target_re_tau = 180.0;
-    const double u_tau = target_re_tau * mu / delta;
-
-    auto profile = make_equilibrium_profile(u_tau, mu, delta, 200);
-    std::vector<double> wall_distance(profile.size());
-    for (const auto& p : profile) {
-        wall_distance[p.elem_id] = p.y;
-    }
-    auto weak_form = std::make_shared<KOmegaSSTWeakFormulation>(1.4, mu, 0.72, 1.0, wall_distance);
-
-    auto result = compute_turbulence_structure_diagnostics(profile, weak_form, u_tau, delta);
-
-    // k+ peak should recover the constant equilibrium value k0/u_tau^2 = 1/sqrt(beta_star) ~ 3.33
-    // (this synthetic profile has UNIFORM k, so "peak" is just that constant, unlike a real solve
-    // where k+ genuinely peaks near y+~15-18).
-    EXPECT_NEAR(result.k_plus_peak, 1.0 / std::sqrt(0.09), 0.05);
-
-    // Wilcox near-wall omega asymptote: by construction (this profile's omega already IS the
-    // equilibrium formula omega = u_tau/(sqrt(beta_star)*karman*y), which for small y coincides
-    // with the Wilcox asymptote's functional form up to O(1) prefactor differences), expect the
-    // checker to at least find near-wall points and report a finite, positive ratio.
-    EXPECT_GT(result.n_wilcox_points, 0);
-    EXPECT_GT(result.omega_wilcox_ratio_mean, 0.0);
-
-    // Bradshaw ratio: analytically, unclipped SST mu_t=rho*k/omega gives
-    // mu_t*du/dy/(rho*k) = du/dy/omega = (u_tau/(karman*y)) / (u_tau/(sqrt(beta_star)*karman*y))
-    // = sqrt(beta_star) exactly, PROVIDED the SST eddy-viscosity limiter (F2/a1) is inactive at
-    // the sampled log-layer points -- true away from the wall, which 30<=y+<=100 satisfies here.
-    EXPECT_GT(result.n_bradshaw_points, 0);
-    EXPECT_NEAR(result.bradshaw_ratio_mean, std::sqrt(0.09), 0.15);
-
-    // No mu_t/mu pathology on a smooth, physically-sane synthetic profile.
-    EXPECT_FALSE(result.mu_t_has_negative_or_absurd_value);
-    EXPECT_GT(result.mu_t_over_mu_max, 0.0);
-    EXPECT_LT(result.mu_t_over_mu_max, 1.0e6);
-}
-
-TEST(ChannelFlowDiagnosticsTest, TurbulenceStructureDiagnosticsHandlesDegenerateInputGracefully) {
-    auto weak_form = std::make_shared<KOmegaSSTWeakFormulation>(1.4, 1.0e-4, 0.72, 1.0,
-                                                                std::vector<double>{1.0, 1.0});
-    std::vector<ChannelProfilePoint> tiny_profile{ChannelProfilePoint{}, ChannelProfilePoint{}};
-    auto result = compute_turbulence_structure_diagnostics(tiny_profile, weak_form, 0.0, 0.5);
-    EXPECT_EQ(result.n_wilcox_points, 0);
-    EXPECT_EQ(result.n_bradshaw_points, 0);
 }
 
 // --- compute_sa_turbulence_diagnostics ---

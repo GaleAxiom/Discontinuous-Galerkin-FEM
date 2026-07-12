@@ -366,6 +366,28 @@ protected:
     [[nodiscard]] std::pair<double, double>
     compute_density_range(const StateVector& u_coeffs) const;
 
+    // Populates ResidualContext::max_physical_step (see that field's doc comment in
+    // time_integrator_base.hpp): the largest alpha in [0,1] such that u + alpha*delta stays
+    // physically realizable (rho >= tau*rho_base, p >= tau*p_base, any turbulence transport
+    // variable (index >= 4) >= 0) at every volume quadrature point, not just at the DG
+    // coefficients. Conservative bisection (not an exact root solve): pressure is quadratic in
+    // alpha, so a naive single-crossing assumption could be wrong in general, but bisection here
+    // only ever ACCEPTS an alpha it explicitly re-checked as feasible -- worst case it returns a
+    // smaller alpha than the true supremum (extra caution), never an infeasible one.
+    [[nodiscard]] double compute_max_physical_step(const StateVector& u,
+                                                   const StateVector& delta) const;
+
+    // Populates ResidualContext::element_adjacency (see that field's doc comment): the plain
+    // per-element face-neighbor id list (periodic wraparounds included, -1/self entries
+    // dropped), derived from neighbor_connectivity_ -- no new mesh walk beyond that, just a
+    // format conversion (ElementNeighbor's classified direction is irrelevant here; an
+    // FD-Jacobian coloring pass only needs "is e adjacent to e'", not which face/axis).
+    // neighbor_connectivity_ is normally only built when the limiter is enabled
+    // (set_limiter_enabled), so this lazily builds it on first use if still empty -- Jacobian
+    // coloring needs it regardless of limiter state. Lazily fills a mutable cache (same pattern
+    // as time_integrator_ below), so this stays callable from time_step_ssp_rk3's const path.
+    [[nodiscard]] std::vector<std::vector<int>> build_element_adjacency_list() const;
+
     std::shared_ptr<EulerWeakFormulation> weak_form_;
     double gamma_;
 
@@ -376,8 +398,8 @@ private:
     bool diverged_{false};
 
     bool limiter_enabled_{false};
-    NeighborConnectivity neighbor_connectivity_;
-    std::vector<double> element_dx_;
+    mutable NeighborConnectivity neighbor_connectivity_;
+    mutable std::vector<double> element_dx_;
 
     mutable std::shared_ptr<TimeIntegrator> time_integrator_;
     std::shared_ptr<TimestepController> timestep_controller_;
@@ -385,7 +407,7 @@ private:
     std::shared_ptr<TroubledCellIndicator> troubled_cell_indicator_;
     std::shared_ptr<ReconstructionTechnique> reconstruction_technique_;
 
-    void build_neighbor_connectivity();
+    void build_neighbor_connectivity() const;
 
     [[nodiscard]] std::vector<DView2> flatten_frames(const std::vector<StateVector>& frames) const;
 };

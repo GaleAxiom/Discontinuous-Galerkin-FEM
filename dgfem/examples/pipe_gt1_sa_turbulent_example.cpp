@@ -16,6 +16,7 @@
 #include "dgfem/boundary/conditions.hpp"
 #include "dgfem/solver/channel_flow_diagnostics.hpp"
 #include "dgfem/solver/dg_solver.hpp"
+#include "dgfem/solver/implicit_euler_newton_time_integrator.hpp"
 #include "dgfem/solver/point_implicit_time_integrator.hpp"
 #include "dgfem/solver/timestep_controller_base.hpp"
 #include "dgfem/solver/wall_distance.hpp"
@@ -97,20 +98,31 @@ int main(int argc, char** argv) {
     Kokkos::ScopeGuard kokkos_guard(argc, argv);
     try {
         bool point_implicit = false;
+        bool implicit_newton = false;
         int max_steps_opt = 600000;
         double dx_opt = 0.0125;
+        double target_cfl_opt = 0.6;
+        double newton_tol_rel_opt = 1.0e-4;
         for (int a = 1; a < argc; ++a) {
             if (!std::strcmp(argv[a], "--point-implicit"))
                 point_implicit = true;
+            else if (!std::strcmp(argv[a], "--implicit-newton"))
+                implicit_newton = true;
             else if (!std::strcmp(argv[a], "--steps") && a + 1 < argc)
                 max_steps_opt = std::atoi(argv[++a]);
             else if (!std::strcmp(argv[a], "--dx") && a + 1 < argc)
                 dx_opt = std::atof(argv[++a]);
+            else if (!std::strcmp(argv[a], "--cfl") && a + 1 < argc)
+                target_cfl_opt = std::atof(argv[++a]);
+            else if (!std::strcmp(argv[a], "--newton-tol-rel") && a + 1 < argc)
+                newton_tol_rel_opt = std::atof(argv[++a]);
         }
 
         std::cout << "=== DGFEM Spalart-Allmaras Turbulent Channel Flow Example ===" << std::endl;
         std::cout << "  time_integrator = "
-                  << (point_implicit ? "PointImplicit" : "SSPRK3 (default)") << std::endl;
+                  << (implicit_newton ? "ImplicitEulerNewton"
+                                     : (point_implicit ? "PointImplicit" : "SSPRK3 (default)"))
+                  << std::endl;
 
         constexpr double gamma = 1.4;
         constexpr double height = 1.0;
@@ -156,7 +168,12 @@ int main(int argc, char** argv) {
         auto weak_form = std::make_shared<BodyForcedSpalartAllmarasWeakFormulation>(
             gamma, mu, prandtl, penalty, wall_distance, force_x);
         NavierStokesDGSolver solver(mesh, weak_form);
-        if (point_implicit) {
+        if (implicit_newton) {
+            ImplicitEulerNewtonConfig newton_cfg;
+            newton_cfg.newton_tol_rel = newton_tol_rel_opt;
+            solver.set_time_integrator(
+                std::make_shared<ImplicitEulerNewtonTimeIntegrator>(newton_cfg));
+        } else if (point_implicit) {
             solver.set_time_integrator(std::make_shared<PointImplicitTimeIntegrator>());
         }
 
@@ -195,7 +212,7 @@ int main(int argc, char** argv) {
         const int max_steps = max_steps_opt;
         constexpr double residual_tol = 1e-10;
         const int save_every = std::max(1, max_steps / 24);
-        constexpr double target_cfl = 0.6;
+        const double target_cfl = target_cfl_opt;
 
         solver.set_timestep_controller(std::make_shared<LocalTimestepController>());
 

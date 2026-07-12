@@ -56,6 +56,13 @@ constexpr double kUBulkTarget = kReTarget * kMu / kHeight;  // rho=1
 constexpr double kForceX = 12.0 * kMu * kUBulkTarget / (kHeight * kHeight);
 constexpr double kPrandtl = 0.72;
 constexpr double kPenalty = 1.0;
+// Isothermal-wall temperature. Adiabatic walls (the default) give viscous dissipation no sink in
+// this body-forced, streamwise-periodic channel, so internal energy accumulates without bound and
+// the energy equation has no steady state. Pin the wall to the reference temperature
+// T = p/(rho*R) = 1/(1*1) = 1.0 (gas_constant_ = 1.0), matching the uniform initial temperature, so
+// the energy budget closes (dissipation balanced by wall conduction) and a true thermal steady
+// state exists.
+constexpr double kWallTemperature = 1.0;
 
 constexpr int kMaxSteps = 40000;
 constexpr double kResidualTol = 1e-12;
@@ -73,6 +80,7 @@ AnalyticLaminarComparison run_one_resolution(double dx, int order, double target
 
     DynVec wall_state{1.0, 0.0, 0.0, 1.0};
     auto wall_bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL, wall_state);
+    wall_bc->set_isothermal_wall_temperature(kWallTemperature);
     mesh->set_boundary_condition_euler("Bottom", wall_bc);
     mesh->set_boundary_condition_euler("Top", wall_bc);
 
@@ -177,6 +185,7 @@ int main(int argc, char** argv) {
         DynVec wall_state{1.0, 0.0, 0.0, 1.0};
         auto wall_bc =
             std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL, wall_state);
+        wall_bc->set_isothermal_wall_temperature(kWallTemperature);
         mesh->set_boundary_condition_euler("Bottom", wall_bc);
         mesh->set_boundary_condition_euler("Top", wall_bc);
 

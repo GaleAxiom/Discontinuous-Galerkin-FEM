@@ -146,6 +146,10 @@ CompressibleDGSolverBase::time_step_ssp_rk3(const StateVector& u_n, double dt) c
     ctx.source_jacobian_diag_func = [this](const StateVector& u) {
         return compute_source_jacobian_diag(u);
     };
+    ctx.max_physical_step = [this](const StateVector& u, const StateVector& delta) {
+        return compute_max_physical_step(u, delta);
+    };
+    ctx.element_adjacency = build_element_adjacency_list();
     // ctx.rhs_at_u_n is mandatory (ResidualContext's doc comment) -- this IS stage 1's residual,
     // computed once here rather than redundantly inside step().
     ctx.rhs_at_u_n = ctx.rhs_func(u_n);
@@ -198,6 +202,10 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
     ctx.source_jacobian_diag_func = [this](const StateVector& u) {
         return compute_source_jacobian_diag(u);
     };
+    ctx.max_physical_step = [this](const StateVector& u, const StateVector& delta) {
+        return compute_max_physical_step(u, delta);
+    };
+    ctx.element_adjacency = build_element_adjacency_list();
 
     // Per-equation normalized residuals (diagnostic only -- the combined residual_norm below,
     // derived from these, remains the sole convergence/divergence gate, so this cannot change
@@ -292,6 +300,22 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
         // avoids a redundant full residual assembly every single step.
         ctx.rhs_at_u_n = apply_mass_inv(residual);
         u_current = time_integrator_->step(u_current, dt_local, ctx);
+
+        // Diagnostic-only: if the active integrator reports per-step Newton/line-search
+        // diagnostics (currently only ImplicitEulerNewtonTimeIntegrator), surface them at the
+        // same cadence as the residual log above -- otherwise a degrading inner solve (rising
+        // iteration count, a shrinking line-search alpha, an outright non-convergence) is
+        // completely invisible until the outer residual itself blows up. Purely additive: no
+        // effect on control flow, no behavior change for integrators that don't report this.
+        if ((step % std::max(save_every, 1)) == 0) {
+            if (auto diag = time_integrator_->last_step_diagnostics()) {
+                std::ostringstream oss_diag;
+                oss_diag << "  [integrator diagnostics] converged=" << (diag->converged ? "true" : "false")
+                         << ", newton_iters=" << diag->newton_iters
+                         << ", min_line_search_alpha=" << diag->min_line_search_alpha;
+                log(Stage::TimeStep, oss_diag.str());
+            }
+        }
     }
 
     saved_frames.push_back(flatten_frames({u_current})[0]);
@@ -327,7 +351,7 @@ void CompressibleDGSolverBase::set_reconstruction_technique(
     reconstruction_technique_ = std::move(technique);
 }
 
-void CompressibleDGSolverBase::build_neighbor_connectivity() {
+void CompressibleDGSolverBase::build_neighbor_connectivity() const {
     NeighborConnectivityResult result = dgfem::build_neighbor_connectivity(mesh_);
     neighbor_connectivity_ = std::move(result.connectivity);
     element_dx_ = std::move(result.element_dx);
@@ -458,6 +482,130 @@ CompressibleDGSolverBase::compute_density_range(const StateVector& u_coeffs) con
     }
 
     return {rho_min, rho_max};
+}
+
+double CompressibleDGSolverBase::compute_max_physical_step(const StateVector& u,
+                                                           const StateVector& delta) const {
+    // CAVEAT for a future KOmegaSSTLogWeakFormulation user (index 5 = rho*psi, psi=ln(omega)):
+    // the ">= 0" floor below on every index >= 4 is correct for raw-omega k-omega SST (index 5 =
+    // rho*omega) and Spalart-Allmaras (index 4 = rho*nu_tilde), but would be WRONG for the log
+    // variant, where psi legitimately goes negative (omega=exp(psi) stays positive regardless of
+    // psi's sign) -- this function has no way to know which weak-form variant is active. Not an
+    // issue for the currently-in-scope stages (Euler/laminar NS/SA all have index>=4 mean "must
+    // be >=0"), but revisit this generic rule (e.g. thread the weak form's realizability
+    // predicate through instead of hardcoding it here) before wiring this up for log-omega k-omega.
+    constexpr double kFractionToBoundary = 0.5;
+    auto dg_space = mesh_->get_dg_space();
+    const DView2& phi = dg_space->get_volume_basis_values();
+    const int n_quad = static_cast<int>(phi.extent(0));
+
+    auto is_feasible = [&](double alpha) -> bool {
+        for (size_t e = 0; e < u.size(); ++e) {
+            const DView2& u_elem = u[e];
+            const DView2& d_elem = delta[e];
+            const int n_vars = static_cast<int>(u_elem.extent(1));
+
+            // Fast path: an all-zero delta for this element cannot change its physicality at any
+            // alpha (rho_new=rho+alpha*0=rho, etc.) -- skip the quadrature reconstruction below
+            // entirely. This matters enormously for FD-Jacobian epsilon-selection
+            // (implicit_euler_newton_time_integrator.cpp's choose_feasible_eps), which probes a
+            // single-DOF (hence single-element) delta up to twice per Jacobian column: without
+            // this check, a feasibility probe touching one element still re-scanned every
+            // element in the mesh, an O(n_elem) cost paid O(n_dofs) times per Jacobian.
+            bool any_nonzero = false;
+            for (int i = 0; i < static_cast<int>(d_elem.extent(0)) && !any_nonzero; ++i) {
+                for (int v = 0; v < n_vars; ++v) {
+                    if (d_elem(i, v) != 0.0) {
+                        any_nonzero = true;
+                        break;
+                    }
+                }
+            }
+            if (!any_nonzero) {
+                continue;
+            }
+
+            DView2 U_quad("mps_U_quad", n_quad, n_vars);
+            DView2 D_quad("mps_D_quad", n_quad, n_vars);
+            gemm('N', 'N', 1.0, phi, u_elem, 0.0, U_quad);
+            gemm('N', 'N', 1.0, phi, d_elem, 0.0, D_quad);
+
+            for (int q = 0; q < n_quad; ++q) {
+                const double rho = U_quad(q, 0);
+                const double rho_u = U_quad(q, 1);
+                const double rho_v = U_quad(q, 2);
+                const double E = U_quad(q, 3);
+                const double d_rho = D_quad(q, 0);
+                const double d_rho_u = D_quad(q, 1);
+                const double d_rho_v = D_quad(q, 2);
+                const double d_E = D_quad(q, 3);
+
+                const double rho_new = rho + alpha * d_rho;
+                if (!std::isfinite(rho_new) || !(rho_new >= kFractionToBoundary * rho)) {
+                    return false;
+                }
+
+                const double kinetic = 0.5 * (rho_u * rho_u + rho_v * rho_v) / rho;
+                const double p = (gamma_ - 1.0) * (E - rho * kinetic);
+                const double rho_u_new = rho_u + alpha * d_rho_u;
+                const double rho_v_new = rho_v + alpha * d_rho_v;
+                const double E_new = E + alpha * d_E;
+                const double kinetic_new =
+                    0.5 * (rho_u_new * rho_u_new + rho_v_new * rho_v_new) / rho_new;
+                const double p_new = (gamma_ - 1.0) * (E_new - rho_new * kinetic_new);
+                if (!std::isfinite(p_new) || !(p_new >= kFractionToBoundary * p)) {
+                    return false;
+                }
+
+                // Turbulence transport variables (rho*k, rho*omega, rho*nu_tilde, ...): an
+                // ABSOLUTE floor of 0, not a tau-scaled relative one -- the base value can
+                // legitimately already be ~0 (e.g. Spalart-Allmaras's exact nu_tilde=0 wall BC),
+                // where a relative margin would be vacuous.
+                for (int v = 4; v < n_vars; ++v) {
+                    const double val_new = U_quad(q, v) + alpha * D_quad(q, v);
+                    if (!std::isfinite(val_new) || !(val_new >= 0.0)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    };
+
+    if (is_feasible(1.0)) {
+        return 1.0;
+    }
+
+    double lo = 0.0, hi = 1.0;
+    constexpr int kMaxBisections = 30;
+    for (int i = 0; i < kMaxBisections; ++i) {
+        const double mid = 0.5 * (lo + hi);
+        if (is_feasible(mid)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+std::vector<std::vector<int>> CompressibleDGSolverBase::build_element_adjacency_list() const {
+    if (neighbor_connectivity_.empty()) {
+        build_neighbor_connectivity();
+    }
+    std::vector<std::vector<int>> adjacency(neighbor_connectivity_.size());
+    for (size_t e = 0; e < neighbor_connectivity_.size(); ++e) {
+        std::vector<int>& out = adjacency[e];
+        for (const ElementNeighbor& n : neighbor_connectivity_[e]) {
+            if (n.neighbor_id < 0 || n.neighbor_id == static_cast<int>(e)) {
+                continue;
+            }
+            if (std::find(out.begin(), out.end(), n.neighbor_id) == out.end()) {
+                out.push_back(n.neighbor_id);
+            }
+        }
+    }
+    return adjacency;
 }
 
 std::vector<DView2>
