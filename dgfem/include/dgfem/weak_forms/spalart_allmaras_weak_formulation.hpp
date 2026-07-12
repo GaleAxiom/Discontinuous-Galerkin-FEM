@@ -33,7 +33,7 @@ namespace dgfem {
  * face-penalty wall treatment (nu_tilde_bc=0.0) is expected to be sufficient on its own, which is
  * the whole structural appeal of choosing SA over k-omega SST for a DG discretization.
  *
- * Wall distance is per-element (see dgfem/solver/wall_distance.hpp's build_wall_distance()),
+ * Wall distance is per-element (see dgfem/diagnostics/wall_distance.hpp's build_wall_distance()),
  * computed once by the caller and passed in at construction, exactly as KOmegaSSTWeakFormulation
  * requires.
  */

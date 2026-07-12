@@ -26,7 +26,7 @@ namespace dgfem {
  * this class adds k/omega's own diffusive flux and production/destruction/cross-diffusion
  * source terms on top of the base class's residual.
  *
- * Wall distance is per-element (see dgfem/solver/wall_distance.hpp's build_wall_distance()),
+ * Wall distance is per-element (see dgfem/diagnostics/wall_distance.hpp's build_wall_distance()),
  * computed once by the caller and passed in at construction -- this class does not compute it
  * itself, matching the plan's Phase 2/Phase 1 split.
  */

@@ -29,6 +29,11 @@ message(STATUS "GMSH include dir: ${GMSH_INCLUDE_DIR}")
 # Options for building examples and tests
 option(BUILD_EXAMPLES "Build example programs" ON)
 option(BUILD_TESTS "Build test programs" ON)
+# Compile-time (not runtime) toggle for dgfem/profiling.hpp's DGFEM_SCOPED_TIMER instrumentation
+# -- OFF by default so it's zero-overhead (the macro expands to nothing) in normal builds; flip
+# on with -DDGFEM_ENABLE_PROFILING=ON to get a wall-clock breakdown report from any instrumented
+# hot path (see dgfem::profiling::report()).
+option(DGFEM_ENABLE_PROFILING "Enable internal wall-clock profiling instrumentation" OFF)
 
 include(CTest)
 
@@ -74,6 +79,14 @@ target_compile_options(dgfem PRIVATE
 target_compile_definitions(dgfem PRIVATE
     $<$<CONFIG:Release>:NDEBUG>
 )
+
+# PUBLIC (not PRIVATE): dgfem/profiling.hpp's macro behavior must be consistent between the
+# library build and every consumer (examples calling dgfem::profiling::report(), or wrapping
+# their own code in DGFEM_SCOPED_TIMER) -- a PRIVATE define would leave the flag undefined in
+# consuming translation units, silently reverting them to the always-no-op branch.
+if(DGFEM_ENABLE_PROFILING)
+    target_compile_definitions(dgfem PUBLIC DGFEM_ENABLE_PROFILING)
+endif()
 
 # Link libraries
 target_link_libraries(dgfem

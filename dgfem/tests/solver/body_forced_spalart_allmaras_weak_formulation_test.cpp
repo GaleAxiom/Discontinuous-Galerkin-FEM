@@ -9,7 +9,7 @@
 #include <cmath>
 #include <dgfem/boundary/conditions.hpp>
 #include <dgfem/core/mesh.hpp>
-#include <dgfem/solver/wall_distance.hpp>
+#include <dgfem/diagnostics/wall_distance.hpp>
 #include <dgfem/utils/example_helpers.hpp>
 #include <dgfem/weak_forms/body_forced_spalart_allmaras_weak_formulation.hpp>
 

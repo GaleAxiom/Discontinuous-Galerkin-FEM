@@ -6,11 +6,11 @@
 #pragma once
 
 #include "dgfem/core/mesh.hpp"
-#include "dgfem/solver/neighbor_connectivity.hpp"
-#include "dgfem/solver/reconstruction_technique_base.hpp"
-#include "dgfem/solver/time_integrator_base.hpp"
-#include "dgfem/solver/timestep_controller_base.hpp"
-#include "dgfem/solver/troubled_cell_indicator_base.hpp"
+#include "dgfem/connectivity/neighbor_connectivity.hpp"
+#include "dgfem/reconstruction/reconstruction_technique_base.hpp"
+#include "dgfem/time_integration/time_integrator_base.hpp"
+#include "dgfem/time_integration/timestep_controller_base.hpp"
+#include "dgfem/reconstruction/troubled_cell_indicator_base.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -25,8 +25,8 @@
 #include <vector>
 
 #include "assembler.hpp"
-#include "trilinos_types.hpp"
-#include "weak_form.hpp"
+#include "dgfem/trilinos_types.hpp"
+#include "dgfem/weak_forms/weak_form.hpp"
 
 namespace dgfem {
 
@@ -315,7 +315,7 @@ public:
      * dense, evenly-spaced history) right after residual_norm is computed, before the existing
      * save_every-gated logging/frame-saving. Default nullptr -- zero behavior change for every
      * existing caller that doesn't opt in. Exists so external validation code (see
-     * dgfem/solver/channel_flow_diagnostics.hpp's classify_residual_decay) can capture the
+     * dgfem/diagnostics/channel_flow_diagnostics.hpp's classify_residual_decay) can capture the
      * history without solve_to_steady_state itself needing to know about storage/subsampling
      * policy -- that's the callback body's job.
      */

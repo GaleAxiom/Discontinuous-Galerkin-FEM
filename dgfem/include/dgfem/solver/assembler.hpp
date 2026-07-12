@@ -14,8 +14,8 @@
 #include <memory>
 #include <vector>
 
-#include "trilinos_types.hpp"
-#include "weak_form.hpp"
+#include "dgfem/trilinos_types.hpp"
+#include "dgfem/weak_forms/weak_form.hpp"
 
 namespace dgfem {
 

@@ -1,6 +1,7 @@
 # Build artifacts
 dgfem/build/*
 build/*
+build_*/
 *.o
 *.a
 *.so

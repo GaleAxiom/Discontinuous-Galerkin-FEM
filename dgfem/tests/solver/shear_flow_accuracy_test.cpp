@@ -3,7 +3,7 @@
 #include <dgfem/core/space.hpp>
 #include <dgfem/kokkos_math.hpp>
 #include <dgfem/solver/dg_solver.hpp>
-#include <dgfem/solver/weak_form.hpp>
+#include <dgfem/weak_forms/weak_form.hpp>
 #include <dgfem/utils/mesh_creation.hpp>
 
 #include <array>

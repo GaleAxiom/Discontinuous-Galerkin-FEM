@@ -1,9 +1,10 @@
 #include "dgfem/reference/mapping.hpp"
 #include "dgfem/solver/dg_solver.hpp"
-#include "dgfem/solver/euler_eigensystem.hpp"
-#include "dgfem/solver/persson_peraire_indicator.hpp"
-#include "dgfem/solver/time_stepping.hpp"
-#include "dgfem/solver/weno_reconstruction.hpp"
+#include "dgfem/eigensystems/euler_eigensystem.hpp"
+#include "dgfem/profiling.hpp"
+#include "dgfem/reconstruction/persson_peraire_indicator.hpp"
+#include "dgfem/time_integration/time_stepping.hpp"
+#include "dgfem/reconstruction/weno_reconstruction.hpp"
 
 #include <cmath>
 
@@ -57,6 +58,7 @@ Teuchos::RCP<const TpetraCrsMatrix> CompressibleDGSolverBase::get_system_matrix(
 
 CompressibleDGSolverBase::StateVector
 CompressibleDGSolverBase::assemble_residual(const StateVector& u_coeffs) const {
+    DGFEM_SCOPED_TIMER("assemble_residual");
     increment_rhs_evaluations();
     assembler_->assemble_euler_residual(u_coeffs, residual_buffer_);
     return residual_buffer_;
@@ -77,6 +79,7 @@ void CompressibleDGSolverBase::compute_mass_matrix_inverse_blocks() {
 
 CompressibleDGSolverBase::StateVector
 CompressibleDGSolverBase::apply_mass_inv(const StateVector& vec) const {
+    DGFEM_SCOPED_TIMER("apply_mass_inv");
     StateVector result(vec.size());
     for (size_t elem_id = 0; elem_id < vec.size(); ++elem_id) {
         const DView2& M_inv = M_inv_blocks_[elem_id];
@@ -487,6 +490,7 @@ CompressibleDGSolverBase::compute_density_range(const StateVector& u_coeffs) con
 
 double CompressibleDGSolverBase::compute_max_physical_step(const StateVector& u,
                                                            const StateVector& delta) const {
+    DGFEM_SCOPED_TIMER("compute_max_physical_step");
     // CAVEAT for a future KOmegaSSTLogWeakFormulation user (index 5 = rho*psi, psi=ln(omega)):
     // the ">= 0" floor below on every index >= 4 is correct for raw-omega k-omega SST (index 5 =
     // rho*omega) and Spalart-Allmaras (index 4 = rho*nu_tilde), but would be WRONG for the log

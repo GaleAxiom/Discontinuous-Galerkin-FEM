@@ -12,7 +12,7 @@
 #include "dgfem/config/config.hpp"
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
-#include "dgfem/solver/weak_form.hpp"
+#include "dgfem/weak_forms/weak_form.hpp"
 
 #include <chrono>
 #include <iomanip>

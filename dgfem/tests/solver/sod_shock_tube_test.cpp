@@ -40,11 +40,11 @@
 #include <dgfem/boundary/conditions.hpp>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/solver/dg_solver.hpp>
-#include <dgfem/solver/euler_eigensystem.hpp>
-#include <dgfem/solver/minmod_reconstruction.hpp>
-#include <dgfem/solver/persson_peraire_indicator.hpp>
-#include <dgfem/solver/troubled_cell_indicator_base.hpp>
-#include <dgfem/solver/weno_reconstruction.hpp>
+#include <dgfem/eigensystems/euler_eigensystem.hpp>
+#include <dgfem/reconstruction/minmod_reconstruction.hpp>
+#include <dgfem/reconstruction/persson_peraire_indicator.hpp>
+#include <dgfem/reconstruction/troubled_cell_indicator_base.hpp>
+#include <dgfem/reconstruction/weno_reconstruction.hpp>
 #include <dgfem/utils/example_helpers.hpp>
 #include <dgfem/utils/riemann_solver.hpp>
 

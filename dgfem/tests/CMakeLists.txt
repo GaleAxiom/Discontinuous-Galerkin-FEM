@@ -26,23 +26,23 @@ add_executable(dgfem_tests
     solver/navier_stokes_weak_formulation_test.cpp
     solver/shear_flow_accuracy_test.cpp
     solver/compressible_blasius_accuracy_test.cpp
-    solver/neighbor_connectivity_test.cpp
-    solver/euler_eigensystem_test.cpp
-    solver/basis_mode_map_test.cpp
-    solver/troubled_cell_indicator_test.cpp
-    solver/reconstruction_technique_test.cpp
-    solver/compressible_dg_solver_limiter_test.cpp
+    connectivity/neighbor_connectivity_test.cpp
+    eigensystems/euler_eigensystem_test.cpp
+    reconstruction/basis_mode_map_test.cpp
+    reconstruction/troubled_cell_indicator_test.cpp
+    reconstruction/reconstruction_technique_test.cpp
+    reconstruction/compressible_dg_solver_limiter_test.cpp
     solver/sod_shock_tube_test.cpp
     solver/smooth_advection_limiter_test.cpp
     solver/n_vars_generalization_test.cpp
-    solver/wall_distance_test.cpp
-    solver/dns_reference_data_test.cpp
-    solver/channel_flow_diagnostics_test.cpp
+    diagnostics/wall_distance_test.cpp
+    diagnostics/dns_reference_data_test.cpp
+    diagnostics/channel_flow_diagnostics_test.cpp
     solver/k_omega_sst_model_test.cpp
-    solver/local_stability_rate_test.cpp
-    solver/point_implicit_time_integrator_test.cpp
-    solver/implicit_euler_newton_time_integrator_test.cpp
-    solver/convergence_analysis_test.cpp
+    time_integration/local_stability_rate_test.cpp
+    time_integration/point_implicit_time_integrator_test.cpp
+    time_integration/implicit_euler_newton_time_integrator_test.cpp
+    diagnostics/convergence_analysis_test.cpp
     solver/spalart_allmaras_model_test.cpp
     solver/spalart_allmaras_weak_formulation_test.cpp
     solver/body_forced_spalart_allmaras_weak_formulation_test.cpp

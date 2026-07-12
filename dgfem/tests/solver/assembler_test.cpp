@@ -5,7 +5,7 @@
 #include <dgfem/core/space.hpp>
 #include <dgfem/kokkos_math.hpp>
 #include <dgfem/solver/assembler.hpp>
-#include <dgfem/solver/weak_form.hpp>
+#include <dgfem/weak_forms/weak_form.hpp>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>

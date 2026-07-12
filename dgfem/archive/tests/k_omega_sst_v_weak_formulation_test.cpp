@@ -7,7 +7,7 @@
 #include <dgfem/boundary/conditions.hpp>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/solver/dg_solver.hpp>
-#include <dgfem/solver/wall_distance.hpp>
+#include <dgfem/diagnostics/wall_distance.hpp>
 #include <dgfem/utils/example_helpers.hpp>
 #include <dgfem/weak_forms/k_omega_sst_v_weak_formulation.hpp>
 
