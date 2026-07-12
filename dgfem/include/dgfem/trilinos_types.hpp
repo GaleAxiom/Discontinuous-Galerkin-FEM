@@ -14,6 +14,8 @@
 #include <Tpetra_CrsMatrix.hpp>
 #include <Tpetra_Map.hpp>
 #include <Tpetra_MultiVector.hpp>
+#include <Tpetra_Operator.hpp>
+#include <Tpetra_RowMatrix.hpp>
 
 namespace dgfem {
 
@@ -27,6 +29,13 @@ using TpetraCrsMatrix = Tpetra::CrsMatrix<TpetraScalar, TpetraLocalOrdinal, Tpet
 // portable choice for anything that may need a direct/iterative solve.
 using TpetraMultiVector =
     Tpetra::MultiVector<TpetraScalar, TpetraLocalOrdinal, TpetraGlobalOrdinal>;
+// Base for any matrix-free operator (e.g. ImplicitEulerJFNKTimeIntegrator's Jacobian-vector
+// product) that Belos can drive via a Belos::LinearProblem -- Belos only needs apply()/
+// getDomainMap()/getRangeMap(), never the matrix entries themselves.
+using TpetraOperator = Tpetra::Operator<TpetraScalar, TpetraLocalOrdinal, TpetraGlobalOrdinal>;
+// Row-matrix interface Ifpack2 preconditioners (e.g. Ifpack2::BlockRelaxation) are templated on --
+// TpetraCrsMatrix satisfies it, so a CrsMatrix RCP converts to this without extra wrapping.
+using TpetraRowMatrix = Tpetra::RowMatrix<TpetraScalar, TpetraLocalOrdinal, TpetraGlobalOrdinal>;
 
 /// A single-rank Tpetra map over n_dofs global indices [0, n_dofs).
 [[nodiscard]] Teuchos::RCP<const TpetraMap> make_serial_map(TpetraGlobalOrdinal n_dofs);

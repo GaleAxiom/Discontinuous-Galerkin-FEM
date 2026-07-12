@@ -316,7 +316,8 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
                 oss_diag << "  [integrator diagnostics] converged="
                          << (diag->converged ? "true" : "false")
                          << ", newton_iters=" << diag->newton_iters
-                         << ", min_line_search_alpha=" << diag->min_line_search_alpha;
+                         << ", min_line_search_alpha=" << diag->min_line_search_alpha
+                         << ", krylov_iters=" << diag->krylov_iters;
                 log(Stage::TimeStep, oss_diag.str());
             }
         }

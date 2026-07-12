@@ -42,6 +42,7 @@ add_executable(dgfem_tests
     time_integration/local_stability_rate_test.cpp
     time_integration/point_implicit_time_integrator_test.cpp
     time_integration/implicit_euler_newton_time_integrator_test.cpp
+    time_integration/implicit_euler_jfnk_time_integrator_test.cpp
     diagnostics/convergence_analysis_test.cpp
     solver/spalart_allmaras_model_test.cpp
     solver/spalart_allmaras_weak_formulation_test.cpp

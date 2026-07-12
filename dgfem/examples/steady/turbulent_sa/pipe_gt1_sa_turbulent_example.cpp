@@ -17,6 +17,7 @@
 #include "dgfem/diagnostics/channel_flow_diagnostics.hpp"
 #include "dgfem/diagnostics/convergence_analysis.hpp"
 #include "dgfem/solver/dg_solver.hpp"
+#include "dgfem/time_integration/implicit_euler_jfnk_time_integrator.hpp"
 #include "dgfem/time_integration/implicit_euler_newton_time_integrator.hpp"
 #include "dgfem/time_integration/point_implicit_time_integrator.hpp"
 #include "dgfem/time_integration/timestep_controller_base.hpp"
@@ -259,6 +260,7 @@ int main(int argc, char** argv) {
     try {
         bool point_implicit = false;
         bool implicit_newton = false;
+        bool jfnk = false;
         bool h_refinement = false;
         bool p_refinement = false;
         int max_steps_opt = 600000;
@@ -266,11 +268,17 @@ int main(int argc, char** argv) {
         int order_opt = 1;
         double target_cfl_opt = 0.6;
         double newton_tol_rel_opt = 1.0e-4;
+        int gmres_max_iters_opt = 200;
+        int gmres_restart_opt = 50;
+        double linear_tol_opt = 1.0e-3;
+        bool jfnk_no_precond = false;
         for (int a = 1; a < argc; ++a) {
             if (!std::strcmp(argv[a], "--point-implicit"))
                 point_implicit = true;
             else if (!std::strcmp(argv[a], "--implicit-newton"))
                 implicit_newton = true;
+            else if (!std::strcmp(argv[a], "--jfnk"))
+                jfnk = true;
             else if (!std::strcmp(argv[a], "--h-refinement"))
                 h_refinement = true;
             else if (!std::strcmp(argv[a], "--p-refinement"))
@@ -285,6 +293,14 @@ int main(int argc, char** argv) {
                 target_cfl_opt = std::atof(argv[++a]);
             else if (!std::strcmp(argv[a], "--newton-tol-rel") && a + 1 < argc)
                 newton_tol_rel_opt = std::atof(argv[++a]);
+            else if (!std::strcmp(argv[a], "--gmres-max-iters") && a + 1 < argc)
+                gmres_max_iters_opt = std::atoi(argv[++a]);
+            else if (!std::strcmp(argv[a], "--gmres-restart") && a + 1 < argc)
+                gmres_restart_opt = std::atoi(argv[++a]);
+            else if (!std::strcmp(argv[a], "--linear-tol") && a + 1 < argc)
+                linear_tol_opt = std::atof(argv[++a]);
+            else if (!std::strcmp(argv[a], "--jfnk-no-precond"))
+                jfnk_no_precond = true;
         }
 
         if (h_refinement) {
@@ -312,8 +328,10 @@ int main(int argc, char** argv) {
 
         std::cout << "=== DGFEM Spalart-Allmaras Turbulent Channel Flow Example ===" << std::endl;
         std::cout << "  time_integrator = "
-                  << (implicit_newton ? "ImplicitEulerNewton"
-                                      : (point_implicit ? "PointImplicit" : "SSPRK3 (default)"))
+                  << (jfnk ? "ImplicitEulerJFNK"
+                          : (implicit_newton
+                                 ? "ImplicitEulerNewton"
+                                 : (point_implicit ? "PointImplicit" : "SSPRK3 (default)")))
                   << std::endl;
 
         constexpr double gamma = 1.4;
@@ -360,7 +378,15 @@ int main(int argc, char** argv) {
         auto weak_form = std::make_shared<BodyForcedSpalartAllmarasWeakFormulation>(
             gamma, mu, prandtl, penalty, wall_distance, force_x);
         NavierStokesDGSolver solver(mesh, weak_form);
-        if (implicit_newton) {
+        if (jfnk) {
+            ImplicitEulerJFNKConfig jfnk_cfg;
+            jfnk_cfg.newton_tol_rel = newton_tol_rel_opt;
+            jfnk_cfg.gmres_max_iters = gmres_max_iters_opt;
+            jfnk_cfg.gmres_restart = gmres_restart_opt;
+            jfnk_cfg.linear_tol = linear_tol_opt;
+            jfnk_cfg.use_preconditioner = !jfnk_no_precond;
+            solver.set_time_integrator(std::make_shared<ImplicitEulerJFNKTimeIntegrator>(jfnk_cfg));
+        } else if (implicit_newton) {
             ImplicitEulerNewtonConfig newton_cfg;
             newton_cfg.newton_tol_rel = newton_tol_rel_opt;
             solver.set_time_integrator(

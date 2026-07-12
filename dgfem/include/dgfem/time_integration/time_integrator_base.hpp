@@ -104,6 +104,11 @@ struct StepDiagnostics {
     int newton_iters = 0;
     double min_line_search_alpha = 1.0;
     double final_linear_residual = 0.0;
+    // Krylov iterations used by the most recent Newton iteration's linear solve, summed across
+    // that step (0 for a direct solve, e.g. ImplicitEulerNewtonTimeIntegrator's Amesos2 klu2 --
+    // it has no iterative residual/iteration count to report). Populated by
+    // ImplicitEulerJFNKTimeIntegrator's Belos GMRES solve.
+    int krylov_iters = 0;
 };
 
 class TimeIntegrator {
