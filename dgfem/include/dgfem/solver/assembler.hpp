@@ -91,7 +91,10 @@ public:
     [[nodiscard]] std::shared_ptr<DGSpace> get_dg_space() const noexcept { return dg_space_; }
 
     /**
-     * @brief Get DOF indices for element
+     * @brief Get DOF indices for one element and variable.
+     *
+     * The flat layout is element-major, then basis-major, then variable-major, matching
+     * DGSolution: elem*n_basis*n_vars + basis*n_vars + var.
      */
     [[nodiscard]] std::vector<int> get_dof_indices(int elem_id, int var_id = 0) const;
 

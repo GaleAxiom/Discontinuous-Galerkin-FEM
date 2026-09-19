@@ -99,11 +99,21 @@ void DGAssembler::distribute_solution(const TpetraMultiVector& solution) {
 }
 
 std::vector<int> DGAssembler::get_dof_indices(int elem_id, int var_id) const {
+    if (!weak_form_) {
+        throw std::runtime_error("Weak formulation not set");
+    }
+    if (elem_id < 0 || elem_id >= mesh_->get_n_elements()) {
+        throw std::out_of_range("Element index out of range");
+    }
+    const int n_vars = weak_form_->get_n_vars();
+    if (var_id < 0 || var_id >= n_vars) {
+        throw std::out_of_range("Variable index out of range");
+    }
     int n_basis = dg_space_->get_basis()->get_n_basis();
     std::vector<int> indices(n_basis);
 
     for (int i = 0; i < n_basis; ++i) {
-        indices[i] = elem_id * n_basis + i;
+        indices[i] = elem_id * n_basis * n_vars + i * n_vars + var_id;
     }
 
     return indices;

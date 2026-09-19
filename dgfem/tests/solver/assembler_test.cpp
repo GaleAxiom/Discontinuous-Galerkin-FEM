@@ -70,6 +70,11 @@ public:
     // Only mock the residual methods if needed for testing
 };
 
+class MockTwoVariableLaplaceWeakFormulation : public MockLaplaceWeakFormulation {
+public:
+    [[nodiscard]] int get_n_vars() const override { return 2; }
+};
+
 TEST(DGAssemblerTest, Construction) {
     auto mesh = create_test_mesh();
     auto weak_form = std::make_shared<MockLaplaceWeakFormulation>();
@@ -159,4 +164,16 @@ TEST(DGAssemblerTest, DistributeSolution) {
             EXPECT_NEAR(coeffs(i), solution_vec(e * n_basis + i), 1e-12);
         }
     }
+}
+
+TEST(DGAssemblerTest, VariableDofIndicesMatchInterleavedLayout) {
+    auto mesh = create_test_mesh();
+    auto weak_form = std::make_shared<MockTwoVariableLaplaceWeakFormulation>();
+    mesh->initialize_dg_space(std::make_shared<DGSpace>("triangle", 1));
+    DGAssembler assembler(mesh, weak_form);
+
+    EXPECT_EQ(assembler.get_dof_indices(1, 1), (std::vector<int>{7, 9, 11}));
+    EXPECT_EQ(assembler.get_dof_indices(1, 0), (std::vector<int>{6, 8, 10}));
+    EXPECT_THROW(assembler.get_dof_indices(0, 2), std::out_of_range);
+    EXPECT_THROW(assembler.get_dof_indices(-1, 0), std::out_of_range);
 }
