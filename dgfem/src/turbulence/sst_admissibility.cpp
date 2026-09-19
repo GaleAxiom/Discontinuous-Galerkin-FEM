@@ -1,0 +1,263 @@
+/**
+ * @file sst_admissibility.cpp
+ * @brief Quadrature-point admissibility checks for the six-variable SST state.
+ */
+
+#include "dgfem/turbulence/sst_admissibility.hpp"
+
+#include "dgfem/core/space.hpp"
+
+#include <algorithm>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+namespace dgfem {
+namespace {
+
+struct PointMetrics {
+    bool admissible = false;
+    SSTAdmissibilityFailure failure = SSTAdmissibilityFailure::NONE;
+    double density = std::numeric_limits<double>::quiet_NaN();
+    double pressure = std::numeric_limits<double>::quiet_NaN();
+    double turbulent_kinetic_energy = std::numeric_limits<double>::quiet_NaN();
+    double specific_dissipation_rate = std::numeric_limits<double>::quiet_NaN();
+};
+
+void validate_options(const SSTAdmissibilityOptions& options) {
+    if (!is_finite_strict(options.gamma) || options.gamma <= 1.0) {
+        throw std::invalid_argument("SST gamma must be finite and greater than one");
+    }
+    for (const double floor :
+         {options.density_floor, options.pressure_floor, options.turbulent_kinetic_energy_floor,
+          options.specific_dissipation_rate_floor}) {
+        if (!is_finite_strict(floor) || floor <= 0.0) {
+            throw std::invalid_argument("SST admissibility floors must be finite and positive");
+        }
+    }
+    if (!is_finite_strict(options.fraction_to_boundary) || options.fraction_to_boundary < 0.0 ||
+        options.fraction_to_boundary >= 1.0) {
+        throw std::invalid_argument(
+            "SST fraction_to_boundary must be finite and in the interval [0, 1)");
+    }
+}
+
+void validate_dimensions(const std::vector<DView2>& coefficients,
+                         const std::shared_ptr<DGSpace>& dg_space, const char* name) {
+    if (!dg_space || !dg_space->get_basis()) {
+        throw std::invalid_argument(std::string("SST ") + name + " requires a DG space");
+    }
+    if (coefficients.empty()) {
+        throw std::invalid_argument(std::string("SST ") + name + " must contain elements");
+    }
+
+    const int n_basis = dg_space->get_basis()->get_n_basis();
+    if (n_basis <= 0) {
+        throw std::invalid_argument("SST DG space must contain at least one basis function");
+    }
+    const DView2& phi = dg_space->get_volume_basis_values();
+    if (static_cast<int>(phi.extent(0)) <= 0 || static_cast<int>(phi.extent(1)) != n_basis) {
+        throw std::invalid_argument("SST DG space has an invalid volume basis table");
+    }
+
+    for (size_t element = 0; element < coefficients.size(); ++element) {
+        const DView2& element_coefficients = coefficients[element];
+        if (static_cast<int>(element_coefficients.extent(0)) != n_basis ||
+            static_cast<int>(element_coefficients.extent(1)) != SSTStateLayout::N_VARIABLES) {
+            throw std::invalid_argument(std::string("SST ") + name +
+                                        " element has shape (n_basis, 6) mismatch at element " +
+                                        std::to_string(element));
+        }
+    }
+}
+
+DynVec reconstruct(const DView2& coefficients, const DView2* delta, double alpha, const DView2& phi,
+                   int quadrature_point) {
+    const int n_basis = static_cast<int>(coefficients.extent(0));
+    DynVec conserved(SSTStateLayout::N_VARIABLES);
+    for (int variable = 0; variable < SSTStateLayout::N_VARIABLES; ++variable) {
+        double value = 0.0;
+        for (int basis = 0; basis < n_basis; ++basis) {
+            const double coefficient = coefficients(basis, variable) +
+                                       (delta == nullptr ? 0.0 : alpha * (*delta)(basis, variable));
+            value += phi(quadrature_point, basis) * coefficient;
+        }
+        conserved[variable] = value;
+    }
+    return conserved;
+}
+
+PointMetrics evaluate_point(const SSTConservativeState& state,
+                            const SSTAdmissibilityOptions& options) {
+    PointMetrics metrics;
+    metrics.density = state.density;
+
+    for (const double value :
+         {state.density, state.momentum_x, state.momentum_y, state.mean_total_energy,
+          state.density_turbulent_kinetic_energy, state.density_specific_dissipation_rate}) {
+        if (!is_finite_strict(value)) {
+            metrics.failure = SSTAdmissibilityFailure::NONFINITE_STATE;
+            return metrics;
+        }
+    }
+
+    if (state.density <= options.density_floor) {
+        metrics.failure = SSTAdmissibilityFailure::DENSITY;
+        return metrics;
+    }
+
+    metrics.pressure = SSTStateLayout::pressure(state, options.gamma);
+    metrics.turbulent_kinetic_energy = SSTStateLayout::turbulent_kinetic_energy(state);
+    metrics.specific_dissipation_rate = SSTStateLayout::specific_dissipation_rate(state);
+
+    if (!is_finite_strict(metrics.pressure)) {
+        metrics.failure = SSTAdmissibilityFailure::PRESSURE;
+        return metrics;
+    }
+    if (!is_finite_strict(metrics.turbulent_kinetic_energy)) {
+        metrics.failure = SSTAdmissibilityFailure::TURBULENT_KINETIC_ENERGY;
+        return metrics;
+    }
+    if (!is_finite_strict(metrics.specific_dissipation_rate)) {
+        metrics.failure = SSTAdmissibilityFailure::SPECIFIC_DISSIPATION_RATE;
+        return metrics;
+    }
+    if (metrics.pressure <= options.pressure_floor) {
+        metrics.failure = SSTAdmissibilityFailure::PRESSURE;
+        return metrics;
+    }
+    if (metrics.turbulent_kinetic_energy <= options.turbulent_kinetic_energy_floor) {
+        metrics.failure = SSTAdmissibilityFailure::TURBULENT_KINETIC_ENERGY;
+        return metrics;
+    }
+    if (metrics.specific_dissipation_rate <= options.specific_dissipation_rate_floor) {
+        metrics.failure = SSTAdmissibilityFailure::SPECIFIC_DISSIPATION_RATE;
+        return metrics;
+    }
+
+    // Keep the canonical state-layout contract in the check as well as the primitive floors
+    // above. The smaller floor is used here because the separate density/pressure floors have
+    // already been enforced explicitly.
+    const double layout_floor = std::min(options.density_floor, options.pressure_floor);
+    if (!SSTStateLayout::is_admissible(state, options.gamma, layout_floor)) {
+        metrics.failure = SSTAdmissibilityFailure::STATE_LAYOUT;
+        return metrics;
+    }
+
+    metrics.admissible = true;
+    return metrics;
+}
+
+void update_minimum(double value, double& minimum) {
+    if (is_finite_strict(value)) {
+        minimum = std::min(minimum, value);
+    }
+}
+
+void update_report(SSTAdmissibilityReport& report, const PointMetrics& metrics, int element,
+                   int quadrature_point) {
+    update_minimum(metrics.density, report.min_density);
+    update_minimum(metrics.pressure, report.min_pressure);
+    update_minimum(metrics.turbulent_kinetic_energy, report.min_turbulent_kinetic_energy);
+    update_minimum(metrics.specific_dissipation_rate, report.min_specific_dissipation_rate);
+
+    if (!metrics.admissible) {
+        report.admissible = false;
+        if (report.first_invalid_element < 0) {
+            report.first_invalid_element = element;
+            report.first_invalid_quadrature_point = quadrature_point;
+            report.first_failure = metrics.failure;
+        }
+    }
+}
+
+bool trial_is_feasible(const std::vector<DView2>& state, const std::vector<DView2>& delta,
+                       std::shared_ptr<DGSpace> dg_space, const SSTAdmissibilityOptions& options,
+                       double alpha) {
+    const DView2& phi = dg_space->get_volume_basis_values();
+    const int n_quad = static_cast<int>(phi.extent(0));
+
+    for (size_t element = 0; element < state.size(); ++element) {
+        for (int quadrature_point = 0; quadrature_point < n_quad; ++quadrature_point) {
+            const SSTConservativeState base = SSTStateLayout::unpack(
+                reconstruct(state[element], nullptr, 0.0, phi, quadrature_point));
+            const SSTConservativeState candidate = SSTStateLayout::unpack(
+                reconstruct(state[element], &delta[element], alpha, phi, quadrature_point));
+            const PointMetrics base_metrics = evaluate_point(base, options);
+            const PointMetrics candidate_metrics = evaluate_point(candidate, options);
+            if (!base_metrics.admissible || !candidate_metrics.admissible) {
+                return false;
+            }
+
+            const double fraction = options.fraction_to_boundary;
+            if (candidate_metrics.density < fraction * base_metrics.density ||
+                candidate_metrics.pressure < fraction * base_metrics.pressure ||
+                candidate_metrics.turbulent_kinetic_energy <
+                    fraction * base_metrics.turbulent_kinetic_energy ||
+                candidate_metrics.specific_dissipation_rate <
+                    fraction * base_metrics.specific_dissipation_rate) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+SSTAdmissibilityReport SSTAdmissibility::inspect(const std::vector<DView2>& coefficients,
+                                                 std::shared_ptr<DGSpace> dg_space,
+                                                 const SSTAdmissibilityOptions& options) {
+    validate_options(options);
+    validate_dimensions(coefficients, dg_space, "coefficient state");
+
+    SSTAdmissibilityReport report;
+    report.admissible = true;
+    const DView2& phi = dg_space->get_volume_basis_values();
+    const int n_quad = static_cast<int>(phi.extent(0));
+    for (size_t element = 0; element < coefficients.size(); ++element) {
+        for (int quadrature_point = 0; quadrature_point < n_quad; ++quadrature_point) {
+            const DynVec conserved =
+                reconstruct(coefficients[element], nullptr, 0.0, phi, quadrature_point);
+            const PointMetrics metrics = evaluate_point(SSTStateLayout::unpack(conserved), options);
+            update_report(report, metrics, static_cast<int>(element), quadrature_point);
+        }
+    }
+    return report;
+}
+
+double SSTAdmissibility::max_admissible_step(const std::vector<DView2>& state,
+                                             const std::vector<DView2>& delta,
+                                             std::shared_ptr<DGSpace> dg_space,
+                                             const SSTAdmissibilityOptions& options) {
+    validate_options(options);
+    validate_dimensions(state, dg_space, "state");
+    validate_dimensions(delta, dg_space, "delta");
+    if (state.size() != delta.size()) {
+        throw std::invalid_argument("SST state and delta must contain the same number of elements");
+    }
+
+    const SSTAdmissibilityReport base_report = inspect(state, dg_space, options);
+    if (!base_report.admissible) {
+        throw std::invalid_argument("SST max_admissible_step requires an admissible base state");
+    }
+
+    if (trial_is_feasible(state, delta, dg_space, options, 1.0)) {
+        return 1.0;
+    }
+
+    double lower = 0.0;
+    double upper = 1.0;
+    constexpr int kMaxBisections = 60;
+    for (int iteration = 0; iteration < kMaxBisections; ++iteration) {
+        const double midpoint = 0.5 * (lower + upper);
+        if (trial_is_feasible(state, delta, dg_space, options, midpoint)) {
+            lower = midpoint;
+        } else {
+            upper = midpoint;
+        }
+    }
+    return lower;
+}
+
+}  // namespace dgfem

@@ -27,6 +27,7 @@ add_executable(dgfem_tests
     solver/convergence_test.cpp
     solver/p_convergence_test.cpp
     solver/time_dependent_test.cpp
+    solver/scalar_advection_diffusion_convergence_test.cpp
     solver/navier_stokes_weak_formulation_test.cpp
     solver/body_forced_navier_stokes_weak_formulation_test.cpp
     solver/shear_flow_accuracy_test.cpp
@@ -59,6 +60,7 @@ add_executable(dgfem_tests
     turbulence/sst_frozen_mean_model_test.cpp
     turbulence/sst_state_layout_test.cpp
     turbulence/sst_frozen_mean_transport_test.cpp
+    turbulence/sst_admissibility_test.cpp
 )
 
 # Link against Google Test and our library

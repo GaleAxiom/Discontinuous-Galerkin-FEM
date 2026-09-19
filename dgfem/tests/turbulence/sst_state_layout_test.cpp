@@ -1,5 +1,6 @@
 #include <dgfem/turbulence/sst_state_layout.hpp>
 
+#include <limits>
 #include <stdexcept>
 
 #include <gtest/gtest.h>
@@ -38,6 +39,9 @@ TEST(SSTStateLayoutTest, RejectsWrongWidthAndNonAdmissibleStates) {
     EXPECT_THROW(SSTStateLayout::validate(state), std::invalid_argument);
 
     state = {1.0, 0.0, 0.0, 0.1, 1.0, -1.0};
+    EXPECT_FALSE(SSTStateLayout::is_admissible(state));
+
+    state = {1.0, 0.0, 0.0, 2.0, std::numeric_limits<double>::infinity(), 1.0};
     EXPECT_FALSE(SSTStateLayout::is_admissible(state));
 }
 

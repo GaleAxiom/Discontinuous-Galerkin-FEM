@@ -1,6 +1,7 @@
 #include <cmath>
 #include <dgfem/turbulence/sst_frozen_mean_model.hpp>
 
+#include <limits>
 #include <stdexcept>
 
 #include <gtest/gtest.h>
@@ -68,5 +69,9 @@ TEST(SSTFrozenMeanModelTest, RejectsNonAdmissibleInputs) {
 
     state = reference_state();
     state.strain_rate = -1.0;
+    EXPECT_THROW(SSTFrozenMeanModel{}.evaluate(state), std::invalid_argument);
+
+    state = reference_state();
+    state.specific_dissipation_rate = std::numeric_limits<double>::quiet_NaN();
     EXPECT_THROW(SSTFrozenMeanModel{}.evaluate(state), std::invalid_argument);
 }

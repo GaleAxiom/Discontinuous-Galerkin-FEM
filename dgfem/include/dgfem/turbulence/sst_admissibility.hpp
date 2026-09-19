@@ -1,0 +1,101 @@
+/**
+ * @file sst_admissibility.hpp
+ * @brief Quadrature-point admissibility checks for the six-variable SST state.
+ */
+
+#pragma once
+
+#include "dgfem/turbulence/sst_state_layout.hpp"
+
+#include <limits>
+#include <memory>
+#include <utility>
+#include <vector>
+
+namespace dgfem {
+
+class DGSpace;
+
+/** Floors and line-search margin used by SST admissibility checks. */
+struct SSTAdmissibilityOptions {
+    double gamma = 1.4;
+    double density_floor = 1.0e-12;
+    double pressure_floor = 1.0e-12;
+    double turbulent_kinetic_energy_floor = 1.0e-12;
+    double specific_dissipation_rate_floor = 1.0e-12;
+
+    /**
+     * Fraction of each base-state primitive quantity that a trial state must retain.
+     * A value of zero enforces only the absolute floors; the default 0.5 is a
+     * fraction-to-the-boundary margin suitable for an explicit or Newton step.
+     */
+    double fraction_to_boundary = 0.5;
+};
+
+enum class SSTAdmissibilityFailure {
+    NONE,
+    NONFINITE_STATE,
+    DENSITY,
+    PRESSURE,
+    TURBULENT_KINETIC_ENERGY,
+    SPECIFIC_DISSIPATION_RATE,
+    STATE_LAYOUT,
+};
+
+/** Summary of a quadrature-point scan. */
+struct SSTAdmissibilityReport {
+    bool admissible = false;
+    int first_invalid_element = -1;
+    int first_invalid_quadrature_point = -1;
+    SSTAdmissibilityFailure first_failure = SSTAdmissibilityFailure::NONE;
+
+    // Minima ignore non-finite values. They remain +infinity if no finite value was observed.
+    double min_density = std::numeric_limits<double>::infinity();
+    double min_pressure = std::numeric_limits<double>::infinity();
+    double min_turbulent_kinetic_energy = std::numeric_limits<double>::infinity();
+    double min_specific_dissipation_rate = std::numeric_limits<double>::infinity();
+};
+
+/**
+ * @brief Quadrature-level admissibility and positivity checks for conservative SST coefficients.
+ *
+ * Each element view must have shape (n_basis, 6), with columns ordered according to
+ * SSTStateLayout. The helper reconstructs every volume quadrature point before checking density,
+ * pressure, k, and omega; checking modal coefficients alone is insufficient for a DG polynomial.
+ */
+class SSTAdmissibility {
+public:
+    [[nodiscard]] static SSTAdmissibilityReport
+    inspect(const std::vector<DView2>& coefficients, std::shared_ptr<DGSpace> dg_space,
+            const SSTAdmissibilityOptions& options = {});
+
+    /**
+     * @brief Return the largest alpha in [0,1] that preserves admissibility along
+     * state+alpha*delta.
+     *
+     * The base state must already be admissible. Trial states additionally retain at least
+     * fraction_to_boundary of every finite base-state quantity, as well as the absolute floors.
+     * The result is found by bisection after a direct alpha=1 check.
+     */
+    [[nodiscard]] static double max_admissible_step(const std::vector<DView2>& state,
+                                                    const std::vector<DView2>& delta,
+                                                    std::shared_ptr<DGSpace> dg_space,
+                                                    const SSTAdmissibilityOptions& options = {});
+};
+
+// Free-function aliases keep the small helper convenient for residual-context callbacks while
+// retaining the named class API for callers that prefer an explicit SST namespace-like type.
+[[nodiscard]] inline SSTAdmissibilityReport inspect(const std::vector<DView2>& coefficients,
+                                                    std::shared_ptr<DGSpace> dg_space,
+                                                    const SSTAdmissibilityOptions& options = {}) {
+    return SSTAdmissibility::inspect(coefficients, std::move(dg_space), options);
+}
+
+[[nodiscard]] inline double max_admissible_step(const std::vector<DView2>& state,
+                                                const std::vector<DView2>& delta,
+                                                std::shared_ptr<DGSpace> dg_space,
+                                                const SSTAdmissibilityOptions& options = {}) {
+    return SSTAdmissibility::max_admissible_step(state, delta, std::move(dg_space), options);
+}
+
+}  // namespace dgfem
