@@ -90,15 +90,19 @@ struct SSTCoupledResidualOperator::TurbulentFlux {
 SSTCoupledResidualOperator::SSTCoupledResidualOperator(
     double gamma, double molecular_viscosity, double prandtl, double turbulent_prandtl,
     double penalty_prefactor, WallDistanceField wall_distance,
-    SSTBoundaryProvider boundary_provider)
+    SSTBoundaryProvider boundary_provider, double turbulent_flux_scale)
     : gamma_(gamma), molecular_viscosity_(molecular_viscosity),
       turbulent_prandtl_(turbulent_prandtl), penalty_prefactor_(penalty_prefactor),
+      turbulent_flux_scale_(turbulent_flux_scale),
       wall_distance_(std::move(wall_distance)), boundary_provider_(std::move(boundary_provider)),
       laminar_form_(gamma, molecular_viscosity, prandtl, penalty_prefactor) {
     require_positive(gamma_ - 1.0, "gamma-1");
     require_positive(molecular_viscosity_, "molecular viscosity");
     require_positive(turbulent_prandtl_, "turbulent Prandtl number");
     require_positive(penalty_prefactor_, "penalty prefactor");
+    if (!is_finite_strict(turbulent_flux_scale_) || turbulent_flux_scale_ < 0.0) {
+        throw std::invalid_argument("SST turbulent flux scale must be finite and non-negative");
+    }
     if (!wall_distance_) {
         wall_distance_ = [](const Vec2&) { return 1.0; };
     }
@@ -173,7 +177,8 @@ SSTCoupledResidualOperator::PointData SSTCoupledResidualOperator::evaluate_point
 
 SSTCoupledResidualOperator::TurbulentFlux
 SSTCoupledResidualOperator::turbulent_flux(const PointData& point) const {
-    const double mu_t = point.evaluation.coefficients.turbulent_viscosity;
+    const double mu_t =
+        turbulent_flux_scale_ * point.evaluation.coefficients.turbulent_viscosity;
     const double lambda_t = -2.0 * mu_t / 3.0;
     const double divergence = point.grad_u[0] + point.grad_v[1];
     const double tau_xx = 2.0 * mu_t * point.grad_u[0] + lambda_t * divergence;

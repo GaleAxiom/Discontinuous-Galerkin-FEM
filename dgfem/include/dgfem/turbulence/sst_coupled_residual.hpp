@@ -31,7 +31,8 @@ public:
                                double prandtl = 0.72, double turbulent_prandtl = 0.9,
                                double penalty_prefactor = 5.0,
                                WallDistanceField wall_distance = {},
-                               SSTBoundaryProvider boundary_provider = {});
+                               SSTBoundaryProvider boundary_provider = {},
+                               double turbulent_flux_scale = 1.0);
 
     [[nodiscard]] int get_n_vars() const noexcept override { return 6; }
 
@@ -52,6 +53,7 @@ public:
     [[nodiscard]] double gamma() const noexcept { return gamma_; }
     [[nodiscard]] double molecular_viscosity() const noexcept { return molecular_viscosity_; }
     [[nodiscard]] double turbulent_prandtl() const noexcept { return turbulent_prandtl_; }
+    [[nodiscard]] double turbulent_flux_scale() const noexcept { return turbulent_flux_scale_; }
 
     /**
      * @brief Conservative diagonal destruction-rate estimate for point-implicit SSPRK stages.
@@ -83,6 +85,7 @@ private:
     double molecular_viscosity_;
     double turbulent_prandtl_;
     double penalty_prefactor_;
+    double turbulent_flux_scale_;
     WallDistanceField wall_distance_;
     SSTBoundaryProvider boundary_provider_;
     NavierStokesWeakFormulation laminar_form_;
