@@ -54,7 +54,7 @@ The current active path is a four-variable compressible solver:
   coefficient and use the same geometric convention.
 
 This research must preserve the existing four-variable Euler and laminar
-Navier--Stokes paths. The current non-example CTest suite contains 427 tests and is
+Navier--Stokes paths. The current non-example CTest suite contains 430 tests and is
 passing in the working tree; examples are not part of the SST research gate and must
 not be used as a substitute for automated verification.
 
@@ -62,14 +62,14 @@ not be used as a substitute for automated verification.
 
 The repository now contains the first four research layers as reviewable code, while
 the coupled RANS/SST solver and physical validation cases remain deliberately gated.
-The latest full non-example run is **427/427 tests passing**; no example executable was
+The latest full non-example run is **430/430 tests passing**; no example executable was
 run.
 
 | Gate | Status | Implemented evidence | Remaining work |
 |---|---|---|---|
 | 0 — baseline preservation | complete | Four-variable assembler, Euler, and laminar Navier--Stokes paths remain covered by the regression suite | Keep this suite green for every coupled change |
 | 1 — normative specification | complete | `plans/sst_model_specification.md`, explicit U6 energy convention, constants, blending, source, and boundary contracts | Any variant or compressibility correction must be a separate specification |
-| 2 — scalar variable-coefficient SIPG | mostly complete | Generic scalar advection--diffusion weak form, variable positive diffusion, SIPG faces, mesh BC dispatch, source-hook assembly, constant/variable manufactured h/p tests, boundary/conservation tests, and a graded anisotropic manufactured case | Add explicit coefficient-jump cases; the current pointwise coefficient API still needs one-sided element/face traces to represent an aligned discontinuity unambiguously |
+| 2 — scalar variable-coefficient SIPG | mostly complete | Generic scalar advection--diffusion weak form, variable positive diffusion, SIPG faces, mesh BC dispatch, source-hook assembly, direct mapped-source quadrature verification, local-RHS size validation, constant/variable manufactured h/p tests, boundary/conservation tests, and a graded anisotropic manufactured case | Add explicit coefficient-jump cases; the current pointwise coefficient API still needs one-sided element/face traces to represent an aligned discontinuity unambiguously |
 | 3 — frozen-mean turbulence transport | mostly complete | SST evaluator, k/omega volume/interior/boundary residuals, cross diffusion, density-weighted mass, SSPRK3 and point-implicit drivers, quadrature admissibility checks, and source-only RHS agreement with the evaluator | Add k-only/omega-only manufactured rates and analytic source decay diagnostics |
 | 4 — extended-state architecture | partial | Explicit `SSTStateLayout`, U6 conversion/admissibility API, variable-index assembler coverage, and a separate frozen-mean solver | Add a coupled six-state residual/BC path; the existing four-state solver is intentionally unchanged |
 | 5 — coupled RANS/SST | not started | — | Couple turbulent stress/heat flux, production, U6 face fluxes, and zero-`mu_t` laminar regression |
