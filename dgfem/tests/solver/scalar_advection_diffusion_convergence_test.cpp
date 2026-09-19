@@ -48,6 +48,22 @@ ErrorPair solve_error(int cells_per_side, int order) {
     const auto errors = solver.compute_error(exact, exact_gradient);
     return {errors.at("L2"), errors.at("H1")};
 }
+
+ErrorPair solve_variable_coefficient_error(int cells_per_side) {
+    auto mesh = make_mesh(cells_per_side, 1);
+    const auto diffusion = [](const Vec2& x) { return 1.0 + x[0]; };
+    ScalarAdvectionDiffusionDGSolver solver(
+        mesh, [](const Vec2&) { return Vec2{0.0, 0.0}; }, diffusion);
+    solver.set_verbose(false);
+    solver.solve(
+        [diffusion](const Vec2& x) {
+            const double u_x = M_PI * std::cos(M_PI * x[0]) * std::sin(M_PI * x[1]);
+            return 2.0 * M_PI * M_PI * diffusion(x) * exact(x) - u_x;
+        },
+        [](const Vec2& x) { return exact(x); });
+    const auto errors = solver.compute_error(exact, exact_gradient);
+    return {errors.at("L2"), errors.at("H1")};
+}
 }  // namespace
 
 TEST(ScalarAdvectionDiffusionConvergenceTest, HRefinementHasExpectedSIPGScaling) {
@@ -66,4 +82,14 @@ TEST(ScalarAdvectionDiffusionConvergenceTest, PRefinementImprovesSmoothManufactu
 
     EXPECT_LT(quadratic.l2, 0.35 * linear.l2);
     EXPECT_LT(quadratic.h1, 0.55 * linear.h1);
+}
+
+TEST(ScalarAdvectionDiffusionConvergenceTest, VariableDiffusionRetainsManufacturedHScaling) {
+    const ErrorPair coarse = solve_variable_coefficient_error(1);
+    const ErrorPair fine = solve_variable_coefficient_error(2);
+    const double l2_rate = std::log(coarse.l2 / fine.l2) / std::log(2.0);
+    const double h1_rate = std::log(coarse.h1 / fine.h1) / std::log(2.0);
+
+    EXPECT_GT(l2_rate, 1.0);
+    EXPECT_GT(h1_rate, 0.6);
 }
