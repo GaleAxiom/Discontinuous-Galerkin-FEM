@@ -8,6 +8,7 @@
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
 #include "dgfem/reference/mapping.hpp"
+#include "dgfem/weak_forms/numeric_floors.hpp"
 
 #include <cmath>
 
@@ -25,7 +26,7 @@ LaplaceWeakFormulation::LaplaceWeakFormulation(double penalty_parameter)
 }
 
 double LaplaceWeakFormulation::compute_penalty_parameter(int p, double h) const {
-    if (h < 1e-12)
+    if (h < kMeshSizeFloor)
         return sigma_0_ * (p + 1) * (p + 1);
     return sigma_0_ * (p + 1) * (p + 1) / h;
 }

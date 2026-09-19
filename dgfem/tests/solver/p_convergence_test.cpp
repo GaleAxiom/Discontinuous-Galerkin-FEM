@@ -22,17 +22,6 @@ protected:
 
     void TearDown() override { MeshCreator::finalize_gmsh(); }
 
-    /**
-     * @brief Compute convergence rate from error at two polynomial orders
-     * @param p1 First polynomial order
-     * @param err1 Error at p1
-     * @param p2 Second polynomial order
-     * @param err2 Error at p2
-     * @return Convergence rate
-     */
-    double compute_p_convergence_rate(int p1, double err1, int p2, double err2) {
-        return std::log(err1 / err2) / std::log(static_cast<double>(p2) / p1);
-    }
 };
 
 TEST_F(PRefinementTest, SmoothSolutionPConvergence) {
@@ -84,16 +73,19 @@ TEST_F(PRefinementTest, SmoothSolutionPConvergence) {
         h1_errors.push_back(errors["H1"]);
     }
 
-    // For smooth solutions, error should decrease exponentially with p
-    // Check that each refinement reduces error
+    // For this smooth manufactured solution, every adjacent order must reduce both error norms.
+    // The test deliberately checks all transitions, including p=3 -> p=4.
     for (size_t i = 1; i < l2_errors.size(); ++i) {
         EXPECT_LT(l2_errors[i], l2_errors[i - 1]) << "L2 error should decrease with increasing p";
         EXPECT_LT(h1_errors[i], h1_errors[i - 1]) << "H1 error should decrease with increasing p";
     }
 
-    // Exponential convergence means error should drop by at least factor of 2 each time
+    // Confirm the first two reductions are substantial; monotonicity is the robust criterion once
+    // quadrature/round-off begins to dominate at higher p.
     EXPECT_LT(l2_errors[1] / l2_errors[0], 0.5) << "p=2 should give at least 2x reduction from p=1";
     EXPECT_LT(l2_errors[2] / l2_errors[1], 0.5) << "p=3 should give at least 2x reduction from p=2";
+    EXPECT_LT(l2_errors.back(), 0.1 * l2_errors.front())
+        << "p-refinement should substantially reduce the smooth-solution L2 error";
 }
 
 TEST_F(PRefinementTest, PolynomialSolutionExactness) {

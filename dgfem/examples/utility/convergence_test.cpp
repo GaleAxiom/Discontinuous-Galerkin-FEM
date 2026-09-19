@@ -4,6 +4,7 @@
  */
 
 #include <Kokkos_Core.hpp>
+#include <algorithm>
 #include <cmath>
 
 #include <iomanip>
@@ -12,11 +13,11 @@
 #include <vector>
 
 // Include DGFEM headers
-#include "dgfem/config/config.hpp"
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
 #include "dgfem/solver/dg_solver.hpp"
 #include "dgfem/utils/example_helpers.hpp"
+#include "dgfem/utils/yaml_config.hpp"
 
 // Structure to store convergence results
 struct ConvergenceResult {
@@ -28,8 +29,25 @@ struct ConvergenceResult {
     std::vector<int> n_dofs;
 };
 
-void run_h_convergence(int fixed_order, ConvergenceResult& result);
-void run_p_convergence(double fixed_dx, ConvergenceResult& result);
+double max_element_diameter(const std::shared_ptr<dgfem::DGMesh>& mesh) {
+    double max_diameter = 0.0;
+    for (int elem = 0; elem < mesh->get_n_elements(); ++elem) {
+        const dgfem::DView2 vertices = mesh->get_element_vertices(elem);
+        for (int i = 0; i < static_cast<int>(vertices.extent(0)); ++i) {
+            for (int j = i + 1; j < static_cast<int>(vertices.extent(0)); ++j) {
+                const double dx = vertices(i, 0) - vertices(j, 0);
+                const double dy = vertices(i, 1) - vertices(j, 1);
+                max_diameter = std::max(max_diameter, std::hypot(dx, dy));
+            }
+        }
+    }
+    return max_diameter;
+}
+
+void run_h_convergence(int fixed_order, double sigma, const std::vector<double>& dx_values,
+                       ConvergenceResult& result);
+void run_p_convergence(double fixed_dx, double sigma, int order_min, int order_max,
+                       ConvergenceResult& result);
 void print_final_summary(const std::vector<ConvergenceResult>& h_results,
                          const std::vector<ConvergenceResult>& p_results);
 
@@ -41,6 +59,16 @@ int main(int argc, char** argv) {
         // Initialize GMSH
         dgfem::MeshCreator::initialize_gmsh();
 
+        dgfem::config::YamlConfig cfg(dgfem::config::resolve_config_path(
+            argc, argv, DGFEM_EXAMPLE_CONFIG_DIR "/convergence_test_config.yaml"));
+        const double sigma = cfg.require<double>("physics", "sigma");
+        auto h_orders_arr = cfg.require<Teuchos::Array<int>>("sweep", "h_orders");
+        auto h_dx_arr = cfg.require<Teuchos::Array<double>>("sweep", "h_dx_values");
+        auto p_dx_arr = cfg.require<Teuchos::Array<double>>("sweep", "p_dx_values");
+        const int p_order_min = cfg.require<int>("sweep", "p_order_min");
+        const int p_order_max = cfg.require<int>("sweep", "p_order_max");
+        const std::vector<double> h_dx_values(h_dx_arr.begin(), h_dx_arr.end());
+
         // Storage for all results
         std::vector<ConvergenceResult> h_results;
         std::vector<ConvergenceResult> p_results;
@@ -50,9 +78,9 @@ int main(int argc, char** argv) {
         std::cout << "PART 1: h-CONVERGENCE (mesh refinement, fixed order)" << std::endl;
         std::cout << std::string(80, '=') << "\n" << std::endl;
 
-        for (int order = 1; order <= 5; ++order) {
+        for (int order : h_orders_arr) {
             ConvergenceResult result;
-            run_h_convergence(order, result);
+            run_h_convergence(order, sigma, h_dx_values, result);
             h_results.push_back(result);
         }
 
@@ -61,10 +89,9 @@ int main(int argc, char** argv) {
         std::cout << "PART 2: p-CONVERGENCE (order increase, fixed mesh)" << std::endl;
         std::cout << std::string(80, '=') << "\n" << std::endl;
 
-        std::vector<double> mesh_sizes = {1.0 / 4.0, 1.0 / 8.0, 1.0 / 16.0};
-        for (double dx : mesh_sizes) {
+        for (double dx : p_dx_arr) {
             ConvergenceResult result;
-            run_p_convergence(dx, result);
+            run_p_convergence(dx, sigma, p_order_min, p_order_max, result);
             p_results.push_back(result);
         }
 
@@ -84,14 +111,12 @@ int main(int argc, char** argv) {
     }
 }
 
-void run_h_convergence(int fixed_order, ConvergenceResult& result) {
+void run_h_convergence(int fixed_order, double sigma, const std::vector<double>& dx_values,
+                       ConvergenceResult& result) {
     std::cout << "--- h-Convergence Study: Order p = " << fixed_order << " ---" << std::endl;
 
     result.order = fixed_order;
     result.dx = -1;  // Not applicable for h-convergence
-
-    auto& config = dgfem::Config::instance();
-    config.sigma = 10.0;
 
     // Define exact solution: u(x,y) = sin(πx)sin(πy)
     auto source_function = [](const dgfem::Vec2& x) -> double {
@@ -112,21 +137,18 @@ void run_h_convergence(int fixed_order, ConvergenceResult& result) {
         return grad;
     };
 
-    std::vector<double> dx_values = {1.0 / 2.0, 1.0 / 4.0, 1.0 / 8.0, 1.0 / 16.0, 1.0 / 32.0};
-
     for (double dx : dx_values) {
-        result.mesh_sizes_or_orders.push_back(dx);
-
         // Create mesh + DG space (1 variable for scalar Laplace)
         auto mesh = dgfem::MeshSetup::create_standard_mesh(/*use_triangles=*/true, fixed_order, dx,
                                                            /*n_vars=*/1, 0.0, 1.0, 0.0, 1.0);
+        result.mesh_sizes_or_orders.push_back(max_element_diameter(mesh));
         auto dg_space = mesh->get_dg_space();
 
         // Set up boundary conditions (homogeneous Dirichlet)
         dgfem::set_rectangle_dirichlet_bc(mesh, 0.0);
 
         // Create solver and solve
-        dgfem::LaplaceDGSolver solver(mesh, config.sigma);
+        dgfem::LaplaceDGSolver solver(mesh, sigma);
         dgfem::DView1 solution = solver.solve(source_function);
 
         // Compute errors
@@ -149,8 +171,9 @@ void run_h_convergence(int fixed_order, ConvergenceResult& result) {
                   << std::setw(15) << std::scientific << std::setprecision(3)
                   << result.l2_errors[i];
         if (i > 0) {
-            double l2_rate =
-                std::log(result.l2_errors[i - 1] / result.l2_errors[i]) / std::log(2.0);
+            double l2_rate = std::log(result.l2_errors[i - 1] / result.l2_errors[i]) /
+                             std::log(result.mesh_sizes_or_orders[i - 1] /
+                                      result.mesh_sizes_or_orders[i]);
             std::cout << std::setw(12) << std::fixed << std::setprecision(2) << l2_rate;
         } else {
             std::cout << std::setw(12) << "-";
@@ -158,8 +181,9 @@ void run_h_convergence(int fixed_order, ConvergenceResult& result) {
         std::cout << std::setw(15) << std::scientific << std::setprecision(3)
                   << result.h1_errors[i];
         if (i > 0) {
-            double h1_rate =
-                std::log(result.h1_errors[i - 1] / result.h1_errors[i]) / std::log(2.0);
+            double h1_rate = std::log(result.h1_errors[i - 1] / result.h1_errors[i]) /
+                             std::log(result.mesh_sizes_or_orders[i - 1] /
+                                      result.mesh_sizes_or_orders[i]);
             std::cout << std::setw(12) << std::fixed << std::setprecision(2) << h1_rate;
         } else {
             std::cout << std::setw(12) << "-";
@@ -173,14 +197,12 @@ void run_h_convergence(int fixed_order, ConvergenceResult& result) {
     std::cout << std::endl;
 }
 
-void run_p_convergence(double fixed_dx, ConvergenceResult& result) {
+void run_p_convergence(double fixed_dx, double sigma, int order_min, int order_max,
+                       ConvergenceResult& result) {
     std::cout << "--- p-Convergence Study: Mesh size h = " << fixed_dx << " ---" << std::endl;
 
     result.order = -1;  // Not applicable for p-convergence
     result.dx = fixed_dx;
-
-    auto& config = dgfem::Config::instance();
-    config.sigma = 10.0;
 
     // Define exact solution: u(x,y) = sin(πx)sin(πy)
     auto source_function = [](const dgfem::Vec2& x) -> double {
@@ -201,7 +223,7 @@ void run_p_convergence(double fixed_dx, ConvergenceResult& result) {
         return grad;
     };
 
-    for (int p = 1; p <= 7; ++p) {
+    for (int p = order_min; p <= order_max; ++p) {
         result.mesh_sizes_or_orders.push_back(static_cast<double>(p));
 
         // Create mesh + DG space (1 variable for scalar Laplace)
@@ -213,7 +235,7 @@ void run_p_convergence(double fixed_dx, ConvergenceResult& result) {
         dgfem::set_rectangle_dirichlet_bc(mesh, 0.0);
 
         // Create solver and solve
-        dgfem::LaplaceDGSolver solver(mesh, config.sigma);
+        dgfem::LaplaceDGSolver solver(mesh, sigma);
         dgfem::DView1 solution = solver.solve(source_function);
 
         // Compute errors
@@ -279,12 +301,18 @@ void print_final_summary(const std::vector<ConvergenceResult>& h_results,
         int n_rates = 0;
 
         for (size_t i = 1; i < result.l2_errors.size(); ++i) {
-            avg_l2_rate += std::log(result.l2_errors[i - 1] / result.l2_errors[i]) / std::log(2.0);
-            avg_h1_rate += std::log(result.h1_errors[i - 1] / result.h1_errors[i]) / std::log(2.0);
+            const double h_ratio = result.mesh_sizes_or_orders[i - 1] /
+                                   result.mesh_sizes_or_orders[i];
+            avg_l2_rate += std::log(result.l2_errors[i - 1] / result.l2_errors[i]) /
+                           std::log(h_ratio);
+            avg_h1_rate += std::log(result.h1_errors[i - 1] / result.h1_errors[i]) /
+                           std::log(h_ratio);
             n_rates++;
         }
-        avg_l2_rate /= n_rates;
-        avg_h1_rate /= n_rates;
+        if (n_rates > 0) {
+            avg_l2_rate /= n_rates;
+            avg_h1_rate /= n_rates;
+        }
 
         double min_h = result.mesh_sizes_or_orders.back();
         double final_l2 = result.l2_errors.back();
@@ -314,9 +342,10 @@ void print_final_summary(const std::vector<ConvergenceResult>& h_results,
         int n_reductions = 0;
 
         for (size_t i = 1; i < result.l2_errors.size(); ++i) {
-            // Only count reductions before hitting machine precision
-            if (result.l2_errors[i - 1] / result.l2_errors[i] > 0.5) {
-                avg_l2_reduction += result.l2_errors[i - 1] / result.l2_errors[i];
+            const double reduction = result.l2_errors[i - 1] / result.l2_errors[i];
+            // Only count actual reductions; ratios below one indicate error growth.
+            if (std::isfinite(reduction) && reduction > 1.0) {
+                avg_l2_reduction += reduction;
                 n_reductions++;
             }
         }
@@ -335,7 +364,7 @@ void print_final_summary(const std::vector<ConvergenceResult>& h_results,
                   << std::setprecision(1) << avg_l2_reduction << "x" << std::endl;
     }
 
-    std::cout << "\nTheoretical: Exponential (spectral) convergence until machine precision"
+    std::cout << "\nExpected for smooth solutions: rapid p-reduction until quadrature or roundoff limits"
               << std::endl;
 
     // Key Findings
@@ -362,20 +391,14 @@ void print_final_summary(const std::vector<ConvergenceResult>& h_results,
         }
     }
 
-    std::cout << "✓ h-Convergence: All orders achieve expected convergence rates O(h^(p+1))"
-              << std::endl;
-    std::cout << "✓ p-Convergence: Exponential error reduction with increasing polynomial order"
-              << std::endl;
     std::cout << "✓ Best h-refinement: Order " << best_h_order
               << " achieves L2 error = " << std::scientific << std::setprecision(2) << best_h_error
               << std::endl;
     std::cout << "✓ Best p-refinement: h = " << std::fixed << std::setprecision(4) << best_p_dx
               << " achieves L2 error = " << std::scientific << std::setprecision(2) << best_p_error
               << std::endl;
-    std::cout << "✓ Machine precision limit (~10^-9 to 10^-10) observed for high orders"
-              << std::endl;
-    std::cout << "✓ All quadrature rules working correctly (no error growth with order)"
-              << std::endl;
+    std::cout << "Observed rates and reductions above are diagnostic; this executable does not"
+              << " make an automatic pass/fail claim." << std::endl;
 
     std::cout << std::string(80, '=') << std::endl;
 }

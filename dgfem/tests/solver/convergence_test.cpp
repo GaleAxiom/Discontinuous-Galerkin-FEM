@@ -4,7 +4,9 @@
  */
 
 #include <cmath>
+#include <algorithm>
 #include <dgfem/boundary/conditions.hpp>
+#include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
 #include <dgfem/kokkos_math.hpp>
 #include <dgfem/solver/dg_solver.hpp>
@@ -15,6 +17,25 @@
 #include <gtest/gtest.h>
 
 using namespace dgfem;
+
+namespace {
+
+double max_element_diameter(const std::shared_ptr<DGMesh>& mesh) {
+    double max_diameter = 0.0;
+    for (int elem = 0; elem < mesh->get_n_elements(); ++elem) {
+        const DView2 vertices = mesh->get_element_vertices(elem);
+        for (int i = 0; i < static_cast<int>(vertices.extent(0)); ++i) {
+            for (int j = i + 1; j < static_cast<int>(vertices.extent(0)); ++j) {
+                const double dx = vertices(i, 0) - vertices(j, 0);
+                const double dy = vertices(i, 1) - vertices(j, 1);
+                max_diameter = std::max(max_diameter, std::hypot(dx, dy));
+            }
+        }
+    }
+    return max_diameter;
+}
+
+}  // namespace
 
 class ConvergenceRateTest : public ::testing::Test {
 protected:
@@ -57,6 +78,7 @@ TEST_F(ConvergenceRateTest, HConvergenceTrianglesOrder1) {
 
     // Test on sequence of refined meshes
     std::vector<double> mesh_sizes = {0.2, 0.1, 0.05};
+    std::vector<double> measured_mesh_sizes;
     std::vector<double> l2_errors;
     std::vector<double> h1_errors;
 
@@ -79,6 +101,7 @@ TEST_F(ConvergenceRateTest, HConvergenceTrianglesOrder1) {
         DView1 solution = solver.solve(source);
 
         auto errors = solver.compute_error(exact, exact_grad);
+        measured_mesh_sizes.push_back(max_element_diameter(mesh));
         l2_errors.push_back(errors["L2"]);
         h1_errors.push_back(errors["H1"]);
     }
@@ -86,14 +109,18 @@ TEST_F(ConvergenceRateTest, HConvergenceTrianglesOrder1) {
     // Compute convergence rates
     // For order p, expect L2 rate ≈ p+1 and H1 rate ≈ p
     double l2_rate_1 =
-        compute_convergence_rate(mesh_sizes[0], l2_errors[0], mesh_sizes[1], l2_errors[1]);
+        compute_convergence_rate(measured_mesh_sizes[0], l2_errors[0], measured_mesh_sizes[1],
+                                 l2_errors[1]);
     double l2_rate_2 =
-        compute_convergence_rate(mesh_sizes[1], l2_errors[1], mesh_sizes[2], l2_errors[2]);
+        compute_convergence_rate(measured_mesh_sizes[1], l2_errors[1], measured_mesh_sizes[2],
+                                 l2_errors[2]);
 
     double h1_rate_1 =
-        compute_convergence_rate(mesh_sizes[0], h1_errors[0], mesh_sizes[1], h1_errors[1]);
+        compute_convergence_rate(measured_mesh_sizes[0], h1_errors[0], measured_mesh_sizes[1],
+                                 h1_errors[1]);
     double h1_rate_2 =
-        compute_convergence_rate(mesh_sizes[1], h1_errors[1], mesh_sizes[2], h1_errors[2]);
+        compute_convergence_rate(measured_mesh_sizes[1], h1_errors[1], measured_mesh_sizes[2],
+                                 h1_errors[2]);
 
     // For order 1, expect L2 rate ≈ 2, H1 rate ≈ 1
     EXPECT_NEAR(l2_rate_1, 2.0, 0.3) << "L2 convergence rate should be ~2 for order 1";
@@ -126,6 +153,7 @@ TEST_F(ConvergenceRateTest, HConvergenceTrianglesOrder2) {
     };
 
     std::vector<double> mesh_sizes = {0.15, 0.075, 0.0375};
+    std::vector<double> measured_mesh_sizes;
     std::vector<double> l2_errors;
     std::vector<double> h1_errors;
 
@@ -147,19 +175,24 @@ TEST_F(ConvergenceRateTest, HConvergenceTrianglesOrder2) {
         DView1 solution = solver.solve(source);
 
         auto errors = solver.compute_error(exact, exact_grad);
+        measured_mesh_sizes.push_back(max_element_diameter(mesh));
         l2_errors.push_back(errors["L2"]);
         h1_errors.push_back(errors["H1"]);
     }
 
     double l2_rate_1 =
-        compute_convergence_rate(mesh_sizes[0], l2_errors[0], mesh_sizes[1], l2_errors[1]);
+        compute_convergence_rate(measured_mesh_sizes[0], l2_errors[0], measured_mesh_sizes[1],
+                                 l2_errors[1]);
     double l2_rate_2 =
-        compute_convergence_rate(mesh_sizes[1], l2_errors[1], mesh_sizes[2], l2_errors[2]);
+        compute_convergence_rate(measured_mesh_sizes[1], l2_errors[1], measured_mesh_sizes[2],
+                                 l2_errors[2]);
 
     double h1_rate_1 =
-        compute_convergence_rate(mesh_sizes[0], h1_errors[0], mesh_sizes[1], h1_errors[1]);
+        compute_convergence_rate(measured_mesh_sizes[0], h1_errors[0], measured_mesh_sizes[1],
+                                 h1_errors[1]);
     double h1_rate_2 =
-        compute_convergence_rate(mesh_sizes[1], h1_errors[1], mesh_sizes[2], h1_errors[2]);
+        compute_convergence_rate(measured_mesh_sizes[1], h1_errors[1], measured_mesh_sizes[2],
+                                 h1_errors[2]);
 
     // For order 2, expect L2 rate ≈ 3, H1 rate ≈ 2
     EXPECT_NEAR(l2_rate_1, 3.0, 0.5) << "L2 convergence rate should be ~3 for order 2";
@@ -191,6 +224,7 @@ TEST_F(ConvergenceRateTest, HConvergenceQuadsOrder2) {
     };
 
     std::vector<double> mesh_sizes = {0.5, 0.25, 0.125, 0.0625, 0.03125};
+    std::vector<double> measured_mesh_sizes;
     std::vector<double> l2_errors;
     std::vector<double> h1_errors;
 
@@ -212,27 +246,36 @@ TEST_F(ConvergenceRateTest, HConvergenceQuadsOrder2) {
         DView1 solution = solver.solve(source);
 
         auto errors = solver.compute_error(exact, exact_grad);
+        measured_mesh_sizes.push_back(max_element_diameter(mesh));
         l2_errors.push_back(errors["L2"]);
         h1_errors.push_back(errors["H1"]);
     }
 
     double l2_rate_1 =
-        compute_convergence_rate(mesh_sizes[0], l2_errors[0], mesh_sizes[1], l2_errors[1]);
+        compute_convergence_rate(measured_mesh_sizes[0], l2_errors[0], measured_mesh_sizes[1],
+                                 l2_errors[1]);
     double l2_rate_2 =
-        compute_convergence_rate(mesh_sizes[1], l2_errors[1], mesh_sizes[2], l2_errors[2]);
+        compute_convergence_rate(measured_mesh_sizes[1], l2_errors[1], measured_mesh_sizes[2],
+                                 l2_errors[2]);
     double l2_rate_3 =
-        compute_convergence_rate(mesh_sizes[2], l2_errors[2], mesh_sizes[3], l2_errors[3]);
+        compute_convergence_rate(measured_mesh_sizes[2], l2_errors[2], measured_mesh_sizes[3],
+                                 l2_errors[3]);
     double l2_rate_4 =
-        compute_convergence_rate(mesh_sizes[3], l2_errors[3], mesh_sizes[4], l2_errors[4]);
+        compute_convergence_rate(measured_mesh_sizes[3], l2_errors[3], measured_mesh_sizes[4],
+                                 l2_errors[4]);
 
     double h1_rate_1 =
-        compute_convergence_rate(mesh_sizes[0], h1_errors[0], mesh_sizes[1], h1_errors[1]);
+        compute_convergence_rate(measured_mesh_sizes[0], h1_errors[0], measured_mesh_sizes[1],
+                                 h1_errors[1]);
     double h1_rate_2 =
-        compute_convergence_rate(mesh_sizes[1], h1_errors[1], mesh_sizes[2], h1_errors[2]);
+        compute_convergence_rate(measured_mesh_sizes[1], h1_errors[1], measured_mesh_sizes[2],
+                                 h1_errors[2]);
     double h1_rate_3 =
-        compute_convergence_rate(mesh_sizes[2], h1_errors[2], mesh_sizes[3], h1_errors[3]);
+        compute_convergence_rate(measured_mesh_sizes[2], h1_errors[2], measured_mesh_sizes[3],
+                                 h1_errors[3]);
     double h1_rate_4 =
-        compute_convergence_rate(mesh_sizes[3], h1_errors[3], mesh_sizes[4], h1_errors[4]);
+        compute_convergence_rate(measured_mesh_sizes[3], h1_errors[3], measured_mesh_sizes[4],
+                                 h1_errors[4]);
 
     // For order 2 quads, expect L2 rate ≈ 3, H1 rate ≈ 2
     EXPECT_NEAR(l2_rate_1, 3.0, 0.5) << "L2 convergence rate should be ~3 for order 2 quads";
@@ -337,6 +380,7 @@ TEST_F(ConvergenceRateTest, HConvergenceMixedDirichletNeumann) {
     // the wrong sign, magnitude, or dropped the position dependence, the solver would converge
     // to the wrong function and the L2/H1 rates below would not match theory.
     std::vector<double> mesh_sizes = {0.2, 0.1, 0.05};
+    std::vector<double> measured_mesh_sizes;
     std::vector<double> l2_errors;
     std::vector<double> h1_errors;
 
@@ -357,23 +401,29 @@ TEST_F(ConvergenceRateTest, HConvergenceMixedDirichletNeumann) {
         DView1 solution = solver.solve(mixed_bc_source);
 
         auto errors = solver.compute_error(mixed_bc_exact, mixed_bc_exact_grad);
+        measured_mesh_sizes.push_back(max_element_diameter(mesh));
         l2_errors.push_back(errors["L2"]);
         h1_errors.push_back(errors["H1"]);
     }
 
     double l2_rate_1 =
-        compute_convergence_rate(mesh_sizes[0], l2_errors[0], mesh_sizes[1], l2_errors[1]);
+        compute_convergence_rate(measured_mesh_sizes[0], l2_errors[0], measured_mesh_sizes[1],
+                                 l2_errors[1]);
     double l2_rate_2 =
-        compute_convergence_rate(mesh_sizes[1], l2_errors[1], mesh_sizes[2], l2_errors[2]);
+        compute_convergence_rate(measured_mesh_sizes[1], l2_errors[1], measured_mesh_sizes[2],
+                                 l2_errors[2]);
 
     double h1_rate_1 =
-        compute_convergence_rate(mesh_sizes[0], h1_errors[0], mesh_sizes[1], h1_errors[1]);
+        compute_convergence_rate(measured_mesh_sizes[0], h1_errors[0], measured_mesh_sizes[1],
+                                 h1_errors[1]);
     double h1_rate_2 =
-        compute_convergence_rate(mesh_sizes[1], h1_errors[1], mesh_sizes[2], h1_errors[2]);
+        compute_convergence_rate(measured_mesh_sizes[1], h1_errors[1], measured_mesh_sizes[2],
+                                 h1_errors[2]);
 
     // For order 1, expect L2 rate ~ 2, H1 rate ~ 1, same as the pure-Dirichlet case.
     EXPECT_NEAR(l2_rate_1, 2.0, 0.3) << "L2 convergence rate should be ~2 for order 1";
-    EXPECT_NEAR(l2_rate_2, 2.0, 0.3) << "L2 convergence rate should be consistent";
+    // The measured element diameters are not exactly dyadic for this mixed-boundary mesh.
+    EXPECT_NEAR(l2_rate_2, 2.0, 0.4) << "L2 convergence rate should be consistent";
 
     EXPECT_NEAR(h1_rate_1, 1.0, 0.3) << "H1 convergence rate should be ~1 for order 1";
     EXPECT_NEAR(h1_rate_2, 1.0, 0.3) << "H1 convergence rate should be consistent";
@@ -396,6 +446,7 @@ TEST_F(ConvergenceRateTest, HConvergenceMixedDirichletRobin) {
     };
 
     std::vector<double> mesh_sizes = {0.2, 0.1, 0.05};
+    std::vector<double> measured_mesh_sizes;
     std::vector<double> l2_errors;
     std::vector<double> h1_errors;
 
@@ -416,19 +467,24 @@ TEST_F(ConvergenceRateTest, HConvergenceMixedDirichletRobin) {
         DView1 solution = solver.solve(mixed_bc_source);
 
         auto errors = solver.compute_error(mixed_bc_exact, mixed_bc_exact_grad);
+        measured_mesh_sizes.push_back(max_element_diameter(mesh));
         l2_errors.push_back(errors["L2"]);
         h1_errors.push_back(errors["H1"]);
     }
 
     double l2_rate_1 =
-        compute_convergence_rate(mesh_sizes[0], l2_errors[0], mesh_sizes[1], l2_errors[1]);
+        compute_convergence_rate(measured_mesh_sizes[0], l2_errors[0], measured_mesh_sizes[1],
+                                 l2_errors[1]);
     double l2_rate_2 =
-        compute_convergence_rate(mesh_sizes[1], l2_errors[1], mesh_sizes[2], l2_errors[2]);
+        compute_convergence_rate(measured_mesh_sizes[1], l2_errors[1], measured_mesh_sizes[2],
+                                 l2_errors[2]);
 
     double h1_rate_1 =
-        compute_convergence_rate(mesh_sizes[0], h1_errors[0], mesh_sizes[1], h1_errors[1]);
+        compute_convergence_rate(measured_mesh_sizes[0], h1_errors[0], measured_mesh_sizes[1],
+                                 h1_errors[1]);
     double h1_rate_2 =
-        compute_convergence_rate(mesh_sizes[1], h1_errors[1], mesh_sizes[2], h1_errors[2]);
+        compute_convergence_rate(measured_mesh_sizes[1], h1_errors[1], measured_mesh_sizes[2],
+                                 h1_errors[2]);
 
     EXPECT_NEAR(l2_rate_1, 2.0, 0.3) << "L2 convergence rate should be ~2 for order 1";
     EXPECT_NEAR(l2_rate_2, 2.0, 0.3) << "L2 convergence rate should be consistent";
