@@ -1,0 +1,327 @@
+/**
+ * @file compressible_solver_stepping.cpp
+ * @brief CompressibleDGSolverBase's three solve-driving entry points: time_step_ssp_rk3 (one
+ * scalar-dt step), solve_to_steady_state (local-time-stepping pseudo-transient), and
+ * run_time_integration (the time-accurate driver built on time_step_ssp_rk3). Split out of
+ * compressible_solver_base.cpp by concern -- see that file's header comment; every function
+ * here is byte-identical to before the split, just relocated.
+ */
+#include "dgfem/solver/dg_solver.hpp"
+#include "dgfem/weak_forms/numeric_floors.hpp"
+
+#include <cmath>
+
+#include <algorithm>
+#include <chrono>
+#include <iomanip>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <utility>
+
+namespace dgfem {
+
+using Stage = DGSolverBase::Stage;
+
+CompressibleDGSolverBase::StateVector
+CompressibleDGSolverBase::time_step_ssp_rk3(const StateVector& u_n, double dt) const {
+    ResidualContext ctx = make_residual_context();
+    // ctx.rhs_at_u_n is mandatory (ResidualContext's doc comment) -- this IS stage 1's residual,
+    // computed once here rather than redundantly inside step().
+    ctx.rhs_at_u_n = ctx.rhs_func(u_n);
+    // Delegates through the (lazily-defaulted) TimeIntegrator with a uniform per-element dt --
+    // ONE implementation of the RK3 update formula shared by this scalar-dt time-accurate path
+    // and the new local-dt solve_to_steady_state path below, rather than two that could drift
+    // apart. Bit-identical to the previous direct SSP_RK::step_rk3 call.
+    if (!time_integrator_) {
+        time_integrator_ = std::make_shared<SSPRK3TimeIntegrator>();
+    }
+    std::vector<double> dt_uniform(u_n.size(), dt);
+    return time_integrator_->step(u_n, dt_uniform, ctx);
+}
+
+std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
+    std::function<DynVec(const Vec2&)> initial_condition, int max_steps, double residual_tol,
+    int save_every, double target_cfl) {
+    if (!time_integrator_) {
+        time_integrator_ = std::make_shared<SSPRK3TimeIntegrator>();
+    }
+    if (!timestep_controller_) {
+        timestep_controller_ = std::make_shared<LocalTimestepController>();
+    }
+
+    compute_mass_matrix_inverse_blocks();
+    StateVector u_current = project_initial_condition(std::move(initial_condition));
+    std::vector<DView2> saved_frames;
+    saved_frames.push_back(flatten_frames({u_current})[0]);
+
+    ResidualContext ctx = make_residual_context();
+
+    // Per-equation normalized residuals (diagnostic only -- the combined residual_norm below,
+    // derived from these, remains the sole convergence/divergence gate, so this cannot change
+    // stopping behavior). A single combined L2 norm across variables of wildly different raw
+    // scale can be dominated by whichever variable happens to have the largest absolute
+    // magnitude, and says
+    // nothing about whether the OTHER equations have actually converged -- confirmed via
+    // external review as the standard reason production RANS codes report per-equation
+    // normalized residuals rather than one raw combined number. residual_ref[v] is the max of
+    // variable v's own raw residual over the first kReferenceWindowSteps steps (not just step 0),
+    // robust to whatever an initial condition happens to produce; kReferenceFloor prevents a
+    // near-zero reference (e.g. rho*v in a shear-free IC) from making that variable's normalized
+    // residual meaningless/exploding.
+    const int n_vars = weak_form_->get_n_vars();
+    constexpr int kReferenceWindowSteps = 10;
+    constexpr double kReferenceFloor = 1e-12;
+    std::vector<double> residual_ref(n_vars, 0.0);
+
+    for (int step = 0; step < max_steps; ++step) {
+        std::vector<double> rates = compute_local_stability_rates(u_current);
+        std::vector<double> dt_local = timestep_controller_->compute_dt(rates, target_cfl);
+
+        StateVector residual = assemble_residual(u_current);
+        std::vector<double> residual_norm_per_var(n_vars, 0.0);
+        for (const auto& r_elem : residual) {
+            for (int i = 0; i < static_cast<int>(r_elem.extent(0)); ++i) {
+                for (int v = 0; v < n_vars; ++v) {
+                    residual_norm_per_var[v] += r_elem(i, v) * r_elem(i, v);
+                }
+            }
+        }
+        double residual_norm = 0.0;
+        for (int v = 0; v < n_vars; ++v) {
+            residual_norm_per_var[v] = std::sqrt(residual_norm_per_var[v]);
+            residual_norm += residual_norm_per_var[v] * residual_norm_per_var[v];
+        }
+        residual_norm = std::sqrt(residual_norm);
+
+        if (residual_callback_) {
+            residual_callback_(step, residual_norm, residual_norm_per_var);
+        }
+
+        if (step < kReferenceWindowSteps) {
+            for (int v = 0; v < n_vars; ++v) {
+                residual_ref[v] = std::max(residual_ref[v], residual_norm_per_var[v]);
+            }
+        }
+
+        if ((step % std::max(save_every, 1)) == 0) {
+            std::ostringstream oss;
+            oss << "Pseudo-step " << step << " / " << max_steps
+                << ", residual_norm = " << residual_norm
+                << ", min_dt = " << *std::min_element(dt_local.begin(), dt_local.end())
+                << ", max_dt = " << *std::max_element(dt_local.begin(), dt_local.end());
+            log(Stage::TimeStep, oss.str());
+
+            std::ostringstream oss_norm;
+            oss_norm << "  normalized per-var residuals (var[v] / max over first "
+                     << kReferenceWindowSteps << " steps): ";
+            for (int v = 0; v < n_vars; ++v) {
+                double ref = std::max(residual_ref[v], kReferenceFloor);
+                oss_norm << "var[" << v << "]=" << (residual_norm_per_var[v] / ref);
+                if (v + 1 < n_vars) {
+                    oss_norm << ", ";
+                }
+            }
+            log(Stage::TimeStep, oss_norm.str());
+
+            saved_frames.push_back(flatten_frames({u_current})[0]);
+        }
+
+        if (!is_finite_strict(residual_norm)) {
+            // See is_finite_strict's comment: without this explicit (fast-math-immune) check, a
+            // diverged (NaN) residual_norm could otherwise be miscompiled into satisfying
+            // `residual_norm < residual_tol` below and get reported as false convergence.
+            throw std::runtime_error(
+                "solve_to_steady_state: residual_norm is not finite (state has diverged) at "
+                "step " +
+                std::to_string(step) + " -- not converged.");
+        }
+
+        if (residual_norm < residual_tol) {
+            log(Stage::TimeStep, "Converged: residual_norm below residual_tol at step " +
+                                     std::to_string(step) + ".");
+            break;
+        }
+
+        // `residual` above is exactly assemble_residual(u_current) -- the same, expensive
+        // assembly every integrator's own first stage needs as rhs_func(u_current). ctx.rhs_at_u_n
+        // is mandatory (ResidualContext's doc comment); mass-inverting the already-assembled
+        // residual (cheap: small per-element dense solves, not another quadrature-loop assembly)
+        // avoids a redundant full residual assembly every single step.
+        ctx.rhs_at_u_n = apply_mass_inv(residual);
+        u_current = time_integrator_->step(u_current, dt_local, ctx);
+
+        // Diagnostic-only: if the active integrator reports per-step Newton/line-search
+        // diagnostics (currently only ImplicitEulerNewtonTimeIntegrator), surface them at the
+        // same cadence as the residual log above -- otherwise a degrading inner solve (rising
+        // iteration count, a shrinking line-search alpha, an outright non-convergence) is
+        // completely invisible until the outer residual itself blows up. Purely additive: no
+        // effect on control flow, no behavior change for integrators that don't report this.
+        if ((step % std::max(save_every, 1)) == 0) {
+            if (auto diag = time_integrator_->last_step_diagnostics()) {
+                std::ostringstream oss_diag;
+                oss_diag << "  [integrator diagnostics] converged="
+                         << (diag->converged ? "true" : "false")
+                         << ", newton_iters=" << diag->newton_iters
+                         << ", min_line_search_alpha=" << diag->min_line_search_alpha
+                         << ", krylov_iters=" << diag->krylov_iters;
+                log(Stage::TimeStep, oss_diag.str());
+            }
+        }
+    }
+
+    saved_frames.push_back(flatten_frames({u_current})[0]);
+    return saved_frames;
+}
+
+std::vector<DView2>
+CompressibleDGSolverBase::run_time_integration(std::function<DynVec(const Vec2&)> initial_condition,
+                                               double T_final, double dt, int save_every) {
+    if (dt <= 0.0) {
+        throw std::invalid_argument("Time step dt must be positive");
+    }
+    if (T_final <= 0.0) {
+        throw std::invalid_argument("T_final must be positive");
+    }
+    diverged_ = false;
+
+    std::ostringstream intro;
+    intro << "Starting " << solver_label_ << " integration (T_final = " << T_final
+          << ", dt = " << dt << ", save_every = " << save_every << ")";
+    log(Stage::Setup, intro.str());
+
+    begin_stage(Stage::Setup);
+    const auto mass_start = std::chrono::high_resolution_clock::now();
+    compute_mass_matrix_inverse_blocks();
+    const auto mass_end = std::chrono::high_resolution_clock::now();
+    end_stage(Stage::Setup);
+
+    {
+        std::ostringstream msg;
+        msg << "Mass matrix inverse blocks computed in " << std::fixed << std::setprecision(4)
+            << std::chrono::duration<double>(mass_end - mass_start).count() << " s";
+        log(Stage::Setup, msg.str());
+    }
+
+    begin_stage(Stage::Projection);
+    const auto proj_start = std::chrono::high_resolution_clock::now();
+    StateVector u_current = project_initial_condition(initial_condition);
+    const auto proj_end = std::chrono::high_resolution_clock::now();
+    end_stage(Stage::Projection);
+
+    {
+        std::ostringstream msg;
+        msg << "Initial state projected in " << std::fixed << std::setprecision(4)
+            << std::chrono::duration<double>(proj_end - proj_start).count() << " s";
+        log(Stage::Projection, msg.str());
+    }
+
+    begin_stage(Stage::TimeStep);
+
+    std::vector<StateVector> raw_frames;
+    raw_frames.push_back(u_current);
+
+    double t = 0.0;
+    int step = 0;
+    const int n_steps_target = static_cast<int>(std::ceil(T_final / dt));
+
+    double max_cfl_encountered = compute_max_cfl(u_current, dt);
+    double total_timestep_time = 0.0;
+
+    {
+        auto [rho_min, rho_max] = compute_density_range(u_current);
+        std::ostringstream msg;
+        msg << "Initial CFL number = " << std::fixed << std::setprecision(4) << max_cfl_encountered
+            << ", rho in [" << rho_min << ", " << rho_max << "]";
+        log(Stage::TimeStep, msg.str());
+    }
+    if (max_cfl_encountered > 1.0) {
+        log(Stage::TimeStep, "WARNING: Initial CFL exceeds 1.0; results may be unstable.");
+    }
+
+    while (t < T_final) {
+        if (step % save_every == 0 && step > 0) {
+            raw_frames.push_back(u_current);
+        }
+
+        if (step % 10 == 0) {
+            auto [rho_min, rho_max] = compute_density_range(u_current);
+            double current_cfl = compute_max_cfl(u_current, dt);
+            max_cfl_encountered = std::max(max_cfl_encountered, current_cfl);
+
+            std::ostringstream progress;
+            progress << std::fixed << std::setprecision(3);
+            progress << "Step " << step << " / " << n_steps_target << ", t = " << t << " (rho in ["
+                     << rho_min << ", " << rho_max << "], CFL = " << current_cfl << ")";
+            log(Stage::TimeStep, progress.str());
+
+            if (current_cfl > 1.0 && step % 50 == 0) {
+                std::ostringstream warn;
+                warn << "WARNING: CFL = " << current_cfl << " > 1.0 at step " << step;
+                log(Stage::TimeStep, warn.str());
+            }
+        }
+
+        const auto step_start = std::chrono::high_resolution_clock::now();
+        u_current = time_step_ssp_rk3(u_current, dt);
+        const auto step_end = std::chrono::high_resolution_clock::now();
+        total_timestep_time += std::chrono::duration<double>(step_end - step_start).count();
+
+        t += dt;
+        step++;
+        increment_steps();
+
+        const bool all_ok =
+            std::all_of(u_current.begin(), u_current.end(), [](const DView2& elem_coeffs) {
+                return all_finite_and_bounded(elem_coeffs, kSolutionMagnitudeCeiling);
+            });
+
+        if (!all_ok) {
+            diverged_ = true;
+            log(Stage::TimeStep,
+                "ERROR: Solution contains non-finite (NaN or Inf) values; aborting integration.");
+            break;
+        }
+    }
+
+    // Always push the true final state (converged or diverged-and-broken-out-of) after the
+    // loop. The in-loop push above only ever appends the state as of the *previous* iteration
+    // (before that iteration's update), so it never pushes what u_current holds right now --
+    // there's no risk of double-pushing here. Guarding this on `step % save_every != 0` (as it
+    // used to be) meant the real final frame was silently dropped whenever save_every evenly
+    // divided the step count, which it does for the default save_every=1.
+    raw_frames.push_back(u_current);
+
+    end_stage(Stage::TimeStep);
+
+    increment_output_frames(static_cast<int>(raw_frames.size()));
+
+    {
+        std::ostringstream summary;
+        summary << solver_label_ << " completed with " << raw_frames.size() << " frames and "
+                << step << " steps. Total stepping time = " << std::fixed << std::setprecision(4)
+                << total_timestep_time << " s (avg " << std::setprecision(6)
+                << (step > 0 ? total_timestep_time / step : 0.0) << " s/step).";
+        log(Stage::TimeStep, summary.str());
+    }
+
+    {
+        std::ostringstream msg;
+        msg << "Maximum CFL encountered = " << std::fixed << std::setprecision(4)
+            << max_cfl_encountered;
+        if (max_cfl_encountered > 1.0) {
+            msg << " (WARNING: > 1.0)";
+        }
+        log(Stage::TimeStep, msg.str());
+    }
+
+    begin_stage(Stage::Output);
+    auto flattened = flatten_frames(raw_frames);
+    end_stage(Stage::Output);
+
+    log(Stage::Output, "Flattened solution frames for post-processing.");
+
+    return flattened;
+}
+
+}  // namespace dgfem
