@@ -54,9 +54,31 @@ The current active path is a four-variable compressible solver:
   coefficient and use the same geometric convention.
 
 This research must preserve the existing four-variable Euler and laminar
-Navier--Stokes paths. The current regression baseline is 389 tests; examples are not
-part of the SST research gate and must not be used as a substitute for automated
-verification.
+Navier--Stokes paths. The current non-example CTest suite contains 427 tests and is
+passing in the working tree; examples are not part of the SST research gate and must
+not be used as a substitute for automated verification.
+
+## Implementation status
+
+The repository now contains the first four research layers as reviewable code, while
+the coupled RANS/SST solver and physical validation cases remain deliberately gated.
+The latest full non-example run is **427/427 tests passing**; no example executable was
+run.
+
+| Gate | Status | Implemented evidence | Remaining work |
+|---|---|---|---|
+| 0 — baseline preservation | complete | Four-variable assembler, Euler, and laminar Navier--Stokes paths remain covered by the regression suite | Keep this suite green for every coupled change |
+| 1 — normative specification | complete | `plans/sst_model_specification.md`, explicit U6 energy convention, constants, blending, source, and boundary contracts | Any variant or compressibility correction must be a separate specification |
+| 2 — scalar variable-coefficient SIPG | mostly complete | Generic scalar advection--diffusion weak form, variable positive diffusion, SIPG faces, mesh BC dispatch, source-hook assembly, constant/variable manufactured h/p tests, boundary and conservation tests | Add explicit coefficient-jump and anisotropic/graded-mesh stability cases |
+| 3 — frozen-mean turbulence transport | mostly complete | SST evaluator, k/omega volume/interior/boundary residuals, cross diffusion, density-weighted mass, SSPRK3 and point-implicit drivers, quadrature admissibility checks | Add k-only/omega-only manufactured rates and analytic source-balance/decay diagnostics |
+| 4 — extended-state architecture | partial | Explicit `SSTStateLayout`, U6 conversion/admissibility API, variable-index assembler coverage, and a separate frozen-mean solver | Add a coupled six-state residual/BC path; the existing four-state solver is intentionally unchanged |
+| 5 — coupled RANS/SST | not started | — | Couple turbulent stress/heat flux, production, U6 face fluxes, and zero-`mu_t` laminar regression |
+| 6 — stiff integration and robustness | partial | SSPRK fraction-to-boundary hooks and point-implicit destruction Jacobian path | Add a documented IMEX/implicit coupled strategy, nonlinear diagnostics, and limiter accounting |
+| 7 — physical validation | not started | — | Channel, flat-plate, separation, and later compressible validation with h/p and wall-resolution studies |
+
+The current code therefore demonstrates DG/SIPG feasibility through the frozen-mean
+gate, but it is not yet a production coupled SST implementation. Gates 5–7 must not be
+claimed complete until their residual, robustness, and validation criteria are met.
 
 ## Selected baseline model proposal
 
@@ -529,11 +551,13 @@ cannot be made dimensionally consistent.
 
 ## Scope and change-control rules
 
-- This document is research planning only; it does not add SST, k–ω, turbulence, or
-  example code.
-- Existing four-variable source, CMake, test, and documentation files are intentionally
-  unchanged by this research task.
+- The document records both the research plan and the staged implementation status; it
+  does not imply that the coupled production solver is complete.
+- The current SST code is limited to the normative evaluator, explicit U6 state contract,
+  generic scalar SIPG transport, frozen-mean k/omega transport, and robustness tests.
+- The existing four-variable solver remains the production path until a coupled U6
+  residual has passed its own verification gates.
 - No examples are required for the research gates; dedicated verification tests must
   precede any future example.
-- Each future implementation gate should be a separately reviewable commit and must
+- Each implementation gate should remain a separately reviewable commit and must
   preserve the current four-variable regression baseline.
