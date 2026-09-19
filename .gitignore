@@ -45,6 +45,15 @@ Doxyfile.bak
 CMakeCache.txt
 CMakeFiles/
 
+# CMake-generated build artifacts -- only ever meant to exist inside a build*/ directory
+# (already ignored above). These patterns catch them if `cmake` is accidentally run at the
+# repo root or in examples/tests/ instead, which has happened before and gotten committed.
+Makefile
+cmake_install.cmake
+compile_commands.json
+/dgfem-config.cmake
+*_include.cmake
+
 # Test artifacts
 Testing/
 CTestTestfile.cmake
