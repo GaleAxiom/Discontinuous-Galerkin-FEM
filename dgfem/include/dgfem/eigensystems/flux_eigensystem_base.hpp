@@ -4,9 +4,8 @@
  *
  * Used by the troubled-cell indicator / reconstruction technique hierarchy so those classes
  * never hardcode "1D Euler in x, exactly 3 coupled fields" the way the original
- * build_eigensystem_3() free function did -- a k-omega RANS state (more passively-advected
- * scalars riding on the same mean-flow triple) and a future 3D solver (eigensystem built from
- * a face normal instead of implicitly-x) both fit this interface without it changing.
+ * build_eigensystem_3() free function did. The direction and state contracts remain explicit for
+ * future multidimensional providers.
  */
 
 #pragma once
@@ -19,9 +18,7 @@ namespace dgfem {
 // A local (frozen-state) eigensystem of a hyperbolic flux Jacobian, restricted to the subset
 // of conserved variables that are genuinely coupled through wave propagation in a given
 // direction. n_coupled is carried explicitly rather than assumed -- every case in the current
-// roadmap (x-direction Euler, k-omega's mean-flow block, a 3D face-normal Euler block) happens
-// to have n_coupled == 3, but nothing here hardcodes that; a provider is free to report a
-// different count.
+// nothing here hardcodes the coupled-field count; a provider is free to report a different count.
 struct LocalEigensystem {
     int n_coupled = 0;
     std::vector<std::vector<double>> R;  // n_coupled x n_coupled, R[conserved_local][field]
@@ -31,10 +28,7 @@ struct LocalEigensystem {
 // Which global state-vector indices participate in the coupled eigensystem (in the order
 // consumed/produced by a provider's R/L), and which are merely passive scalars advected
 // alongside it at the local characteristic speed. This is *configuration data*, not something
-// a provider or its callers hardcode as literals: today's 4-variable Euler/NS state has
-// coupled_indices={0,1,3} (rho, rho*u, E) and passive_indices={2} (rho*v); a future k-omega
-// RANS state adds passive_indices={2,4,5} (rho*v, rho*k, rho*omega) -- same coupled math,
-// strictly more passive entries, zero change to any caller of this struct.
+// a provider or its callers hardcode as literals.
 struct CoupledFieldConfig {
     std::vector<int> coupled_indices;
     std::vector<int> passive_indices;

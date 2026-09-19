@@ -42,8 +42,27 @@ double BoundaryCondition::evaluate(const Vec2& x) const {
 }
 
 // BoundaryConditionEuler implementations
+namespace {
+// Every consumer of a BoundaryConditionEuler's evaluated vector (euler_weak_formulation.cpp,
+// navier_stokes_weak_formulation.cpp) unconditionally reads indices 0-3 regardless of BC type
+// (see the class doc comment's per-type convention table) -- this is the one invariant common
+// to every convention, so it's the one thing worth catching here. It does NOT catch a
+// right-sized vector holding the WRONG convention (e.g. primitive where conserved was
+// expected); that class of bug still relies on the doc comment and caller discipline.
+void check_bc_vector_size(const DynVec& v) {
+    if (v.size() < 4) {
+        throw std::invalid_argument(
+            "BoundaryConditionEuler: value vector must have at least 4 entries (the coupled "
+            "Euler/NS state), got " +
+            std::to_string(v.size()));
+    }
+}
+}  // namespace
+
 BoundaryConditionEuler::BoundaryConditionEuler(BCTypeEuler type, const DynVec& value)
-    : type_(type), constant_value_(value), is_function_(false) {}
+    : type_(type), constant_value_(value), is_function_(false) {
+    check_bc_vector_size(constant_value_);
+}
 
 BoundaryConditionEuler::BoundaryConditionEuler(BCTypeEuler type,
                                                std::function<DynVec(const Vec2&)> func)
@@ -51,7 +70,9 @@ BoundaryConditionEuler::BoundaryConditionEuler(BCTypeEuler type,
 
 DynVec BoundaryConditionEuler::evaluate(const Vec2& x) const {
     if (is_function_) {
-        return function_value_(x);
+        DynVec result = function_value_(x);
+        check_bc_vector_size(result);
+        return result;
     } else {
         return constant_value_;
     }

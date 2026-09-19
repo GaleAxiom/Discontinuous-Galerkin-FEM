@@ -7,6 +7,7 @@
 
 #include "dgfem/core/space.hpp"
 #include "dgfem/solver/assembler.hpp"
+#include "dgfem/weak_forms/numeric_floors.hpp"
 #include "dgfem/weak_forms/quadrature_loop.hpp"
 
 #include <cmath>
@@ -39,7 +40,7 @@ double EulerWeakFormulation::compute_local_stability_rate(int /*elem_id*/,
             rho_v += phi_val * u_coeffs_elem(i, 2);
             E += phi_val * u_coeffs_elem(i, 3);
         }
-        const double rho_safe = std::max(rho, 1e-12);
+        const double rho_safe = std::max(rho, kDensityFloor);
         const double u = rho_u / rho_safe;
         const double v = rho_v / rho_safe;
         const double kinetic = 0.5 * (u * u + v * v);
@@ -52,26 +53,21 @@ double EulerWeakFormulation::compute_local_stability_rate(int /*elem_id*/,
     // factor of 3 at p=1 alone. Confirmed via direct empirical testing this session: the
     // previous dt*(|u|+c)/h formula (missing both this factor and any viscous contribution,
     // see NavierStokesWeakFormulation's override) under-reported the true CFL by ~70-100x.
-    const double h_safe = std::max(h_elem, 1e-12);
+    const double h_safe = std::max(h_elem, kMeshSizeFloor);
     return (2.0 * p + 1.0) * max_wave_speed / h_safe;
 }
 
-// Helper struct to avoid redundant conversions. F/G are n_vars-wide (DynVec); W is the coupled
-// 4-variable primitive state only (rho, u, v, p) -- nothing beyond it is read by any caller
-// (wave speed / normal velocity below only ever touch indices 0-3), so it stays the genuinely
-// fixed-4 Vec4 type rather than being widened for no reason.
+// Helper struct to avoid redundant primitive-state conversions.
 struct FluxAndPrimitive {
     DynVec F, G;
     Vec4 W;
 };
 
-// Optimized: compute primitive variables AND fluxes in one pass. U is n_vars-wide; the coupled
-// Euler flux formulas are unchanged fixed-4 physics (built from U's first 4 entries via an
-// internal Vec4), and any index >= 4 (a passively-advected transport scalar, e.g. k-omega's
-// rho*k/rho*omega) gets a generic advective flux with no special-casing -- correct for any
-// passively-advected conserved quantity regardless of what it physically represents.
+// Optimized: compute primitive variables and the four Euler flux components in one pass.
 static FluxAndPrimitive get_fluxes_and_primitive(const DynVec& U, double gamma) {
-    const int n_vars = U.size();
+    if (U.size() != 4) {
+        throw std::invalid_argument("Euler fluxes require exactly four conserved variables");
+    }
     Vec4 U4{U[0], U[1], U[2], U[3]};
     Vec4 W = conserved_to_primitive(U4, gamma);
     double rho = W[0];
@@ -83,7 +79,7 @@ static FluxAndPrimitive get_fluxes_and_primitive(const DynVec& U, double gamma) 
     double rho_v = U[2];
     double E = U[3];
 
-    DynVec F(n_vars), G(n_vars);
+    DynVec F(4), G(4);
     F[0] = rho_u;
     F[1] = rho * u * u + p;
     F[2] = rho * u * v;
@@ -92,11 +88,6 @@ static FluxAndPrimitive get_fluxes_and_primitive(const DynVec& U, double gamma) 
     G[1] = rho * u * v;
     G[2] = rho * v * v + p;
     G[3] = v * (E + p);
-    for (int k = 4; k < n_vars; ++k) {
-        F[k] = u * U[k];
-        G[k] = v * U[k];
-    }
-
     return {F, G, W};
 }
 
@@ -146,7 +137,10 @@ std::tuple<DView2, DView2> EulerWeakFormulation::interior_face_residual(
     const IView1& permutation) const {
     // --- Setup is the same ---
     const int n_basis = dg_space->get_basis()->get_n_basis();
-    const int n_vars = static_cast<int>(u_coeffs_L.extent(1));  // This will be 4
+    const int n_vars = static_cast<int>(u_coeffs_L.extent(1));
+    if (n_vars != 4 || static_cast<int>(u_coeffs_R.extent(1)) != 4) {
+        throw std::invalid_argument("Euler residuals require exactly four conserved variables");
+    }
     ensure_zeroed_scratch(scratch_r_face_l_, n_basis, n_vars);
     ensure_zeroed_scratch(scratch_r_face_r_, n_basis, n_vars);
     DView2& R_face_L = scratch_r_face_l_;
@@ -204,6 +198,9 @@ DView2 EulerWeakFormulation::boundary_face_residual(int /*elem_id*/, const DView
                                                     std::shared_ptr<DGSpace> dg_space) const {
     const int n_basis = dg_space->get_basis()->get_n_basis();
     const int n_vars = static_cast<int>(u_coeffs.extent(1));
+    if (n_vars != 4) {
+        throw std::invalid_argument("Euler residuals require exactly four conserved variables");
+    }
     ensure_zeroed_scratch(scratch_r_face_bc_, n_basis, n_vars);
     DView2& R_face_bc = scratch_r_face_bc_;
 
@@ -228,26 +225,20 @@ DView2 EulerWeakFormulation::boundary_face_residual(int /*elem_id*/, const DView
         Vec4 U_L_q4{U_L_q[0], U_L_q[1], U_L_q[2], U_L_q[3]};
         Vec4 W_L_q = conserved_to_primitive(U_L_q4, gamma_);
 
-        // Determine ghost state based on BC type. Any passive index >= 4 (e.g. k-omega's
-        // rho*k/rho*omega) is a generic Dirichlet copy-through of whatever BoundaryCondition-
-        // Euler::evaluate() supplied for FAR_FIELD/NO_SLIP_WALL (no primitive<->conserved
-        // conversion applied to it -- that per-scalar convention is a real k-omega wall-function
-        // physics decision, deferred to Phase 3), or a Neumann copy-through of the interior state
-        // at SLIP_WALL (which doesn't call evaluate() at all, matching the existing coupled-
-        // variable reflection logic). This is generic plumbing, not yet the real k-omega wall BC.
-        DynVec U_R_q = U_L_q;
+        // Determine the four-component ghost state from the boundary condition.
+        DynVec U_R_q(4);
         Vec2 x_q = row2(quad_points, q);
         Vec4 U_R_q4{0.0, 0.0, 0.0, 0.0};
 
-        if (bc->get_type() == BCTypeEuler::FAR_FIELD) {
+        switch (bc->get_type()) {
+        case BCTypeEuler::FAR_FIELD: {
             DynVec bc_full = bc->evaluate(x_q);
             for (int v = 0; v < 4; ++v) {
                 U_R_q4[v] = bc_full[v];
             }
-            for (int v = 4; v < n_vars; ++v) {
-                U_R_q[v] = bc_full[v];
-            }
-        } else if (bc->get_type() == BCTypeEuler::SLIP_WALL) {
+            break;
+        }
+        case BCTypeEuler::SLIP_WALL: {
             // Reflect normal velocity
             double un_L = W_L_q[1] * normal[0] + W_L_q[2] * normal[1];
             Vec2 u_norm_L = un_L * normal;
@@ -257,7 +248,9 @@ DView2 EulerWeakFormulation::boundary_face_residual(int /*elem_id*/, const DView
 
             Vec4 W_R_q{W_L_q[0], u_R[0], u_R[1], W_L_q[3]};
             U_R_q4 = primitive_to_conserved(W_R_q, gamma_);
-        } else if (bc->get_type() == BCTypeEuler::NO_SLIP_WALL) {
+            break;
+        }
+        case BCTypeEuler::NO_SLIP_WALL: {
             // Only velocity is a physically prescribed Dirichlet quantity at a no-slip wall;
             // density and pressure are extrapolated from the interior (matching SLIP_WALL's
             // treatment above), not pinned to the BC's stored value. Pinning them created a
@@ -273,7 +266,7 @@ DView2 EulerWeakFormulation::boundary_face_residual(int /*elem_id*/, const DView
             // 0.5*(rho_L*v_L + rho_ghost*v_wall) generically nonzero whenever the interior's own
             // v_L happens to be slightly off the wall value -- a genuine, confirmed mass leak
             // through a nominally solid wall (empirically: ~3%/time-unit domain-mean-density
-            // drift, present even in plain 4-variable laminar NS, unrelated to k-omega). The
+            // drift, present even in plain 4-variable laminar NS). The
             // mirrored construction makes the averaged flux equal rho*v_wall exactly (0 for
             // these BCs, which only prescribe tangential wall motion) regardless of v_L's actual
             // value, exactly mirroring SLIP_WALL's already-correct reflection principle above,
@@ -284,25 +277,25 @@ DView2 EulerWeakFormulation::boundary_face_residual(int /*elem_id*/, const DView
             double v_ghost = 2.0 * bc_full[2] - W_L_q[2];
             Vec4 W_bc{W_L_q[0], u_ghost, v_ghost, W_L_q[3]};
             U_R_q4 = primitive_to_conserved(W_bc, gamma_);
-            for (int v = 4; v < n_vars; ++v) {
-                U_R_q[v] = bc_full[v];
-            }
-        } else if (bc->get_type() == BCTypeEuler::OUTFLOW) {
+            break;
+        }
+        case BCTypeEuler::OUTFLOW: {
             // Subsonic outflow: fix static pressure only (the one piece of information that
             // must come from outside for a well-posed subsonic exit), extrapolate density and
-            // velocity from the interior. Passive scalars (k-omega's rho*k/rho*omega, if any)
-            // stay at their U_R_q default (already = U_L_q, set above) -- also extrapolated.
+            // velocity from the interior.
             DynVec bc_full = bc->evaluate(x_q);
             double p_back = bc_full[3];
             Vec4 W_bc{W_L_q[0], W_L_q[1], W_L_q[2], p_back};
             U_R_q4 = primitive_to_conserved(W_bc, gamma_);
-        } else if (bc->get_type() == BCTypeEuler::PERIODIC) {
+            break;
+        }
+        case BCTypeEuler::PERIODIC:
             throw std::runtime_error("PERIODIC BC encountered in boundary_face_residual - periodic "
                                      "boundaries should be treated as interior faces");
-        } else {
+        default:
             throw std::runtime_error("Unsupported BC type for Euler equations");
         }
-        for (int v = 0; v < 4; ++v) {
+        for (int v = 0; v < n_vars; ++v) {
             U_R_q[v] = U_R_q4[v];
         }
 

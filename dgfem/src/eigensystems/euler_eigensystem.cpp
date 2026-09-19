@@ -19,6 +19,9 @@ constexpr int kRhoIdx = 0, kRhoUIdx = 1, kRhoVIdx = 2, kEIdx = 3;
 }  // namespace
 
 EulerXDirectionEigensystem::EulerXDirectionEigensystem(int n_vars) {
+    if (n_vars != 4) {
+        throw std::invalid_argument("EulerXDirectionEigensystem requires exactly four variables");
+    }
     config_.coupled_indices = {kRhoIdx, kRhoUIdx, kEIdx};
     for (int i = 0; i < n_vars; ++i) {
         if (i != kRhoIdx && i != kRhoUIdx && i != kEIdx) {
@@ -57,6 +60,9 @@ LocalEigensystem EulerXDirectionEigensystem::build(const std::vector<double>& di
 }
 
 std::vector<double> cell_average_primitives(const DView2& u_elem, int n_vars, double gamma) {
+    if (n_vars != 4) {
+        throw std::invalid_argument("cell_average_primitives requires exactly four variables");
+    }
     Vec4 cons4{u_elem(0, kRhoIdx), u_elem(0, kRhoUIdx), u_elem(0, kRhoVIdx), u_elem(0, kEIdx)};
     Vec4 prim4 = conserved_to_primitive(cons4, gamma);
     std::vector<double> prim(n_vars);
@@ -64,10 +70,6 @@ std::vector<double> cell_average_primitives(const DView2& u_elem, int n_vars, do
     prim[kRhoUIdx] = prim4[1];
     prim[kRhoVIdx] = prim4[2];
     prim[kEIdx] = prim4[3];
-    double rho_safe = std::max(prim4[0], 1e-12);
-    for (int v = 4; v < n_vars; ++v) {
-        prim[v] = u_elem(0, v) / rho_safe;
-    }
     return prim;
 }
 

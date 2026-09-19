@@ -31,9 +31,8 @@ enum class BCTypeEuler {
     SLIP_WALL,     ///< Slip wall BC
     NO_SLIP_WALL,  ///< No-slip wall BC (for future use)
     PERIODIC,      ///< Periodic BC
-    OUTFLOW        ///< Subsonic outflow: fixed static back-pressure, density/velocity/passive
-                   ///< scalars extrapolated (zero-gradient) from the interior -- see the class
-                   ///< doc comment below for the exact stored-vector convention.
+    OUTFLOW        ///< Subsonic outflow: fixed static back-pressure, density and velocity
+                   ///< extrapolated (zero-gradient) from the interior.
 };
 
 /**
@@ -74,10 +73,7 @@ private:
 };
 
 /**
- * @brief Boundary condition for Euler equations. The state value is n_vars-wide (DynVec): the
- * coupled 4-variable Euler/NS state plus any passively-advected extra transport scalars, e.g.
- * k-omega's rho*k/rho*omega. Every existing call site that builds one with a plain Vec4{...}
- * literal keeps compiling unchanged, since Vec4 converts implicitly to DynVec.
+ * @brief Boundary condition for the four-variable Euler/Navier--Stokes state.
  *
  * IMPORTANT -- the stored/evaluated vector's unit convention is NOT uniform across BC types, and
  * is enforced only by convention at each consumer (euler_weak_formulation.cpp's
@@ -89,14 +85,11 @@ private:
  *   - NO_SLIP_WALL: indices 0-3 are read as PRIMITIVE {rho, u, v, p} for the primitive<->
  *     conserved conversion, but only u,v (indices 1,2, the wall velocity) actually reach the
  *     physics -- rho and p are ignored and extrapolated from the interior solution instead (a
- *     solid wall doesn't have an externally-prescribed density/pressure). Indices >= 4 (e.g.
- *     k-omega's rho*k/rho*omega) are CONSERVED, matching FAR_FIELD, though k-omega's own wall-
- *     function boundary treatment overrides them anyway.
+ *     solid wall doesn't have an externally-prescribed density/pressure).
  *   - SLIP_WALL: the stored value is ignored entirely; the ghost state is built by reflecting
  *     the interior state's normal velocity component.
- *   - OUTFLOW: only index 3 (PRIMITIVE back-pressure) is consumed; indices 0-2 and any
- *     passive index >= 4 are ignored (the ghost state extrapolates density, velocity, and
- *     passive scalars from the interior instead).
+ *   - OUTFLOW: only index 3 (PRIMITIVE back-pressure) is consumed; indices 0-2 are extrapolated
+ *     from the interior instead.
  * When adding a new BC-consuming call site, match one of the existing conventions above -- do
  * not introduce a new one without documenting it here.
  */

@@ -1,8 +1,7 @@
 /**
  * @file kokkos_math_test.cpp
  * @brief Unit tests for DynVec, the small-buffer-optimized dynamic-width state vector added in
- * Phase 0 of the k-omega SST plan (generalizing the flux/residual layer from a fixed Vec4 to a
- * runtime-width state vector). Exercises the type in complete isolation before any production
+ * runtime-width state vector. Exercises the type in complete isolation before any production
  * call site references it, per the plan's TDD-safe rollout sequence.
  */
 
@@ -146,18 +145,4 @@ TEST(DynVecTest, SpillsToHeapPastCapacityAndStaysCorrect) {
     for (int i = 0; i < kN; ++i) {
         EXPECT_DOUBLE_EQ(sum[i], static_cast<double>(i + 1) + 1.0);
     }
-}
-
-TEST(DynVecTest, KOmegaShapedSixWideStateBehavesLikeAnyOtherWidth) {
-    // The motivating case: n_vars = 6 = Euler's 4 (rho, rho*u, rho*v, E) + k-omega's 2
-    // (rho*k, rho*omega). No special-casing anywhere in DynVec itself -- this is just a
-    // width-6 vector like any other, which is exactly the point.
-    DynVec u{1.0, 0.1, 0.0, 2.5, 0.05, 10.0};
-    ASSERT_EQ(u.size(), 6);
-    EXPECT_DOUBLE_EQ(u[4], 0.05);  // rho*k
-    EXPECT_DOUBLE_EQ(u[5], 10.0);  // rho*omega
-
-    DynVec doubled = 2.0 * u;
-    EXPECT_DOUBLE_EQ(doubled[4], 0.10);
-    EXPECT_DOUBLE_EQ(doubled[5], 20.0);
 }

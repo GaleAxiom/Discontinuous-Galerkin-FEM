@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <initializer_list>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -114,7 +115,8 @@ inline Vec4& operator-=(Vec4& a, const Vec4& b) {
 // --- DynVec: small-buffer-optimized dynamic-width state vector ------------------------
 //
 // Generalizes Vec4's per-quadrature-point conserved/primitive tuple to a runtime width
-// n_vars = 4 + N (e.g. 6 for a k-omega SST state: [rho, rho*u, rho*v, E, rho*k, rho*omega]).
+// n_vars = 4 + N for callers that need a general small vector; the supported compressible weak
+// forms use the first four conserved variables.
 // Same operator surface as Vec4 (+, -, scalar*, unary-, +=, -=, dot, norm) so call sites read
 // the same way; this is a drop-in replacement for Vec4 as the *outer* per-quadrature-point
 // container, not a new calling convention. Genuinely fixed-width-4 physics (the Euler flux
@@ -129,7 +131,7 @@ inline Vec4& operator-=(Vec4& a, const Vec4& b) {
 // heap-allocate a fresh vector, and this type lives inside per-quadrature-point, per-RK-stage
 // hot loops (thousands to millions of evaluations per solve). Inline storage covers n_vars up
 // to kInlineCapacity (8: Euler's 4 + up to 4 extra transport scalars, comfortably covering
-// k-omega's 6) with zero heap allocation; only n_vars > 8 spills to a heap buffer, which no
+// small state) with zero heap allocation; only n_vars > 8 spills to a heap buffer, which no
 // currently-planned physics needs -- if you're hitting this, revisit kInlineCapacity rather
 // than silently taking the allocation hit in a hot loop.
 class DynVec {
@@ -153,8 +155,7 @@ public:
     // condition constructors, initial-condition callbacks -- keeps compiling unchanged once
     // those signatures are generalized to take a DynVec, since the compiler performs this one
     // user-defined conversion automatically at the call site. Widens a fixed-4 tuple to an
-    // n_vars=4 DynVec with no passive scalars; a caller that needs k-omega's extra rho*k/
-    // rho*omega entries constructs a DynVec directly instead.
+    // n_vars=4 DynVec.
     DynVec(const Vec4& v) : DynVec(4) {  // NOLINT(google-explicit-constructor)
         for (int i = 0; i < 4; ++i) {
             (*this)[i] = v[i];
@@ -318,10 +319,25 @@ inline void set_row2(DView2& m, int i, const Vec2& v) {
     return s;
 }
 
+// This project's Release build uses -ffast-math (see dgfem/CMakeLists.txt), which implies
+// -ffinite-math-only: the compiler is then permitted to assume no NaN/Inf ever occurs, and can
+// legally miscompile ANY NaN-sensitive check -- not just std::isfinite/isnan, but even the
+// classic `x != x` idiom (GCC's own docs for -ffinite-math-only say as much). `#pragma clang
+// optimize off` disables optimization (including fast-math) for this one function, making its
+// floating-point comparisons behave per strict IEEE-754 semantics regardless of the rest of the
+// project's build flags. All divergence/sanity checks in this codebase should route through
+// this rather than a bare std::isfinite() call, which is unreliable in a -ffast-math build.
+#pragma clang optimize off
+[[nodiscard]] inline bool is_finite_strict(double x) {
+    return x == x && x != std::numeric_limits<double>::infinity() &&
+           x != -std::numeric_limits<double>::infinity();
+}
+#pragma clang optimize on
+
 /// True if every entry is finite (replaces Eigen's `.allFinite()`).
 [[nodiscard]] inline bool all_finite(const DView1& v) {
     for (int i = 0; i < static_cast<int>(v.extent(0)); ++i) {
-        if (!std::isfinite(v[i]))
+        if (!is_finite_strict(v[i]))
             return false;
     }
     return true;
@@ -331,7 +347,22 @@ inline void set_row2(DView2& m, int i, const Vec2& v) {
 [[nodiscard]] inline bool all_finite(const DView2& m) {
     for (int i = 0; i < static_cast<int>(m.extent(0)); ++i) {
         for (int j = 0; j < static_cast<int>(m.extent(1)); ++j) {
-            if (!std::isfinite(m(i, j)))
+            if (!is_finite_strict(m(i, j)))
+                return false;
+        }
+    }
+    return true;
+}
+
+/// True if every entry is finite AND within a sane magnitude ceiling. Distinct from
+/// all_finite(): a state that has grown to just under DBL_MAX through repeated multiplication
+/// before an actual NaN/Inf appears is already physically meaningless for any problem in this
+/// codebase, and should be flagged as diverged rather than pass a bare finiteness check.
+[[nodiscard]] inline bool all_finite_and_bounded(const DView2& m, double ceiling) {
+    for (int i = 0; i < static_cast<int>(m.extent(0)); ++i) {
+        for (int j = 0; j < static_cast<int>(m.extent(1)); ++j) {
+            const double val = m(i, j);
+            if (!is_finite_strict(val) || std::abs(val) > ceiling)
                 return false;
         }
     }

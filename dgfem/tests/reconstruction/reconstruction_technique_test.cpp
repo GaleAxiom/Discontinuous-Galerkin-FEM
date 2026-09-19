@@ -4,11 +4,11 @@
  * WenoReconstruction), including WenoReconstruction::blend_slopes in isolation.
  */
 
+#include <dgfem/connectivity/neighbor_connectivity.hpp>
+#include <dgfem/eigensystems/euler_eigensystem.hpp>
 #include <dgfem/kokkos_math.hpp>
 #include <dgfem/reconstruction/basis_mode_map.hpp>
-#include <dgfem/eigensystems/euler_eigensystem.hpp>
 #include <dgfem/reconstruction/minmod_reconstruction.hpp>
-#include <dgfem/connectivity/neighbor_connectivity.hpp>
 #include <dgfem/reconstruction/weno_reconstruction.hpp>
 
 #include <memory>
@@ -53,30 +53,6 @@ public:
     [[nodiscard]] std::vector<int> dependent_cross_term_indices(Direction) const override {
         return {1};
     }
-};
-
-// Mock FluxEigensystemProvider with an identity R/L (so the "characteristic" path reduces to
-// per-field pass-through) and a configurable CoupledFieldConfig -- lets the test drive a
-// 5-wide, k-omega-shaped state (passive_indices={2,4}) through today's classes without any
-// k-omega-specific code exiting.
-class MockEigensystemProvider : public FluxEigensystemProvider {
-public:
-    explicit MockEigensystemProvider(CoupledFieldConfig config) : config_(std::move(config)) {}
-    [[nodiscard]] std::string get_type() const override { return "Mock"; }
-    [[nodiscard]] LocalEigensystem build(const std::vector<double>&, const std::vector<double>&,
-                                         double) const override {
-        LocalEigensystem es;
-        es.n_coupled = 3;
-        es.R = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
-        es.L = es.R;
-        return es;
-    }
-    [[nodiscard]] const CoupledFieldConfig& coupled_field_config() const override {
-        return config_;
-    }
-
-private:
-    CoupledFieldConfig config_;
 };
 
 }  // namespace
@@ -261,41 +237,4 @@ TEST(MinmodReconstructionTest, MockBasisModeMapChangesWhichModeIsReadAndZeroed) 
     // Mode 1 (the decoy, and the mock's declared cross term) was zeroed, not left at 5.0 and
     // not read as a slope.
     EXPECT_NEAR(result[1](1, kRhoVIdx), 0.0, 1e-12);
-}
-
-TEST(WenoReconstructionTest, KOmegaShapedConfigLimitsExtraPassiveIndicesComponentwise) {
-    constexpr int kNVarsWide = 5;  // rho, rho*u, rho*v, E, + one extra passive scalar
-    CoupledFieldConfig config;
-    config.coupled_indices = {0, 1, 3};
-    config.passive_indices = {2, 4};
-
-    std::vector<DView2> u(3);
-    for (int e = 0; e < 3; ++e) {
-        u[e] = DView2("u", kNBasis, kNVarsWide);
-        u[e](0, 0) = 1.0;
-        u[e](0, 3) = 1.0 / 0.56;
-        // Indices 1 (rho*u) and 2,4 (passive) stay flat except where set below.
-    }
-    // Passive index 2: own/left/right own slopes (mode 1, since default mode map is used).
-    u[0](1, 2) = 0.1;
-    u[1](1, 2) = 0.3;
-    u[2](1, 2) = -0.05;
-    // Passive index 4: different values, to confirm it's handled independently of index 2.
-    u[0](1, 4) = -0.2;
-    u[1](1, 4) = 0.4;
-    u[2](1, 4) = 0.1;
-
-    std::vector<std::uint8_t> troubled = {0, 1, 0};
-    auto conn = make_three_in_a_row_connectivity();
-    std::vector<double> dx(3, 1.0);
-
-    WenoReconstruction weno(std::make_shared<MockEigensystemProvider>(config),
-                            std::make_shared<Order1QuadBasisModeMap>());
-    // Should not throw or crash despite the 5-wide, k-omega-shaped state.
-    auto result = weno.apply(u, troubled, conn, dx, kNVarsWide, kGamma);
-
-    // Both passive indices actually changed (were blended away from their own-slope inputs),
-    // independently of each other.
-    EXPECT_NE(result[1](1, 2), u[1](1, 2));
-    EXPECT_NE(result[1](1, 4), u[1](1, 4));
 }

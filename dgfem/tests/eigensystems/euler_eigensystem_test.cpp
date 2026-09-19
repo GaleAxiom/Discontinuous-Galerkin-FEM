@@ -111,16 +111,6 @@ TEST(EulerEigensystemTest, CoupledFieldConfigForFourVars) {
     EXPECT_EQ(config.passive_indices, (std::vector<int>{2}));
 }
 
-// Proves the k-omega-shaped generalization (more passive scalars riding on the same 3-field
-// mean-flow system) already works today, with zero k-omega-specific code -- constructing the
-// same class with a wider n_vars just reports more passive indices.
-TEST(EulerEigensystemTest, CoupledFieldConfigForSixVarsIsKOmegaShaped) {
-    EulerXDirectionEigensystem provider(6);
-    const CoupledFieldConfig& config = provider.coupled_field_config();
-    EXPECT_EQ(config.coupled_indices, (std::vector<int>{0, 1, 3}));
-    EXPECT_EQ(config.passive_indices, (std::vector<int>{2, 4, 5}));
-}
-
 TEST(EulerEigensystemTest, BuildThrowsOnNonXDirection) {
     EulerXDirectionEigensystem provider(4);
     std::vector<double> prim{1.0, 0.3, 0.0, 1.0};

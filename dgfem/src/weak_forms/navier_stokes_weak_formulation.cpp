@@ -6,6 +6,7 @@
 #include "dgfem/weak_forms/navier_stokes_weak_formulation.hpp"
 
 #include "dgfem/core/space.hpp"
+#include "dgfem/weak_forms/numeric_floors.hpp"
 #include "dgfem/weak_forms/quadrature_loop.hpp"
 
 #include <cmath>
@@ -19,7 +20,7 @@ namespace dgfem {
 NavierStokesWeakFormulation::NavierStokesWeakFormulation(double gamma, double dynamic_viscosity,
                                                          double prandtl, double penalty_prefactor)
     : EulerWeakFormulation(gamma), mu_(dynamic_viscosity), prandtl_(prandtl),
-      turbulent_prandtl_(0.9), sigma0_(penalty_prefactor), gas_constant_(1.0) {
+      sigma0_(penalty_prefactor), gas_constant_(1.0) {
     if (mu_ <= 0.0) {
         throw std::invalid_argument(
             "Dynamic viscosity must be positive for Navier-Stokes weak formulation");
@@ -38,7 +39,7 @@ NavierStokesWeakFormulation::PrimitiveGradientData
 NavierStokesWeakFormulation::compute_primitive_gradients(const Vec4& U,
                                                          const GradU4& grad_U) const {
     PrimitiveGradientData data;
-    double rho_safe = std::max(U[0], 1e-12);
+    double rho_safe = std::max(U[0], kDensityFloor);
 
     // Clamp density before converting to primitives, not after: conserved_to_primitive divides
     // momentum/energy by whatever density it's given, so u/v/p (and everything derived from
@@ -71,61 +72,36 @@ NavierStokesWeakFormulation::compute_primitive_gradients(const Vec4& U,
 
     data.divergence = data.grad_u[0] + data.grad_v[1];
 
-    // tau_xx/tau_xy/tau_yy/q_x/q_y are deliberately NOT set here (left at their default-
-    // constructed 0.0): they depend on the effective viscosity, which requires elem_id/
-    // get_turbulent_viscosity() -- only known to compute_viscous_fluxes, which sets them right
-    // after calling this function. This split exists specifically so a k-omega SST subclass's
-    // eddy viscosity can feed into these formulas without duplicating the gradient math above.
+    // tau_xx/tau_yy/tau_xy/q_x/q_y are set by compute_viscous_fluxes after this conversion.
 
     return data;
-}
-
-double NavierStokesWeakFormulation::compute_local_mu_t(int elem_id, const DynVec& U,
-                                                       const GradUDyn& grad_U) const {
-    const int n_vars = U.size();
-    Vec4 U4{U[0], U[1], U[2], U[3]};
-    GradU4 grad_U4{grad_U[0], grad_U[1], grad_U[2], grad_U[3]};
-    PrimitiveGradientData data = compute_primitive_gradients(U4, grad_U4);
-
-    const double s_xx = data.grad_u[0];
-    const double s_yy = data.grad_v[1];
-    const double s_xy = 0.5 * (data.grad_u[1] + data.grad_v[0]);
-    const double strain_rate = std::sqrt(2.0 * (s_xx * s_xx + s_yy * s_yy + 2.0 * s_xy * s_xy));
-
-    const double rho_safe = std::max(data.rho, 1e-12);
-    const double k = (n_vars > 4) ? U[4] / rho_safe : 0.0;
-    const double omega = (n_vars > 5) ? U[5] / rho_safe : 0.0;
-
-    return get_turbulent_viscosity(elem_id, data.rho, k, omega, strain_rate);
 }
 
 std::pair<DynVec, DynVec>
 NavierStokesWeakFormulation::compute_viscous_fluxes(int elem_id, const DynVec& U,
                                                     const GradUDyn& grad_U) const {
     const int n_vars = U.size();
+    if (n_vars != 4 || grad_U.size() != 4) {
+        throw std::invalid_argument("Navier-Stokes viscous fluxes require four variables");
+    }
+    (void)elem_id;
     Vec4 U4{U[0], U[1], U[2], U[3]};
     GradU4 grad_U4{grad_U[0], grad_U[1], grad_U[2], grad_U[3]};
     PrimitiveGradientData data = compute_primitive_gradients(U4, grad_U4);
 
-    const double mu_t = compute_local_mu_t(elem_id, U, grad_U);
-    const double mu_eff = mu_ + mu_t;
+    const double mu_eff = mu_;
     const double lambda = -2.0 * mu_eff / 3.0;
 
     data.tau_xx = 2.0 * mu_eff * data.grad_u[0] + lambda * data.divergence;
     data.tau_yy = 2.0 * mu_eff * data.grad_v[1] + lambda * data.divergence;
     data.tau_xy = mu_eff * (data.grad_u[1] + data.grad_v[0]);
 
-    // Molecular + turbulent thermal conductivity (turbulent term uses the turbulent Prandtl
-    // number, standard practice -- distinct from the molecular Prandtl number since turbulent
-    // heat/momentum transport ratios differ from molecular ones). mu_t=0 (the default) makes
-    // this exactly the original kappa formula.
-    const double kappa_eff = mu_ * get_gamma() / (prandtl_ * (get_gamma() - 1.0)) +
-                             mu_t * get_gamma() / (turbulent_prandtl_ * (get_gamma() - 1.0));
+    const double kappa_eff = mu_ * get_gamma() / (prandtl_ * (get_gamma() - 1.0));
     data.q_x = -kappa_eff * data.grad_T[0];
     data.q_y = -kappa_eff * data.grad_T[1];
 
-    DynVec Fv(n_vars);
-    DynVec Gv(n_vars);
+    DynVec Fv(4);
+    DynVec Gv(4);
 
     Fv[1] = data.tau_xx;
     Fv[2] = data.tau_xy;
@@ -142,10 +118,6 @@ NavierStokesWeakFormulation::compute_viscous_fluxes(int elem_id, const DynVec& U
     Gv[2] = data.tau_yy;
     Gv[3] = data.u * data.tau_xy + data.v * data.tau_yy - data.q_y;
 
-    // Passive transport scalars (v>=4, e.g. k-omega's rho*k/rho*omega): no laminar viscous flux
-    // of their own here -- Fv[v]/Gv[v] stay at DynVec's zero-initialized default. Their own
-    // diffusive flux is k-omega's own weak formulation's job.
-
     return {Fv, Gv};
 }
 
@@ -155,6 +127,9 @@ NavierStokesWeakFormulation::viscous_volume_residual(int elem_id, const DView2& 
                                                      std::shared_ptr<DGSpace> dg_space) const {
     const int n_basis = dg_space->get_basis()->get_n_basis();
     const int n_vars = static_cast<int>(u_coeffs_elem.extent(1));
+    if (n_vars != 4) {
+        throw std::invalid_argument("Navier-Stokes residuals require exactly four variables");
+    }
     const DView1& weights = dg_space->get_volume_quad()->weights;
     const DView2& phi = dg_space->get_volume_basis_values();
     const DView2& dphi_dx = elem_data.dphi_dx_vol;
@@ -186,6 +161,10 @@ std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_re
     const IView1& permutation) const {
     int n_basis = dg_space->get_basis()->get_n_basis();
     int n_vars = get_n_vars();
+    if (static_cast<int>(u_coeffs_L.extent(1)) != 4 ||
+        static_cast<int>(u_coeffs_R.extent(1)) != 4) {
+        throw std::invalid_argument("Navier-Stokes residuals require exactly four variables");
+    }
     ensure_zeroed_scratch(scratch_r_visc_face_l_, n_basis, n_vars);
     ensure_zeroed_scratch(scratch_r_visc_face_r_, n_basis, n_vars);
     DView2& R_face_L = scratch_r_visc_face_l_;
@@ -234,14 +213,6 @@ std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_re
         auto [Fv_L, Gv_L] = compute_viscous_fluxes(elem_L, U_L_q, grad_UL);
         auto [Fv_R, Gv_R] = compute_viscous_fluxes(elem_R, U_R_q, grad_UR);
 
-        // SIPG coercivity requires the penalty to scale with the *actual* local diffusion
-        // coefficient (mu_eff = mu_ + mu_t), not just the molecular viscosity: as turbulence
-        // develops mu_t grows, and a fixed molecular-only penalty silently under-penalizes the
-        // scheme (a real, dt-independent instability -- confirmed via the turbulent Couette flow
-        // example, where halving dt barely delayed the t~0.59 divergence, ruling out a
-        // stiffness/CFL explanation).
-        const double mu_tL = compute_local_mu_t(elem_L, U_L_q, grad_UL);
-        const double mu_tR = compute_local_mu_t(elem_R, U_R_q, grad_UR);
         // Penalty length scale: h_perp (element extent perpendicular to the face), not the
         // face's own length -- see penalty_length_scale's doc comment. Identical on isotropic
         // quads; required for coercivity on anisotropic (wall-graded) cells. Confirmed via a
@@ -249,8 +220,7 @@ std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_re
         // (reverting this to face_length produced a bit-identical result), so this shape-robust
         // formula is kept on its own SIPG-theory merits.
         const double sigma =
-            compute_penalty_parameter(order, penalty_length_scale(face_data_L, face_data_R)) *
-            (1.0 + std::max(mu_tL, mu_tR) / mu_);
+            compute_penalty_parameter(order, penalty_length_scale(face_data_L, face_data_R));
 
         // True average of the two elements' physical viscous fluxes dotted with L's outward
         // normal (both sides evaluated against the SAME normal direction for consistency). The
@@ -260,11 +230,6 @@ std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_re
         // alongside the heat-flux sign error in compute_viscous_fluxes.
         DynVec flux_avg = 0.5 * ((Fv_L + Fv_R) * normal[0] + (Gv_L + Gv_R) * normal[1]);
 
-        // Penalty only applies to the coupled mean-flow indices (0-3): Fv/Gv are identically 0
-        // for any passive index >= 4 here (a k-omega subclass's rho*k/rho*omega have no laminar
-        // viscous flux of their own in this base class), so penalizing their jump with this
-        // (mean-flow) sigma would be an inconsistent SIPG term -- the subclass applies its own
-        // correctly-scaled penalty for those indices instead.
         DynVec penalty(n_vars);
         for (int v = 0; v < 4; ++v) {
             penalty[v] = sigma * (U_R_q[v] - U_L_q[v]);
@@ -300,6 +265,9 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
     std::shared_ptr<BoundaryConditionEuler> bc, std::shared_ptr<DGSpace> dg_space) const {
     int n_basis = dg_space->get_basis()->get_n_basis();
     int n_vars = get_n_vars();
+    if (static_cast<int>(u_coeffs.extent(1)) != 4) {
+        throw std::invalid_argument("Navier-Stokes residuals require exactly four variables");
+    }
     ensure_zeroed_scratch(scratch_r_visc_face_bc_, n_basis, n_vars);
     DView2& R_face = scratch_r_visc_face_bc_;
 
@@ -332,16 +300,11 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
         }
 
         auto [Fv_L, Gv_L] = compute_viscous_fluxes(elem_id, U_L_q, grad_UL);
-        // Same turbulence-aware penalty scaling as the interior-face version above, and the same
-        // shape-robust h_perp length scale (see penalty_length_scale's doc comment).
-        const double mu_tL = compute_local_mu_t(elem_id, U_L_q, grad_UL);
+        // Use the same shape-robust h_perp length scale as the interior-face version.
         const double sigma =
-            compute_penalty_parameter(order, penalty_length_scale(face_data)) * (1.0 + mu_tL / mu_);
-        // Default: interior value for every index (including any passives). BC ghost data below
-        // overrides indices 0-3 for NO_SLIP_WALL/FAR_FIELD; any passive index >= 4 gets a generic
-        // Dirichlet copy-through of whatever evaluate() supplied at FAR_FIELD/NO_SLIP_WALL (no
-        // primitive<->conserved conversion applied to it -- a real k-omega wall-function decision,
-        // deferred to Phase 3), or stays at the interior copy-through default for SLIP_WALL.
+            compute_penalty_parameter(order, penalty_length_scale(face_data));
+        // Start with the interior state; boundary conditions below replace the prescribed
+        // primitive variables.
         DynVec U_bc = U_L_q;
         if (bc) {
             Vec2 x_q = row2(quad_points, q);
@@ -363,17 +326,11 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
                 for (int v = 0; v < 4; ++v) {
                     U_bc[v] = U_bc4[v];
                 }
-                for (int v = 4; v < n_vars; ++v) {
-                    U_bc[v] = bc_data[v];
-                }
                 break;
             }
             case BCTypeEuler::FAR_FIELD:
                 for (int v = 0; v < 4; ++v) {
                     U_bc[v] = bc_data4[v];
-                }
-                for (int v = 4; v < n_vars; ++v) {
-                    U_bc[v] = bc_data[v];
                 }
                 break;
             case BCTypeEuler::SLIP_WALL:
@@ -401,10 +358,6 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
             }
         }
 
-        // Penalty only applies to the coupled mean-flow indices (0-3), matching the interior-face
-        // version's rationale: Fv_L/Gv_L are identically 0 for any passive index >= 4 here, so a
-        // subclass (e.g. k-omega SST) applies its own correctly-scaled wall-BC penalty for those
-        // indices instead of this base class double-counting it.
         DynVec penalty(n_vars);
         for (int v = 0; v < 4; ++v) {
             penalty[v] = sigma * (U_bc[v] - U_L_q[v]);
@@ -417,7 +370,7 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
                 // density and prescribed velocity -- already encoded in U_bc[0..2] above -- plus
                 // the prescribed wall temperature, giving a genuine heat sink instead of the
                 // adiabatic default below.
-                const double rho_bc = std::max(U_bc[0], 1e-12);
+                const double rho_bc = std::max(U_bc[0], kDensityFloor);
                 const double e_internal = rho_bc * gas_constant_ * (*T_wall) / (get_gamma() - 1.0);
                 const double e_kinetic = 0.5 * (U_bc[1] * U_bc[1] + U_bc[2] * U_bc[2]) / rho_bc;
                 penalty[3] = sigma * (e_internal + e_kinetic - U_L_q[3]);
@@ -487,10 +440,8 @@ std::pair<double, double> NavierStokesWeakFormulation::compute_wall_momentum_flu
         }
 
         auto [Fv_L, Gv_L] = compute_viscous_fluxes(elem_id, U_L_q, grad_UL);
-        const double mu_tL = compute_local_mu_t(elem_id, U_L_q, grad_UL);
         // Mirrors viscous_boundary_face_residual's sigma exactly (h_perp length scale).
-        const double sigma =
-            compute_penalty_parameter(order, penalty_length_scale(face_data)) * (1.0 + mu_tL / mu_);
+        const double sigma = compute_penalty_parameter(order, penalty_length_scale(face_data));
 
         Vec2 x_q = row2(quad_points, q);
         DynVec bc_data = bc->evaluate(x_q);
@@ -516,7 +467,7 @@ std::pair<double, double> NavierStokesWeakFormulation::compute_wall_momentum_flu
 }
 
 double NavierStokesWeakFormulation::compute_penalty_parameter(int p, double h) const {
-    double h_safe = std::max(h, 1e-12);
+    double h_safe = std::max(h, kMeshSizeFloor);
     return sigma0_ * mu_ * (p + 1) * (p + 1) / h_safe;
 }
 
@@ -548,12 +499,10 @@ double NavierStokesWeakFormulation::compute_local_stability_rate(int elem_id,
                 grad_U[v][1] += u_coeffs_elem(i, v) * grad_phi_i[1];
             }
         }
-        const double mu_t = compute_local_mu_t(elem_id, U_q, grad_U);
-        const double mu_eff = mu_ + mu_t;
-        const double rho_safe = std::max(U_q[0], 1e-12);
+        const double mu_eff = mu_;
+        const double rho_safe = std::max(U_q[0], kDensityFloor);
         const double nu_momentum = (4.0 / 3.0) * mu_eff / rho_safe;
-        const double nu_energy =
-            get_gamma() * (mu_ / prandtl_ + mu_t / turbulent_prandtl_) / rho_safe;
+        const double nu_energy = get_gamma() * (mu_ / prandtl_) / rho_safe;
         max_nu_eff = std::max(max_nu_eff, std::max(nu_momentum, nu_energy));
     }
 
@@ -563,7 +512,7 @@ double NavierStokesWeakFormulation::compute_local_stability_rate(int elem_id,
     // counted once. C_sigma folds in the penalty prefactor (sigma0_), floored at 1.
     const double c_sigma = std::max(sigma0_, 1.0);
     const double p1 = p + 1.0;
-    const double h_safe = std::max(h_elem, 1e-12);
+    const double h_safe = std::max(h_elem, kMeshSizeFloor);
     const double viscous_rate = c_sigma * (p1 * p1 * p1 * p1) * max_nu_eff / (h_safe * h_safe);
 
     return advective_rate + viscous_rate;

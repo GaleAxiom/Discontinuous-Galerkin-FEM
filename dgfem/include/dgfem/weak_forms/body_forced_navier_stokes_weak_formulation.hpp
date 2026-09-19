@@ -1,9 +1,8 @@
 /**
  * @file body_forced_navier_stokes_weak_formulation.hpp
- * @brief Plain (laminar, no turbulence model) compressible Navier-Stokes with a constant
- * volumetric body force in x -- the laminar counterpart of BodyForcedKOmegaSSTWeakFormulation,
- * for a periodic, pressure-gradient-driven channel flow validated against the exact analytic
- * Poiseuille profile rather than a turbulence-model log-law.
+ * @brief Plain four-variable compressible Navier--Stokes with a constant volumetric body force in
+ * x, for a periodic pressure-gradient-driven channel flow validated against the exact analytic
+ * Poiseuille profile.
  */
 
 #pragma once
@@ -14,9 +13,8 @@ namespace dgfem {
 
 /**
  * @brief Identical to NavierStokesWeakFormulation, plus a constant volumetric force force_x in
- * the x-momentum equation (and its work term force_x*u in the energy equation) -- same mechanism
- * and rationale as BodyForcedKOmegaSSTWeakFormulation::volume_residual, just without any
- * turbulence closure on top. For a periodic channel, force_x*delta (delta = half-channel-height)
+ * the x-momentum equation (and its work term force_x*u in the energy equation). For a periodic
+ * channel, force_x*delta (delta = half-channel-height)
  * gives the exact wall shear stress at steady state, and the fully-developed profile is the
  * classic laminar Poiseuille parabola u(y) = (force_x/(2*mu))*y*(height-y).
  */
