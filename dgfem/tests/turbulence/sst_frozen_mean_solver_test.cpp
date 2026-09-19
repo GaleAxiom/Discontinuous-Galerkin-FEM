@@ -38,6 +38,15 @@ SSTFrozenMeanSolver::State constant_state(const std::shared_ptr<DGMesh>& mesh) {
     }
     return state;
 }
+
+SSTFrozenMeanSolver::BoundaryProvider matching_boundary() {
+    return [](int, int) {
+        SSTFrozenMeanBoundaryData boundary;
+        boundary.k_value = [](const Vec2&) { return 0.04; };
+        boundary.omega_value = [](const Vec2&) { return 2.0; };
+        return boundary;
+    };
+}
 }  // namespace
 
 TEST(SSTFrozenMeanSolverTest, ComputesMassInvertedSourceRhsForBothVariables) {
@@ -48,6 +57,25 @@ TEST(SSTFrozenMeanSolverTest, ComputesMassInvertedSourceRhsForBothVariables) {
     ASSERT_EQ(rhs.size(), static_cast<size_t>(mesh->get_n_elements()));
     EXPECT_LT(rhs[0](0, 0), 0.0);
     EXPECT_LT(rhs[0](0, 1), 0.0);
+}
+
+TEST(SSTFrozenMeanSolverTest, SourceOnlyRhsMatchesFrozenMeanEvaluator) {
+    auto mesh = make_mesh();
+    SSTFrozenMeanSolver solver(mesh, mean_field(), matching_boundary());
+    const auto rhs = solver.compute_rhs(constant_state(mesh));
+
+    SSTFrozenMeanState state;
+    state.density = 1.0;
+    state.turbulent_kinetic_energy = 0.04;
+    state.specific_dissipation_rate = 2.0;
+    state.molecular_viscosity = 1.0e-3;
+    state.wall_distance = 0.1;
+    state.strain_rate = 0.0;
+    state.vorticity = 0.0;
+    const auto evaluation = SSTFrozenMeanModel{}.evaluate(state);
+
+    EXPECT_NEAR(rhs[0](0, 0), evaluation.sources.source_k() / state.density, 1e-12);
+    EXPECT_NEAR(rhs[0](0, 1), evaluation.sources.source_omega() / state.density, 1e-12);
 }
 
 TEST(SSTFrozenMeanSolverTest, SSPRKAdvanceRetainsPositiveTurbulenceState) {
