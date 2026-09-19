@@ -18,24 +18,18 @@ The Docker image includes:
 - **CMake** (latest from Ubuntu repositories)
 - **GCC/G++** build tools
 - **GMSH** mesh generation library
-- **Eigen3** linear algebra library
 - **Google Test** and **Google Mock** testing frameworks
+- **Clang-format**, **cppcheck**, and **Valgrind** for development checks
 
-## Available Images
+Trilinos is the project's linear-algebra dependency and is documented separately in
+[`TRILINOS.md`](TRILINOS.md). Ensure the Trilinos installation is available to CMake when building
+the project.
 
-The project provides multiple Docker image variants:
+## Dockerfile stages
 
-- **Development** (`latest`, `dev`): Full development environment with all tools
-- **Production** (`prod`): Minimal image with only runtime dependencies
-- **Tagged versions** (`main-<sha>`): Specific commit versions for reproducibility
-
-```bash
-# Development (includes build tools, testing frameworks, static analyzers)
-docker pull ghcr.io/galeaxiom/discontinuous-galerkin-fem:latest
-
-# Production (minimal runtime environment)
-docker pull ghcr.io/galeaxiom/discontinuous-galerkin-fem:prod
-```
+The Dockerfile defines `development`, `builder`, and `production` stages. A prebuilt image may
+also be available from GitHub Container Registry; use a tag that is known to exist in that
+registry rather than assuming a particular release tag.
 
 ## Usage
 
@@ -95,17 +89,9 @@ Or use the build script:
 
 The CI/CD pipeline uses the Docker image to ensure consistent builds:
 
-### Automatic Image Building
-
-The Docker image is automatically built and published when:
-
-1. The `Dockerfile` is modified and pushed to main
-2. The `.github/workflows/docker-publish.yml` is modified
-3. Manually triggered via GitHub Actions UI (workflow_dispatch)
-
 ### CI Testing
 
-The `cmake-single-platform.yml` workflow uses the Docker image:
+The `cmake-single-platform.yml` and `code-coverage.yml` workflows use the project image:
 
 ```yaml
 jobs:
@@ -115,21 +101,20 @@ jobs:
       image: ghcr.io/galeaxiom/discontinuous-galerkin-fem:latest
 ```
 
-This eliminates the need to install dependencies in each CI run, speeding up the build process.
+This keeps the compiler and build dependencies consistent between the build and coverage jobs.
 
 ## Updating the Docker Image
 
 1. Modify the `Dockerfile` as needed
-2. Commit and push to main:
+2. Build and test the image locally:
    ```bash
-   git add Dockerfile
-   git commit -m "Update Docker image dependencies"
-   git push origin main
+   docker build --target development -t dgfem-local .
+   docker run --rm -v "$(pwd):/workspace" -w /workspace dgfem-local \
+     bash -c 'cmake -B build -S dgfem -DBUILD_TESTS=ON && cmake --build build && ctest --test-dir build --output-on-failure'
    ```
-3. The GitHub Actions workflow will automatically build and publish the new image
-4. The image will be tagged with:
-   - `latest` (always points to the most recent build)
-   - `main-<commit-sha>` (specific version)
+
+The repository does not currently contain a Docker image-publishing workflow. Push an updated
+image to a registry only through an explicitly configured release process.
 
 ## Troubleshooting
 
@@ -161,12 +146,14 @@ If you prefer not to use Docker, install dependencies manually:
 ```bash
 sudo apt-get update
 sudo apt-get install -y build-essential cmake gmsh libgmsh-dev \
-                        libeigen3-dev libgtest-dev libgmock-dev
+                        libgtest-dev libgmock-dev
 ```
+
+Install Trilinos separately according to [`TRILINOS.md`](TRILINOS.md).
 
 **macOS (Homebrew):**
 ```bash
-brew install cmake gmsh eigen googletest
+brew install cmake gmsh googletest
 ```
 
 ## Performance Considerations
@@ -207,6 +194,6 @@ brew install cmake gmsh eigen googletest
 ## Related Files
 
 - `Dockerfile` - Image definition
-- `.github/workflows/docker-publish.yml` - Image build workflow
 - `.github/workflows/cmake-single-platform.yml` - CI testing workflow
+- `.github/workflows/code-coverage.yml` - Coverage workflow
 - `build-docker.sh` - Local build script

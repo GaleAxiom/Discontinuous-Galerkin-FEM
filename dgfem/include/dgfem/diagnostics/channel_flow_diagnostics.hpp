@@ -11,6 +11,7 @@
 #pragma once
 
 #include "dgfem/kokkos_math.hpp"
+
 #include <memory>
 #include <vector>
 
@@ -23,9 +24,9 @@ class NavierStokesWeakFormulation;
 /// and DG-reconstructed wall-normal velocity gradient.
 ///
 /// dudy: the streamwise velocity's wall-normal derivative AT THIS CELL, used by every diagnostic
-/// below that needs it (compute_total_stress_linearity). extract_channel_profile computes this from the DG
-/// solution's OWN polynomial gradient (the cell-quadrature-weighted average of d(rho*u)/dy and
-/// d(rho)/dy via the quotient rule, using the same dphi_dx_vol machinery
+/// below that needs it (compute_total_stress_linearity). extract_channel_profile computes this from
+/// the DG solution's OWN polynomial gradient (the cell-quadrature-weighted average of d(rho*u)/dy
+/// and d(rho)/dy via the quotient rule, using the same dphi_dx_vol machinery
 /// NavierStokesWeakFormulation::compute_primitive_gradients uses internally for the real viscous
 /// flux) -- NOT a finite difference across neighboring cells' averaged u values. That FD approach
 /// (this field's predecessor) stacked two compounding O(h^2) error sources at exactly the point
@@ -54,8 +55,8 @@ extract_channel_profile(const std::shared_ptr<DGMesh>& mesh, const DView2& sol, 
  * summed over every NO_SLIP_WALL boundary face via
  * NavierStokesWeakFormulation::compute_wall_momentum_flux_diagnostic (viscous consistency+
  * penalty) and boundary_face_residual's mode-0 x-momentum row (inviscid Rusanov wall
- * dissipation) -- see turbulent_channel_flow_example.cpp's extended comment on this exact
- * mechanism, which this function generalizes out of that file's main().
+ * dissipation). This is the reusable form of the discrete wall-drag calculation used by the
+ * laminar channel validation code.
  *
  * At a true discrete steady state this must equal tau_wall_expected = force_x*delta (an exact
  * discrete momentum-conservation identity, independent of any residual-normalization choice) --
@@ -82,12 +83,11 @@ compute_channel_wall_shear(const std::shared_ptr<DGMesh>& mesh,
  * @brief For a fully-developed, homogeneous-in-x channel flow, the molecular shear stress
  * mu*du/dy must be linear from wall (tau_wall) to centerline (0):
  * mu*du/dy = tau_wall*(1 - y/delta), y measured from the nearer wall.
- * Deviation from this line localizes exactly where the discrete stress split (molecular vs.
- * eddy-viscosity) is wrong. du/dy comes directly from each point's ChannelProfilePoint::dudy (see
+ * Deviation from this line localizes errors in the discrete viscous stress. du/dy comes directly
+ * from each point's ChannelProfilePoint::dudy (see
  * that field's doc comment for why this replaced an earlier centered-finite-difference estimate);
- * mu_t at each point
- * comes from the plain four-variable Navier--Stokes weak form, so this check validates the
- * exactly-known laminar Poiseuille case.
+ * and the molecular viscosity comes from the four-variable Navier--Stokes weak form, so this
+ * check validates the exactly-known laminar Poiseuille case.
  *
  * Restricted to the bottom half of the channel (y <= delta): the profile is expected symmetric
  * about the centerline, and mixing both halves into one line would double-count the same physics
@@ -124,8 +124,7 @@ struct AnalyticLaminarComparison {
  * correction (cell_height=0, the default -- zero behavior change for existing callers) compares a
  * cell average against a pointwise value, an O(h^2) discrepancy that has NOTHING to do with
  * solver/discretization error and will bias any h-refinement observed-order computation --
- * confirmed to matter in practice (Stage 1 of the laminar-to-turbulent methodology's
- * order-of-accuracy verification).
+ * confirmed to matter in practice for order-of-accuracy verification.
  */
 [[nodiscard]] AnalyticLaminarComparison
 compare_profile_to_analytic_laminar(const std::vector<ChannelProfilePoint>& profile, double force_x,
@@ -134,10 +133,9 @@ compare_profile_to_analytic_laminar(const std::vector<ChannelProfilePoint>& prof
 /// Which functional form best matches a residual-history's decay: Exponential (the form
 /// consistent with true convergence to a fixed point -- residual eventually stops decreasing
 /// because it has reached machine/discretization noise floor, not because the decay itself
-/// slows), PowerLaw (decays forever without ever truly converging -- Opus's review finding on the
-/// original "converged-looking" Re_tau=300 run), Stalled (not decaying at all -- diverging or
-/// plateaued at a level far above the noise floor), or InsufficientData (too few usable points to
-/// fit either model).
+/// slows), PowerLaw (decays forever without ever truly converging), Stalled (not decaying at all --
+/// diverging or plateaued at a level far above the noise floor), or InsufficientData (too few
+/// usable points to fit either model).
 enum class ResidualDecayClass { Exponential, PowerLaw, Stalled, InsufficientData };
 
 struct ResidualDecayClassification {

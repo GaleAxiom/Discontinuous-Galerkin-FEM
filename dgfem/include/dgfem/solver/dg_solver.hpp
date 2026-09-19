@@ -351,7 +351,7 @@ protected:
     run_time_integration(std::function<DynVec(const Vec2&)> initial_condition, double T_final,
                          double dt, int save_every);
     /**
-     * @brief Pseudo-transient (local-time-stepping-friendly) solve for a RANS/steady-state
+     * @brief Pseudo-transient (local-time-stepping-friendly) solve for a steady-state
      * calculation: no physical T_final, since local per-element dt gives every element a
      * different notional "time" -- stops after max_steps or once the residual L2 norm drops
      * below residual_tol, whichever comes first. Saves a frame every save_every steps (and
@@ -368,8 +368,8 @@ protected:
 
     // Populates ResidualContext::max_physical_step (see that field's doc comment in
     // time_integrator_base.hpp): the largest alpha in [0,1] such that u + alpha*delta stays
-    // physically realizable (rho >= tau*rho_base, p >= tau*p_base, any turbulence transport
-    // variable (index >= 4) >= 0) at every volume quadrature point, not just at the DG
+    // physically realizable (rho >= tau*rho_base, p >= tau*p_base) for the supported
+    // four-variable state at every volume quadrature point, not just at the DG
     // coefficients. Conservative bisection (not an exact root solve): pressure is quadratic in
     // alpha, so a naive single-crossing assumption could be wrong in general, but bisection here
     // only ever ACCEPTS an alpha it explicitly re-checked as feasible -- worst case it returns a

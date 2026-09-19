@@ -40,7 +40,7 @@ A high-performance C++20 implementation of the Discontinuous Galerkin Finite Ele
 
 - **C++20** compatible compiler (GCC 10+, Clang 12+, MSVC 2019+)
 - **CMake** 3.12 or higher
-- **Trilinos** (built from source; see `TRILINOS.md` for the recipe)
+- **Trilinos** (built from source; see [`docs/TRILINOS.md`](docs/TRILINOS.md) for the recipe)
 - **GMSH** library and headers
 - **Google Test** (for testing)
 
@@ -77,7 +77,7 @@ docker run --rm -v "$(pwd):/workspace" -w /workspace dgfem-dev bash -c "
 "
 ```
 
-See [DOCKER.md](DOCKER.md) for detailed Docker usage.
+See [`docs/DOCKER.md`](docs/DOCKER.md) for detailed Docker usage.
 
 ## 📚 Examples
 
@@ -94,11 +94,6 @@ The `dgfem/examples/` directory contains several demonstration programs:
 - **`high_order_test.cpp`** - High-order (p > 3) accuracy demonstration
 - **`sod_shock_tube_example.cpp`** - Sod shock tube vs. the exact Riemann solution, comparing
   unlimited / old always-on minmod / the default Persson-Peraire+WENO shock-capturing limiter
-
-`dgfem/examples/archive/` also contains Euler/Navier-Stokes examples (isentropic vortex,
-Taylor-Green vortex, shear layer, acoustic wave, von Karman vortex street) from earlier in the
-Eigen-to-Trilinos migration. They aren't currently wired into `dgfem/examples/CMakeLists.txt`
-and don't build -- treat them as reference code to port forward, not runnable examples.
 
 ### Running Examples
 

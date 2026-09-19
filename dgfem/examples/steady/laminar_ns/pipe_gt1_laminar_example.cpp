@@ -1,9 +1,8 @@
 /**
  * @file pipe_gt1_laminar_example.cpp
- * @brief Laminar version of Wolf Dynamics' "Guided Tutorial 1: Laminar-Turbulent Pipe"
- * (turbulence modeling training material, https://www.wolfdynamics.com/) -- reproduced as a 2D
- * PLANAR periodic channel (this codebase has no axisymmetric equation set) rather than their
- * true axisymmetric pipe, at the target bulk Reynolds number (Re=100).
+ * @brief Body-forced laminar channel-flow example based on a guided pipe-flow tutorial, reproduced
+ * as a 2D PLANAR periodic channel (this codebase has no axisymmetric equation set) at the target
+ * bulk Reynolds number (Re=100).
  *
  * Periodic in x, driven by a constant volumetric body force (BodyForcedNavierStokesWeakFormulation,
  * the four-variable BodyForcedNavierStokesWeakFormulation), both walls no-slip. For a fully-
@@ -22,8 +21,8 @@
  * mode.study: "none" -- single-resolution run (default: dx=0.025, order=1) -- full per-point
  * profile printout + validation-methodology bootstrap.
  *
- * mode.study: "h_refinement" -- Stage 1 of the laminar-to-turbulent methodology (see the plan) --
- * a formal order-of-accuracy verification via mesh refinement at fixed order (h_study.order),
+ * mode.study: "h_refinement" -- a formal order-of-accuracy verification via mesh refinement at
+ * fixed order (h_study.order),
  * using dgfem/diagnostics/convergence_analysis.hpp's compute_observed_orders instead of a single
  * lucky-grid match. h_study.dxs brackets the default 0.025 point.
  *
@@ -107,8 +106,8 @@ AnalyticLaminarComparison run_one_resolution(double dx, int order, double target
     return compare_profile_to_analytic_laminar(profile, phys.force_x, phys.mu, phys.height, dx);
 }
 
-/// Prints a per-level error + observed-order table, using compute_observed_orders (Stage 1 of
-/// the laminar-to-turbulent methodology) instead of a single-grid pass/fail.
+/// Prints a per-level error + observed-order table, using compute_observed_orders instead of a
+/// single-grid pass/fail.
 void run_refinement_study(const std::vector<double>& param, const std::vector<int>& orders,
                           const std::vector<double>& dxs, double expected_order,
                           const std::string& param_label, double target_cfl,
@@ -260,10 +259,8 @@ int main(int argc, char** argv) {
                   << "\n  max relative error across profile = " << analytic_cmp.max_rel_error
                   << "\n";
 
-        // --- Phase 3 bootstrap: apply the same validation methodology used for the turbulent
-        // cases to this already-trusted (exact-analytic-solution) laminar case. Any disagreement
-        // here means a bug in the new diagnostic code, not the physics -- see the plan's
-        // Verification section.
+        // Apply the validation methodology to this exact-analytic-solution laminar case. Any
+        // disagreement here indicates a bug in the diagnostic code rather than the physics.
         std::cout << "\n--- Validation methodology bootstrap (Opus's metric set) ---\n";
 
         auto decay = classify_residual_decay(residual_history);
@@ -291,8 +288,8 @@ int main(int argc, char** argv) {
                       << " injects mechanical energy that viscous dissipation converts to heat"
                       << " with no wall heat sink, so density/temperature never truly reach"
                       << " steady state even though the momentum field (wall shear, profile"
-                      << " shape) does; see turbulent_channel_flow_example.cpp's header for the"
-                      << " same effect identified during the Couette validation.\n";
+                      << " shape) does; the momentum diagnostics remain meaningful even when"
+                      << " the thermal state continues to drift.\n";
         }
 
         const double delta = height / 2.0;

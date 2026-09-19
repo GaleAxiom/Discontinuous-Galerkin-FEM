@@ -11,7 +11,8 @@
 namespace dgfem {
 
 // Right/left eigenvector matrices of the 1D Euler flux Jacobian (x-direction), acting on the
-// 3-field coupled subsystem (rho, rho*u, E), with rho*v as the remaining passive component.
+// 3-field coupled subsystem (rho, rho*u, E), with transverse momentum rho*v as the remaining
+// advected component of the four-variable 2D state.
 // Standard closed form, e.g. Toro, "Riemann Solvers and Numerical
 // Methods for Fluid Dynamics", eq. 3.79-3.82. Verified numerically, not just algebraically,
 // before use: max|L*R-I| ~1e-16 for representative states (see euler_eigensystem_test.cpp).

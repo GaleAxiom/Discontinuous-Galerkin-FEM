@@ -2,10 +2,9 @@
  * @file flux_eigensystem_base.hpp
  * @brief Strategy interface for a local (frozen-state) hyperbolic flux-Jacobian eigensystem.
  *
- * Used by the troubled-cell indicator / reconstruction technique hierarchy so those classes
- * never hardcode "1D Euler in x, exactly 3 coupled fields" the way the original
- * build_eigensystem_3() free function did. The direction and state contracts remain explicit for
- * future multidimensional providers.
+ * Used by the troubled-cell indicator / reconstruction technique hierarchy so those classes do
+ * not hardcode the details of one local flux eigensystem. The direction and state contracts
+ * remain explicit for future multidimensional providers.
  */
 
 #pragma once
@@ -17,8 +16,7 @@ namespace dgfem {
 
 // A local (frozen-state) eigensystem of a hyperbolic flux Jacobian, restricted to the subset
 // of conserved variables that are genuinely coupled through wave propagation in a given
-// direction. n_coupled is carried explicitly rather than assumed -- every case in the current
-// nothing here hardcodes the coupled-field count; a provider is free to report a different count.
+// direction. n_coupled is carried explicitly so the provider's contract is self-describing.
 struct LocalEigensystem {
     int n_coupled = 0;
     std::vector<std::vector<double>> R;  // n_coupled x n_coupled, R[conserved_local][field]

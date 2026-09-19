@@ -86,10 +86,11 @@ std::map<TpetraGlobalOrdinal, std::map<TpetraGlobalOrdinal, double>> assemble_ja
     }
 
     // DOFs where choose_feasible_eps found neither pure one-sided direction feasible (near a hard
-    // boundary, e.g. SA's nu_tilde=0 wall BC). The main colored pass below still fills these in
-    // with a one-sided value (using fe.eps_fwd, the group-coloring logic is NOT touched -- lower
-    // risk, most elements in a color group are interior/unconstrained anyway); a small correction
-    // pass afterward overwrites just these entries with a genuine central-difference probe.
+    // boundary, e.g. a positivity constraint at a no-slip wall. The main colored pass below still
+    // fills these in with a one-sided value (using fe.eps_fwd, the group-coloring logic is NOT
+    // touched -- lower risk, most elements in a color group are interior/unconstrained anyway); a
+    // small correction pass afterward overwrites just these entries with a genuine
+    // central-difference probe.
     std::vector<std::tuple<int, int, int>> central_dofs;
 
     for (int i = 0; i < n_basis; ++i) {

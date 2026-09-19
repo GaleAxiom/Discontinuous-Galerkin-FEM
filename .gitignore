@@ -48,6 +48,7 @@ CMakeFiles/
 # CMake-generated build artifacts -- only ever meant to exist inside a build*/ directory
 # (already ignored above). These patterns catch them if `cmake` is accidentally run at the
 # repo root or in examples/tests/ instead, which has happened before and gotten committed.
+/DartConfiguration.tcl
 Makefile
 cmake_install.cmake
 compile_commands.json
@@ -57,6 +58,9 @@ compile_commands.json
 # Test artifacts
 Testing/
 CTestTestfile.cmake
+
+# Generated convergence report from the example utility
+/dgfem/examples/conv.txt
 
 # Temporary files
 *.tmp

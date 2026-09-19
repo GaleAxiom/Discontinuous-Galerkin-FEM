@@ -7,7 +7,8 @@
 per column, uncolored, ~`n_dofs` residual evaluations per Newton iteration
 (implicit_euler_newton_time_integrator.cpp:168-207). It then assembles a Tpetra CRS matrix and
 solves with a direct factorization (Amesos2 `klu2`). This was a deliberate robustness-first choice
-for small meshes — measured at ~500ms FD assembly vs ~2.2ms factor+solve on the 1600-DOF SA case —
+for small meshes — measured at ~500ms FD assembly vs ~2.2ms factor+solve on a 1600-DOF
+compressible case —
 with graph-coloring, Krylov, and JFNK all explicitly deferred until a larger mesh's measured cost
 warranted them (see that file's header doc comment).
 
@@ -70,7 +71,7 @@ Amesos2 solve.
 
 ### 4. Preconditioner (the load-bearing piece)
 
-Unpreconditioned GMRES on a stiff RANS system needs hundreds of iterations and loses to the direct
+Unpreconditioned GMRES on a stiff compressible system needs hundreds of iterations and loses to the direct
 solver. The preconditioner is what makes JFNK pay off. Introduce it in phases, cheapest-useful
 first:
 
@@ -89,8 +90,8 @@ first:
 The existing feasibility framework (`choose_feasible_eps`, `max_physical_step`) protects
 *per-column unit probes* — a single DOF perturbed in a known direction, so the +ε/−ε/shrink logic
 in choose_feasible_eps applies. In JFNK the probe direction `v` is an arbitrary dense Arnoldi basis
-vector mixing all variables and both signs; a per-variable feasible sign no longer exists. For SA's
-ν̃≥0 at the wall (and ρ·ω>0), one sign of ε pushes some quadrature point unphysical, and the
+vector mixing all variables and both signs; a per-variable feasible sign no longer exists. For a
+state near a positivity boundary, one sign of ε can push some quadrature point unphysical, and the
 residual's internal realizability clamp then returns a *wrong* directional derivative — the exact
 silent-corruption failure mode the current header warns about.
 
@@ -101,7 +102,7 @@ There is no free fix; the realistic strategy, in escalation order:
    search + `max_physical_step` still guarantee the *accepted* step is physical regardless of
    matvec noise, and a loose early Krylov tolerance tolerates an imperfect `J·v`. Closest to what
    production codes lean on.
-2. **Escalate only if GMRES iteration counts blow up** on the SA gate (the signal that ε-noise is
+2. **Escalate only if GMRES iteration counts blow up** on the validation case (the signal that ε-noise is
    biting): tighten the ε strategy or the preconditioner.
 3. **Complex-step matvec** (`J·v = Im[G(u+iεv)]/ε`) eliminates subtractive cancellation and the
    feasibility sign issue entirely, but requires complexifying the residual/weak forms — large and
@@ -150,12 +151,12 @@ the active integrator reports, so surfacing Krylov counts there is free.
 4. **Phase 1 — correctness gate.** Assemble `ImplicitEulerJFNKTimeIntegrator` using the shared
    nonlinear driver + the matrix-free GMRES solve, with the global ε-bound baseline (decision 5.1)
    and a fixed loose `linear_tol`. Gate: it must converge the Stage-2 laminar Poiseuille case and a
-   Stage-3 SA case to the **same fixed point / same validated profiles** as the direct integrator
+   second compressible case to the **same fixed point / same validated profiles** as the direct integrator
    (reuse the existing gate examples / analytic comparisons). Expected slow here — correctness only.
 
 5. **Phase 2 — preconditioner.** Add the per-element block-Jacobi preconditioner (decision 4,
    phase 2a) as an Ifpack2 or hand-rolled block-diagonal apply. Measure GMRES iterations/step on
-   the SA gate; if still too high, try element-block ILU (2b). This is where the payoff is
+   the validation case; if still too high, try element-block ILU (2b). This is where the payoff is
    demonstrated or the ε-noise problem surfaces.
 
 6. **Phase 3 — inexact Newton + adaptivity.** Add the Eisenstat–Walker forcing term (decision 6)
@@ -176,10 +177,11 @@ the active integrator reports, so surfacing Krylov counts there is free.
 - **Matvec oracle test** (phase 0): matrix-free `J·v` vs explicit-Jacobian `J·v`, tight tolerance,
   tiny mesh.
 - **Fixed-point equivalence** (phases 1, 8): JFNK converges to the same profile as the direct
-  integrator on the laminar and SA gates, within the same analytic-comparison tolerances already in
+  integrator on the representative validation cases, within the same analytic-comparison tolerances already in
   use.
-- **Robustness regression** (phase 1+): the SA near-wall ν̃≥0 case must stay physical throughout
-  (the accepted-step guarantee is unchanged, so this must hold regardless of matvec noise) — mirror
-  the existing `FdProbeNeverEvaluatesResidualAtInfeasibleTurbulenceState` intent for the JFNK path.
+- **Robustness regression** (phase 1+): the near-boundary positivity case must stay physical
+  throughout (the accepted-step guarantee is unchanged, so this must hold regardless of matvec
+  noise) — mirror the existing `FdProbeNeverEvaluatesResidualAtInfeasibleState` intent for the
+  JFNK path.
 - **Diagnostics populated**: `krylov_iters` and `final_linear_residual` non-trivially set after a
   step.

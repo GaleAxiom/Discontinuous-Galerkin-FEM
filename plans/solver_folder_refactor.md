@@ -4,7 +4,7 @@
 
 `dgfem/src/solver/` (and its header counterpart `dgfem/include/dgfem/solver/`) has grown into
 a 24-header / 25-source-file catch-all covering unrelated concerns: the core DG solver engine,
-time integration, slope limiting/troubled-cell detection, turbulence/flow diagnostics, flux
+time integration, slope limiting/troubled-cell detection, flow diagnostics, flux
 eigensystems, and mesh connectivity utilities. This mirrors what already happened once before —
 weak formulations were pulled out into their own top-level `dgfem/weak_forms/` directory. This
 plan continues that pattern: split `solver/` into focused top-level directories under `dgfem/`,

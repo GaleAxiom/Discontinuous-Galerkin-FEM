@@ -34,8 +34,8 @@ namespace dgfem {
  * capability-query/dynamic-cast pattern (no precedent in this codebase's strategy-object
  * hierarchy, adds indirection for no benefit since the *solver* always statically knows what it
  * can offer) and a std::any/variant-keyed hook registry (this codebase uses plain structs with
- * named fields everywhere -- WallShearResult, SSTModelConstants -- a registry buys generality at
- * the cost of compile-time safety that isn't needed at the rate new hooks actually get added).
+ * named fields everywhere -- WallShearResult and StepDiagnostics -- a registry buys generality
+ * at the cost of compile-time safety that isn't needed at the rate new hooks actually get added).
  */
 struct ResidualContext {
     /// du/dt = L(u): the COMPLETE mass-matrix-inverted residual, source terms included (an
@@ -69,9 +69,9 @@ struct ResidualContext {
     std::vector<DView2> rhs_at_u_n;
 
     /// Optional: given a base state u and a proposed increment delta, return the largest
-    /// alpha in [0,1] such that (u + alpha*delta) stays physically realizable (rho>0, p>0,
-    /// k>=0, omega>0, nu_tilde>=0, ...) with a fraction-to-boundary margin, evaluated at every
-    /// quadrature point -- not just at the coefficients themselves, since a DG polynomial can
+    /// alpha in [0,1] such that (u + alpha*delta) stays physically realizable (rho>0 and p>0
+    /// for the supported four-variable state) with a fraction-to-boundary margin, evaluated at
+    /// every quadrature point -- not just at the coefficients themselves, since a DG polynomial can
     /// violate a bound strictly between nodes. nullptr (default) means "no limiter available",
     /// which must be treated as "always returns 1.0" (no limiting) by any consumer -- so every
     /// existing integrator that doesn't read this field is completely unaffected. Exists because
