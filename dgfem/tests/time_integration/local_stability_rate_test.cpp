@@ -192,3 +192,29 @@ TEST(TimeIntegratorTest, SSPRK3WithUniformDtMatchesHandComputedForwardEulerFirst
     // a state-independent right-hand side): u^(n+1) = u^n + dt*rhs, i.e. 2.0 + 0.1*5.0 = 2.5.
     EXPECT_NEAR(result[0](0, 0), 2.5, 1e-12);
 }
+
+TEST(TimeIntegratorTest, SSPRK3UsesOptionalAdmissibilityHookAtEveryStage) {
+    SSPRK3TimeIntegrator integrator;
+    std::vector<DView2> u_n(1, DView2("u", 1, 1));
+    u_n[0](0, 0) = 1.0;
+    std::vector<double> dt{1.0};
+
+    ResidualContext ctx;
+    ctx.rhs_func = [](const std::vector<DView2>&) {
+        std::vector<DView2> result(1, DView2("rhs", 1, 1));
+        result[0](0, 0) = 1.0;
+        return result;
+    };
+    ctx.rhs_at_u_n = ctx.rhs_func(u_n);
+    int hook_calls = 0;
+    ctx.max_physical_step = [&hook_calls](const std::vector<DView2>&, const std::vector<DView2>&) {
+        ++hook_calls;
+        return 0.5;
+    };
+
+    const auto result = integrator.step(u_n, dt, ctx);
+    EXPECT_EQ(hook_calls, 3);
+    // With a constant RHS, limiting each Shu--Osher increment by one half gives:
+    // u1=1.5, u2=.75*1+.25*1.5+.25*.5=1.25, u3=1/3*1+2/3*1.25+2/3*.5=1.5.
+    EXPECT_NEAR(result[0](0, 0), 1.5, 1e-12);
+}
