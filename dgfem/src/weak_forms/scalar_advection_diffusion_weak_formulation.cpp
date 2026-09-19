@@ -52,7 +52,7 @@ ScalarAdvectionDiffusionWeakFormulation::ScalarAdvectionDiffusionWeakFormulation
 
 double ScalarAdvectionDiffusionWeakFormulation::evaluate_diffusion(const Vec2& x) const {
     double diffusion = diffusion_coefficient_(x);
-    if (!std::isfinite(diffusion) || diffusion <= 0.0) {
+    if (!is_finite_strict(diffusion) || diffusion <= 0.0) {
         throw std::invalid_argument("Scalar diffusion coefficient must be finite and positive");
     }
     return diffusion;
@@ -60,7 +60,7 @@ double ScalarAdvectionDiffusionWeakFormulation::evaluate_diffusion(const Vec2& x
 
 Vec2 ScalarAdvectionDiffusionWeakFormulation::evaluate_velocity(const Vec2& x) const {
     Vec2 velocity = advection_velocity_(x);
-    if (!std::isfinite(velocity[0]) || !std::isfinite(velocity[1])) {
+    if (!is_finite_strict(velocity[0]) || !is_finite_strict(velocity[1])) {
         throw std::invalid_argument("Scalar advection velocity must be finite");
     }
     return velocity;
@@ -68,7 +68,7 @@ Vec2 ScalarAdvectionDiffusionWeakFormulation::evaluate_velocity(const Vec2& x) c
 
 double ScalarAdvectionDiffusionWeakFormulation::compute_penalty(double diffusion, double h_perp,
                                                                 int p) const {
-    if (!std::isfinite(h_perp) || h_perp < kMeshSizeFloor) {
+    if (!is_finite_strict(h_perp) || h_perp < kMeshSizeFloor) {
         h_perp = kMeshSizeFloor;
     }
     return penalty_prefactor_ * diffusion * (p + 1) * (p + 1) / h_perp;
@@ -293,10 +293,10 @@ ScalarAdvectionDiffusionWeakFormulation::compute_boundary_face_integral_impl(
         }
 
         if (beta_n >= 0.0) {
-            outer_add(L_bc, -weight * beta_n, v, v);
+            outer_add(L_bc, weight * beta_n, v, v);
         } else {
             for (int i = 0; i < n_basis; ++i) {
-                F_bc[i] += -weight * beta_n * advection_value * v[i];
+                F_bc[i] += weight * beta_n * advection_value * v[i];
             }
         }
     }

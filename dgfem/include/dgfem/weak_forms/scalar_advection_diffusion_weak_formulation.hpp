@@ -16,7 +16,8 @@ namespace dgfem {
  *
  * The advection part always uses the supplied scalar boundary value on inflow faces and
  * extrapolates on outflow faces.  The diffusive part either weakly imposes that value as a
- * Dirichlet trace or interprets it as the outward diffusive flux for a Neumann condition.
+ * Dirichlet trace or interprets it as the outward diffusive flux Gamma grad(u).n for a Neumann
+ * condition.
  */
 enum class ScalarDiffusionBoundaryType {
     DIRICHLET,

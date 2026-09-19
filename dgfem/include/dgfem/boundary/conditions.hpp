@@ -19,8 +19,8 @@ namespace dgfem {
  */
 enum class BCType {
     DIRICHLET,  ///< Dirichlet BC: u = g
-    NEUMANN,    ///< Neumann BC: du/dn = g
-    ROBIN       ///< Robin BC: alpha*u + du/dn = g
+    NEUMANN,    ///< Neumann BC: kappa*du/dn = g for scalar diffusion consumers
+    ROBIN       ///< Robin BC: alpha*u + kappa*du/dn = g for scalar diffusion consumers
 };
 
 /**
