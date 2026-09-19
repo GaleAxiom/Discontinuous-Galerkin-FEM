@@ -122,3 +122,53 @@ TEST(SSTFrozenMeanTransportTest, InteriorFaceConservesConstantTransportState) {
     EXPECT_NEAR(residual.specific_dissipation_rate_L[0] + residual.specific_dissipation_rate_R[0],
                 0.0, 1e-12);
 }
+
+TEST(SSTFrozenMeanTransportTest, DirichletBoundaryPreservesMatchingConstantState) {
+    auto mesh = make_mesh();
+    const auto [elem_id, face_id] = mesh->get_boundary_faces().front();
+    const int n_basis = mesh->get_dg_space()->get_basis()->get_n_basis();
+    DView1 k("k_boundary", n_basis);
+    DView1 omega("omega_boundary", n_basis);
+    k[0] = 0.04;
+    omega[0] = 2.0;
+
+    SSTFrozenMeanBoundaryData boundary;
+    boundary.k_value = [](const Vec2&) { return 0.04; };
+    boundary.omega_value = [](const Vec2&) { return 2.0; };
+    const auto residual = SSTFrozenMeanTransport{}.compute_boundary_face_residual(
+        elem_id, face_id, mesh, k, omega, constant_mean(), boundary);
+    for (int i = 0; i < n_basis; ++i) {
+        EXPECT_NEAR(residual.turbulent_kinetic_energy[i], 0.0, 1e-12);
+        EXPECT_NEAR(residual.specific_dissipation_rate[i], 0.0, 1e-12);
+    }
+}
+
+TEST(SSTFrozenMeanTransportTest, NeumannBoundaryUsesDiffusiveFluxAndRobinAddsReaction) {
+    auto mesh = make_mesh();
+    const auto [elem_id, face_id] = mesh->get_boundary_faces().front();
+    const int n_basis = mesh->get_dg_space()->get_basis()->get_n_basis();
+    DView1 k("k_boundary", n_basis);
+    DView1 omega("omega_boundary", n_basis);
+    k[0] = 0.04;
+    omega[0] = 2.0;
+
+    SSTFrozenMeanBoundaryData neumann;
+    neumann.k_diffusion_type = ScalarDiffusionBoundaryType::NEUMANN;
+    neumann.omega_diffusion_type = ScalarDiffusionBoundaryType::NEUMANN;
+    const auto zero_flux = SSTFrozenMeanTransport{}.compute_boundary_face_residual(
+        elem_id, face_id, mesh, k, omega, constant_mean(), neumann);
+    for (int i = 0; i < n_basis; ++i) {
+        EXPECT_NEAR(zero_flux.turbulent_kinetic_energy[i], 0.0, 1e-12);
+        EXPECT_NEAR(zero_flux.specific_dissipation_rate[i], 0.0, 1e-12);
+    }
+
+    SSTFrozenMeanBoundaryData robin;
+    robin.k_diffusion_type = ScalarDiffusionBoundaryType::ROBIN;
+    robin.omega_diffusion_type = ScalarDiffusionBoundaryType::ROBIN;
+    robin.k_robin_alpha = 2.0;
+    robin.omega_robin_alpha = 2.0;
+    const auto reaction = SSTFrozenMeanTransport{}.compute_boundary_face_residual(
+        elem_id, face_id, mesh, k, omega, constant_mean(), robin);
+    EXPECT_GT(reaction.turbulent_kinetic_energy[0], 0.0);
+    EXPECT_GT(reaction.specific_dissipation_rate[0], 0.0);
+}

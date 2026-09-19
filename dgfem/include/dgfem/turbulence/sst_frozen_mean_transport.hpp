@@ -7,6 +7,7 @@
 
 #include "dgfem/core/mesh_data.hpp"
 #include "dgfem/turbulence/sst_frozen_mean_model.hpp"
+#include "dgfem/weak_forms/scalar_advection_diffusion_weak_formulation.hpp"
 
 #include <functional>
 #include <memory>
@@ -38,12 +39,34 @@ struct SSTFrozenMeanFaceResidual {
     DView1 specific_dissipation_rate_R;
 };
 
+/** Residual contribution from one boundary face of the frozen-mean k/omega system. */
+struct SSTFrozenMeanBoundaryResidual {
+    DView1 turbulent_kinetic_energy;
+    DView1 specific_dissipation_rate;
+};
+
 /**
- * @brief Computes the state-dependent volume and mass operators for frozen-mean k/omega.
+ * @brief Boundary data for the two scalar SST transport equations.
  *
- * This class intentionally stops before face assembly and time integration. It provides the
- * nonlinear source/cross-diffusion residual needed to test Gate 3 while leaving the existing
- * four-variable residual path untouched. The spatial operator follows
+ * Neumann data are outward diffusive fluxes, i.e. Gamma grad(u).n. Robin data use
+ * alpha*u + Gamma grad(u).n = g.  The optional advective values are used only on inflow;
+ * when absent, the corresponding diffusion value is reused.
+ */
+struct SSTFrozenMeanBoundaryData {
+    ScalarDiffusionBoundaryType k_diffusion_type = ScalarDiffusionBoundaryType::DIRICHLET;
+    ScalarDiffusionBoundaryType omega_diffusion_type = ScalarDiffusionBoundaryType::DIRICHLET;
+    double k_robin_alpha = 0.0;
+    double omega_robin_alpha = 0.0;
+    std::function<double(const Vec2&)> k_value;
+    std::function<double(const Vec2&)> omega_value;
+    std::function<double(const Vec2&)> k_advective_value;
+    std::function<double(const Vec2&)> omega_advective_value;
+};
+
+/**
+ * @brief Computes state-dependent volume and face operators for frozen-mean k/omega.
+ *
+ * The spatial operator follows
  *
  *   rho*k_t + div(rho*u*k) - div(Gamma_k grad(k)) - source_k = 0,
  *
@@ -70,6 +93,13 @@ public:
         const DView1& turbulent_kinetic_energy_L, const DView1& specific_dissipation_rate_L,
         const DView1& turbulent_kinetic_energy_R, const DView1& specific_dissipation_rate_R,
         const MeanField& mean_field, const IView1& permutation = IView1()) const;
+
+    [[nodiscard]] SSTFrozenMeanBoundaryResidual
+    compute_boundary_face_residual(int elem_id, int face_id, std::shared_ptr<DGMesh> mesh,
+                                   const DView1& turbulent_kinetic_energy_coefficients,
+                                   const DView1& specific_dissipation_rate_coefficients,
+                                   const MeanField& mean_field,
+                                   const SSTFrozenMeanBoundaryData& boundary_data) const;
 
 private:
     SSTFrozenMeanModel model_;
