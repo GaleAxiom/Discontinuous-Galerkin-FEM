@@ -1,18 +1,21 @@
 /**
  * @file time_stepping.hpp
- * @brief Time-stepping schemes for temporal discretization
- *
- * This module provides common time-stepping algorithms used in DG solvers,
- * reducing code duplication across different solver types.
+ * @brief SSP-RK3 for a global Tpetra state vector -- currently AdvectionDGSolver's only
+ * remaining consumer (advection_solver.cpp). CompressibleDGSolverBase's own SSP-RK3
+ * (SSPRK3TimeIntegrator, time_integrator_base.cpp) intentionally does NOT reuse this: it
+ * operates on a different state representation (per-element std::vector<DView2>, not a global
+ * Tpetra::MultiVector) and fuses each stage's blend into a single allocation/pass instead of
+ * three chained scale()/add_scaled() calls, a real measured perf win for that hot path (see
+ * time_integrator_base.cpp's file comment) -- not something that would help this Tpetra-vector
+ * path, which allocates a full global vector regardless. The two are the same formula on two
+ * genuinely different data representations, not an accidental fork.
  */
 
 #pragma once
 
-#include "dgfem/kokkos_math.hpp"
 #include "dgfem/trilinos_types.hpp"
 
 #include <functional>
-#include <vector>
 
 namespace dgfem {
 
@@ -81,35 +84,6 @@ private:
                                                  const Teuchos::RCP<TpetraMultiVector>& a) {
         auto result = Teuchos::rcp(new TpetraMultiVector(*a, Teuchos::Copy));
         result->scale(alpha);
-        return result;
-    }
-
-    // Helper for per-element local blocks (compressible StateVector): result = a + alpha*b
-    static std::vector<DView2> add_scaled(const std::vector<DView2>& a, double alpha,
-                                          const std::vector<DView2>& b) {
-        std::vector<DView2> result(a.size());
-        for (size_t e = 0; e < a.size(); ++e) {
-            result[e] = DView2("rk_tmp", a[e].extent(0), a[e].extent(1));
-            for (int i = 0; i < static_cast<int>(a[e].extent(0)); ++i) {
-                for (int j = 0; j < static_cast<int>(a[e].extent(1)); ++j) {
-                    result[e](i, j) = a[e](i, j) + alpha * b[e](i, j);
-                }
-            }
-        }
-        return result;
-    }
-
-    // Helper for per-element local blocks: result = alpha*a
-    static std::vector<DView2> scale(double alpha, const std::vector<DView2>& a) {
-        std::vector<DView2> result(a.size());
-        for (size_t e = 0; e < a.size(); ++e) {
-            result[e] = DView2("rk_tmp", a[e].extent(0), a[e].extent(1));
-            for (int i = 0; i < static_cast<int>(a[e].extent(0)); ++i) {
-                for (int j = 0; j < static_cast<int>(a[e].extent(1)); ++j) {
-                    result[e](i, j) = alpha * a[e](i, j);
-                }
-            }
-        }
         return result;
     }
 };

@@ -42,7 +42,7 @@ struct ResidualContext {
     /// operator-split stiff-source correction hook used to live directly on step() instead of
     /// here; it was removed because splitting a source term out of the RK stages integrates it
     /// with inconsistent weights, converging to a fixed point of the WRONG equations -- see
-    /// KOmegaSSTWeakFormulation::compute_local_stability_rate's rationale, and
+    /// compressible weak-form stability-rate rationale, and
     /// PointImplicitTimeIntegrator's doc comment for why THIS scheme's source treatment doesn't
     /// have that problem).
     std::function<std::vector<DView2>(const std::vector<DView2>&)> rhs_func;

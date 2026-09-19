@@ -80,8 +80,8 @@ public:
 protected:
     [[nodiscard]] NewtonLinearSolveResult solve_newton_direction(
         const std::vector<double>& u_flat, const newton_detail::StateVector& u_state,
-        const std::vector<double>& u_n_flat, const std::vector<double>& dt, int n_elem,
-        int n_basis, int n_vars, const std::vector<double>& G, const ResidualContext& ctx,
+        const std::vector<double>& u_n_flat, const std::vector<double>& dt, int n_elem, int n_basis,
+        int n_vars, const std::vector<double>& G, const ResidualContext& ctx,
         newton_detail::NewtonScratch& scratch) const override;
 
 private:

@@ -35,6 +35,7 @@
 #include "dgfem/time_integration/time_integrator_base.hpp"
 
 #include <optional>
+
 #include <string>
 #include <vector>
 
@@ -109,8 +110,8 @@ protected:
     // doc comment.
     [[nodiscard]] virtual NewtonLinearSolveResult solve_newton_direction(
         const std::vector<double>& u_flat, const newton_detail::StateVector& u_state,
-        const std::vector<double>& u_n_flat, const std::vector<double>& dt, int n_elem,
-        int n_basis, int n_vars, const std::vector<double>& G, const ResidualContext& ctx,
+        const std::vector<double>& u_n_flat, const std::vector<double>& dt, int n_elem, int n_basis,
+        int n_vars, const std::vector<double>& G, const ResidualContext& ctx,
         newton_detail::NewtonScratch& scratch) const = 0;
 
     NewtonBaseConfig base_config_;

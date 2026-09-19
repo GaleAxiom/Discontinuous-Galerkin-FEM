@@ -11,8 +11,8 @@
 
 #pragma once
 
-#include "dgfem/reconstruction/basis_mode_map.hpp"
 #include "dgfem/eigensystems/flux_eigensystem_base.hpp"
+#include "dgfem/reconstruction/basis_mode_map.hpp"
 #include "dgfem/reconstruction/reconstruction_technique_base.hpp"
 
 #include <memory>

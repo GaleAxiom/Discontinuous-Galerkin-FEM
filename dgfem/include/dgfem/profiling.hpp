@@ -79,8 +79,9 @@ private:
 // output stays under the caller's control; call this explicitly wherever a report is wanted.
 inline void report(std::ostream& os = std::cout) {
     std::vector<std::pair<std::string, Entry>> rows(registry().begin(), registry().end());
-    std::sort(rows.begin(), rows.end(),
-             [](const auto& a, const auto& b) { return a.second.total_seconds > b.second.total_seconds; });
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+        return a.second.total_seconds > b.second.total_seconds;
+    });
     os << "\n=== dgfem::profiling report (DGFEM_ENABLE_PROFILING) ===\n";
     for (const auto& [name, e] : rows) {
         const double avg = e.calls > 0 ? e.total_seconds / static_cast<double>(e.calls) : 0.0;
@@ -93,7 +94,7 @@ inline void report(std::ostream& os = std::cout) {
 
 #define DGFEM_PROFILING_CONCAT_(a, b) a##b
 #define DGFEM_PROFILING_CONCAT(a, b) DGFEM_PROFILING_CONCAT_(a, b)
-#define DGFEM_SCOPED_TIMER(name) \
+#define DGFEM_SCOPED_TIMER(name)                                                                   \
     ::dgfem::profiling::ScopedTimer DGFEM_PROFILING_CONCAT(dgfem_scoped_timer_, __LINE__)(name)
 
 #else  // !DGFEM_ENABLE_PROFILING
@@ -104,8 +105,8 @@ namespace dgfem::profiling {
 inline void report(std::ostream& = std::cout) {}
 }  // namespace dgfem::profiling
 
-#define DGFEM_SCOPED_TIMER(name) \
-    do {                        \
+#define DGFEM_SCOPED_TIMER(name)                                                                   \
+    do {                                                                                           \
     } while (0)
 
 #endif  // DGFEM_ENABLE_PROFILING

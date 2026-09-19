@@ -6,6 +6,8 @@
 #include "dgfem/utils/mesh_creation.hpp"
 
 #include "dgfem/core/mesh.hpp"
+#include "dgfem/reference/elements.hpp"
+#include "dgfem/reference/mapping.hpp"
 
 #include <optional>
 
@@ -465,7 +467,11 @@ void MeshCreator::extract_mesh_data(
         element_tags[i] = elem_tags_vec[0][i];
         for (int j = 0; j < n_nodes_per_elem; ++j) {
             std::size_t global_node = node_tags_vec[0][i * n_nodes_per_elem + j];
-            elements(i, j) = node_map[global_node];
+            // .at(), not operator[]: a dangling node reference in a malformed gmsh file must
+            // fail loudly, not silently insert/read a default-constructed 0 (which would point
+            // the element at the wrong vertex without any error). Matches the boundary-edge
+            // lookup below, which already uses .at() for the identical failure mode.
+            elements(i, j) = node_map.at(global_node);
         }
     }
 
@@ -516,81 +522,28 @@ void MeshCreator::extract_mesh_data(
 
 std::optional<Vec2> find_reference_coords(const Vec2& x_phys, const DView2& vertices,
                                           std::string_view element_type, double tol, int max_iter) {
-    // Newton iteration to find reference coordinates
-    Vec2 xi = Vec2{0.0, 0.0};  // Initial guess
-
-    for (int iter = 0; iter < max_iter; ++iter) {
-        Vec2 x_mapped;
-        Mat2 J{};
-
-        if (element_type == "triangle") {
-            // Triangle mapping: x = v0*(1-xi-eta) + v1*xi + v2*eta
-            Vec2 v0 = row2(vertices, 0);
-            Vec2 v1 = row2(vertices, 1);
-            Vec2 v2 = row2(vertices, 2);
-            x_mapped = v0 * (1.0 - xi[0] - xi[1]) + v1 * xi[0] + v2 * xi[1];
-
-            Vec2 col0 = v1 - v0;
-            Vec2 col1 = v2 - v0;
-            J = Mat2{col0[0], col1[0], col0[1], col1[1]};
-
-        } else if (element_type == "quad") {
-            // Bilinear quad mapping
-            double xi_val = xi[0], eta_val = xi[1];
-            Vec4 N;
-            N[0] = 0.25 * (1.0 - xi_val) * (1.0 - eta_val);
-            N[1] = 0.25 * (1.0 + xi_val) * (1.0 - eta_val);
-            N[2] = 0.25 * (1.0 + xi_val) * (1.0 + eta_val);
-            N[3] = 0.25 * (1.0 - xi_val) * (1.0 + eta_val);
-
-            x_mapped = Vec2{0.0, 0.0};
-            for (int i = 0; i < 4; ++i) {
-                x_mapped = x_mapped + row2(vertices, i) * N[i];
-            }
-
-            double dN_dxi[4][2];
-            dN_dxi[0][0] = -0.25 * (1.0 - eta_val);
-            dN_dxi[0][1] = -0.25 * (1.0 - xi_val);
-            dN_dxi[1][0] = 0.25 * (1.0 - eta_val);
-            dN_dxi[1][1] = -0.25 * (1.0 + xi_val);
-            dN_dxi[2][0] = 0.25 * (1.0 + eta_val);
-            dN_dxi[2][1] = 0.25 * (1.0 + xi_val);
-            dN_dxi[3][0] = -0.25 * (1.0 + eta_val);
-            dN_dxi[3][1] = 0.25 * (1.0 - xi_val);
-
-            // J = vertices^T * dN_dxi, a (2x4)*(4x2) contraction.
-            double j00 = 0.0, j01 = 0.0, j10 = 0.0, j11 = 0.0;
-            for (int i = 0; i < 4; ++i) {
-                j00 += vertices(i, 0) * dN_dxi[i][0];
-                j01 += vertices(i, 0) * dN_dxi[i][1];
-                j10 += vertices(i, 1) * dN_dxi[i][0];
-                j11 += vertices(i, 1) * dN_dxi[i][1];
-            }
-            J = Mat2{j00, j01, j10, j11};
-        } else {
-            throw std::invalid_argument("Unknown element type: " + std::string(element_type));
-        }
-
-        Vec2 residual = x_mapped - x_phys;
-
-        if (norm(residual) < tol) {
-            return xi;
-        }
-
-        // Newton update
-        xi = xi - J.inverse().apply(residual);
-
-        // Project to reference element bounds
-        if (element_type == "triangle") {
-            xi[0] = std::max(0.0, std::min(1.0, xi[0]));
-            xi[1] = std::max(0.0, std::min(1.0 - xi[0], xi[1]));
-        } else if (element_type == "quad") {
-            xi[0] = std::max(-1.0, std::min(1.0, xi[0]));
-            xi[1] = std::max(-1.0, std::min(1.0, xi[1]));
-        }
+    // Delegates to GeometricMapping::find_reference_coords (reference/mapping.cpp) rather than
+    // re-deriving the triangle/quad shape functions and Newton iteration here -- this used to be
+    // an independent hand-rolled copy of exactly that logic, which had drifted to lack
+    // GeometricMapping's final post-loop convergence re-check (see that function's own comment);
+    // delegating removes both the duplication and that gap. Preserves this function's own
+    // contract exactly: throws (never returns nullopt) when Newton iteration doesn't converge,
+    // since existing callers (see mesh_creation_test.cpp's FindReferenceCoordsOutsideElement)
+    // rely on the throw.
+    std::shared_ptr<ReferenceElement> ref_element;
+    if (element_type == "triangle") {
+        ref_element = std::make_shared<ReferenceTriangle>();
+    } else if (element_type == "quad") {
+        ref_element = std::make_shared<ReferenceQuad>();
+    } else {
+        throw std::invalid_argument("Unknown element type: " + std::string(element_type));
     }
-
-    throw std::runtime_error("Newton iteration failed to converge");
+    GeometricMapping mapping(ref_element);
+    std::optional<Vec2> result = mapping.find_reference_coords(vertices, x_phys, tol, max_iter);
+    if (!result) {
+        throw std::runtime_error("Newton iteration failed to converge");
+    }
+    return result;
 }
 
 }  // namespace dgfem

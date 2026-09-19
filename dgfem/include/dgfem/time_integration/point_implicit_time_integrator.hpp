@@ -2,7 +2,7 @@
  * @file point_implicit_time_integrator.hpp
  * @brief Point-implicit SSP-RK3 TimeIntegrator: SSP-RK3's own 3-stage explicit structure,
  * unchanged, for everything except a per-DOF linearized-implicit correction of stiff pointwise
- * source terms (e.g. k-omega SST's destruction terms), via EulerWeakFormulation::
+ * source terms, via EulerWeakFormulation::
  * compute_source_jacobian_diag / ResidualContext::source_jacobian_diag_func.
  */
 
@@ -19,7 +19,7 @@ namespace dgfem {
  * source Jacobian is available. Critically, this is NOT a separate, single-stage scheme (an
  * earlier version of this class was exactly that, and diverged in practice -- see below) -- it
  * keeps SSP-RK3's full 3-stage explicit treatment, and therefore its full stability region, for
- * every non-stiff term (all mean-flow variables, and k/omega wherever no Jacobian is supplied).
+ * every non-stiff term where no Jacobian is supplied.
  *
  * Per stage i, with u_prev the Shu-Osher convex combination of earlier stages and dt_i that
  * stage's own effective sub-step size (dt, dt/4, (2/3)*dt for SSP-RK3's three stages):
@@ -72,12 +72,9 @@ namespace dgfem {
  *
  * Does NOT (yet) let the solver take a larger dt than SSP-RK3 for the mean-flow/advective/
  * viscous terms -- that stability limit is unchanged by construction (property 1 above). The
- * benefit is specifically that the k-omega destruction terms no longer need to be resolved
- * explicitly, which matters wherever they -- not the mean-flow terms -- are the binding CFL
- * constraint (e.g. very near a wall, where the Wilcox omega BC makes the reaction rate large).
- * A follow-up that lets the TimestepController exclude the reaction-rate term from the CFL budget
- * when this integrator is active (see the point-implicit integrator plan's Decision 5) is what
- * would let dt itself grow -- a separate, explicitly out-of-scope change.
+ * benefit is specifically that a supplied local source Jacobian no longer needs to be resolved
+ * explicitly. A follow-up that lets the TimestepController exclude the reaction-rate term from
+ * the CFL budget when this integrator is active would let dt itself grow.
  */
 class PointImplicitTimeIntegrator : public TimeIntegrator {
 public:

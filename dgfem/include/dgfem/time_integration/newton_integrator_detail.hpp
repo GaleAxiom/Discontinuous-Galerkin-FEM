@@ -31,10 +31,10 @@ namespace dgfem::newton_detail {
 
 // Greedy graph coloring of the element adjacency graph at the requested separation distance.
 // distance=2: two same-colored elements are guaranteed to be neither the same element, nor
-// face-neighbors, nor share a common face-neighbor -- the condition ImplicitEulerNewtonTimeIntegrator
-// needs to perturb a DOF simultaneously across a whole color and still unambiguously attribute
-// every changed residual ROW (including neighbor-coupling entries) back to a single perturbed
-// element (see assemble_jacobian_rows_colored's doc comment).
+// face-neighbors, nor share a common face-neighbor -- the condition
+// ImplicitEulerNewtonTimeIntegrator needs to perturb a DOF simultaneously across a whole color and
+// still unambiguously attribute every changed residual ROW (including neighbor-coupling entries)
+// back to a single perturbed element (see assemble_jacobian_rows_colored's doc comment).
 // distance=1: the weaker condition that no two same-colored elements are direct face-neighbors --
 // sufficient (and needs far fewer colors) when the caller only ever reads back each perturbed
 // element's OWN residual row and discards neighbor-coupling entries entirely, e.g.
@@ -87,8 +87,7 @@ inline std::vector<double> flatten(const StateVector& u, int n_basis, int n_vars
     return flat;
 }
 
-inline StateVector unflatten(const std::vector<double>& flat, int n_elem, int n_basis,
-                             int n_vars) {
+inline StateVector unflatten(const std::vector<double>& flat, int n_elem, int n_basis, int n_vars) {
     StateVector u(n_elem);
     for (int e = 0; e < n_elem; ++e) {
         DView2 coeffs("newton_state", n_basis, n_vars);
@@ -185,10 +184,10 @@ struct NewtonScratch {
 // every compute_G call site within one Newton iteration since each call fully consumes it (reads
 // it via rhs_func, which returns a fresh independent result) before returning; nothing ever holds
 // a reference into it across two compute_G calls.
-inline std::vector<double> compute_G(
-    const std::vector<double>& u_flat, const std::vector<double>& u_n_flat,
-    const std::vector<double>& dt, int n_elem, int n_basis, int n_vars,
-    const std::function<StateVector(const StateVector&)>& rhs_func, NewtonScratch& scratch) {
+inline std::vector<double>
+compute_G(const std::vector<double>& u_flat, const std::vector<double>& u_n_flat,
+          const std::vector<double>& dt, int n_elem, int n_basis, int n_vars,
+          const std::function<StateVector(const StateVector&)>& rhs_func, NewtonScratch& scratch) {
     unflatten_into(u_flat, n_elem, n_basis, n_vars, scratch.pert_state);
     std::vector<double> L_flat = flatten(rhs_func(scratch.pert_state), n_basis, n_vars);
 
@@ -216,8 +215,8 @@ struct FeasibleEps {
 };
 
 // Feasibility-aware perturbation for FD-probing DOF j (see ImplicitEulerNewtonBase's doc comment
-// for why this matters -- an epsilon-sized perturbation of a near-zero-bounded variable, e.g.
-// Spalart-Allmaras's nu_tilde at the wall, can otherwise push the probed state unphysical and
+// for why this matters -- an epsilon-sized perturbation of a near-zero-bounded variable can
+// otherwise push the probed state unphysical and
 // corrupt that Jacobian column/matvec). Tries +eps first; if ctx.max_physical_step says that's
 // not fully feasible, tries -eps; if NEITHER pure direction is feasible, a hard one-sided
 // boundary is nearby -- rather than shrinking to whichever side has more room and discarding the

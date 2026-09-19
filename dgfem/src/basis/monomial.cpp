@@ -18,7 +18,7 @@ MonomialBasisTriangle::MonomialBasisTriangle(int order)
 }
 
 int MonomialBasisTriangle::compute_n_basis_impl() const {
-    return (order_ + 1) * (order_ + 2) / 2;
+    return n_triangle_dofs(order_);
 }
 
 double MonomialBasisTriangle::safe_power(double x, int n) const {

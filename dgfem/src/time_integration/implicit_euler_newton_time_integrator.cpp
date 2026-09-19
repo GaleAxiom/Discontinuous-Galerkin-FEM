@@ -181,9 +181,9 @@ std::map<TpetraGlobalOrdinal, std::map<TpetraGlobalOrdinal, double>> assemble_ja
         const size_t j = (static_cast<size_t>(e) * n_basis + i) * n_vars + v;
         const double base_val = u_flat[j];
         double eps = fd_eps_rel * std::max(std::abs(base_val), 1.0);
-        const FeasibleEps fe = choose_feasible_eps(u_state, n_elem, n_basis, n_vars,
-                                                   static_cast<int>(j), eps, ctx.max_physical_step,
-                                                   scratch);
+        const FeasibleEps fe =
+            choose_feasible_eps(u_state, n_elem, n_basis, n_vars, static_cast<int>(j), eps,
+                                ctx.max_physical_step, scratch);
         if (!fe.central) {
             continue;  // u_state/predicate unchanged since the main pass -- shouldn't happen.
         }
@@ -227,10 +227,9 @@ std::map<TpetraGlobalOrdinal, std::map<TpetraGlobalOrdinal, double>> assemble_ja
 }  // namespace
 
 ImplicitEulerNewtonTimeIntegrator::ImplicitEulerNewtonTimeIntegrator(Config config)
-    : ImplicitEulerNewtonBase(NewtonBaseConfig{config.newton_tol_rel, config.newton_tol_abs,
-                                               config.jacobian_noise_floor_rel,
-                                               config.max_newton_iters, config.ls_c1,
-                                               config.ls_alpha_min, config.fd_eps_rel}),
+    : ImplicitEulerNewtonBase(NewtonBaseConfig{
+          config.newton_tol_rel, config.newton_tol_abs, config.jacobian_noise_floor_rel,
+          config.max_newton_iters, config.ls_c1, config.ls_alpha_min, config.fd_eps_rel}),
       jac_drop_tol_(config.jac_drop_tol) {}
 
 NewtonLinearSolveResult ImplicitEulerNewtonTimeIntegrator::solve_newton_direction(
@@ -254,10 +253,9 @@ NewtonLinearSolveResult ImplicitEulerNewtonTimeIntegrator::solve_newton_directio
             for (int c : color) {
                 num_colors = std::max(num_colors, c + 1);
             }
-            rows = assemble_jacobian_rows_colored(u_flat, u_state, u_n_flat, dt, n_elem, n_basis,
-                                                  n_vars, G, ctx.element_adjacency, color,
-                                                  num_colors, ctx, base_config_.fd_eps_rel,
-                                                  jac_drop_tol_, scratch);
+            rows = assemble_jacobian_rows_colored(
+                u_flat, u_state, u_n_flat, dt, n_elem, n_basis, n_vars, G, ctx.element_adjacency,
+                color, num_colors, ctx, base_config_.fd_eps_rel, jac_drop_tol_, scratch);
         } else {
             rows = assemble_jacobian_rows_uncolored(u_flat, u_state, u_n_flat, dt, n_elem, n_basis,
                                                     n_vars, G, ctx, base_config_.fd_eps_rel,
@@ -308,8 +306,7 @@ NewtonLinearSolveResult ImplicitEulerNewtonTimeIntegrator::solve_newton_directio
             solver->symbolicFactorization().numericFactorization().solve();
         } catch (const std::exception& e) {
             throw std::runtime_error(
-                std::string("ImplicitEulerNewtonTimeIntegrator: linear solve failed: ") +
-                e.what());
+                std::string("ImplicitEulerNewtonTimeIntegrator: linear solve failed: ") + e.what());
         }
     }
 

@@ -13,8 +13,8 @@
 
 #pragma once
 
-#include "dgfem/reconstruction/basis_mode_map.hpp"
 #include "dgfem/eigensystems/flux_eigensystem_base.hpp"
+#include "dgfem/reconstruction/basis_mode_map.hpp"
 #include "dgfem/reconstruction/troubled_cell_indicator_base.hpp"
 
 #include <memory>

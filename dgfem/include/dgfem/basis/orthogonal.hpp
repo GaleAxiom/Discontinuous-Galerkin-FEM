@@ -28,6 +28,13 @@ struct BasisErrorInfo {
     }
 };
 
+/// Number of degree-<= order polynomial DOFs on a triangle (the standard triangular number):
+/// shared by every triangle basis's compute_n_basis_impl() (Dubiner, monomial, ...) rather than
+/// each re-deriving the same formula.
+[[nodiscard]] inline int n_triangle_dofs(int order) {
+    return (order + 1) * (order + 2) / 2;
+}
+
 /**
  * @brief Base class for orthogonal basis functions with modern C++ design
  */

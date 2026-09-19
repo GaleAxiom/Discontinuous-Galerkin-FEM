@@ -7,9 +7,9 @@
 #include <BelosPseudoBlockGmresSolMgr.hpp>
 #include <BelosTpetraAdapter.hpp>
 #include <Ifpack2_BlockRelaxation.hpp>
+#include <cmath>
 
 #include <algorithm>
-#include <cmath>
 #include <limits>
 #include <stdexcept>
 
@@ -33,10 +33,10 @@ namespace {
 // the line search that consumes its result have both completed).
 class JFNKOperator : public TpetraOperator {
 public:
-    JFNKOperator(Teuchos::RCP<const TpetraMap> map, std::vector<double> u_flat,
-                StateVector u_state, std::vector<double> u_n_flat, std::vector<double> dt,
-                int n_elem, int n_basis, int n_vars, std::vector<double> G_at_u,
-                const ResidualContext& ctx, NewtonScratch& scratch)
+    JFNKOperator(Teuchos::RCP<const TpetraMap> map, std::vector<double> u_flat, StateVector u_state,
+                 std::vector<double> u_n_flat, std::vector<double> dt, int n_elem, int n_basis,
+                 int n_vars, std::vector<double> G_at_u, const ResidualContext& ctx,
+                 NewtonScratch& scratch)
         : map_(std::move(map)), u_flat_(std::move(u_flat)), u_state_(std::move(u_state)),
           u_n_flat_(std::move(u_n_flat)), dt_(std::move(dt)), n_elem_(n_elem), n_basis_(n_basis),
           n_vars_(n_vars), G_at_u_(std::move(G_at_u)), ctx_(ctx), scratch_(scratch) {}
@@ -45,9 +45,9 @@ public:
     [[nodiscard]] Teuchos::RCP<const TpetraMap> getRangeMap() const override { return map_; }
 
     void apply(const TpetraMultiVector& X, TpetraMultiVector& Y,
-              Teuchos::ETransp /*mode*/ = Teuchos::NO_TRANS,
-              TpetraScalar alpha = Teuchos::ScalarTraits<TpetraScalar>::one(),
-              TpetraScalar beta = Teuchos::ScalarTraits<TpetraScalar>::zero()) const override {
+               Teuchos::ETransp /*mode*/ = Teuchos::NO_TRANS,
+               TpetraScalar alpha = Teuchos::ScalarTraits<TpetraScalar>::one(),
+               TpetraScalar beta = Teuchos::ScalarTraits<TpetraScalar>::zero()) const override {
         DGFEM_SCOPED_TIMER("jfnk_matvec");
         const size_t n_dofs = u_flat_.size();
         const size_t n_cols = X.getNumVectors();
@@ -95,9 +95,8 @@ public:
             for (size_t j = 0; j < n_dofs; ++j) {
                 u_pert[j] = u_flat_[j] + eps * v[j];
             }
-            std::vector<double> G_pert =
-                compute_G(u_pert, u_n_flat_, dt_, n_elem_, n_basis_, n_vars_, ctx_.rhs_func,
-                         scratch_);
+            std::vector<double> G_pert = compute_G(u_pert, u_n_flat_, dt_, n_elem_, n_basis_,
+                                                   n_vars_, ctx_.rhs_func, scratch_);
 
             for (size_t j = 0; j < n_dofs; ++j) {
                 const double Jv_j = (G_pert[j] - G_at_u_[j]) / eps;
@@ -129,12 +128,13 @@ private:
 // separation (no two same-colored elements share a face) is sufficient -- far fewer colors, and
 // total cost is O(n_basis*n_vars*n_colors) residual evaluations independent of n_elem, not the
 // full colored Jacobian's cost.
-Teuchos::RCP<TpetraCrsMatrix> assemble_block_diagonal_jacobian(
-    const std::vector<double>& u_flat, const StateVector& u_state,
-    const std::vector<double>& u_n_flat, const std::vector<double>& dt, int n_elem, int n_basis,
-    int n_vars, const std::vector<double>& G, const std::vector<std::vector<int>>& adjacency,
-    const ResidualContext& ctx, double fd_eps_rel, NewtonScratch& scratch,
-    const Teuchos::RCP<const TpetraMap>& map) {
+Teuchos::RCP<TpetraCrsMatrix>
+assemble_block_diagonal_jacobian(const std::vector<double>& u_flat, const StateVector& u_state,
+                                 const std::vector<double>& u_n_flat, const std::vector<double>& dt,
+                                 int n_elem, int n_basis, int n_vars, const std::vector<double>& G,
+                                 const std::vector<std::vector<int>>& adjacency,
+                                 const ResidualContext& ctx, double fd_eps_rel,
+                                 NewtonScratch& scratch, const Teuchos::RCP<const TpetraMap>& map) {
     const int n_local = n_basis * n_vars;
 
     std::vector<int> color = compute_greedy_coloring(adjacency, /*distance=*/1);
@@ -172,9 +172,9 @@ Teuchos::RCP<TpetraCrsMatrix> assemble_block_diagonal_jacobian(
                     // needs a central-difference correction for (see choose_feasible_eps's doc
                     // comment); fe.eps_fwd alone is always populated and feasible in every branch
                     // choose_feasible_eps can return.
-                    const FeasibleEps fe = choose_feasible_eps(
-                        u_state, n_elem, n_basis, n_vars, static_cast<int>(j), eps,
-                        ctx.max_physical_step, scratch);
+                    const FeasibleEps fe =
+                        choose_feasible_eps(u_state, n_elem, n_basis, n_vars, static_cast<int>(j),
+                                            eps, ctx.max_physical_step, scratch);
                     eps_of_elem[e] = fe.eps_fwd;
                     u_pert_flat[j] += fe.eps_fwd;
                 }
@@ -186,7 +186,8 @@ Teuchos::RCP<TpetraCrsMatrix> assemble_block_diagonal_jacobian(
                     const double eps_used = eps_of_elem[e];
                     for (int li = 0; li < n_basis; ++li) {
                         for (int lv = 0; lv < n_vars; ++lv) {
-                            const size_t row = (static_cast<size_t>(e) * n_basis + li) * n_vars + lv;
+                            const size_t row =
+                                (static_cast<size_t>(e) * n_basis + li) * n_vars + lv;
                             const int local_row = li * n_vars + lv;
                             const double val = (G_pert[row] - G[row]) / eps_used;
                             block_vals[e][local_row * n_local + local_col] = val;
@@ -222,10 +223,9 @@ Teuchos::RCP<TpetraCrsMatrix> assemble_block_diagonal_jacobian(
 }  // namespace
 
 ImplicitEulerJFNKTimeIntegrator::ImplicitEulerJFNKTimeIntegrator(Config config)
-    : ImplicitEulerNewtonBase(NewtonBaseConfig{config.newton_tol_rel, config.newton_tol_abs,
-                                               config.jacobian_noise_floor_rel,
-                                               config.max_newton_iters, config.ls_c1,
-                                               config.ls_alpha_min, config.fd_eps_rel}),
+    : ImplicitEulerNewtonBase(NewtonBaseConfig{
+          config.newton_tol_rel, config.newton_tol_abs, config.jacobian_noise_floor_rel,
+          config.max_newton_iters, config.ls_c1, config.ls_alpha_min, config.fd_eps_rel}),
       gmres_max_iters_(config.gmres_max_iters), gmres_restart_(config.gmres_restart),
       linear_tol_(config.linear_tol), use_preconditioner_(config.use_preconditioner) {}
 

@@ -10,8 +10,8 @@ ImplicitEulerNewtonBase::ImplicitEulerNewtonBase(NewtonBaseConfig base_config)
     : base_config_(base_config) {}
 
 std::vector<DView2> ImplicitEulerNewtonBase::step(const std::vector<DView2>& u_n,
-                                                   const std::vector<double>& dt,
-                                                   const ResidualContext& ctx) const {
+                                                  const std::vector<double>& dt,
+                                                  const ResidualContext& ctx) const {
     if (u_n.empty()) {
         return u_n;
     }
@@ -40,10 +40,9 @@ std::vector<DView2> ImplicitEulerNewtonBase::step(const std::vector<DView2>& u_n
     // floor term would use THIS step's own G0_norm as its own reference), which is vacuous on
     // step 0 and would demand an absurdly loose tolerance exactly when the problem is best-
     // conditioned -- see NewtonBaseConfig::jacobian_noise_floor_rel's doc comment.
-    const double tol =
-        std::max({base_config_.newton_tol_abs,
-                  base_config_.jacobian_noise_floor_rel * g0_norm_reference_,
-                  base_config_.newton_tol_rel * G0_norm});
+    const double tol = std::max({base_config_.newton_tol_abs,
+                                 base_config_.jacobian_noise_floor_rel * g0_norm_reference_,
+                                 base_config_.newton_tol_rel * G0_norm});
     g0_norm_reference_ = std::max(g0_norm_reference_, G0_norm);
 
     StepDiagnostics diag;
@@ -66,8 +65,8 @@ std::vector<DView2> ImplicitEulerNewtonBase::step(const std::vector<DView2>& u_n
         unflatten_into(u_flat, n_elem, n_basis, n_vars, scratch_u_state_);
         const StateVector& u_state = scratch_u_state_;
 
-        NewtonLinearSolveResult lsr = solve_newton_direction(
-            u_flat, u_state, u_n_flat, dt, n_elem, n_basis, n_vars, G, ctx, scratch);
+        NewtonLinearSolveResult lsr = solve_newton_direction(u_flat, u_state, u_n_flat, dt, n_elem,
+                                                             n_basis, n_vars, G, ctx, scratch);
         diag.final_linear_residual = lsr.final_linear_residual;
         diag.krylov_iters += lsr.krylov_iters;
         const std::vector<double>& delta_flat = lsr.delta_flat;

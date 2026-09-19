@@ -6,8 +6,8 @@
 
 #pragma once
 
-#include "dgfem/kokkos_math.hpp"
 #include "dgfem/connectivity/neighbor_connectivity.hpp"
+#include "dgfem/kokkos_math.hpp"
 
 #include <cstdint>
 

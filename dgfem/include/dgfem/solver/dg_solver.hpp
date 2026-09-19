@@ -5,12 +5,14 @@
 
 #pragma once
 
-#include "dgfem/core/mesh.hpp"
 #include "dgfem/connectivity/neighbor_connectivity.hpp"
+#include "dgfem/core/mesh.hpp"
 #include "dgfem/reconstruction/reconstruction_technique_base.hpp"
+#include "dgfem/reconstruction/troubled_cell_indicator_base.hpp"
 #include "dgfem/time_integration/time_integrator_base.hpp"
 #include "dgfem/time_integration/timestep_controller_base.hpp"
-#include "dgfem/reconstruction/troubled_cell_indicator_base.hpp"
+#include "dgfem/trilinos_types.hpp"
+#include "dgfem/weak_forms/weak_form.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -25,8 +27,6 @@
 #include <vector>
 
 #include "assembler.hpp"
-#include "dgfem/trilinos_types.hpp"
-#include "dgfem/weak_forms/weak_form.hpp"
 
 namespace dgfem {
 
@@ -388,6 +388,15 @@ protected:
     // as time_integrator_ below), so this stays callable from time_step_ssp_rk3's const path.
     [[nodiscard]] std::vector<std::vector<int>> build_element_adjacency_list() const;
 
+    // Builds a ResidualContext with every field this class knows how to populate (rhs_func,
+    // limiter_func, source_jacobian_diag_func, max_physical_step, element_adjacency) wired up --
+    // shared by time_step_ssp_rk3 and solve_to_steady_state, which need the identical wiring but
+    // differ in how/when they set the one remaining mandatory field, rhs_at_u_n (that field is
+    // deliberately NOT set here: time_step_ssp_rk3 sets it once from u_n; solve_to_steady_state
+    // re-sets it every pseudo-step from its own freshly-assembled residual -- see each call
+    // site).
+    [[nodiscard]] ResidualContext make_residual_context() const;
+
     std::shared_ptr<EulerWeakFormulation> weak_form_;
     double gamma_;
 
@@ -441,8 +450,8 @@ public:
                          double dynamic_viscosity = 1.0e-3, double prandtl = 0.72,
                          double penalty_prefactor = 5.0);
 
-    // Accepts any pre-built NavierStokesWeakFormulation-derived instance (e.g.
-    // KOmegaSSTWeakFormulation), mirroring EulerDGSolver's (mesh, weak_form) overload above.
+    // Accepts any pre-built NavierStokesWeakFormulation-derived instance, mirroring
+    // EulerDGSolver's (mesh, weak_form) overload above.
     NavierStokesDGSolver(std::shared_ptr<DGMesh> mesh,
                          std::shared_ptr<NavierStokesWeakFormulation> weak_form);
 

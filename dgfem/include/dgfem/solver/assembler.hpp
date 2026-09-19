@@ -7,15 +7,14 @@
 
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
+#include "dgfem/trilinos_types.hpp"
+#include "dgfem/weak_forms/weak_form.hpp"
 
 #include <variant>
 
 #include <functional>
 #include <memory>
 #include <vector>
-
-#include "dgfem/trilinos_types.hpp"
-#include "dgfem/weak_forms/weak_form.hpp"
 
 namespace dgfem {
 

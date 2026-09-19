@@ -18,7 +18,7 @@ DubinerBasis::DubinerBasis(int order)
 }
 
 int DubinerBasis::compute_n_basis_impl() const {
-    return (order_ + 1) * (order_ + 2) / 2;
+    return n_triangle_dofs(order_);
 }
 
 double DubinerBasis::jacobi_polynomial(int n, double alpha, double beta, double x) const {
