@@ -1,7 +1,7 @@
 /**
  * @file channel_flow_diagnostics_test.cpp
- * @brief Unit tests for the channel-flow validation diagnostics (Phase 2 of the turbulence-
- * validation-methodology plan). Pure-math tests with synthetic data -- no DGMesh/solver -- except
+ * @brief Unit tests for the channel-flow validation diagnostics. Pure-math tests with synthetic
+ * data -- no DGMesh/solver -- except
  * for compute_total_stress_linearity, which needs a NavierStokesWeakFormulation instance for its
  * mu_t hook (a plain NavierStokesWeakFormulation can be constructed with no mesh at all, mu_t
  * defaults to 0), and extract_channel_profile's own dedicated test below, which needs a real
@@ -13,9 +13,7 @@
 #include <dgfem/core/space.hpp>
 #include <dgfem/diagnostics/channel_flow_diagnostics.hpp>
 #include <dgfem/solver/dg_solver.hpp>
-#include <dgfem/diagnostics/dns_reference_data.hpp>
 #include <dgfem/weak_forms/navier_stokes_weak_formulation.hpp>
-#include <dgfem/weak_forms/spalart_allmaras_weak_formulation.hpp>
 
 #include <gtest/gtest.h>
 
@@ -37,8 +35,6 @@ std::vector<ChannelProfilePoint> make_laminar_profile(double force_x, double mu,
         pt.rho = 1.0;
         pt.u = force_x / (2.0 * mu) * y * (height - y);
         pt.dudy = force_x / (2.0 * mu) * (height - 2.0 * y);  // exact derivative of the parabola
-        pt.k = 0.0;
-        pt.omega = 0.0;
         profile.push_back(pt);
     }
     return profile;
@@ -233,110 +229,4 @@ TEST(ChannelFlowDiagnosticsTest, CellAverageCorrectionIsExactForTheQuadraticPois
 
     auto without_correction = compare_profile_to_analytic_laminar(profile, force_x, mu, height);
     EXPECT_GT(without_correction.max_rel_error, 1e-4);  // the O(h^2) artifact, uncorrected.
-}
-
-// --- compare_profile_to_dns ---
-
-namespace {
-// Builds a bottom-half-only profile (y in (0, delta]) sampled directly FROM the embedded DNS
-// table itself (converted from wall units back to physical y via the given u_tau/mu), so an
-// exact-DNS-match comparison should report ~0 error -- a synthetic-but-not-arbitrary check that
-// the interpolation/comparison plumbing itself is correct, independent of any actual solve.
-std::vector<ChannelProfilePoint> make_profile_from_dns_table(double u_tau, double mu) {
-    std::vector<ChannelProfilePoint> profile;
-    const auto& table = mkm1999_chan180_table();
-    int elem_id = 0;
-    for (const auto& row : table) {
-        if (row.y_plus <= 0.0) {
-            continue;
-        }
-        ChannelProfilePoint pt;
-        pt.elem_id = elem_id++;
-        pt.y = row.y_plus * mu / u_tau;
-        pt.rho = 1.0;
-        pt.u = row.u_plus * u_tau;
-        profile.push_back(pt);
-    }
-    return profile;
-}
-}  // namespace
-
-TEST(ChannelFlowDiagnosticsTest, ExactDnsMatchReportsNearZeroErrorAndPasses) {
-    constexpr double mu = 1.0e-4;
-    constexpr double u_tau = 0.018;  // arbitrary but physically reasonable friction velocity
-    constexpr double delta = 1.0;    // large enough to include the whole table's y-range
-    auto profile = make_profile_from_dns_table(u_tau, mu);
-
-    auto result = compare_profile_to_dns(profile, u_tau, mu, delta, 180.0);
-    EXPECT_NEAR(result.dns_actual_re_tau, 178.12, 1e-9);
-    EXPECT_LT(result.sublayer_max_rel_error, 1e-6);
-    EXPECT_LT(result.log_outer_max_rel_error, 1e-6);
-    EXPECT_TRUE(result.pass_sublayer);
-    EXPECT_TRUE(result.pass_log_outer);
-    EXPECT_GT(result.n_points_compared, 0);
-}
-
-TEST(ChannelFlowDiagnosticsTest, ScaledDownProfileFailsDnsComparison) {
-    constexpr double mu = 1.0e-4;
-    constexpr double u_tau = 0.018;
-    constexpr double delta = 1.0;
-    auto profile = make_profile_from_dns_table(u_tau, mu);
-    for (auto& p : profile) {
-        p.u *= 0.8;  // uniform 20% under-shoot -- like the under-converged Re_tau=300 finding.
-    }
-
-    auto result = compare_profile_to_dns(profile, u_tau, mu, delta, 180.0);
-    EXPECT_GT(result.log_outer_max_rel_error, 0.05);
-    EXPECT_FALSE(result.pass_log_outer);
-}
-
-TEST(ChannelFlowDiagnosticsTest, ZeroUTauIsHandledGracefully) {
-    auto profile = make_profile_from_dns_table(0.018, 1.0e-4);
-    auto result = compare_profile_to_dns(profile, 0.0, 1.0e-4, 1.0, 180.0);
-    EXPECT_EQ(result.n_points_compared, 0);
-}
-
-// --- compute_sa_turbulence_diagnostics ---
-
-TEST(ChannelFlowDiagnosticsTest, SATurbulenceDiagnosticsRecoverPositiveMuTWithNoAbsurdSpike) {
-    // A smooth synthetic profile with p.k (reinterpreted as nu_tilde -- see ChannelProfilePoint's
-    // doc comment) constant and positive across the bottom half: confirms the checker correctly
-    // threads elem_id/rho/nu_tilde into compute_turbulent_viscosity_diagnostic (which, for a real
-    // SpalartAllmarasWeakFormulation instance, now correctly returns a nonzero mu_t -- see
-    // spalart_allmaras_weak_formulation_test.cpp's dedicated regression test for that
-    // compatibility fix) and reports a sane, non-absurd mu_t/mu ratio.
-    constexpr double mu = 1.0e-4;
-    constexpr double delta = 0.5;
-    constexpr double nu_tilde0 = 1.0e-4;  // chi=1 -- same value used in local_stability_rate_test
-
-    std::vector<ChannelProfilePoint> profile;
-    for (int i = 0; i < 20; ++i) {
-        ChannelProfilePoint pt;
-        pt.elem_id = i;
-        pt.y = delta * (i + 0.5) / 20;
-        pt.rho = 1.0;
-        pt.u = 1.0 + 0.01 * i;  // mild, smooth gradient so dudy is well-defined and nonzero
-        pt.dudy = 0.01 / (delta / 20.0);  // exact derivative: du/di=0.01, dy/di=delta/20
-        pt.k = nu_tilde0;                 // reinterpreted as nu_tilde
-        pt.omega = 0.0;
-        profile.push_back(pt);
-    }
-
-    std::vector<double> wall_distance(profile.size(), 1.0);
-    auto weak_form =
-        std::make_shared<SpalartAllmarasWeakFormulation>(1.4, mu, 0.72, 1.0, wall_distance);
-    auto result = compute_sa_turbulence_diagnostics(profile, weak_form, delta);
-
-    EXPECT_GT(result.n_points_checked, 0);
-    EXPECT_GT(result.mu_t_over_mu_max, 0.0);
-    EXPECT_LT(result.mu_t_over_mu_max, 1.0e6);
-    EXPECT_FALSE(result.mu_t_has_negative_or_absurd_value);
-}
-
-TEST(ChannelFlowDiagnosticsTest, SATurbulenceDiagnosticsHandlesDegenerateInputGracefully) {
-    auto weak_form = std::make_shared<SpalartAllmarasWeakFormulation>(
-        1.4, 1.0e-4, 0.72, 1.0, std::vector<double>{1.0, 1.0});
-    std::vector<ChannelProfilePoint> tiny_profile{ChannelProfilePoint{}, ChannelProfilePoint{}};
-    auto result = compute_sa_turbulence_diagnostics(tiny_profile, weak_form, 0.5);
-    EXPECT_EQ(result.n_points_checked, 0);
 }

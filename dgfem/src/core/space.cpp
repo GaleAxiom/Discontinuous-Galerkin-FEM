@@ -89,8 +89,8 @@ DGSpace::compute_element_data(const DView2& vertices,
     DView2 dphi_dx_vol("dphi_dx_vol", n_vol_quad * n_basis, 2);
     // Physical coordinates of each volume quadrature point -- needed by any volume source term
     // that depends on true geometric position rather than a single per-element average (e.g.
-    // a wall-distance-dependent target evaluated at its ACTUAL local y instead of the cell's
-    // one wall_distance_[elem_id] value, which is exact at the centroid only). MappingData
+    // a local target evaluated at its ACTUAL local y instead of the cell's
+    // one element-local distance value, which is exact at the centroid only). MappingData
     // already computes this (x_phys); it just wasn't previously threaded out of this function.
     DView2 quad_points_vol("quad_points_vol", n_vol_quad, 2);
 

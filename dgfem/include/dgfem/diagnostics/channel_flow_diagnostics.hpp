@@ -1,20 +1,16 @@
 /**
  * @file channel_flow_diagnostics.hpp
- * @brief Reusable validation diagnostics for periodic body-forced channel-flow examples (laminar
- * Poiseuille and k-omega SST turbulent), implementing the metric set from the turbulence-
- * validation-methodology plan: flux-based wall shear against the exact force-balance identity,
- * total-shear-stress linearity, residual-decay classification (exponential vs. power-law), and
- * (channel_flow_diagnostics.cpp's Phase 4 extension) DNS/turbulence-structure comparisons.
+ * @brief Reusable validation diagnostics for periodic body-forced laminar channel-flow examples.
+ * The module covers flux-based wall shear, total-stress linearity, analytic Poiseuille comparison,
+ * and residual-decay classification.
  *
- * Depends on DGMesh and NavierStokesWeakFormulation (unlike dns_reference_data.hpp, which is
- * pure data) -- this is the "logic" half of the two-file split described in the plan.
+ * Depends on DGMesh and NavierStokesWeakFormulation; this is the reusable logic used by the
+ * laminar channel examples and tests.
  */
 
 #pragma once
 
 #include "dgfem/kokkos_math.hpp"
-#include "dgfem/weak_forms/k_omega_sst_model.hpp"
-
 #include <memory>
 #include <vector>
 
@@ -23,61 +19,34 @@ namespace dgfem {
 class DGMesh;
 class NavierStokesWeakFormulation;
 
-/// One wall-to-centerline profile sample: an element's centroid (y), density, streamwise
-/// velocity, and (if the solve has extra transport variables) k/omega -- OR, for
-/// SpalartAllmarasWeakFormulation (n_vars==5, a single extra scalar), nu_tilde stored in this
-/// SAME `k` field (see compute_sa_turbulence_diagnostics, which reads it back out under that
-/// name) -- there is no separate field per turbulence-model family; `k`/`omega` are simply "index
-/// 4"/"index 5" of the state, named for the (numerically dominant) k-omega SST use case. elem_id
-/// is kept so later diagnostics (e.g. mu_t lookup) can call back into the weak form for that
-/// exact element without re-deriving it. k/omega are 0 for a plain (n_vars==4) laminar solve.
+/// One wall-to-centerline profile sample: an element's centroid, density, streamwise velocity,
+/// and DG-reconstructed wall-normal velocity gradient.
 ///
 /// dudy: the streamwise velocity's wall-normal derivative AT THIS CELL, used by every diagnostic
-/// below that needs it (compute_total_stress_linearity, compute_turbulence_structure_diagnostics,
-/// compute_sa_turbulence_diagnostics). extract_channel_profile computes this from the DG
+/// below that needs it (compute_total_stress_linearity). extract_channel_profile computes this from the DG
 /// solution's OWN polynomial gradient (the cell-quadrature-weighted average of d(rho*u)/dy and
 /// d(rho)/dy via the quotient rule, using the same dphi_dx_vol machinery
 /// NavierStokesWeakFormulation::compute_primitive_gradients uses internally for the real viscous
 /// flux) -- NOT a finite difference across neighboring cells' averaged u values. That FD approach
 /// (this field's predecessor) stacked two compounding O(h^2) error sources at exactly the point
-/// they're both largest (the near-wall sublayer, high curvature): the cell-average-vs-pointwise
-/// bias (same effect as compare_profile_to_analytic_laminar's cell_height correction) and the FD
-/// stencil's own truncation error. Confirmed via instrumented debug output on a converged SA
-/// channel solve: FD-derived rel_dev ran ~7-8% at the first few near-wall points, decaying
-/// smoothly to <0.1% by mid-channel -- the signature of truncation error, not a uniform
-/// conservation defect. Callers that build a ChannelProfilePoint by hand (tests, synthetic
-/// profiles) must set this field themselves; it defaults to 0, which silently reads as "zero
-/// gradient" to every consumer, not "unset".
+/// they're both largest (the near-wall region, high curvature): the cell-average-vs-pointwise
+/// bias and the FD stencil's own truncation error. Callers that build a ChannelProfilePoint by
+/// hand (tests, synthetic profiles) must set this field themselves; it defaults to zero.
 struct ChannelProfilePoint {
     int elem_id{-1};
     double y{};
     double rho{};
     double u{};
-    double k{};
-    double omega{};
     double dudy{};
 };
 
 /**
  * @brief Extracts one profile point per element (its centroid y and primitive state), sorted
- * wall-to-centerline (ascending y). Generalizes the copy-pasted extract_profile/Pt structs in
- * pipe_gt1_laminar_example.cpp, pipe_gt1_turbulent_example.cpp, and
- * turbulent_channel_flow_example.cpp. n_vars must be 4 (plain NS: k/omega left at 0), ==5
- * (SpalartAllmarasWeakFormulation: sol column 4 is rho*nu_tilde, stored in
- * ChannelProfilePoint::k -- see that struct's doc comment), or >= 6 (k-omega SST: sol column 4 is
- * rho*k, column 5 is rho*omega -- or rho*psi=rho*ln(omega) for KOmegaSSTLogWeakFormulation, see
- * log_omega below).
- *
- * log_omega: set true when sol was produced by KOmegaSSTLogWeakFormulation (or a subclass) --
- * column 5 is then interpreted as rho*ln(omega) and exponentiated back to the TRUE omega before
- * being stored in ChannelProfilePoint::omega, so every downstream diagnostic (which expects the
- * real omega, matching NavierStokesWeakFormulation::compute_turbulent_viscosity_diagnostic's own
- * contract) works unchanged regardless of which state representation produced the solution.
- * Default false -- zero behavior change for every existing (raw-omega) caller.
+ * wall-to-centerline (ascending y). The solver state is the four conserved Navier--Stokes
+ * variables, so n_vars must be 4.
  */
 [[nodiscard]] std::vector<ChannelProfilePoint>
-extract_channel_profile(const std::shared_ptr<DGMesh>& mesh, const DView2& sol, int n_vars,
-                        bool log_omega = false);
+extract_channel_profile(const std::shared_ptr<DGMesh>& mesh, const DView2& sol, int n_vars);
 
 /**
  * @brief Wall shear stress, both the naive one-sided estimate (kept only for comparison/logging)
@@ -110,16 +79,15 @@ compute_channel_wall_shear(const std::shared_ptr<DGMesh>& mesh,
                            double force_x, double delta);
 
 /**
- * @brief "Right reasons" check: for a fully-developed, homogeneous-in-x channel flow, the total
- * (molecular+turbulent) shear stress (mu+mu_t)*du/dy must be EXACTLY linear from wall (tau_wall)
- * to centerline (0) -- (mu+mu_t)*du/dy = tau_wall*(1 - y/delta), y measured from the nearer wall.
+ * @brief For a fully-developed, homogeneous-in-x channel flow, the molecular shear stress
+ * mu*du/dy must be linear from wall (tau_wall) to centerline (0):
+ * mu*du/dy = tau_wall*(1 - y/delta), y measured from the nearer wall.
  * Deviation from this line localizes exactly where the discrete stress split (molecular vs.
  * eddy-viscosity) is wrong. du/dy comes directly from each point's ChannelProfilePoint::dudy (see
  * that field's doc comment for why this replaced an earlier centered-finite-difference estimate);
  * mu_t at each point
- * comes from NavierStokesWeakFormulation::compute_turbulent_viscosity_diagnostic (0 for a plain
- * laminar weak form, so this same check also validates the exactly-known laminar Poiseuille
- * case -- the load-bearing Phase 3 bootstrap).
+ * comes from the plain four-variable Navier--Stokes weak form, so this check validates the
+ * exactly-known laminar Poiseuille case.
  *
  * Restricted to the bottom half of the channel (y <= delta): the profile is expected symmetric
  * about the centerline, and mixing both halves into one line would double-count the same physics
@@ -163,7 +131,7 @@ struct AnalyticLaminarComparison {
 compare_profile_to_analytic_laminar(const std::vector<ChannelProfilePoint>& profile, double force_x,
                                     double mu, double height, double cell_height = 0.0);
 
-/// Which functional form best matches a residual-history's decay: Exponential (the only form
+/// Which functional form best matches a residual-history's decay: Exponential (the form
 /// consistent with true convergence to a fixed point -- residual eventually stops decreasing
 /// because it has reached machine/discretization noise floor, not because the decay itself
 /// slows), PowerLaw (decays forever without ever truly converging -- Opus's review finding on the
@@ -194,87 +162,5 @@ struct ResidualDecayClassification {
  */
 [[nodiscard]] ResidualDecayClassification
 classify_residual_decay(const std::vector<double>& residual_history);
-
-/**
- * @brief Compares a computed profile's U+(y+) shape against the nearest embedded MKM1999 DNS
- * table (see dns_reference_data.hpp), separately tracking the viscous-sublayer region (y+ < 5,
- * tighter tolerance -- this near-wall shape is essentially universal across Re_tau) from the
- * log/outer region (y+ >= 5, looser tolerance -- the outer region genuinely depends on Re_tau, so
- * a mismatch between the flow's target_re_tau and the DNS table's actual Re_tau, reported via
- * dns_actual_re_tau, should widen the caller's tolerance expectation rather than being treated as
- * a real discrepancy). Restricted to the bottom half of the channel (y <= delta), matching
- * compute_total_stress_linearity's symmetry argument.
- */
-struct DnsProfileComparison {
-    double dns_actual_re_tau{};
-    double sublayer_max_rel_error{};
-    double log_outer_max_rel_error{};
-    int n_points_compared{};
-    int n_extrapolated{};
-    bool pass_sublayer{};   ///< sublayer_max_rel_error < 2%
-    bool pass_log_outer{};  ///< log_outer_max_rel_error < 5%
-};
-[[nodiscard]] DnsProfileComparison
-compare_profile_to_dns(const std::vector<ChannelProfilePoint>& profile, double u_tau, double mu,
-                       double delta, double target_re_tau);
-
-/**
- * @brief Turbulence-structure "right reasons" checks (k-omega/mu_t-dependent, only meaningful
- * for a solve with the SST transport variables -- guard with n_vars>=6 before calling), all
- * restricted to the bottom half of the channel (y <= delta):
- *   - k+ peak: max(k)/u_tau^2 and the y+ it occurs at -- classical equilibrium channel flow peaks
- *     around y+~15-18 with k+~4-5 (see dedicated unit test for the exact synthetic check).
- *   - Wilcox near-wall omega asymptote ratio: mean, over points with y+ < 5, of
- *     omega / (6*mu/(rho*constants.beta1*y^2)) -- should be ~1 if the near-wall omega treatment
- *     is behaving (the same asymptote this codebase's wall-adjacency mechanism targets).
- *   - Bradshaw/SST structure ratio: mean, over points with 30 <= y+ <= 100 (log layer), of
- *     mu_t*|du/dy| / (rho*k) -- SST's own eddy-viscosity limiter is built on this being
- *     ~sqrt(beta_star) (~0.3 for the default constants) in the log layer.
- *   - mu_t/mu outlier scan: max ratio found, and whether any point had mu_t < 0 or mu_t/mu above
- *     an absurd threshold (1e6) -- this codebase has previously seen ~1e13 mu_t/mu spikes from a
- *     realizability-clipping interaction, so this is a targeted regression check for that bug
- *     class, not a generic sanity check.
- * du/dy and strain_rate come from each point's ChannelProfilePoint::dudy, same as
- * compute_total_stress_linearity (see that field's doc comment).
- */
-struct TurbulenceStructureDiagnostics {
-    double k_plus_peak{};
-    double k_plus_peak_y_plus{};
-    int n_wilcox_points{};
-    double omega_wilcox_ratio_mean{};
-    int n_bradshaw_points{};
-    double bradshaw_ratio_mean{};
-    double mu_t_over_mu_max{};
-    bool mu_t_has_negative_or_absurd_value{};
-};
-[[nodiscard]] TurbulenceStructureDiagnostics compute_turbulence_structure_diagnostics(
-    const std::vector<ChannelProfilePoint>& profile,
-    const std::shared_ptr<NavierStokesWeakFormulation>& weak_form, double u_tau, double delta,
-    const SSTModelConstants& constants = SSTModelConstants());
-
-/**
- * @brief The Spalart-Allmaras analog of TurbulenceStructureDiagnostics -- deliberately NOT the
- * same struct/function, because SA has no k+/Bradshaw/Wilcox-omega-asymptote structural
- * invariants to check (those are properties specific to the k-omega SST closure, built on having
- * two transport variables; SA has one, nu_tilde, with no equally canonical one-line algebraic
- * relation this codebase's "don't manufacture a pass/fail" ethos would let it invent one for).
- * The one "right reasons" check that DOES carry over unchanged, model-independent: mu_t/mu
- * profile sanity -- max ratio found, and whether any point had mu_t < 0 or mu_t/mu above the same
- * absurd threshold (1e6) TurbulenceStructureDiagnostics uses (this codebase's historical ~1e13
- * mu_t/mu spike bug class is a property of the DISCRETE realizability/clipping interaction, not
- * of k-omega specifically, so it's worth checking for SA too). Restricted to the bottom half of
- * the channel (y <= delta), matching every other per-profile-point check in this file.
- * ChannelProfilePoint::k is read AS nu_tilde here (see that struct's doc comment); ::omega is
- * ignored (SA has no second transport variable).
- */
-struct SATurbulenceDiagnostics {
-    double mu_t_over_mu_max{};
-    bool mu_t_has_negative_or_absurd_value{};
-    int n_points_checked{};
-};
-[[nodiscard]] SATurbulenceDiagnostics
-compute_sa_turbulence_diagnostics(const std::vector<ChannelProfilePoint>& profile,
-                                  const std::shared_ptr<NavierStokesWeakFormulation>& weak_form,
-                                  double delta);
 
 }  // namespace dgfem

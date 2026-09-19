@@ -4,8 +4,7 @@
  * NavierStokesWeakFormulation's viscous-aware override, plus TimestepController and
  * SSPRK3TimeIntegrator behavior -- the correctness gate for the corrected CFL/local-time-
  * stepping architecture (see the plan this session: the previous formula under-reported the
- * true explicit stability limit by ~70-100x, confirmed empirically on the turbulent channel
- * flow case).
+ * true explicit stability limit by ~70-100x on viscous channel-flow cases).
  */
 
 #include <cmath>
@@ -16,8 +15,6 @@
 #include <dgfem/time_integration/time_integrator_base.hpp>
 #include <dgfem/time_integration/timestep_controller_base.hpp>
 #include <dgfem/weak_forms/navier_stokes_weak_formulation.hpp>
-#include <dgfem/weak_forms/spalart_allmaras_model.hpp>
-#include <dgfem/weak_forms/spalart_allmaras_weak_formulation.hpp>
 
 #include <memory>
 
@@ -131,105 +128,6 @@ TEST(SourceJacobianDiagTest, EulerAndPlainNavierStokesDefaultToAllZero) {
     for (int v = 0; v < 4; ++v) {
         EXPECT_NEAR(ns_diag[v], 0.0, 1e-12);
     }
-}
-
-TEST(LocalStabilityRateTest, SpalartAllmarasAddsExtraDiffusiveRateWhenNuTildeIsZero) {
-    // With nu_tilde=0 exactly: chi=0 -> fv1=0 -> mu_t=0, so the INHERITED
-    // NavierStokesWeakFormulation base-class portion of SA's rate is identical to a PLAIN NS
-    // instance's rate (both mu_t=0) -- isolating JUST the extra diffusive-rate term this override
-    // adds (destruction is also exactly 0 here, since it's proportional to nu_tilde). This is the
-    // same "zero out the eddy-viscosity-dependent term to isolate a hand-derived addition" trick
-    // KOmegaSSTStabilityRateAddsSourceReactionRateOnTopOfNavierStokes uses via k=0.
-    //
-    // UNLIKE k-omega SST (whose own diffusivity provably never exceeds the mean-flow's bound, so
-    // no extra viscous-rate term is needed), SA's own diffusivity (mu+rho*nu_tilde)/sigma with
-    // sigma=2/3 CAN exceed it -- see SpalartAllmarasWeakFormulation::compute_local_stability_rate's
-    // doc comment -- so this override must add an explicit extra term, confirmed here.
-    constexpr double gamma = 1.4;
-    constexpr double rho0 = 1.0, p0 = 1.0;
-    constexpr double mu = 1.0e-4, prandtl = 0.72, sigma0 = 5.0;
-    constexpr double h_elem = 0.1;
-
-    auto mesh = create_test_mesh();
-    auto space = std::make_shared<DGSpace>(mesh->get_element_type(), 1, "monomial");
-    mesh->initialize_dg_space(space, 5);
-    int n_basis = space->get_basis()->get_n_basis();
-
-    DView2 u_coeffs("u_coeffs", n_basis, 5);
-    Vec4 cons = primitive_to_conserved(Vec4{rho0, 0.0, 0.0, p0}, gamma);
-    for (int v = 0; v < 4; ++v) {
-        u_coeffs(0, v) = cons[v];
-    }
-    u_coeffs(0, 4) = 0.0;  // rho*nu_tilde = 0
-
-    std::vector<double> wall_distance(mesh->get_n_elements(), 1.0);
-    SpalartAllmarasWeakFormulation sa_wf(gamma, mu, prandtl, sigma0, wall_distance);
-    NavierStokesWeakFormulation ns_wf(gamma, mu, prandtl, sigma0);
-    const auto& elem_data = mesh->get_element_data(0);
-
-    double sa_rate = sa_wf.compute_local_stability_rate(0, u_coeffs, elem_data, space, h_elem);
-    double ns_rate = ns_wf.compute_local_stability_rate(0, u_coeffs, elem_data, space, h_elem);
-
-    SAModelConstants c;
-    const double nu = mu / rho0;
-    const double c_sigma = std::max(sigma0, 1.0);
-    const double expected_extra =
-        c_sigma * 16.0 * (nu / c.sigma) / (h_elem * h_elem);  // (p+1)^4=16
-    EXPECT_NEAR(sa_rate - ns_rate, expected_extra, 1e-6);
-}
-
-TEST(SourceJacobianDiagTest, SpalartAllmarasMatchesHandDerivedDestructionLinearization) {
-    // Integration-style check (the pure sa_* formulas are independently hand-derived-value-tested
-    // in spalart_allmaras_model_test.cpp): confirms the class correctly threads the extracted
-    // state, molecular viscosity, and wall distance into those already-validated functions, by
-    // reassembling the same expected value here from the same pure functions with the same
-    // inputs, mirroring KOmegaSSTMatchesHandDerivedDestructionLinearization's role.
-    constexpr double gamma = 1.4;
-    constexpr double rho0 = 1.0, p0 = 1.0;
-    constexpr double mu = 1.0e-4, prandtl = 0.72, sigma0 = 5.0;
-    constexpr double nu_tilde0 = 1.0e-4;  // chi=1
-    constexpr double y_w = 1.0;
-
-    auto mesh = create_test_mesh();
-    auto space = std::make_shared<DGSpace>(mesh->get_element_type(), 1, "monomial");
-    mesh->initialize_dg_space(space, 5);
-    int n_basis = space->get_basis()->get_n_basis();
-
-    DView2 u_coeffs("u_coeffs", n_basis, 5);
-    Vec4 cons = primitive_to_conserved(Vec4{rho0, 0.0, 0.0, p0}, gamma);
-    for (int v = 0; v < 4; ++v) {
-        u_coeffs(0, v) = cons[v];
-    }
-    u_coeffs(0, 4) = rho0 * nu_tilde0;
-
-    std::vector<double> wall_distance(mesh->get_n_elements(), y_w);
-    SpalartAllmarasWeakFormulation wf(gamma, mu, prandtl, sigma0, wall_distance);
-    const auto& elem_data = mesh->get_element_data(0);
-
-    DynVec diag = wf.compute_source_jacobian_diag(0, u_coeffs, elem_data, space);
-    ASSERT_EQ(diag.size(), 5);
-    for (int v = 0; v < 4; ++v) {
-        EXPECT_NEAR(diag[v], 0.0, 1e-15) << "index " << v;
-    }
-
-    // Reassemble the expected value from the same pure functions (uniform state -> vorticity=0).
-    SAModelConstants c;
-    const double nu = mu / rho0;
-    const double chi = sa_chi(nu_tilde0, nu);
-    const double fv1 = sa_fv1(chi, c.cv1);
-    const double fv2 = sa_fv2(chi, fv1);
-    const double s_bar = sa_s_bar(nu_tilde0, fv2, y_w, c.karman);
-    const double s_hat = sa_s_hat(/*omega_vorticity=*/0.0, s_bar);
-    const double r = sa_r(nu_tilde0, s_hat, y_w, c.karman);
-    const double g = sa_g(r, c.cw2);
-    const double fw = sa_fw(g, c.cw3);
-    const double cw1 = sa_cw1(c);
-    const double expected_diag4 = -2.0 * cw1 * fw * nu_tilde0 / (y_w * y_w);
-
-    EXPECT_NEAR(diag[4], expected_diag4, std::abs(expected_diag4) * 1e-6 + 1e-15);
-    // Sanity: destruction linearization must be strictly dissipative (<=0), matching the point-
-    // implicit integrator's contract (source_jacobian_diag_func entries are <= 0 by contract).
-    EXPECT_LE(diag[4], 0.0);
 }
 
 TEST(TimestepControllerTest, GlobalControllerReturnsSameDtEverywhereEqualToTheMostRestrictive) {

@@ -23,7 +23,7 @@ files explicitly) needs updating.
 | `solver/` (unchanged location, pruned) | `dg_solver.hpp`, `assembler.hpp/.cpp`, `solver_base.cpp`, `compressible_solver_base.cpp`, `euler_solver.cpp`, `navier_stokes_solver.cpp`, `laplace_solver.cpp`, `advection_solver.cpp` |
 | `time_integration/` | `time_integrator_base.hpp/.cpp`, `time_stepping.hpp/.cpp`, `newton_time_integrator.hpp/.cpp`, `point_implicit_time_integrator.hpp/.cpp`, `timestep_controller_base.hpp/.cpp`, `cfl_ramping_policy.hpp/.cpp` |
 | `reconstruction/` | `reconstruction_technique_base.hpp`, `minmod_reconstruction.hpp/.cpp`, `weno_reconstruction.hpp/.cpp`, `troubled_cell_indicator_base.hpp/.cpp`, `persson_peraire_indicator.hpp/.cpp`, `basis_mode_map.hpp` |
-| `diagnostics/` | `channel_flow_diagnostics.hpp/.cpp`, `dns_reference_data.hpp/.cpp`, `wall_distance.hpp/.cpp`, `convergence_analysis.hpp/.cpp` |
+| `diagnostics/` | `channel_flow_diagnostics.hpp/.cpp`, `convergence_analysis.hpp/.cpp` |
 | `eigensystems/` | `flux_eigensystem_base.hpp`, `euler_eigensystem.hpp/.cpp` |
 | `connectivity/` | `neighbor_connectivity.hpp/.cpp`, `dof_coloring.hpp/.cpp` |
 | `dgfem/` top level (alongside `kokkos_math.hpp`) | `trilinos_types.hpp/.cpp` — foundational Tpetra type aliases, not solver-specific |
@@ -42,10 +42,10 @@ what's being split):
 |---|---|
 | `tests/time_integration/` | `newton_time_integrator_test.cpp`, `point_implicit_time_integrator_test.cpp`, `cfl_ramping_policy_test.cpp`, `local_stability_rate_test.cpp` |
 | `tests/reconstruction/` | `basis_mode_map_test.cpp`, `reconstruction_technique_test.cpp`, `troubled_cell_indicator_test.cpp`, `compressible_dg_solver_limiter_test.cpp` |
-| `tests/diagnostics/` | `channel_flow_diagnostics_test.cpp`, `dns_reference_data_test.cpp`, `wall_distance_test.cpp`, `convergence_analysis_test.cpp` |
+| `tests/diagnostics/` | `channel_flow_diagnostics_test.cpp`, `convergence_analysis_test.cpp` |
 | `tests/eigensystems/` | `euler_eigensystem_test.cpp` |
 | `tests/connectivity/` | `neighbor_connectivity_test.cpp`, `dof_coloring_test.cpp` |
-| `tests/solver/` (stays) | `assembler_test.cpp`, `weak_form_test.cpp`, `dg_solver_test.cpp`, `convergence_test.cpp`, `p_convergence_test.cpp`, `time_dependent_test.cpp`, `n_vars_generalization_test.cpp`, `compressible_blasius_accuracy_test.cpp`, `navier_stokes_weak_formulation_test.cpp`, `shear_flow_accuracy_test.cpp`, `sod_shock_tube_test.cpp`, `smooth_advection_limiter_test.cpp`, all `k_omega_sst_*_test.cpp`, all `spalart_allmaras_*_test.cpp`, `body_forced_*_test.cpp` |
+| `tests/solver/` (stays) | `assembler_test.cpp`, `weak_form_test.cpp`, `dg_solver_test.cpp`, `convergence_test.cpp`, `p_convergence_test.cpp`, `time_dependent_test.cpp`, `compressible_blasius_accuracy_test.cpp`, `navier_stokes_weak_formulation_test.cpp`, `shear_flow_accuracy_test.cpp`, `sod_shock_tube_test.cpp`, `smooth_advection_limiter_test.cpp`, `body_forced_*_test.cpp` |
 
 ## Execution steps
 

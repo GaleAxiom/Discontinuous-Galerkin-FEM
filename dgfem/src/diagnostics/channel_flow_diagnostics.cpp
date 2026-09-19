@@ -8,12 +8,12 @@
 #include "dgfem/boundary/conditions.hpp"
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
-#include "dgfem/diagnostics/dns_reference_data.hpp"
 #include "dgfem/weak_forms/navier_stokes_weak_formulation.hpp"
 
 #include <cmath>
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace dgfem {
 
@@ -70,8 +70,10 @@ double compute_cell_average_dudy(const std::shared_ptr<DGSpace>& dg_space, const
 }  // namespace
 
 std::vector<ChannelProfilePoint> extract_channel_profile(const std::shared_ptr<DGMesh>& mesh,
-                                                         const DView2& sol, int n_vars,
-                                                         bool log_omega) {
+                                                         const DView2& sol, int n_vars) {
+    if (n_vars != 4) {
+        throw std::invalid_argument("extract_channel_profile expects a four-variable state");
+    }
     std::vector<ChannelProfilePoint> profile;
     profile.reserve(mesh->get_n_elements());
     auto dg_space = mesh->get_dg_space();
@@ -90,17 +92,6 @@ std::vector<ChannelProfilePoint> extract_channel_profile(const std::shared_ptr<D
         pt.rho = rho;
         pt.u = sol(e, 1) / rho;
         pt.dudy = compute_cell_average_dudy(dg_space, vertices, sol, e, n_vars);
-        // index 4 exists whenever n_vars>=5 -- k-omega SST's rho*k (n_vars=6) AND
-        // Spalart-Allmaras's rho*nu_tilde (n_vars=5, its only extra transport variable) both
-        // land here; SA-aware callers (compute_sa_turbulence_diagnostics) read this field back
-        // out AS nu_tilde. omega (below) stays gated at n_vars>=6 since SA has no second scalar.
-        pt.k = (n_vars >= 5) ? sol(e, 4) / rho : 0.0;
-        if (n_vars >= 6) {
-            const double state5 = sol(e, 5) / rho;
-            pt.omega = log_omega ? std::exp(state5) : state5;
-        } else {
-            pt.omega = 0.0;
-        }
         profile.push_back(pt);
     }
     std::sort(profile.begin(), profile.end(),
@@ -179,9 +170,7 @@ compute_total_stress_linearity(const std::vector<ChannelProfilePoint>& profile,
             continue;  // bottom half only -- see header doc comment.
         }
         const double dudy = profile[i].dudy;
-        const double mu_t = weak_form->compute_turbulent_viscosity_diagnostic(
-            profile[i].elem_id, profile[i].rho, profile[i].k, profile[i].omega, std::abs(dudy));
-        const double total_stress = (mu + mu_t) * dudy;
+        const double total_stress = mu * dudy;
         const double expected_stress = tau_wall * (1.0 - profile[i].y / delta);
         max_abs_dev = std::max(max_abs_dev, std::abs(total_stress - expected_stress));
         ++checked;
@@ -294,142 +283,6 @@ ResidualDecayClassification classify_residual_decay(const std::vector<double>& r
     } else {
         result.decay_class = ResidualDecayClass::PowerLaw;
     }
-    return result;
-}
-
-DnsProfileComparison compare_profile_to_dns(const std::vector<ChannelProfilePoint>& profile,
-                                            double u_tau, double mu, double delta,
-                                            double target_re_tau) {
-    DnsProfileComparison result;
-    if (u_tau <= 0.0) {
-        return result;
-    }
-    const auto selected = select_nearest_mkm1999_table(target_re_tau);
-    result.dns_actual_re_tau = selected.actual_re_tau;
-
-    double sublayer_max_rel = 0.0, log_outer_max_rel = 0.0;
-    int compared = 0, extrapolated = 0;
-    for (const auto& p : profile) {
-        if (p.y > delta || p.y <= 0.0) {
-            continue;
-        }
-        const double y_plus = p.y * u_tau / mu;
-        const double u_plus_computed = p.u / u_tau;
-        const auto dns = interpolate_dns_u_plus(*selected.table, y_plus);
-        if (dns.u_plus <= 1e-8) {
-            continue;  // right at the wall -- both are ~0, a relative error is meaningless here.
-        }
-        const double rel_err = std::abs(u_plus_computed - dns.u_plus) / dns.u_plus;
-        if (y_plus < 5.0) {
-            sublayer_max_rel = std::max(sublayer_max_rel, rel_err);
-        } else {
-            log_outer_max_rel = std::max(log_outer_max_rel, rel_err);
-        }
-        if (dns.extrapolated) {
-            ++extrapolated;
-        }
-        ++compared;
-    }
-    result.sublayer_max_rel_error = sublayer_max_rel;
-    result.log_outer_max_rel_error = log_outer_max_rel;
-    result.n_points_compared = compared;
-    result.n_extrapolated = extrapolated;
-    result.pass_sublayer = sublayer_max_rel < 0.02;
-    result.pass_log_outer = log_outer_max_rel < 0.05;
-    return result;
-}
-
-TurbulenceStructureDiagnostics compute_turbulence_structure_diagnostics(
-    const std::vector<ChannelProfilePoint>& profile,
-    const std::shared_ptr<NavierStokesWeakFormulation>& weak_form, double u_tau, double delta,
-    const SSTModelConstants& constants) {
-    TurbulenceStructureDiagnostics result;
-    if (profile.size() < 3 || u_tau <= 0.0) {
-        return result;
-    }
-    const double mu = weak_form->get_dynamic_viscosity();
-    const double u_tau2 = u_tau * u_tau;
-
-    double sum_wilcox_ratio = 0.0;
-    double sum_bradshaw_ratio = 0.0;
-    double mu_t_max_ratio = 0.0;
-    bool absurd = false;
-
-    for (std::size_t i = 0; i < profile.size(); ++i) {
-        const auto& p = profile[i];
-        if (p.y > delta || p.y <= 0.0) {
-            continue;
-        }
-        const double y_plus = p.y * u_tau / mu;
-        const double k_plus = p.k / u_tau2;
-        if (k_plus > result.k_plus_peak) {
-            result.k_plus_peak = k_plus;
-            result.k_plus_peak_y_plus = y_plus;
-        }
-
-        const double dudy = p.dudy;
-        const double mu_t = weak_form->compute_turbulent_viscosity_diagnostic(
-            p.elem_id, p.rho, p.k, p.omega, std::abs(dudy));
-        const double mu_t_ratio = mu_t / mu;
-        mu_t_max_ratio = std::max(mu_t_max_ratio, mu_t_ratio);
-        if (mu_t < 0.0 || mu_t_ratio > 1.0e6) {
-            absurd = true;
-        }
-
-        if (y_plus < 5.0 && p.omega > 0.0) {
-            const double omega_wilcox = 6.0 * mu / (p.rho * constants.beta1 * p.y * p.y);
-            sum_wilcox_ratio += p.omega / omega_wilcox;
-            ++result.n_wilcox_points;
-        }
-
-        if (y_plus >= 30.0 && y_plus <= 100.0 && p.k > 0.0) {
-            sum_bradshaw_ratio += (mu_t * std::abs(dudy)) / (p.rho * p.k);
-            ++result.n_bradshaw_points;
-        }
-    }
-
-    result.omega_wilcox_ratio_mean =
-        (result.n_wilcox_points > 0) ? sum_wilcox_ratio / result.n_wilcox_points : 0.0;
-    result.bradshaw_ratio_mean =
-        (result.n_bradshaw_points > 0) ? sum_bradshaw_ratio / result.n_bradshaw_points : 0.0;
-    result.mu_t_over_mu_max = mu_t_max_ratio;
-    result.mu_t_has_negative_or_absurd_value = absurd;
-    return result;
-}
-
-SATurbulenceDiagnostics
-compute_sa_turbulence_diagnostics(const std::vector<ChannelProfilePoint>& profile,
-                                  const std::shared_ptr<NavierStokesWeakFormulation>& weak_form,
-                                  double delta) {
-    SATurbulenceDiagnostics result;
-    if (profile.size() < 3) {
-        return result;
-    }
-    const double mu = weak_form->get_dynamic_viscosity();
-
-    double mu_t_max_ratio = 0.0;
-    bool absurd = false;
-    int checked = 0;
-    for (std::size_t i = 0; i < profile.size(); ++i) {
-        const auto& p = profile[i];
-        if (p.y > delta || p.y <= 0.0) {
-            continue;
-        }
-        const double dudy = p.dudy;
-        // p.k holds nu_tilde for a SpalartAllmarasWeakFormulation solve -- see
-        // ChannelProfilePoint's doc comment. omega is unused (SA has no second scalar).
-        const double mu_t = weak_form->compute_turbulent_viscosity_diagnostic(
-            p.elem_id, p.rho, /*k=*/p.k, /*omega=*/0.0, std::abs(dudy));
-        const double mu_t_ratio = mu_t / mu;
-        mu_t_max_ratio = std::max(mu_t_max_ratio, mu_t_ratio);
-        if (mu_t < 0.0 || mu_t_ratio > 1.0e6) {
-            absurd = true;
-        }
-        ++checked;
-    }
-    result.mu_t_over_mu_max = mu_t_max_ratio;
-    result.mu_t_has_negative_or_absurd_value = absurd;
-    result.n_points_checked = checked;
     return result;
 }
 

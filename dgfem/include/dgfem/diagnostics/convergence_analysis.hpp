@@ -2,8 +2,7 @@
  * @file convergence_analysis.hpp
  * @brief Generic observed-order-of-accuracy computation from a sequence of (mesh size or
  * polynomial order, error) pairs. Pure data/math -- zero dependency on DGMesh/weak-forms,
- * independently unit-testable -- mirroring dns_reference_data.hpp's split from the mesh-
- * dependent channel_flow_diagnostics.hpp.
+ * independently unit-testable, separate from the mesh-dependent channel-flow diagnostics.
  */
 
 #pragma once
