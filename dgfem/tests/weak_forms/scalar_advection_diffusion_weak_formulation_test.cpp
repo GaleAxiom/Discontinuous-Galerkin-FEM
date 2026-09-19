@@ -33,6 +33,17 @@ std::shared_ptr<DGMesh> make_single_quad_mesh() {
     return make_quad_mesh();
 }
 
+std::shared_ptr<DGMesh> make_mapped_quad_mesh() {
+    try {
+        gmsh::clear();
+        gmsh::finalize();
+    } catch (...) {}
+    gmsh::initialize();
+    auto mesh = MeshCreator::create_rectangular_mesh(0.5, false, 2.0, 3.0, -1.0, 0.0);
+    mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 1));
+    return mesh;
+}
+
 double matrix_norm(const DView2& matrix) {
     return frobenius_norm(matrix);
 }
@@ -152,6 +163,25 @@ TEST(ScalarAdvectionDiffusionWeakFormulationTest, AssemblesThroughGenericTimeDep
     EXPECT_GT(frobenius_norm(matrix), 0.0);
     for (int i = 0; i < static_cast<int>(mass.extent(0)); ++i) {
         EXPECT_GT(mass(i, i), 0.0);
+    }
+}
+
+TEST(ScalarAdvectionDiffusionWeakFormulationTest,
+     GenericSourceHookMatchesMappedPhysicalQuadrature) {
+    auto mesh = make_mapped_quad_mesh();
+    auto weak_form = std::make_shared<ScalarAdvectionDiffusionWeakFormulation>(Vec2{0.0, 0.0}, 1.0);
+    DGAssembler assembler(mesh, weak_form);
+    const auto source = [](const Vec2& x) { return x[0] - 2.0 * x[1]; };
+
+    assembler.assemble(source, nullptr);
+    const auto rhs = tpetra_to_view(*assembler.get_rhs());
+    for (int elem_id = 0; elem_id < mesh->get_n_elements(); ++elem_id) {
+        const DView1 expected = weak_form->compute_source_integral(elem_id, source, mesh);
+        const auto dofs = assembler.get_dof_indices(elem_id, 0);
+        ASSERT_EQ(expected.extent(0), dofs.size());
+        for (int basis = 0; basis < static_cast<int>(expected.extent(0)); ++basis) {
+            EXPECT_NEAR(rhs[dofs[basis]], expected[basis], 1e-12);
+        }
     }
 }
 

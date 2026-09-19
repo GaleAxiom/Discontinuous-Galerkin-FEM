@@ -134,6 +134,9 @@ void DGAssembler::add_to_matrix(int elem_i, int elem_j, const DView2& K_local) {
 
 void DGAssembler::add_to_rhs(int elem_id, const DView1& F_local) {
     auto dof_indices = get_dof_indices(elem_id, 0);
+    if (static_cast<int>(F_local.extent(0)) != static_cast<int>(dof_indices.size())) {
+        throw std::invalid_argument("Local RHS size does not match the DG basis size");
+    }
     auto view = rhs_->getLocalViewHost(Tpetra::Access::ReadWrite);
 
     for (int i = 0; i < static_cast<int>(dof_indices.size()); ++i) {
