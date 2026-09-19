@@ -125,6 +125,12 @@ void TimeDependentWeakFormulation::assemble(DGAssembler& assembler,
         const auto& elem_data = mesh->get_element_data(elem_id);
         DView2 L_vol = compute_volume_integral(elem_data, dg_space);
         assembler.add_to_matrix(elem_id, elem_id, L_vol);
+        if (source_func) {
+            DView1 F_source = compute_source_integral(elem_id, source_func, mesh);
+            if (F_source.extent(0) > 0) {
+                assembler.add_to_rhs(elem_id, F_source);
+            }
+        }
     }
 
     // Interior face terms with upwind flux

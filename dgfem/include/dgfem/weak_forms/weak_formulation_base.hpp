@@ -149,6 +149,13 @@ public:
     compute_boundary_face_integral(int elem_id, int face_id, std::shared_ptr<DGMesh> mesh,
                                    std::function<double(const Vec2&)> bc_func) const = 0;
 
+    /** Optional volumetric source contribution; empty by default for homogeneous transport. */
+    [[nodiscard]] virtual DView1
+    compute_source_integral(int /*elem_id*/, std::function<double(const Vec2&)> /*source_func*/,
+                            std::shared_ptr<DGMesh> /*mesh*/) const {
+        return DView1();
+    }
+
     /**
      * @brief Boundary integral hook with access to the mesh's scalar boundary-condition type.
      *

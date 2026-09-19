@@ -45,9 +45,6 @@ public:
                   std::function<Vec2(const Vec2&)> exact_gradient = nullptr) const;
 
 private:
-    [[nodiscard]] DView1
-    compute_source_integral(int elem_id, const std::function<double(const Vec2&)>& source) const;
-
     std::shared_ptr<ScalarAdvectionDiffusionWeakFormulation> weak_form_;
 };
 

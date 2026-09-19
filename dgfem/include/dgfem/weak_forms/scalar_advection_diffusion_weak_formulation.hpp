@@ -76,6 +76,10 @@ public:
     [[nodiscard]] DView2 compute_volume_integral(const ElementData& elem_data,
                                                  std::shared_ptr<DGSpace> dg_space) const override;
 
+    [[nodiscard]] DView1 compute_source_integral(int elem_id,
+                                                 std::function<double(const Vec2&)> source_func,
+                                                 std::shared_ptr<DGMesh> mesh) const override;
+
     [[nodiscard]] std::tuple<DView2, DView2, DView2, DView2>
     compute_interior_face_integral(int elem_L, int face_L, int elem_R, int face_R,
                                    std::shared_ptr<DGMesh> mesh,

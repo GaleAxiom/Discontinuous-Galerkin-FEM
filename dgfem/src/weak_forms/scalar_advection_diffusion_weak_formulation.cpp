@@ -106,6 +106,33 @@ DView2 ScalarAdvectionDiffusionWeakFormulation::compute_volume_integral(
     return L_vol;
 }
 
+DView1 ScalarAdvectionDiffusionWeakFormulation::compute_source_integral(
+    int elem_id, std::function<double(const Vec2&)> source_func,
+    std::shared_ptr<DGMesh> mesh) const {
+    auto dg_space = mesh->get_dg_space();
+    const int n_basis = dg_space->get_basis()->get_n_basis();
+    DView1 source("scalar_source", n_basis);
+    if (!source_func) {
+        return source;
+    }
+
+    const auto& elem_data = mesh->get_element_data(elem_id);
+    const DView1& weights = dg_space->get_volume_quad()->weights;
+    const DView2& phi = dg_space->get_volume_basis_values();
+    const auto mapping = dg_space->get_mapping();
+    const DView2 vertices = mesh->get_element_vertices(elem_id);
+    for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+        const Vec2 xi = row2(dg_space->get_volume_quad()->points, q);
+        const Vec2 x = mapping->map_to_physical(vertices, xi);
+        const double weight = weights[q] * std::abs(elem_data.J_det_vol(q, 0));
+        const double value = source_func(x);
+        for (int i = 0; i < n_basis; ++i) {
+            source[i] += weight * value * phi(q, i);
+        }
+    }
+    return source;
+}
+
 std::tuple<DView2, DView2, DView2, DView2>
 ScalarAdvectionDiffusionWeakFormulation::compute_interior_face_integral(
     int elem_L, int face_L, int elem_R, int face_R, std::shared_ptr<DGMesh> mesh,
