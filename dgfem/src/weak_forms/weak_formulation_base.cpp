@@ -14,6 +14,7 @@
 
 #include <iostream>
 #include <set>
+#include <utility>
 
 namespace dgfem {
 
@@ -165,12 +166,19 @@ void TimeDependentWeakFormulation::assemble(DGAssembler& assembler,
 
     // Boundary face terms
     for (const auto& [elem_id, face_id] : mesh->get_boundary_faces()) {
-        auto [L_bc, F_bc] = compute_boundary_face_integral(elem_id, face_id, mesh, bc_func);
+        auto [L_bc, F_bc] = compute_boundary_face_integral_with_bc(
+            elem_id, face_id, mesh, mesh->get_boundary_condition(elem_id, face_id), bc_func);
         assembler.add_to_matrix(elem_id, elem_id, L_bc);
         assembler.add_to_rhs(elem_id, F_bc);
     }
 
     assembler.finalize_assembly();
+}
+
+std::tuple<DView2, DView1> TimeDependentWeakFormulation::compute_boundary_face_integral_with_bc(
+    int elem_id, int face_id, std::shared_ptr<DGMesh> mesh,
+    std::shared_ptr<BoundaryCondition> /*bc*/, std::function<double(const Vec2&)> bc_func) const {
+    return compute_boundary_face_integral(elem_id, face_id, std::move(mesh), std::move(bc_func));
 }
 
 DView2

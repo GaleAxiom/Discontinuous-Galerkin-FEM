@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <tuple>
 
 namespace dgfem {
 
@@ -147,6 +148,18 @@ public:
     [[nodiscard]] virtual std::tuple<DView2, DView1>
     compute_boundary_face_integral(int elem_id, int face_id, std::shared_ptr<DGMesh> mesh,
                                    std::function<double(const Vec2&)> bc_func) const = 0;
+
+    /**
+     * @brief Boundary integral hook with access to the mesh's scalar boundary-condition type.
+     *
+     * Existing formulations use the scalar callback-only API.  New formulations that need to
+     * distinguish Dirichlet, Neumann, and Robin data can override this hook without changing the
+     * established callback contract.
+     */
+    [[nodiscard]] virtual std::tuple<DView2, DView1>
+    compute_boundary_face_integral_with_bc(int elem_id, int face_id, std::shared_ptr<DGMesh> mesh,
+                                           std::shared_ptr<BoundaryCondition> bc,
+                                           std::function<double(const Vec2&)> bc_func) const;
 };
 
 }  // namespace dgfem
