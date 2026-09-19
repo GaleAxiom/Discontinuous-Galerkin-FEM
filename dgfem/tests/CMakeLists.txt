@@ -55,6 +55,7 @@ add_executable(dgfem_tests
     utils/gmsh_vtk_writer_test.cpp
     utils/yaml_config_test.cpp
     weak_forms/numeric_floors_test.cpp
+    weak_forms/scalar_advection_diffusion_weak_formulation_test.cpp
 )
 
 # Link against Google Test and our library
