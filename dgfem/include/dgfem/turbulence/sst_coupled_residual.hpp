@@ -53,11 +53,24 @@ public:
     [[nodiscard]] double molecular_viscosity() const noexcept { return molecular_viscosity_; }
     [[nodiscard]] double turbulent_prandtl() const noexcept { return turbulent_prandtl_; }
 
+    /**
+     * @brief Conservative diagonal destruction-rate estimate for point-implicit SSPRK stages.
+     *
+     * Production and cross-diffusion remain explicit. The returned entries are non-positive
+     * estimates for the pointwise k and omega destruction derivatives in variables 4 and 5;
+     * mean-flow entries are zero.
+     */
+    [[nodiscard]] DynVec source_jacobian_diag(int elem_id, const DView2& state,
+                                              const ElementData& elem_data,
+                                              std::shared_ptr<DGSpace> dg_space) const;
+
 private:
     struct PointData;
+    struct TurbulentFlux;
 
     [[nodiscard]] PointData evaluate_point(const DynVec& state, const GradUDyn& gradient,
                                             const Vec2& x) const;
+    [[nodiscard]] TurbulentFlux turbulent_flux(const PointData& point) const;
     [[nodiscard]] DView2 extract_mean(const DView2& state) const;
     [[nodiscard]] DynVec mean_ghost(const DynVec& state, const Vec2& normal,
                                     const Vec2& x,

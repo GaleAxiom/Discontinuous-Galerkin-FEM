@@ -72,9 +72,19 @@ struct SSTCoupledResidualOperator::PointData {
     double k = 0.0;
     double omega = 0.0;
     Vec2 velocity{0.0, 0.0};
+    Vec2 grad_u{0.0, 0.0};
+    Vec2 grad_v{0.0, 0.0};
+    Vec2 grad_temperature{0.0, 0.0};
+    double pressure = 0.0;
     Vec2 grad_k{0.0, 0.0};
     Vec2 grad_omega{0.0, 0.0};
     SSTFrozenMeanEvaluation evaluation;
+};
+
+struct SSTCoupledResidualOperator::TurbulentFlux {
+    DynVec F = DynVec(4);
+    DynVec G = DynVec(4);
+    double penalty_scale = 0.0;
 };
 
 SSTCoupledResidualOperator::SSTCoupledResidualOperator(
@@ -118,6 +128,12 @@ SSTCoupledResidualOperator::PointData SSTCoupledResidualOperator::evaluate_point
     Vec2 grad_v = gradient[SSTStateLayout::MOMENTUM_Y] - v * grad_rho;
     grad_u /= rho;
     grad_v /= rho;
+    const Vec2 grad_p = (gamma_ - 1.0) *
+                        (gradient[SSTStateLayout::MEAN_TOTAL_ENERGY] -
+                         0.5 * (u * u + v * v) * grad_rho - rho * (u * grad_u + v * grad_v));
+    const double pressure = SSTStateLayout::pressure(conserved, gamma_);
+    Vec2 grad_temperature = rho * grad_p - pressure * grad_rho;
+    grad_temperature /= (rho * rho);
     Vec2 grad_k = gradient[SSTStateLayout::DENSITY_K] - k * grad_rho;
     Vec2 grad_omega = gradient[SSTStateLayout::DENSITY_OMEGA] - omega * grad_rho;
     grad_k /= rho;
@@ -145,10 +161,37 @@ SSTCoupledResidualOperator::PointData SSTCoupledResidualOperator::evaluate_point
     result.k = k;
     result.omega = omega;
     result.velocity = {u, v};
+    result.grad_u = grad_u;
+    result.grad_v = grad_v;
+    result.grad_temperature = grad_temperature;
+    result.pressure = pressure;
     result.grad_k = grad_k;
     result.grad_omega = grad_omega;
     result.evaluation = model_.evaluate(model_state);
     return result;
+}
+
+SSTCoupledResidualOperator::TurbulentFlux
+SSTCoupledResidualOperator::turbulent_flux(const PointData& point) const {
+    const double mu_t = point.evaluation.coefficients.turbulent_viscosity;
+    const double lambda_t = -2.0 * mu_t / 3.0;
+    const double divergence = point.grad_u[0] + point.grad_v[1];
+    const double tau_xx = 2.0 * mu_t * point.grad_u[0] + lambda_t * divergence;
+    const double tau_yy = 2.0 * mu_t * point.grad_v[1] + lambda_t * divergence;
+    const double tau_xy = mu_t * (point.grad_u[1] + point.grad_v[0]);
+    const double conductivity =
+        mu_t * gamma_ / (turbulent_prandtl_ * (gamma_ - 1.0));
+    const Vec2 heat_flux = -conductivity * point.grad_temperature;
+
+    TurbulentFlux flux;
+    flux.F[1] = tau_xx;
+    flux.F[2] = tau_xy;
+    flux.F[3] = point.velocity[0] * tau_xx + point.velocity[1] * tau_xy - heat_flux[0];
+    flux.G[1] = tau_xy;
+    flux.G[2] = tau_yy;
+    flux.G[3] = point.velocity[0] * tau_xy + point.velocity[1] * tau_yy - heat_flux[1];
+    flux.penalty_scale = std::max(mu_t, conductivity);
+    return flux;
 }
 
 DView2 SSTCoupledResidualOperator::extract_mean(const DView2& state) const {
@@ -242,10 +285,15 @@ DView2 SSTCoupledResidualOperator::volume_residual(int elem_id, const DView2& st
         const DynVec state_q = interpolate(state, phi, q);
         const GradUDyn gradient_q = gradient(state, elem_data.dphi_dx_vol, q);
         const PointData point = evaluate_point(state_q, gradient_q, x);
+        const TurbulentFlux turbulent = turbulent_flux(point);
         const double weight = weights[q] * std::abs(elem_data.J_det_vol(q, 0));
         for (int i = 0; i < n_basis; ++i) {
             const Vec2 grad_test = row2(elem_data.dphi_dx_vol, q * n_basis + i);
             const double test = phi(q, i);
+            for (int v = 1; v < 4; ++v) {
+                residual(i, v) -= weight * (grad_test[0] * turbulent.F[v] +
+                                            grad_test[1] * turbulent.G[v]);
+            }
             residual(i, SSTStateLayout::DENSITY_K) +=
                 weight * (state_q[SSTStateLayout::DENSITY_K] *
                               dot(point.velocity, grad_test) -
@@ -303,6 +351,8 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
         const PointData point_R =
             evaluate_point(U_R, gradient(state_R, face_data_R.dphi_dx_face, q_R),
                            row2(face_data_R.quad_points, q_R));
+        const TurbulentFlux turbulent_L = turbulent_flux(point_L);
+        const TurbulentFlux turbulent_R = turbulent_flux(point_R);
         const double un_L = dot(point_L.velocity, normal);
         const double un_R = dot(point_R.velocity, normal);
         const double wave_speed = std::max(std::abs(un_L), std::abs(un_R));
@@ -335,6 +385,12 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
                         dot(point_L.grad_omega, normal) +
                     point_R.evaluation.coefficients.diffusion_omega *
                         dot(point_R.grad_omega, normal));
+        const DynVec turbulent_flux_average =
+            0.5 * ((turbulent_L.F + turbulent_R.F) * normal[0] +
+                   (turbulent_L.G + turbulent_R.G) * normal[1]);
+        const double turbulent_penalty =
+            penalty_prefactor_ * (p + 1) * (p + 1) *
+            std::max(turbulent_L.penalty_scale / h_L, turbulent_R.penalty_scale / h_R);
 
         for (int i = 0; i < n_basis; ++i) {
             const double v_L = phi_L(q, i);
@@ -349,6 +405,15 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
                 point_L.evaluation.coefficients.diffusion_omega * dot(grad_test_L, normal);
             const double test_flux_omega_R =
                 point_R.evaluation.coefficients.diffusion_omega * dot(grad_test_R, normal);
+
+            for (int v = 1; v < 4; ++v) {
+                residual_L(i, v) += weight * v_L *
+                                    (turbulent_flux_average[v] +
+                                     turbulent_penalty * (U_R[v] - U_L[v]));
+                residual_R(i, v) -= weight * v_R *
+                                    (turbulent_flux_average[v] +
+                                     turbulent_penalty * (U_R[v] - U_L[v]));
+            }
 
             residual_L(i, SSTStateLayout::DENSITY_K) -= weight * v_L * flux_k;
             residual_R(i, SSTStateLayout::DENSITY_K) += weight * v_R * flux_k;
@@ -400,6 +465,7 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
         const DynVec U_L = interpolate(state, face_data.phi, q);
         const PointData point =
             evaluate_point(U_L, gradient(state, face_data.dphi_dx_face, q), x);
+        const TurbulentFlux turbulent = turbulent_flux(point);
         const DynVec mean_R = mean_ghost(U_L, normal, x, mean_boundary);
         const Vec4 primitive_R = conserved_to_primitive(
             Vec4{mean_R[0], mean_R[1], mean_R[2], mean_R[3]}, gamma_);
@@ -420,6 +486,8 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
                                  point.evaluation.coefficients.diffusion_k / h;
         const double penalty_omega = penalty_prefactor_ * (p + 1) * (p + 1) *
                                      point.evaluation.coefficients.diffusion_omega / h;
+        const double turbulent_penalty =
+            penalty_prefactor_ * (p + 1) * (p + 1) * turbulent.penalty_scale / h;
         const double weight = weights[q] * face_length * 0.5;
         const double k_value = turbulence_boundary.evaluate_k(x);
         const double omega_value = turbulence_boundary.evaluate_omega(x);
@@ -431,6 +499,13 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
                 point.evaluation.coefficients.diffusion_k * dot(grad_test, normal);
             const double test_flux_omega =
                 point.evaluation.coefficients.diffusion_omega * dot(grad_test, normal);
+            for (int variable = 1; variable < 4; ++variable) {
+                const double physical_flux =
+                    turbulent.F[variable] * normal[0] + turbulent.G[variable] * normal[1];
+                residual(i, variable) += weight * v *
+                                          (physical_flux +
+                                           turbulent_penalty * (mean_R[variable] - U_L[variable]));
+            }
             residual(i, SSTStateLayout::DENSITY_K) -= weight * v * flux_k;
             residual(i, SSTStateLayout::DENSITY_OMEGA) -= weight * v * flux_omega;
 
@@ -465,6 +540,30 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
         }
     }
     return residual;
+}
+
+DynVec SSTCoupledResidualOperator::source_jacobian_diag(
+    int /*elem_id*/, const DView2& state, const ElementData& elem_data,
+    std::shared_ptr<DGSpace> dg_space) const {
+    validate_state_shape(state);
+    if (!dg_space) {
+        throw std::invalid_argument("SST source Jacobian requires a DG space");
+    }
+    DynVec jacobian(kSSTVariables);
+    const DView1& weights = dg_space->get_volume_quad()->weights;
+    const DView2& phi = dg_space->get_volume_basis_values();
+    for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+        const PointData point = evaluate_point(
+            interpolate(state, phi, q), gradient(state, elem_data.dphi_dx_vol, q),
+            row2(elem_data.quad_points_vol, q));
+        jacobian[SSTStateLayout::DENSITY_K] =
+            std::min(jacobian[SSTStateLayout::DENSITY_K],
+                     -point.evaluation.coefficients.beta * point.omega);
+        jacobian[SSTStateLayout::DENSITY_OMEGA] =
+            std::min(jacobian[SSTStateLayout::DENSITY_OMEGA],
+                     -2.0 * point.evaluation.coefficients.beta * point.omega);
+    }
+    return jacobian;
 }
 
 }  // namespace dgfem

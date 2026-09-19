@@ -1,0 +1,123 @@
+/**
+ * @file sst_coupled_solver.cpp
+ * @brief Standalone six-state SST solver driver implementation.
+ */
+
+#include "dgfem/turbulence/sst_coupled_solver.hpp"
+
+#include "dgfem/core/mesh.hpp"
+#include "dgfem/core/space.hpp"
+#include "dgfem/time_integration/point_implicit_time_integrator.hpp"
+#include "dgfem/turbulence/sst_state_layout.hpp"
+
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace dgfem {
+
+SSTCoupledSolver::SSTCoupledSolver(
+    std::shared_ptr<DGMesh> mesh, std::shared_ptr<SSTCoupledResidualOperator> residual_operator)
+    : mesh_(std::move(mesh)), residual_operator_(std::move(residual_operator)),
+      assembler_(mesh_, residual_operator_),
+      mass_inverse_blocks_(assembler_.assemble_mass_inverse_blocks()) {
+    if (!mesh_ || !mesh_->get_dg_space() || !residual_operator_) {
+        throw std::invalid_argument("SST coupled solver requires a mesh and residual operator");
+    }
+}
+
+void SSTCoupledSolver::validate_state(const State& state, const char* name) const {
+    if (static_cast<int>(state.size()) != mesh_->get_n_elements()) {
+        throw std::invalid_argument(std::string("SST coupled ") + name +
+                                    " must contain one view per mesh element");
+    }
+    const int n_basis = mesh_->get_dg_space()->get_basis()->get_n_basis();
+    for (const DView2& element : state) {
+        if (static_cast<int>(element.extent(0)) != n_basis ||
+            static_cast<int>(element.extent(1)) != SSTStateLayout::N_VARIABLES) {
+            throw std::invalid_argument(std::string("SST coupled ") + name +
+                                        " views must have shape (n_basis, 6)");
+        }
+    }
+}
+
+void SSTCoupledSolver::validate_timesteps(const State& state,
+                                          const std::vector<double>& dt) const {
+    if (dt.size() != state.size()) {
+        throw std::invalid_argument("SST coupled timestep vector size mismatch");
+    }
+    for (double value : dt) {
+        if (!is_finite_strict(value) || value <= 0.0) {
+            throw std::invalid_argument("SST coupled timesteps must be finite and positive");
+        }
+    }
+}
+
+SSTCoupledSolver::State SSTCoupledSolver::compute_rhs(const State& state) const {
+    validate_state(state, "state");
+    const State residual = assembler_.assemble(state);
+    State rhs(residual.size());
+    for (size_t elem_id = 0; elem_id < residual.size(); ++elem_id) {
+        rhs[elem_id] = DView2("sst_coupled_rhs", residual[elem_id].extent(0),
+                              residual[elem_id].extent(1));
+        gemm('N', 'N', 1.0, mass_inverse_blocks_[elem_id], residual[elem_id], 0.0,
+             rhs[elem_id]);
+    }
+    return rhs;
+}
+
+std::vector<DynVec> SSTCoupledSolver::source_jacobian_diag(const State& state) const {
+    validate_state(state, "state");
+    std::vector<DynVec> jacobian;
+    jacobian.reserve(state.size());
+    for (int elem_id = 0; elem_id < mesh_->get_n_elements(); ++elem_id) {
+        jacobian.push_back(residual_operator_->source_jacobian_diag(
+            elem_id, state[elem_id], mesh_->get_element_data(elem_id), mesh_->get_dg_space()));
+    }
+    return jacobian;
+}
+
+double SSTCoupledSolver::max_admissible_step(const State& state, const State& delta) const {
+    validate_state(state, "state");
+    validate_state(delta, "delta");
+    SSTAdmissibilityOptions options;
+    options.gamma = residual_operator_->gamma();
+    const auto report = SSTAdmissibility::inspect(state, mesh_->get_dg_space(), options);
+    if (!report.admissible) {
+        throw std::invalid_argument("SST coupled base state is not admissible");
+    }
+    return SSTAdmissibility::max_admissible_step(state, delta, mesh_->get_dg_space(), options);
+}
+
+SSTCoupledSolver::State SSTCoupledSolver::advance(const State& state,
+                                                   const std::vector<double>& dt) const {
+    validate_state(state, "state");
+    validate_timesteps(state, dt);
+    SSPRK3TimeIntegrator integrator;
+    ResidualContext context;
+    context.rhs_func = [this](const State& current) { return compute_rhs(current); };
+    context.rhs_at_u_n = compute_rhs(state);
+    context.max_physical_step = [this](const State& current, const State& delta) {
+        return max_admissible_step(current, delta);
+    };
+    return integrator.step(state, dt, context);
+}
+
+SSTCoupledSolver::State SSTCoupledSolver::advance_point_implicit(
+    const State& state, const std::vector<double>& dt) const {
+    validate_state(state, "state");
+    validate_timesteps(state, dt);
+    PointImplicitTimeIntegrator integrator;
+    ResidualContext context;
+    context.rhs_func = [this](const State& current) { return compute_rhs(current); };
+    context.rhs_at_u_n = compute_rhs(state);
+    context.source_jacobian_diag_func = [this](const State& current) {
+        return source_jacobian_diag(current);
+    };
+    context.max_physical_step = [this](const State& current, const State& delta) {
+        return max_admissible_step(current, delta);
+    };
+    return integrator.step(state, dt, context);
+}
+
+}  // namespace dgfem

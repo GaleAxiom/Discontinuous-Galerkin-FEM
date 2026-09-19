@@ -6,6 +6,7 @@
 #include <dgfem/utils/mesh_creation.hpp>
 #include <dgfem/weak_forms/navier_stokes_weak_formulation.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <vector>
@@ -94,6 +95,40 @@ TEST(SSTCoupledResidualTest, KeepsTheMeanResidualOnTheExistingFourStatePath) {
             EXPECT_NEAR(coupled(i, v), expected_volume(i, v) + expected_viscous(i, v), 1e-13);
         }
     }
+}
+
+TEST(SSTCoupledResidualTest, NonuniformMeanFlowActivatesTurbulentStressAndHeatFlux) {
+    auto mesh = make_mesh();
+    auto state = constant_state(mesh);
+    // Legendre order-1 quad modes are [P0(x)P0(y), P1(x)P0(y), P0(x)P1(y), ...].
+    // A small wall-normal momentum mode gives a positive, spatially varying shear state while
+    // leaving density, mean energy, k, and omega positive at every quadrature point.
+    state(2, SSTStateLayout::MOMENTUM_X) = 0.2;
+    auto op = make_operator();
+    const DView2 coupled = op->volume_residual(0, state, mesh->get_element_data(0),
+                                               mesh->get_dg_space());
+
+    DView2 mean("mean_state", state.extent(0), 4);
+    for (int i = 0; i < static_cast<int>(state.extent(0)); ++i) {
+        for (int v = 0; v < 4; ++v) {
+            mean(i, v) = state(i, v);
+        }
+    }
+    NavierStokesWeakFormulation mean_form(1.4, 1.0e-3, 0.72, 5.0);
+    const DView2 laminar_volume =
+        mean_form.volume_residual(0, mean, mesh->get_element_data(0), mesh->get_dg_space());
+    const DView2 laminar_viscous = mean_form.viscous_volume_residual(
+        0, mean, mesh->get_element_data(0), mesh->get_dg_space());
+
+    double largest_turbulent_difference = 0.0;
+    for (int i = 0; i < static_cast<int>(state.extent(0)); ++i) {
+        for (int v = 1; v < 4; ++v) {
+            largest_turbulent_difference =
+                std::max(largest_turbulent_difference,
+                         std::abs(coupled(i, v) - laminar_volume(i, v) - laminar_viscous(i, v)));
+        }
+    }
+    EXPECT_GT(largest_turbulent_difference, 1e-10);
 }
 
 TEST(SSTCoupledResidualTest, ConservesInteriorTurbulenceFluxForAConstantState) {
