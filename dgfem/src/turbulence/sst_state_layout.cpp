@@ -44,14 +44,14 @@ double SSTStateLayout::pressure(const SSTConservativeState& state, double gamma)
 
 bool SSTStateLayout::is_admissible(const SSTConservativeState& state, double gamma,
                                    double positive_floor) noexcept {
-    if (!std::isfinite(gamma) || gamma <= 1.0 || !std::isfinite(positive_floor) ||
+    if (!is_finite_strict(gamma) || gamma <= 1.0 || !is_finite_strict(positive_floor) ||
         positive_floor <= 0.0) {
         return false;
     }
     for (double value :
          {state.density, state.momentum_x, state.momentum_y, state.mean_total_energy,
           state.density_turbulent_kinetic_energy, state.density_specific_dissipation_rate}) {
-        if (!std::isfinite(value)) {
+        if (!is_finite_strict(value)) {
             return false;
         }
     }
@@ -60,7 +60,7 @@ bool SSTStateLayout::is_admissible(const SSTConservativeState& state, double gam
         return false;
     }
     const double p = pressure(state, gamma);
-    return std::isfinite(p) && p > positive_floor;
+    return is_finite_strict(p) && p > positive_floor;
 }
 
 void SSTStateLayout::validate(const SSTConservativeState& state, double gamma,

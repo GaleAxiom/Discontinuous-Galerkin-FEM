@@ -19,13 +19,13 @@ double blend(double inner, double outer, double F1) {
 }
 
 void require_positive_finite(double value, const char* name) {
-    if (!std::isfinite(value) || value <= 0.0) {
+    if (!is_finite_strict(value) || value <= 0.0) {
         throw std::invalid_argument(std::string("SST ") + name + " must be finite and positive");
     }
 }
 
 void require_nonnegative_finite(double value, const char* name) {
-    if (!std::isfinite(value) || value < 0.0) {
+    if (!is_finite_strict(value) || value < 0.0) {
         throw std::invalid_argument(std::string("SST ") + name +
                                     " must be finite and non-negative");
     }
@@ -44,7 +44,7 @@ void SSTFrozenMeanModel::validate(const SSTFrozenMeanState& state) {
     for (double component :
          {state.grad_turbulent_kinetic_energy[0], state.grad_turbulent_kinetic_energy[1],
           state.grad_specific_dissipation_rate[0], state.grad_specific_dissipation_rate[1]}) {
-        if (!std::isfinite(component)) {
+        if (!is_finite_strict(component)) {
             throw std::invalid_argument("SST turbulence gradients must be finite");
         }
     }
