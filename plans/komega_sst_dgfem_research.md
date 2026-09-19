@@ -1,0 +1,539 @@
+# Research plan: Menter \(k\)-\(\omega\) SST with DG/SIPG
+
+## Purpose and conclusion of the literature review
+
+This document defines a source-backed research and implementation plan for assessing
+standard Menter \(k\)-\(\omega\) SST in this repository's discontinuous Galerkin (DG)
+solver, with particular attention to symmetric interior penalty Galerkin (SIPG) treatment
+of the variable-coefficient diffusion terms.
+
+The literature supports **feasibility**, not a drop-in implementation:
+
+- A fully coupled DG discretization of compressible RANS and a \(k\)-\(\omega\)
+  turbulence model was published by Bassi, Crivellini, Rebay, and Savini, including
+  viscous DG details and implicit time integration.
+- A later IPDG study explicitly combined an improved IPDG method with SST and reported
+  subsonic, transonic, and supersonic cases. Its abstract also states that SST was
+  handled with a finite-volume hybrid because turbulence-model instability remained a
+  practical issue. This is evidence of compatibility, but also a warning against
+  assuming that the mean-flow IPDG discretization automatically makes the SST transport
+  robust.
+- The SST equations contain positive turbulence variables, nonlinear production and
+  destruction, wall-distance-dependent blending, and a cross-diffusion term. These are
+  the dominant research risks for this codebase, not the existence of a DG weak form by
+  itself.
+
+The recommended first target is therefore a **wall-resolved, original Menter SST model
+with conservative ρk and ρω transport**, preceded by a generic variable-coefficient
+scalar SIPG prototype and frozen-mean turbulence-equation tests. No production
+implementation should begin until the model equations, wall data, positivity policy,
+and source treatment are fixed in writing.
+
+## Current repository alignment
+
+The current active path is a four-variable compressible solver:
+
+- `WeakFormulation` exposes `get_n_vars()` and volume/interior-face/boundary assembly
+  hooks. `EulerWeakFormulation` returns four variables and supplies Rusanov inviscid
+  fluxes.
+- `NavierStokesWeakFormulation` adds laminar viscous terms with SIPG-style consistency
+  and penalty residuals. Its stress/heat-flux physics uses fixed-size `Vec4` and
+  `GradU4` types, while some outer assembly buffers are dynamic.
+- `DGAssembler` allocates element degrees of freedom from `get_n_vars()`, but also
+  retains formulation-specific pointers for backward compatibility. This is usable for
+  a prototype but should not be treated as a complete arbitrary-state architecture.
+- `BoundaryConditionEuler` accepts `DynVec` but currently documents and initializes a
+  four-component Euler/Navier--Stokes convention. A six-variable SST state must not be
+  silently passed through this API without an explicit state-layout contract.
+- `ResidualContext` already provides hooks for a residual, post-stage limiter,
+  diagonal source Jacobian, physical-step limiting, and element adjacency. These are
+  relevant extension points for positivity and stiff-source integration.
+- The existing Navier--Stokes SIPG implementation uses a face-normal element scale
+  (`h_perp`) and a penalty proportional to the viscosity and approximately
+  `(p+1)^2/h`. Any SST scalar penalty must account for its own effective diffusion
+  coefficient and use the same geometric convention.
+
+This research must preserve the existing four-variable Euler and laminar
+Navier--Stokes paths. The current regression baseline is 389 tests; examples are not
+part of the SST research gate and must not be used as a substitute for automated
+verification.
+
+## Selected baseline model proposal
+
+### Model variant
+
+Use the original Menter SST two-equation model as the first research target:
+
+- no transition model;
+- no buoyancy, curvature, or compressibility correction in the first phase;
+- wall-resolved integration to the wall;
+- standard SST blending functions \(F_1\) and \(F_2\);
+- SST eddy-viscosity limiter;
+- production limiter only when required by the selected reference formulation;
+- dimensional equations internally, or one explicitly documented nondimensional system
+  applied consistently at input, restart, output, and diagnostics.
+
+The model must be selected from one exact reference formulation. “SST” is not a
+sufficient specification because the 1994 formulation, 2003 update, compressibility
+corrections, wall functions, and production-limit variants differ in constants and
+source terms. The baseline should use the original formulation first; an updated SST
+variant is a separate comparison, not an accidental mixture of constants.
+
+### Strong-form ingredients to specify
+
+For mean velocity \(\boldsymbol{u}\), density \(\rho\), molecular viscosity \(\mu\),
+wall distance \(d\), and eddy viscosity \(\mu_t\), the selected reference must define
+equations of the form
+
+\[
+\partial_t(\rho k)+\nabla\cdot(\rho k\boldsymbol{u})
+ = \nabla\cdot[(\mu+\sigma_k\mu_t)\nabla k]+\rho Q_k,
+\]
+
+\[
+\partial_t(\rho\omega)+\nabla\cdot(\rho\omega\boldsymbol{u})
+ = \nabla\cdot[(\mu+\sigma_\omega\mu_t)\nabla\omega]+\rho Q_\omega.
+\]
+
+The source specification must include, without hidden “standard” defaults:
+
+- \(F_1\), \(F_2\), and every blended coefficient;
+- production and destruction terms for \(k\) and \(\omega\);
+- the ω cross-diffusion term;
+- the eddy-viscosity limiter;
+- any production limiter and its constant;
+- the exact stress-production convention and sign;
+- the regularization used in denominators and cross-diffusion.
+
+The published SST description gives the representative structure: SST changes the
+eddy viscosity, diffusion coefficients, and source terms relative to Wilcox
+\(k\)-\(\omega\);
+ω contains a cross-diffusion contribution proportional to
+
+\[
+2(1-F_1)\sigma_{\omega2}\omega^{-1}
+\nabla k\cdot\nabla\omega,
+\]
+
+and the eddy viscosity uses a minimum involving \(1/\omega\), \(F_2\), and the local
+strain/rotation scale. These terms must be transcribed and tested from the chosen
+reference, not reconstructed from memory.
+
+## State and energy convention alternatives
+
+### Alternative A: conservative six-variable state
+
+\[
+U_6=(\rho,\rho u,\rho v,\rho E,\rho k,\rho\omega).
+\]
+
+Advantages:
+
+- conservative transport form for the turbulence equations;
+- directly compatible with the existing `get_n_vars()` and dynamic coefficient
+  allocation concepts;
+- makes face conservation and restart/output semantics explicit.
+
+Risks:
+
+- positivity is not equivalent to a simple component bound on ρk or ρω;
+- primitive conversion must divide by ρ and distinguish ω from ρω;
+- all flux, boundary, limiter, and diagnostic code must become state-layout aware.
+
+### Alternative B: conservative mean flow plus primitive \(k,\omega\)
+
+Store \((\rho,\rho u,\rho v,\rho E,k,\omega)\), or evolve \(k,\omega\) in a separate
+block.
+
+Advantages:
+
+- direct positivity checks on \(k\) and \(\omega\);
+- simpler model code and diagnostics;
+- easier first frozen-mean prototype.
+
+Risks:
+
+- the turbulence equations are no longer represented as a single conservative state;
+- interface coupling and conservation accounting become less uniform;
+- the transport form must carefully retain the ρ-weighted time and advection terms.
+
+### Alternative C: logarithmic turbulence variables
+
+Use Ω = log ω, optionally with K = log k, and reconstruct positive physical
+variables through exponentiation.
+
+Advantages:
+
+- strict positivity is built into pointwise reconstruction;
+- logarithmic ω can be numerically easier near the wall than a quadratic ω
+  singularity.
+
+Risks:
+
+- transforming the diffusion produces an additional
+  \(\Gamma_\omega|\nabla\Omega|^2\) term;
+- transformed source and boundary equations are not algebraically free;
+- \(\log k\) cannot represent the exact wall value \(k=0\) without a wall-function or
+  limiting interpretation;
+- nondimensionalization becomes part of the variable definition and restart contract.
+
+### Recommendation
+
+Use Alternative A for the coupled design, but do not commit to its production
+implementation until the scalar and frozen-mean stages are complete. For the first
+prototype, permit an internal model-state adapter so that direct \(k,\omega\) and
+\(\log\omega\) can be compared without changing the four-variable public solver path.
+Recommend direct \(k,\omega\) for the reference equations and a positivity-preserving limiter/source
+strategy first; evaluate log-ω as a controlled numerical variant, not as a silent
+equation change.
+
+The total-energy convention must be decided before coupling:
+
+1. **Mean-flow total energy only**: ρE excludes turbulent kinetic energy and turbulence
+   transport modifies the modeled stresses/heat flux but does not add ρk to the stored
+   energy. This is the recommended baseline because it preserves the usual RANS
+   conservative variables and makes the first coupling comparable with published
+   compressible RANS implementations.
+2. **Total energy includes turbulent kinetic energy**: ρE contains ρk, requiring
+   explicit production/destruction exchange and a carefully audited energy source.
+   This is a later alternative only if the chosen reference formulation requires it.
+
+The selected convention must be stated in the model metadata, primitive conversion,
+boundary-state builder, diagnostics, and restart format.
+
+## Complete research questions
+
+### Model definition and dimensions
+
+- Which exact Menter variant and publication is the normative source?
+- Are all variables dimensional or nondimensional? What are the reference scales?
+- What are the units of \(k\), \(\omega\), \(\mu_t\), production, destruction, and
+  cross diffusion?
+- Which density factors belong in conservative transport and source terms?
+- Does ρE exclude or include ρk?
+- Which stress tensor enters \(P_k\) and \(P_\omega\)?
+- Are compressibility corrections explicitly excluded in the baseline?
+- What regularization is used for \(k\to0\), \(\omega\to0\), \(F_1\), \(F_2\), and
+  \(C_D\)?
+- Which production limiter is selected and how is it differentiated for implicit solves?
+
+### DG advective discretization
+
+- Should \(k\) and \(\omega\) use the existing Rusanov flux or a scalar upwind flux?
+- Is the turbulence advective flux conservative in the selected state variables?
+- Which left/right primitive conversion is used at an interface with discontinuous ρ,
+  k, and ω?
+- Are turbulence variables included in one coupled wave-speed estimate or given scalar
+  transport speeds \(\boldsymbol{u}\cdot\boldsymbol{n}\)?
+- How are positivity and admissibility enforced at interface quadrature points?
+- Does the flux preserve a uniform six-variable state exactly?
+
+### SIPG diffusion and cross diffusion
+
+- What is the exact scalar SIPG bilinear form for
+  \(\nabla\cdot(\Gamma_k\nabla k)\) and
+  \(\nabla\cdot(\Gamma_\omega\nabla\omega)\)?
+- Are Γ values evaluated from the interior state, a common trace, or a face average?
+- Should arithmetic, harmonic, or maximum diffusion be used at a face?
+- How does the penalty scale with Γ, `h_perp`, polynomial degree, and anisotropy?
+- How is the penalty bounded when μ_t changes by orders of magnitude or approaches zero?
+- Are the consistency terms symmetric, and do boundary terms use the same convention?
+- Is the ω cross-diffusion term treated as a volume source, a coupled diffusive flux,
+  or a split form?
+- If treated as a source, how are ∇k and ∇ω obtained consistently with the SIPG
+  traces?
+- Can the discrete diffusion operator be shown coercive for frozen positive Γ?
+- What quadrature order is needed for the products of gradients, blending functions,
+  and rational regularizations?
+
+### Boundary-value problem
+
+- What exact \(k\) value is imposed at a no-slip wall: zero, limiting value, or wall
+  function?
+- What ω wall behavior is used, including its distance and viscosity dependence?
+- Is the wall condition imposed strongly through a ghost state or weakly through SIPG?
+- What is the consistent boundary flux for ω's singular/near-singular wall behavior?
+- Which turbulence values are specified at inflow and far field from turbulence intensity
+  and length scale?
+- Is outflow zero-gradient, characteristic, or model-specific?
+- Are periodic interfaces required to preserve both mean-flow and turbulence conservation?
+- How is signed/unsigned wall distance obtained on general meshes?
+- What happens for a mesh that does not resolve the wall layer sufficiently for the chosen
+  wall-resolved treatment?
+
+### Positivity and robustness
+
+- Must positivity hold at coefficients, quadrature points, face states, every explicit
+  stage, and every nonlinear iteration?
+- Is a Zhang--Shu-style scaling limiter applicable to the coupled state and selected
+  quadrature rule?
+- Is clipping allowed, and if so, what bound and diagnostic make it measurable rather
+  than hidden?
+- Does a log-ω representation improve robustness enough to justify its transformed
+  diffusion/source terms?
+- How are ρk and ρω limited when ρ is positive but the turbulence component is not?
+- Can the limiter preserve the cell average and boundary values?
+
+### Stiff sources and time integration
+
+- What explicit timestep restriction is caused by wall ω destruction and cross diffusion?
+- Is source treatment fully coupled inside the residual, point-implicit, IMEX, or fully
+  implicit?
+- Can the existing `source_jacobian_diag_func` represent the selected source Jacobian,
+  or are coupled/off-diagonal derivatives required?
+- How do Newton/JFNK finite-difference perturbations preserve positivity?
+- Does a non-smooth limiter invalidate Newton convergence, and how is that detected?
+- What source balance and steady-state tolerances are required before validation?
+- Are local timesteps compatible with the stiff turbulence equations?
+
+### Coupling to mean flow
+
+- How does μ_t modify momentum and energy fluxes?
+- Is the turbulent heat flux included, and which turbulent Prandtl number is used?
+- Are the mean-flow and turbulence residuals assembled at identical quadrature points?
+- Does the zero-μ_t limit reproduce the current laminar Navier--Stokes residual?
+- Are turbulence production and mean-flow energy exchange conservative under the chosen
+  energy convention?
+
+## DG/SIPG compatibility assessment
+
+The answer to “is SST compatible with DG?” is **yes at the formulation level, with a
+substantial robustness qualification**.
+
+Evidence:
+
+- Bassi et al. explicitly solved compressible RANS coupled to high- or low-Reynolds
+  number \(k\)-\(\omega\) with DG and implicit time integration.
+- The 2023 IPDG/SST paper reports an improved IPDG method and SST validations, but its
+  abstract describes a hybrid approach in which finite volume was used for the SST
+  model to overcome instability. That result directly motivates a staged scalar and
+  frozen-mean research path for this repository.
+- The 2020 boundary-value analysis writes SST as conservative ρk/ρω transport with
+  state-dependent diffusion, an eddy-viscosity limiter, blending functions, and
+  cross-diffusion. These terms are all expressible in DG residual form, but they do not
+  share the simplicity of the current four-variable laminar SIPG flux.
+
+The main compatibility risks are:
+
+1. **Variable diffusion**: Γ depends on μ_t, which depends on k, ω, strain/rotation,
+   blending, and wall distance. The SIPG penalty must be local, positive, and robust to
+   high coefficient contrast.
+2. **Nonlinear face states**: a valid mean state can produce invalid k/ω traces. Flux
+   evaluation must validate or limit states before division and square roots.
+3. **Cross diffusion**: the term couples gradients of two discontinuous variables and
+   may be better treated as a carefully linearized source during the first prototype.
+4. **Stiff reaction**: wall destruction and production can impose a time scale much
+   smaller than the advective CFL scale.
+5. **Wall distance and boundary data**: SST behavior is strongly controlled by ω wall
+   and far-field values; a generic four-state ghost-state API is insufficient.
+6. **Energy coupling**: turbulent stress and heat flux must be consistent with the
+   selected ρE convention.
+
+## Proposed implementation gates
+
+### Gate 0 — Baseline preservation
+
+Deliverables:
+
+- architecture map of all fixed-four-variable assumptions;
+- model-independent state-layout and admissibility requirements;
+- unchanged current four-variable regression suite.
+
+Pass condition: baseline tests remain green and no SST behavior is added to the current
+Euler/laminar production path.
+
+### Gate 1 — Normative SST specification
+
+Deliverables:
+
+- one selected SST reference and variant;
+- full strong form and constants table;
+- dimensional/nondimensional convention;
+- total-energy convention;
+- boundary-condition table;
+- regularization and production-limiter policy.
+
+Pass condition: no term, sign, unit, boundary value, or denominator rule is left to an
+implementer's discretion.
+
+### Gate 2 — Generic scalar variable-coefficient SIPG
+
+Deliverables:
+
+- scalar advection--diffusion weak form;
+- positive variable diffusion;
+- interior and boundary SIPG terms;
+- face coefficient and penalty policy;
+- conservation and manufactured-solution tests.
+
+Pass condition: correct h- and p-rates, face conservation, boundary consistency, and
+stable penalty behavior on coefficient jumps and anisotropic elements.
+
+### Gate 3 — Frozen-mean turbulence transport
+
+Deliverables:
+
+- k-only and ω-only transport tests;
+- complete frozen-mean production/destruction/cross-diffusion residual;
+- positivity and source diagnostics;
+- explicit timestep and point-implicit comparisons.
+
+Pass condition: source-only equilibria, diffusion decay, manufactured solutions, and
+positive states at all tested quadrature points and stages.
+
+### Gate 4 — Extended-state architecture
+
+Deliverables:
+
+- explicit six-state layout/conversion API;
+- turbulence-specific boundary interface;
+- admissibility and limiter contract;
+- assembly path independent of four-variable downcasts;
+- preserved Euler and laminar APIs.
+
+Pass condition: the existing four-variable path is behaviorally unchanged and the SST
+path does not depend on undocumented vector indices.
+
+### Gate 5 — Coupled RANS/SST
+
+Deliverables:
+
+- μ_t closure;
+- turbulent momentum and heat flux;
+- coupled source and residual assembly;
+- zero-μ_t laminar regression;
+- constant-state and periodic conservation checks.
+
+Pass condition: coupled residuals remain admissible, conservative where required, and
+stable under mesh and polynomial refinement.
+
+### Gate 6 — Stiff integration and robustness
+
+Deliverables:
+
+- selected explicit, point-implicit, IMEX, or fully implicit strategy;
+- positivity-preserving nonlinear globalization;
+- source Jacobian policy;
+- diagnostics for clipping, limiter activation, rejected states, and nonlinear failure.
+
+Pass condition: a steady frozen-mean and coupled case converges without uncontrolled
+resolution-dependent clipping.
+
+### Gate 7 — Physical validation
+
+Deliverables:
+
+- channel-flow validation;
+- zero-pressure-gradient flat plate;
+- separated/adverse-pressure-gradient case;
+- compressible case only after the preceding cases.
+
+Pass condition: results are consistent under h/p refinement, wall resolution, timestep
+changes, and documented turbulence boundary data.
+
+## Verification and validation matrix
+
+| Stage | Case | Primary checks | Required evidence |
+|---|---|---|---|
+| Scalar SIPG | Constant q, periodic | exact preservation, face cancellation | residual and conservation norms |
+| Scalar SIPG | Manufactured q with constant Γ | consistency and h/p order | L2/H1 rates |
+| Scalar SIPG | Manufactured q with variable Γ | variable-coefficient volume/face terms | rates versus quadrature and penalty |
+| Scalar SIPG | Jump in Γ | coefficient averaging and coercivity | stability under arithmetic/harmonic candidates |
+| Scalar SIPG | Wall-graded anisotropic mesh | `h_perp` penalty scaling | no aspect-ratio instability |
+| Frozen mean | k advection/diffusion | conservative scalar transport | face balance and rates |
+| Frozen mean | ω advection/diffusion | positive transport variable | no invalid quadrature states |
+| Frozen mean | source-only ODE | production/destruction equilibria | analytic/reference equilibrium |
+| Frozen mean | cross diffusion | gradient coupling and regularization | manufactured/source-balance check |
+| Frozen mean | RK stages | positivity and timestep restriction | minimum k/ω history and limiter counts |
+| Frozen mean | point-implicit/implicit | stiff source robustness | nonlinear convergence and cost |
+| Coupled | uniform free stream | constant-state preservation | machine-level residual where applicable |
+| Coupled | periodic box | conservation of mean and turbulence quantities | global integral history |
+| Coupled | μ_t→0 | laminar compatibility | comparison with current Navier--Stokes |
+| Coupled | manufactured RANS/SST | full residual correctness | h/p rates for all state components |
+| Coupled | face orientation/order permutations | assembly invariance | identical residuals within tolerance |
+| Validation | turbulent channel | velocity, k, ω, wall shear, y+ | mesh/p/timestep study |
+| Validation | zero-pressure-gradient flat plate | Cf and boundary-layer thickness | reference-data comparison |
+| Validation | adverse pressure gradient/separation | separation and reattachment | refinement and wall-data sensitivity |
+| Validation | compressible boundary layer/shock interaction | compressibility and energy coupling | only after low-speed gates pass |
+
+Every validation run must record mesh, polynomial degree, wall resolution, boundary
+values, nondimensionalization, timestep strategy, limiter/clipping counts, residual
+history, and reference data source.
+
+## Go/no-go criteria
+
+Proceed to a production-quality SST implementation only if:
+
+- the normative model and energy convention are fixed;
+- scalar SIPG diffusion passes manufactured, conservation, coefficient-jump, and
+  anisotropic-penalty tests;
+- k/ω remain positive through quadrature evaluation and time-integration stages;
+- wall and far-field conditions are reproducible and documented;
+- source stiffness is handled by a documented integration strategy;
+- coupled residuals preserve the required conservation properties;
+- the existing four-variable regression suite remains unchanged and passing;
+- channel and flat-plate cases show consistent h/p and wall-resolution behavior.
+
+Stop or redesign if stability requires arbitrary clipping, if ω or k repeatedly becomes
+negative at valid input states, if SIPG penalties have no defensible coefficient/mesh
+bound, if wall states depend on undocumented ghost conventions, or if energy coupling
+cannot be made dimensionally consistent.
+
+## References
+
+1. F. R. Menter, “Two-Equation Eddy-Viscosity Turbulence Models for Engineering
+   Applications,” *AIAA Journal* 32 (1994), 1598–1605. NASA-hosted copy:
+   [https://ntrs.nasa.gov/api/citations/20200002666/downloads/20200002666.pdf](https://ntrs.nasa.gov/api/citations/20200002666/downloads/20200002666.pdf)
+   DOI: [10.2514/3.12149](https://doi.org/10.2514/3.12149).
+
+2. NASA, “SST Two-Equation Model,” *Turbulence Modeling Resource*, describing the
+   Menter SST model classification, blending, and eddy-viscosity limiter:
+   [https://ntrs.nasa.gov/api/citations/19970017828/downloads/19970017828.pdf](https://ntrs.nasa.gov/api/citations/19970017828/downloads/19970017828.pdf).
+
+3. F. Bassi, A. Crivellini, S. Rebay, and M. Savini, “Discontinuous Galerkin solution
+   of the Reynolds-averaged Navier–Stokes and k–ω turbulence model equations,”
+   *Computers & Fluids* 34 (2005), 507–540. DOI:
+   [10.1016/j.compfluid.2003.08.004](https://doi.org/10.1016/j.compfluid.2003.08.004).
+   The abstract explicitly describes DG space discretization and implicit integration
+   for compressible RANS coupled with k–ω equations.
+
+4. Y. Xie, X. Deng, and H. Zhang, “Turbulence simulations with an improved interior
+   penalty discontinuous Galerkin method and SST k-ω model,” *Computers & Fluids* 263
+   (2023), 105967. DOI:
+   [10.1016/j.compfluid.2023.105967](https://doi.org/10.1016/j.compfluid.2023.105967).
+   Its abstract is particularly relevant to this plan because it reports IPDG/SST
+   simulations while describing a hybrid finite-volume treatment for the SST model to
+   address instability.
+
+5. M. A. H. Darwish and A. Abdel-Wahab, “On Boundary-Value Problems for RANS Equations
+   and Two-Equation Turbulence Models,” *Journal of Scientific Computing* 86 (2021).
+   [https://link.springer.com/article/10.1007/s10915-020-01323-9](https://link.springer.com/article/10.1007/s10915-020-01323-9).
+   The paper gives explicit SST transport/source structures, discusses wall and far-field
+   boundary behavior, and analyzes logarithmic variable substitutions and positivity.
+
+6. F. Bassi, A. Crivellini, S. Rebay, and M. Savini, “A parallel, high-order
+   discontinuous Galerkin code for laminar and turbulent flows,” *Computers & Fluids*
+   36 (2007), 1013–1032. DOI:
+   [10.1016/j.compfluid.2007.01.005](https://doi.org/10.1016/j.compfluid.2007.01.005).
+   This is supporting evidence that high-order DG RANS implementations have been used
+   with two-equation turbulence closures, while not being the normative SST equation
+   source.
+
+7. E. Burman and P. Hansbo, “Interior-penalty-stabilized linear finite element methods
+   for the incompressible Navier–Stokes equations,” and related SIPG penalty analyses
+   should be supplemented by a project-specific variable-coefficient coercivity review.
+   For a directly relevant penalty-parameter reference, see “Estimation of penalty
+   parameters for symmetric interior penalty Galerkin methods,” *Journal of
+   Computational and Applied Mathematics* (2007), DOI:
+   [10.1016/j.cam.2006.08.029](https://doi.org/10.1016/j.cam.2006.08.029).
+
+## Scope and change-control rules
+
+- This document is research planning only; it does not add SST, k–ω, turbulence, or
+  example code.
+- Existing four-variable source, CMake, test, and documentation files are intentionally
+  unchanged by this research task.
+- No examples are required for the research gates; dedicated verification tests must
+  precede any future example.
+- Each future implementation gate should be a separately reviewable commit and must
+  preserve the current four-variable regression baseline.
