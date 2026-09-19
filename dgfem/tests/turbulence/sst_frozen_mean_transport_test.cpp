@@ -28,6 +28,12 @@ SSTFrozenMeanTransport::MeanField constant_mean() {
         return SSTFrozenMeanTransportFields{1.0, Vec2{0.0, 0.0}, 1.0e-3, 0.1, 0.0, 0.0};
     };
 }
+
+SSTFrozenMeanTransport::MeanField advecting_mean() {
+    return [](const Vec2&) {
+        return SSTFrozenMeanTransportFields{1.0, Vec2{1.0, 0.0}, 1.0e-3, 0.1, 0.0, 0.0};
+    };
+}
 }  // namespace
 
 TEST(SSTFrozenMeanTransportTest, SourceOnlyVolumeResidualUsesBothSSTEquations) {
@@ -88,4 +94,31 @@ TEST(SSTFrozenMeanTransportTest, RejectsInvalidReconstructedTurbulenceState) {
     EXPECT_THROW(SSTFrozenMeanTransport{}.compute_volume_residual(
                      mesh->get_element_data(0), mesh->get_dg_space(), k, omega, constant_mean()),
                  std::invalid_argument);
+}
+
+TEST(SSTFrozenMeanTransportTest, InteriorFaceConservesConstantTransportState) {
+    try {
+        gmsh::clear();
+        gmsh::finalize();
+    } catch (...) {}
+    gmsh::initialize();
+    auto mesh = MeshCreator::create_rectangular_mesh(0.5, false, 0.0, 1.0, 0.0, 1.0);
+    mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 1));
+
+    const auto& face = mesh->get_interior_faces().front();
+    const int n_basis = mesh->get_dg_space()->get_basis()->get_n_basis();
+    DView1 k_L("k_L", n_basis);
+    DView1 omega_L("omega_L", n_basis);
+    DView1 k_R("k_R", n_basis);
+    DView1 omega_R("omega_R", n_basis);
+    k_L[0] = k_R[0] = 0.04;
+    omega_L[0] = omega_R[0] = 2.0;
+
+    const auto residual = SSTFrozenMeanTransport{}.compute_interior_face_residual(
+        face.elem_L, face.face_L, face.elem_R, face.face_R, mesh, k_L, omega_L, k_R, omega_R,
+        advecting_mean(), face.permutation);
+    EXPECT_NEAR(residual.turbulent_kinetic_energy_L[0] + residual.turbulent_kinetic_energy_R[0],
+                0.0, 1e-12);
+    EXPECT_NEAR(residual.specific_dissipation_rate_L[0] + residual.specific_dissipation_rate_R[0],
+                0.0, 1e-12);
 }

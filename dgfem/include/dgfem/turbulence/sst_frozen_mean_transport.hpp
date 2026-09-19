@@ -13,6 +13,7 @@
 
 namespace dgfem {
 
+class DGMesh;
 class DGSpace;
 
 /** Frozen mean quantities supplied at a physical quadrature point. */
@@ -30,6 +31,13 @@ struct SSTFrozenMeanVolumeResidual {
     DView1 specific_dissipation_rate;
 };
 
+struct SSTFrozenMeanFaceResidual {
+    DView1 turbulent_kinetic_energy_L;
+    DView1 turbulent_kinetic_energy_R;
+    DView1 specific_dissipation_rate_L;
+    DView1 specific_dissipation_rate_R;
+};
+
 /**
  * @brief Computes the state-dependent volume and mass operators for frozen-mean k/omega.
  *
@@ -45,6 +53,8 @@ class SSTFrozenMeanTransport {
 public:
     using MeanField = std::function<SSTFrozenMeanTransportFields(const Vec2&)>;
 
+    explicit SSTFrozenMeanTransport(double penalty_prefactor = 10.0);
+
     [[nodiscard]] SSTFrozenMeanVolumeResidual
     compute_volume_residual(const ElementData& elem_data, std::shared_ptr<DGSpace> dg_space,
                             const DView1& turbulent_kinetic_energy_coefficients,
@@ -55,8 +65,15 @@ public:
                                                                 std::shared_ptr<DGSpace> dg_space,
                                                                 const MeanField& mean_field) const;
 
+    [[nodiscard]] SSTFrozenMeanFaceResidual compute_interior_face_residual(
+        int elem_L, int face_L, int elem_R, int face_R, std::shared_ptr<DGMesh> mesh,
+        const DView1& turbulent_kinetic_energy_L, const DView1& specific_dissipation_rate_L,
+        const DView1& turbulent_kinetic_energy_R, const DView1& specific_dissipation_rate_R,
+        const MeanField& mean_field, const IView1& permutation = IView1()) const;
+
 private:
     SSTFrozenMeanModel model_;
+    double penalty_prefactor_;
 };
 
 }  // namespace dgfem

@@ -5,6 +5,7 @@
 
 #include "dgfem/turbulence/sst_frozen_mean_transport.hpp"
 
+#include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
 
 #include <cmath>
@@ -12,6 +13,13 @@
 #include <stdexcept>
 
 namespace dgfem {
+
+SSTFrozenMeanTransport::SSTFrozenMeanTransport(double penalty_prefactor)
+    : penalty_prefactor_(penalty_prefactor) {
+    if (!std::isfinite(penalty_prefactor_) || penalty_prefactor_ <= 0.0) {
+        throw std::invalid_argument("SST SIPG penalty prefactor must be positive");
+    }
+}
 
 SSTFrozenMeanVolumeResidual SSTFrozenMeanTransport::compute_volume_residual(
     const ElementData& elem_data, std::shared_ptr<DGSpace> dg_space,
@@ -107,6 +115,149 @@ SSTFrozenMeanTransport::compute_density_weighted_mass_integral(const ElementData
         }
     }
     return mass;
+}
+
+SSTFrozenMeanFaceResidual SSTFrozenMeanTransport::compute_interior_face_residual(
+    int elem_L, int face_L, int elem_R, int face_R, std::shared_ptr<DGMesh> mesh,
+    const DView1& turbulent_kinetic_energy_L, const DView1& specific_dissipation_rate_L,
+    const DView1& turbulent_kinetic_energy_R, const DView1& specific_dissipation_rate_R,
+    const MeanField& mean_field, const IView1& permutation) const {
+    if (!mesh || !mesh->get_dg_space() || !mean_field) {
+        throw std::invalid_argument("SST face residual requires a mesh, space, and mean field");
+    }
+    auto dg_space = mesh->get_dg_space();
+    const int n_basis = dg_space->get_basis()->get_n_basis();
+    for (const DView1& coefficients : {turbulent_kinetic_energy_L, specific_dissipation_rate_L,
+                                       turbulent_kinetic_energy_R, specific_dissipation_rate_R}) {
+        if (static_cast<int>(coefficients.extent(0)) != n_basis) {
+            throw std::invalid_argument("SST face coefficient vectors do not match the DG basis");
+        }
+    }
+
+    SSTFrozenMeanFaceResidual residual{
+        DView1("sst_k_face_residual_L", n_basis), DView1("sst_k_face_residual_R", n_basis),
+        DView1("sst_omega_face_residual_L", n_basis), DView1("sst_omega_face_residual_R", n_basis)};
+    const auto& face_data_L = mesh->get_face_data(elem_L, face_L);
+    const auto& face_data_R = mesh->get_face_data(elem_R, face_R);
+    const Vec2 normal = to_vec2(face_data_L.normal);
+    const double face_length = scalar_of(face_data_L.length);
+    const double h_L = scalar_of(face_data_L.h_perp);
+    const double h_R = scalar_of(face_data_R.h_perp);
+    const auto& phi_face = dg_space->get_face_basis_values();
+    const DView2& phi_L = phi_face[face_L];
+    const DView2& phi_R_raw = phi_face[face_R];
+    const DView1& weights = dg_space->get_face_quad()->weights;
+    const int p = dg_space->get_order();
+    const int n_quad = weights.extent(0);
+
+    for (int q = 0; q < n_quad; ++q) {
+        const int source_q = permutation.extent(0) > 0 ? permutation(q) : q;
+        const Vec2 x_L = row2(face_data_L.quad_points, q);
+        const Vec2 x_R = row2(face_data_R.quad_points, source_q);
+        const auto fields_L = mean_field(x_L);
+        const auto fields_R = mean_field(x_R);
+        const auto& grad_L = face_data_L.dphi_dx_face;
+        const auto& grad_R = face_data_R.dphi_dx_face;
+
+        double k_L = 0.0;
+        double omega_L = 0.0;
+        double k_R = 0.0;
+        double omega_R = 0.0;
+        Vec2 grad_k_L{0.0, 0.0};
+        Vec2 grad_omega_L{0.0, 0.0};
+        Vec2 grad_k_R{0.0, 0.0};
+        Vec2 grad_omega_R{0.0, 0.0};
+        for (int j = 0; j < n_basis; ++j) {
+            const double phi_L_j = phi_L(q, j);
+            const double phi_R_j = phi_R_raw(source_q, j);
+            k_L += turbulent_kinetic_energy_L[j] * phi_L_j;
+            omega_L += specific_dissipation_rate_L[j] * phi_L_j;
+            k_R += turbulent_kinetic_energy_R[j] * phi_R_j;
+            omega_R += specific_dissipation_rate_R[j] * phi_R_j;
+            grad_k_L += turbulent_kinetic_energy_L[j] * row2(grad_L, q * n_basis + j);
+            grad_omega_L += specific_dissipation_rate_L[j] * row2(grad_L, q * n_basis + j);
+            grad_k_R += turbulent_kinetic_energy_R[j] * row2(grad_R, source_q * n_basis + j);
+            grad_omega_R += specific_dissipation_rate_R[j] * row2(grad_R, source_q * n_basis + j);
+        }
+
+        SSTFrozenMeanState state_L;
+        state_L.density = fields_L.density;
+        state_L.turbulent_kinetic_energy = k_L;
+        state_L.specific_dissipation_rate = omega_L;
+        state_L.molecular_viscosity = fields_L.molecular_viscosity;
+        state_L.wall_distance = fields_L.wall_distance;
+        state_L.strain_rate = fields_L.strain_rate;
+        state_L.vorticity = fields_L.vorticity;
+        state_L.grad_turbulent_kinetic_energy = grad_k_L;
+        state_L.grad_specific_dissipation_rate = grad_omega_L;
+        SSTFrozenMeanState state_R = state_L;
+        state_R.density = fields_R.density;
+        state_R.turbulent_kinetic_energy = k_R;
+        state_R.specific_dissipation_rate = omega_R;
+        state_R.molecular_viscosity = fields_R.molecular_viscosity;
+        state_R.wall_distance = fields_R.wall_distance;
+        state_R.strain_rate = fields_R.strain_rate;
+        state_R.vorticity = fields_R.vorticity;
+        state_R.grad_turbulent_kinetic_energy = grad_k_R;
+        state_R.grad_specific_dissipation_rate = grad_omega_R;
+        const auto evaluation_L = model_.evaluate(state_L);
+        const auto evaluation_R = model_.evaluate(state_R);
+        const double penalty_k = penalty_prefactor_ * (p + 1) * (p + 1) *
+                                 std::max(evaluation_L.coefficients.diffusion_k / h_L,
+                                          evaluation_R.coefficients.diffusion_k / h_R);
+        const double penalty_omega = penalty_prefactor_ * (p + 1) * (p + 1) *
+                                     std::max(evaluation_L.coefficients.diffusion_omega / h_L,
+                                              evaluation_R.coefficients.diffusion_omega / h_R);
+        const double beta_n = dot(0.5 * (fields_L.velocity + fields_R.velocity), normal);
+        const double weight = weights[q] * face_length * 0.5;
+        const double flux_k_L = evaluation_L.coefficients.diffusion_k * dot(grad_k_L, normal);
+        const double flux_k_R = evaluation_R.coefficients.diffusion_k * dot(grad_k_R, normal);
+        const double flux_omega_L =
+            evaluation_L.coefficients.diffusion_omega * dot(grad_omega_L, normal);
+        const double flux_omega_R =
+            evaluation_R.coefficients.diffusion_omega * dot(grad_omega_R, normal);
+
+        for (int i = 0; i < n_basis; ++i) {
+            const double v_L = phi_L(q, i);
+            const double v_R = phi_R_raw(source_q, i);
+            const double test_flux_k_L =
+                evaluation_L.coefficients.diffusion_k * dot(row2(grad_L, q * n_basis + i), normal);
+            const double test_flux_k_R = evaluation_R.coefficients.diffusion_k *
+                                         dot(row2(grad_R, source_q * n_basis + i), normal);
+            const double test_flux_omega_L = evaluation_L.coefficients.diffusion_omega *
+                                             dot(row2(grad_L, q * n_basis + i), normal);
+            const double test_flux_omega_R = evaluation_R.coefficients.diffusion_omega *
+                                             dot(row2(grad_R, source_q * n_basis + i), normal);
+
+            residual.turbulent_kinetic_energy_L[i] +=
+                weight * (-0.5 * v_L * (flux_k_L + flux_k_R) + 0.5 * test_flux_k_L * (k_R - k_L) +
+                          penalty_k * v_L * (k_L - k_R));
+            residual.turbulent_kinetic_energy_R[i] +=
+                weight * (0.5 * v_R * (flux_k_L + flux_k_R) + 0.5 * test_flux_k_R * (k_R - k_L) -
+                          penalty_k * v_R * (k_L - k_R));
+            residual.specific_dissipation_rate_L[i] +=
+                weight * (-0.5 * v_L * (flux_omega_L + flux_omega_R) +
+                          0.5 * test_flux_omega_L * (omega_R - omega_L) +
+                          penalty_omega * v_L * (omega_L - omega_R));
+            residual.specific_dissipation_rate_R[i] +=
+                weight * (0.5 * v_R * (flux_omega_L + flux_omega_R) +
+                          0.5 * test_flux_omega_R * (omega_R - omega_L) -
+                          penalty_omega * v_R * (omega_L - omega_R));
+
+            if (beta_n >= 0.0) {
+                residual.turbulent_kinetic_energy_L[i] += weight * beta_n * v_L * k_L;
+                residual.turbulent_kinetic_energy_R[i] -= weight * beta_n * v_R * k_L;
+                residual.specific_dissipation_rate_L[i] += weight * beta_n * v_L * omega_L;
+                residual.specific_dissipation_rate_R[i] -= weight * beta_n * v_R * omega_L;
+            } else {
+                residual.turbulent_kinetic_energy_L[i] += weight * beta_n * v_L * k_R;
+                residual.turbulent_kinetic_energy_R[i] -= weight * beta_n * v_R * k_R;
+                residual.specific_dissipation_rate_L[i] += weight * beta_n * v_L * omega_R;
+                residual.specific_dissipation_rate_R[i] -= weight * beta_n * v_R * omega_R;
+            }
+        }
+    }
+    return residual;
 }
 
 }  // namespace dgfem
