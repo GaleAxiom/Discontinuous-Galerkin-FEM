@@ -1,0 +1,196 @@
+# Baseline SST model specification
+
+This document closes the model-definition gate for the first frozen-mean SST
+prototype. It deliberately fixes one model variant before any `k`/`omega` source
+implementation is added. The existing four-variable Euler/Navier--Stokes path is
+unchanged.
+
+## Selected scope
+
+The prototype uses the standard Menter SST (k)--\(\omega\) closure in its
+conservative transport form, with these exclusions:
+
+- no transition, curvature, buoyancy, or compressibility correction;
+- no freestream sustaining terms;
+- wall-resolved variables, not wall functions;
+- dimensional variables inside the model evaluator;
+- the 2D mean-flow strain/vorticity supplied by the caller;
+- source terms evaluated explicitly at first, with point-implicit treatment deferred
+  to the robustness gate.
+
+The selected baseline follows the NASA Turbulence Modeling Resource presentation of
+the Menter SST model and the 2003 SST coefficient set. The original 1994 variant and
+later corrections are comparison models, not implicit defaults.
+
+## State and energy convention
+
+The future coupled state is
+
+\[
+U_6=(\rho,\rho u,\rho v,\rho E,\rho k,\rho\omega).
+\]
+
+The stored \(\rho E\) is mean-flow total energy and excludes \(\rho k\). The first
+coupling therefore preserves the current four-variable energy convention; adding
+turbulent kinetic energy to \(\rho E\) would require a separate conservative energy
+exchange design.
+
+The turbulence variables must satisfy
+
+\[
+\rho>0,\qquad k>0,\qquad \omega>0,\qquad d>0,\qquad \mu>0.
+\]
+
+The prototype evaluates formulas only on admissible states. It does not silently
+clip a negative state. A later positivity policy must report every limiter or
+regularization activation.
+
+## Strong form
+
+For frozen mean density \(\rho\), velocity \(\boldsymbol u\), molecular viscosity
+\(\mu\), and wall distance \(d\), define
+
+\[
+\partial_t(\rho k)+\nabla\cdot(\rho\boldsymbol u k)
+ = \nabla\cdot(\Gamma_k\nabla k)+P_k-\beta^*\rho k\omega,
+\]
+
+\[
+\partial_t(\rho\omega)+\nabla\cdot(\rho\boldsymbol u\omega)
+ = \nabla\cdot(\Gamma_\omega\nabla\omega)
+   +P_\omega-\beta\rho\omega^2+D_{\omega k},
+\]
+
+with
+
+\[
+\Gamma_k=\mu+\sigma_k\mu_t,\qquad
+\Gamma_\omega=\mu+\sigma_\omega\mu_t,
+\]
+
+\[
+P_\omega=\gamma\frac{\rho}{\mu_t}P_k,
+\qquad
+D_{\omega k}=2(1-F_1)\rho\sigma_{\omega2}
+\frac{\nabla k\cdot\nabla\omega}{\omega}.
+\]
+
+The first source implementation uses the bounded production
+
+\[
+P_k=\min\left(P_k^{\rm raw},10\beta^*\rho k\omega\right),
+\]
+
+where the frozen-mean evaluator supplies the selected stress-production convention.
+For the initial incompressible verification cases,
+
+\[
+P_k^{\rm raw}=2\mu_t S_{ij}S_{ij}.
+\]
+
+The compressible stress/pressure-dilatation extension is explicitly out of scope for
+the first frozen-mean gate.
+
+## Blending and eddy viscosity
+
+For any coefficient \(\varphi\) in the coefficient table,
+
+\[
+\varphi=F_1\varphi_1+(1-F_1)\varphi_2.
+\]
+
+Use
+
+\[
+F_1=\tanh(\operatorname{arg}_1^4),\qquad
+F_2=\tanh(\operatorname{arg}_2^2),
+\]
+
+\[
+\operatorname{arg}_1=\min\left[
+\max\left(\frac{\sqrt{k}}{\beta^*\omega d},
+           \frac{500\nu}{d^2\omega}\right),
+\frac{4\rho\sigma_{\omega2}k}{C_{D,k\omega}d^2}
+\right],
+\]
+
+\[
+\operatorname{arg}_2=\max\left[
+\frac{2\sqrt{k}}{\beta^*\omega d},
+\frac{500\nu}{d^2\omega}
+\right],
+\qquad \nu=\frac{\mu}{\rho},
+\]
+
+\[
+C_{D,k\omega}=\max\left(
+2\rho\sigma_{\omega2}\frac{\nabla k\cdot\nabla\omega}{\omega},
+10^{-20}\right).
+\]
+
+The eddy viscosity is
+
+\[
+\mu_t=\frac{\rho a_1 k}
+{\max(a_1\omega,\Omega F_2)},
+\]
+
+where \(\Omega\) is the supplied vorticity magnitude. The denominator floor and
+the wall-distance floor are implementation parameters, not model constants; their
+values must be recorded in diagnostics and tests.
+
+## Coefficients
+
+| coefficient | inner set (1) | outer set (2) |
+|---|---:|---:|
+| \(\sigma_k\) | 0.85 | 1.00 |
+| \(\sigma_\omega\) | 0.50 | 0.856 |
+| \(\beta\) | 0.075 | 0.0828 |
+| \(\gamma\) | 5/9 | 0.44 |
+
+The shared constants are
+
+\[
+\beta^*=0.09,\qquad a_1=0.31.
+\]
+
+## Boundary data contract
+
+The frozen-mean boundary API must distinguish transport data from diffusive data:
+
+| boundary | \(k\) | \(\omega\) | first prototype |
+|---|---|---|---|
+| no-slip wall | limiting wall value, \(k=0\) in the resolved idealization | wall-distance/viscous-limit value from the selected reference | weak scalar SIPG data, with positive regularized evaluator input |
+| inflow/far field | prescribed from turbulence intensity and length scale | prescribed from turbulence intensity and length scale | scalar upwind inflow plus SIPG trace |
+| outflow | extrapolated | extrapolated | scalar upwind outflow plus natural diffusion |
+| periodic | periodic trace | periodic trace | paired conservative face assembly |
+
+The exact finite wall value used for \(\omega\), and the treatment of the singular
+limit at \(k=0\), remain explicit inputs to the wall-boundary implementation. They
+must not be inferred from a generic scalar Dirichlet callback.
+
+## Verification gates
+
+Before coupling to the mean flow, the model evaluator must pass:
+
+1. coefficient-table and blending-function value tests;
+2. positivity/admissibility rejection tests for \(\rho,k,\omega,d,\mu\);
+3. source-only production/destruction equilibrium tests;
+4. zero-gradient cross-diffusion reduction;
+5. manufactured frozen-mean transport tests using the scalar SIPG layer;
+6. h/p refinement and face-orientation invariance tests;
+7. minimum-value and regularization-activation diagnostics for every time stage.
+
+No coupled SST implementation should be merged until these tests pass and the existing
+four-variable regression suite remains green.
+
+## References
+
+- F. R. Menter, “Two-Equation Eddy-Viscosity Turbulence Models for Engineering
+  Applications,” AIAA Journal 32 (1994), DOI
+  [10.2514/3.12149](https://doi.org/10.2514/3.12149).
+- NASA Turbulence Modeling Resource, “SST Two-Equation Model,”
+  [NASA technical report](https://ntrs.nasa.gov/api/citations/19970017828/downloads/19970017828.pdf).
+- NASA, *Solving Two-Equation Turbulence Models With a Perspective on Solving
+  Transport Equations*, [NASA/TM-2021-0016636](https://ntrs.nasa.gov/api/citations/20210016636/downloads/NASA-TM-20210016636-final%20updated.pdf).
+
