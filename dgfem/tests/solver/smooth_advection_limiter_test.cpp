@@ -33,11 +33,11 @@
 #include <cmath>
 #include <dgfem/boundary/conditions.hpp>
 #include <dgfem/core/mesh.hpp>
-#include <dgfem/solver/dg_solver.hpp>
 #include <dgfem/eigensystems/euler_eigensystem.hpp>
 #include <dgfem/reconstruction/minmod_reconstruction.hpp>
 #include <dgfem/reconstruction/troubled_cell_indicator_base.hpp>
 #include <dgfem/reconstruction/weno_reconstruction.hpp>
+#include <dgfem/solver/dg_solver.hpp>
 #include <dgfem/utils/example_helpers.hpp>
 
 #include <memory>

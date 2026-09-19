@@ -4,8 +4,8 @@
 #include <dgfem/core/space.hpp>
 #include <dgfem/kokkos_math.hpp>
 #include <dgfem/solver/assembler.hpp>
-#include <dgfem/weak_forms/weak_form.hpp>
 #include <dgfem/utils/mesh_creation.hpp>
+#include <dgfem/weak_forms/weak_form.hpp>
 
 #include <stdexcept>
 
@@ -923,5 +923,100 @@ TEST(EulerWeakFormulationTest, RusanovFlux) {
     DynVec neg_flux = weak_form.rusanov_flux(U_R, U_L, neg_n);
     for (int i = 0; i < 4; ++i) {
         EXPECT_NEAR(flux[i], -neg_flux[i], 1e-12);
+    }
+}
+
+namespace {
+
+// Order-1 MonomialBasisTriangle has phi_0 == 1 (see the equivalent helper and comment in
+// navier_stokes_weak_formulation_test.cpp), so setting only the mode-0 coefficient to the raw
+// conserved state reproduces a spatially-constant field exactly.
+DView2 make_constant_euler_coeffs(int n_basis, const Vec4& conserved_state) {
+    DView2 coeffs("coeffs", n_basis, 4);
+    for (int v = 0; v < 4; ++v) {
+        coeffs(0, v) = conserved_state[v];
+    }
+    return coeffs;
+}
+
+}  // namespace
+
+TEST(EulerWeakFormulationTest, FreestreamPreservationHasZeroTotalElementResidual) {
+    // Classical "constant-state preservation" / freestream-preservation check for a DG flux
+    // discretization: a spatially uniform conserved state exactly satisfies the steady Euler
+    // equations (div(F) = 0 identically, since F is constant everywhere). By the standard DG
+    // integration-by-parts identity (F : grad(phi_i) - div(phi_i F) = -phi_i div(F)), this makes
+    // R_vol[elem] + (that element's signed contribution from every face touching it) exactly
+    // -integral(phi_i div(F)) = 0 for each element -- NOT each individual face term in
+    // isolation, which represents a real (generally nonzero) one-sided flux integral on its own.
+    // This is the manufactured/closed-form check the audit found missing for
+    // EulerWeakFormulation: the existing tests above only check RusanovFlux's own antisymmetry
+    // and the conserved/primitive round-trip, never an assembled residual against a known answer.
+    const double gamma = 1.4;
+    auto mesh = create_test_mesh();
+    auto space = std::make_shared<DGSpace>(mesh->get_element_type(), 1, "monomial");
+    mesh->initialize_dg_space(space, 4);
+
+    Vec4 uniform_primitive{1.0, 0.5, -0.25, 1.0};
+    Vec4 uniform_conserved = primitive_to_conserved(uniform_primitive, gamma);
+
+    auto far_field_bc =
+        std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, uniform_conserved);
+    for (const auto& [name, _] : mesh->get_boundary_tags()) {
+        mesh->set_boundary_condition_euler(name, far_field_bc);
+    }
+
+    EulerWeakFormulation weak_form(gamma);
+    int n_elements = mesh->get_n_elements();
+    int n_basis = space->get_basis()->get_n_basis();
+    std::vector<DView2> u_coeffs(n_elements);
+    for (int elem = 0; elem < n_elements; ++elem) {
+        u_coeffs[elem] = make_constant_euler_coeffs(n_basis, uniform_conserved);
+    }
+
+    std::vector<DView2> total_residual(n_elements);
+    for (int elem = 0; elem < n_elements; ++elem) {
+        const auto& elem_data = mesh->get_element_data(elem);
+        DView2 R_vol = weak_form.volume_residual(elem, u_coeffs[elem], elem_data, space);
+        total_residual[elem] = DView2("total_residual", n_basis, 4);
+        for (int i = 0; i < n_basis; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                total_residual[elem](i, j) = R_vol(i, j);
+            }
+        }
+    }
+
+    for (const auto& face : mesh->get_interior_faces()) {
+        const auto& face_data_L = mesh->get_element_face_data(face.elem_L, face.face_L);
+        const auto& face_data_R = mesh->get_element_face_data(face.elem_R, face.face_R);
+        auto [R_L, R_R] = weak_form.interior_face_residual(
+            face.elem_L, face.elem_R, u_coeffs[face.elem_L], u_coeffs[face.elem_R], face_data_L,
+            face_data_R, space, face.permutation);
+        for (int i = 0; i < n_basis; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                total_residual[face.elem_L](i, j) += R_L(i, j);
+                total_residual[face.elem_R](i, j) += R_R(i, j);
+            }
+        }
+    }
+
+    for (const auto& face : mesh->get_boundary_face_data()) {
+        const auto& face_data = mesh->get_element_face_data(face.elem_L, face.face_L);
+        auto R_bc = weak_form.boundary_face_residual(face.elem_L, u_coeffs[face.elem_L], face_data,
+                                                     face.bc_euler, space);
+        for (int i = 0; i < n_basis; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                total_residual[face.elem_L](i, j) += R_bc(i, j);
+            }
+        }
+    }
+
+    for (int elem = 0; elem < n_elements; ++elem) {
+        for (int i = 0; i < n_basis; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                EXPECT_NEAR(total_residual[elem](i, j), 0.0, 1e-11)
+                    << "elem=" << elem << " basis=" << i << " var=" << j;
+            }
+        }
     }
 }

@@ -11,8 +11,8 @@
 #include "dgfem/reference/elements.hpp"
 #include "dgfem/reference/mapping.hpp"
 #include "dgfem/solver/dg_solver.hpp"
-#include "dgfem/weak_forms/weak_form.hpp"
 #include "dgfem/utils/mesh_creation.hpp"
+#include "dgfem/weak_forms/weak_form.hpp"
 
 #include <Teuchos_LAPACK.hpp>
 #include <cmath>

@@ -2,8 +2,8 @@
  * @file implicit_euler_newton_time_integrator_test.cpp
  * @brief Unit tests for ImplicitEulerNewtonTimeIntegrator: pure synthetic DView2/lambda inputs,
  * no mesh/solver needed, mirroring point_implicit_time_integrator_test.cpp's style. Tests 3-4
- * specifically regression-test the failure mode (an FD probe or an accepted Newton step driving
- * a near-zero-bounded turbulence-like variable, e.g. Spalart-Allmaras's nu_tilde, unphysical)
+ * specifically regression-test the failure mode of an FD probe or accepted Newton step driving
+ * a near-zero-bounded state variable unphysical
  * that killed a prior, reverted attempt at this integrator -- see the design plan's Context.
  */
 
@@ -89,9 +89,9 @@ TEST(ImplicitEulerNewtonTimeIntegratorTest, ConvergesLinearImplicitSystemInVeryF
 }
 
 TEST(ImplicitEulerNewtonTimeIntegratorTest,
-     FdProbeNeverEvaluatesResidualAtInfeasibleTurbulenceState) {
-    // Core regression test: var 1 starts at a near-zero value, mimicking Spalart-Allmaras's
-    // nu_tilde right at the wall BC. max_physical_step enforces var1 >= 0. rhs_func asserts
+     FdProbeNeverEvaluatesResidualAtInfeasibleState) {
+    // Core regression test: var 1 starts at a near-zero value. max_physical_step enforces
+    // var1 >= 0. rhs_func asserts
     // (via a captured flag) that it is NEVER called with var1 < 0 -- neither by the FD probe nor
     // by the line search's trial evaluations.
     ImplicitEulerNewtonTimeIntegrator integrator;

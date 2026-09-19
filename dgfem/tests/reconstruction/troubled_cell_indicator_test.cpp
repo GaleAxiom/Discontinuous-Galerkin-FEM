@@ -4,10 +4,10 @@
  * PerssonPeraireIndicator).
  */
 
+#include <dgfem/connectivity/neighbor_connectivity.hpp>
+#include <dgfem/eigensystems/euler_eigensystem.hpp>
 #include <dgfem/kokkos_math.hpp>
 #include <dgfem/reconstruction/basis_mode_map.hpp>
-#include <dgfem/eigensystems/euler_eigensystem.hpp>
-#include <dgfem/connectivity/neighbor_connectivity.hpp>
 #include <dgfem/reconstruction/persson_peraire_indicator.hpp>
 #include <dgfem/reconstruction/troubled_cell_indicator_base.hpp>
 

@@ -4,9 +4,9 @@
  * the troubled-cell indicator / reconstruction technique hierarchy.
  */
 
+#include <dgfem/connectivity/neighbor_connectivity.hpp>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
-#include <dgfem/connectivity/neighbor_connectivity.hpp>
 #include <dgfem/utils/mesh_creation.hpp>
 
 #include <gmsh.h>

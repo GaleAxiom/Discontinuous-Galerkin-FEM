@@ -8,12 +8,12 @@
 #include <dgfem/boundary/conditions.hpp>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
+#include <dgfem/eigensystems/euler_eigensystem.hpp>
 #include <dgfem/kokkos_math.hpp>
 #include <dgfem/reconstruction/basis_mode_map.hpp>
-#include <dgfem/solver/dg_solver.hpp>
-#include <dgfem/eigensystems/euler_eigensystem.hpp>
 #include <dgfem/reconstruction/minmod_reconstruction.hpp>
 #include <dgfem/reconstruction/troubled_cell_indicator_base.hpp>
+#include <dgfem/solver/dg_solver.hpp>
 #include <dgfem/utils/mesh_creation.hpp>
 
 #include <memory>

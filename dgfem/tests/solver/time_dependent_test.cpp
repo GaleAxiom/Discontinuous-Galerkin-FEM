@@ -16,6 +16,63 @@
 
 using namespace dgfem;
 
+namespace {
+
+// Evaluates a projected AdvectionDGSolver DOF vector (Tpetra layout: global index =
+// elem * n_basis + i, confirmed in advection_solver.cpp's mass-matrix-block assembly) at every
+// volume quadrature point and returns the maximum pointwise deviation from `expected`. Used to
+// check an exact constant solution, not to measure convergence order, so a max-norm (not L2) is
+// the right check here.
+double max_pointwise_error_vs_constant(const std::shared_ptr<DGMesh>& mesh,
+                                       const Teuchos::RCP<const TpetraMultiVector>& sol,
+                                       double expected) {
+    auto space = mesh->get_dg_space();
+    const auto& phi = space->get_volume_basis_values();
+    const auto& quad_pts = space->get_volume_quad()->points;
+    int n_basis = space->get_basis()->get_n_basis();
+
+    auto view = sol->getLocalViewHost(Tpetra::Access::ReadOnly);
+
+    double max_err = 0.0;
+    for (int elem = 0; elem < mesh->get_n_elements(); ++elem) {
+        for (int q = 0; q < static_cast<int>(quad_pts.extent(0)); ++q) {
+            double u_num = 0.0;
+            for (int i = 0; i < n_basis; ++i) {
+                u_num += view(elem * n_basis + i, 0) * phi(q, i);
+            }
+            max_err = std::max(max_err, std::abs(u_num - expected));
+        }
+    }
+    return max_err;
+}
+
+// Total mass (integral of u over the domain) of a projected AdvectionDGSolver DOF vector.
+double total_mass(const std::shared_ptr<DGMesh>& mesh,
+                  const Teuchos::RCP<const TpetraMultiVector>& sol) {
+    auto space = mesh->get_dg_space();
+    const auto& phi = space->get_volume_basis_values();
+    const auto& quad_wts = space->get_volume_quad()->weights;
+    int n_basis = space->get_basis()->get_n_basis();
+
+    auto view = sol->getLocalViewHost(Tpetra::Access::ReadOnly);
+
+    double mass = 0.0;
+    for (int elem = 0; elem < mesh->get_n_elements(); ++elem) {
+        const auto& elem_data = mesh->get_element_data(elem);
+        const DView2& J_det = elem_data.J_det_vol;
+        for (int q = 0; q < static_cast<int>(quad_wts.size()); ++q) {
+            double u_num = 0.0;
+            for (int i = 0; i < n_basis; ++i) {
+                u_num += view(elem * n_basis + i, 0) * phi(q, i);
+            }
+            mass += u_num * quad_wts(q) * std::abs(J_det(q, 0));
+        }
+    }
+    return mass;
+}
+
+}  // namespace
+
 class TimeDependentSolverTest : public ::testing::Test {
 protected:
     void SetUp() override { MeshCreator::initialize_gmsh(); }
@@ -23,66 +80,67 @@ protected:
     void TearDown() override { MeshCreator::finalize_gmsh(); }
 };
 
-TEST_F(TimeDependentSolverTest, AdvectionTimeSteppingStability) {
-    // Test time stepping stability for advection equation
-    // ∂u/∂t + v·∇u = 0
-
+TEST_F(TimeDependentSolverTest, AdvectionSolvePreservesUniformFieldExactly) {
+    // A spatially uniform field satisfies d/dt(u) + v . grad(u) = 0 trivially (grad(u) = 0), so
+    // the exact solution is u(x, t) = u0 for all time -- with a boundary value matching the IC,
+    // this exercises the FULL AdvectionDGSolver::solve() pipeline (L2 projection, operator
+    // assembly, SSP-RK3 time stepping, boundary flux) against a closed-form answer. The previous
+    // version of this test never called solve() at all -- it just re-checked a static local
+    // array's unchanging norm inside an empty loop.
     double h = 0.1;
     auto mesh = MeshCreator::create_rectangular_mesh(h, true, 0.0, 1.0, 0.0, 1.0);
     auto dg_space = std::make_shared<DGSpace>("triangle", 1);
     mesh->initialize_dg_space(dg_space, 1);
 
-    // Velocity field
     Vec2 velocity{1.0, 0.0};
+    AdvectionDGSolver solver(mesh, velocity);
 
-    // Initial condition: Gaussian pulse
-    auto initial_condition = [](const Vec2& x) -> double {
-        double x0 = 0.5, y0 = 0.5;
-        double sigma = 0.1;
-        return std::exp(-((x[0] - x0) * (x[0] - x0) + (x[1] - y0) * (x[1] - y0)) /
-                        (2 * sigma * sigma));
-    };
+    const double u0 = 1.0;
+    auto initial_condition = [u0](const Vec2&) { return u0; };
+    auto bc = make_dirichlet_bc(u0);
 
-    // Set up initial solution by L2 projection
-    int n_dofs = mesh->get_n_elements() * dg_space->get_basis()->get_n_basis();
-    DView1 u_n = DView1("u_n", n_dofs);
-
-    // Simple initialization - set first DOF of each element to 1
-    for (int elem_id = 0; elem_id < mesh->get_n_elements(); ++elem_id) {
-        int offset = elem_id * dg_space->get_basis()->get_n_basis();
-        u_n[offset] = 1.0;  // Simplified IC for testing
-    }
-
-    // Time stepping parameters
-    double dx = h;
     double v_max = norm(velocity);
-    double CFL = 0.5;
-    double dt = CFL * dx / v_max;  // CFL condition
-    double T_final = 0.5;
-    int n_steps = static_cast<int>(T_final / dt);
+    double dt = 0.4 * h / v_max;
+    double T_final = 10.0 * dt;
 
-    // Assemble mass and advection matrices
-    auto weak_form = std::make_shared<AdvectionWeakFormulation>(velocity);
-    auto assembler = std::make_shared<DGAssembler>(mesh, weak_form);
+    auto solutions = solver.solve(initial_condition, T_final, dt, bc, /*save_every=*/1000);
+    ASSERT_FALSE(solutions.empty());
 
-    auto M = assembler->assemble_mass_matrix();
-    // Would need advection operator assembly here
+    double err = max_pointwise_error_vs_constant(mesh, solutions.back(), u0);
+    EXPECT_LT(err, 1e-9) << "A uniform field should be transported exactly (up to roundoff) by "
+                            "the advection solver";
+}
 
-    // For now, just test that solution remains bounded
-    double initial_norm = norm(u_n);
-    EXPECT_GT(initial_norm, 0.0) << "Initial condition should be non-zero";
+TEST_F(TimeDependentSolverTest, AdvectionSolveConservesMassWithMatchedBoundaryValue) {
+    // With the inflow boundary value matching the (uniform) initial condition, no net mass
+    // enters or leaves through the boundary, so total mass should be conserved to tight
+    // tolerance over real time stepping through solve() -- replaces the old MassConservation
+    // test, which computed an initial-mass number and then asserted nothing about it after any
+    // actual time integration.
+    double h = 0.1;
+    auto mesh = MeshCreator::create_rectangular_mesh(h, true, 0.0, 1.0, 0.0, 1.0);
+    auto dg_space = std::make_shared<DGSpace>("triangle", 1);
+    mesh->initialize_dg_space(dg_space, 1);
 
-    // Forward Euler time stepping (simple test)
-    for (int n = 0; n < n_steps; ++n) {
-        // u^{n+1} = u^n - dt * M^{-1} * L * u^n
-        // (simplified - actual implementation would use proper time integrator)
+    Vec2 velocity{1.0, 0.0};
+    AdvectionDGSolver solver(mesh, velocity);
 
-        // For stability test, just check solution doesn't blow up
-        double current_norm = norm(u_n);
-        EXPECT_TRUE(std::isfinite(current_norm)) << "Solution should remain finite at step " << n;
-        EXPECT_LT(current_norm, 10.0 * initial_norm)
-            << "Solution shouldn't grow unbounded at step " << n;
-    }
+    const double u0 = 1.0;
+    auto initial_condition = [u0](const Vec2&) { return u0; };
+    auto bc = make_dirichlet_bc(u0);
+
+    double v_max = norm(velocity);
+    double dt = 0.4 * h / v_max;
+    double T_final = 10.0 * dt;
+
+    auto solutions = solver.solve(initial_condition, T_final, dt, bc, /*save_every=*/1000);
+    ASSERT_GE(solutions.size(), 2u);
+
+    double mass_initial = total_mass(mesh, solutions.front());
+    double mass_final = total_mass(mesh, solutions.back());
+
+    EXPECT_NEAR(mass_final, mass_initial, 1e-8 * std::abs(mass_initial))
+        << "Mass should be conserved when the boundary value matches the uniform IC";
 }
 
 TEST_F(TimeDependentSolverTest, HeatEquationTimeAccuracy) {
@@ -229,39 +287,4 @@ TEST_F(TimeDependentSolverTest, CFLConditionViolation) {
 
     EXPECT_LE(CFL_stable, 1.0) << "Stable CFL number should be ≤ 1";
     EXPECT_GT(CFL_unstable, 1.0) << "Unstable CFL number should be > 1";
-}
-
-TEST_F(TimeDependentSolverTest, MassConservation) {
-    // Test that time stepping conserves total mass for advection
-
-    double h = 0.1;
-    auto mesh = MeshCreator::create_rectangular_mesh(h, true, 0.0, 1.0, 0.0, 1.0);
-    auto dg_space = std::make_shared<DGSpace>("triangle", 1);
-    mesh->initialize_dg_space(dg_space, 1);
-
-    // Divergence-free velocity (should conserve mass)
-    Vec2 velocity{1.0, 0.0};
-
-    int n_dofs = mesh->get_n_elements() * dg_space->get_basis()->get_n_basis();
-    DView1 u("u", n_dofs);
-    for (int i = 0; i < n_dofs; ++i)
-        u(i) = 1.0;  // Uniform initial condition
-
-    // Assemble mass matrix
-    auto weak_form = std::make_shared<AdvectionWeakFormulation>(velocity);
-    auto assembler = std::make_shared<DGAssembler>(mesh, weak_form);
-    DView2 M = tpetra_to_dense(*assembler->assemble_mass_matrix());
-
-    // Compute total mass: ∫u dx ≈ 1^T M u
-    DView1 Mu("Mu", n_dofs);
-    gemv('N', 1.0, M, u, 0.0, Mu);
-    double initial_mass = 0.0;
-    for (int i = 0; i < n_dofs; ++i)
-        initial_mass += Mu(i);
-
-    EXPECT_GT(initial_mass, 0.0) << "Initial mass should be positive";
-
-    // For divergence-free velocity and periodic/reflective BCs,
-    // total mass should be conserved
-    // This test documents the conservation property
 }

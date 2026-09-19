@@ -8,6 +8,7 @@ include_directories(${GTEST_INCLUDE_DIRS} .)
 # Add test executable
 add_executable(dgfem_tests
     main.cpp
+    config/config_test.cpp
     basis/legendre_test.cpp
     basis/orthogonal_test.cpp
     basis/dubiner_test.cpp
@@ -17,6 +18,9 @@ add_executable(dgfem_tests
     reference/quad_test.cpp
     reference/face_integral_test.cpp
     quadrature/factory_test.cpp
+    core/mesh_test.cpp
+    core/space_test.cpp
+    core/solution_test.cpp
     solver/assembler_test.cpp
     solver/weak_form_test.cpp
     solver/dg_solver_test.cpp
@@ -24,6 +28,7 @@ add_executable(dgfem_tests
     solver/p_convergence_test.cpp
     solver/time_dependent_test.cpp
     solver/navier_stokes_weak_formulation_test.cpp
+    solver/body_forced_navier_stokes_weak_formulation_test.cpp
     solver/shear_flow_accuracy_test.cpp
     solver/compressible_blasius_accuracy_test.cpp
     connectivity/neighbor_connectivity_test.cpp
@@ -34,24 +39,22 @@ add_executable(dgfem_tests
     reconstruction/compressible_dg_solver_limiter_test.cpp
     solver/sod_shock_tube_test.cpp
     solver/smooth_advection_limiter_test.cpp
-    solver/n_vars_generalization_test.cpp
-    diagnostics/wall_distance_test.cpp
-    diagnostics/dns_reference_data_test.cpp
+    solver/solve_to_steady_state_test.cpp
     diagnostics/channel_flow_diagnostics_test.cpp
-    solver/k_omega_sst_model_test.cpp
     time_integration/local_stability_rate_test.cpp
     time_integration/point_implicit_time_integrator_test.cpp
     time_integration/implicit_euler_newton_time_integrator_test.cpp
     time_integration/implicit_euler_jfnk_time_integrator_test.cpp
+    time_integration/implicit_euler_newton_base_failure_test.cpp
+    time_integration/time_stepping_test.cpp
     diagnostics/convergence_analysis_test.cpp
-    solver/spalart_allmaras_model_test.cpp
-    solver/spalart_allmaras_weak_formulation_test.cpp
-    solver/body_forced_spalart_allmaras_weak_formulation_test.cpp
     boundary/boundary_conditions_test.cpp
     utils/kokkos_math_test.cpp
     utils/mesh_creation_test.cpp
     utils/vtk_writer_test.cpp
     utils/gmsh_vtk_writer_test.cpp
+    utils/yaml_config_test.cpp
+    weak_forms/numeric_floors_test.cpp
 )
 
 # Link against Google Test and our library
@@ -69,7 +72,3 @@ gtest_discover_tests(
     DISCOVERY_TIMEOUT 300
     PROPERTIES LABELS "dgfem"
 )
-
-# # Convenience aggregate test for running the full suite from ctest
-# add_test(NAME dgfem_tests_all COMMAND dgfem_tests)
-# set_tests_properties(dgfem_tests_all PROPERTIES LABELS "dgfem")

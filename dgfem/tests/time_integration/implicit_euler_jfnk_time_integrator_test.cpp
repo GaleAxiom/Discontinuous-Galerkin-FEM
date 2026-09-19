@@ -96,9 +96,8 @@ TEST(ImplicitEulerJFNKTimeIntegratorTest, ConvergesLinearImplicitSystemToTheExac
 }
 
 TEST(ImplicitEulerJFNKTimeIntegratorTest,
-     FdProbeNeverEvaluatesResidualAtInfeasibleTurbulenceState) {
-    // Same regression scenario as the colored integrator's test of the same name: var 1 starts
-    // near-zero (mimicking Spalart-Allmaras's nu_tilde at the wall BC). max_physical_step
+     FdProbeNeverEvaluatesResidualAtInfeasibleState) {
+    // Regression scenario: var 1 starts near zero. max_physical_step
     // enforces var1>=0. rhs_func asserts it is NEVER called with var1<0 -- here this exercises
     // JFNK's global-epsilon-bound feasibility handling (an arbitrary Krylov direction v, not a
     // per-DOF probe) rather than choose_feasible_eps's per-DOF branch.
