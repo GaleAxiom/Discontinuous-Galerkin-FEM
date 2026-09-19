@@ -505,7 +505,7 @@ void VTKWriter::write_vtk_point_data(
     for (const auto& [name, values] : data_arrays) {
         file << "SCALARS " << name << " double 1\n";
         file << "LOOKUP_TABLE default\n";
-        for (int i = 0; i < values.size(); ++i) {
+        for (std::size_t i = 0; i < values.size(); ++i) {
             file << values(i) << "\n";
         }
     }

@@ -88,8 +88,7 @@ TEST(ImplicitEulerNewtonTimeIntegratorTest, ConvergesLinearImplicitSystemInVeryF
     EXPECT_LE(diag->newton_iters, 2);
 }
 
-TEST(ImplicitEulerNewtonTimeIntegratorTest,
-     FdProbeNeverEvaluatesResidualAtInfeasibleState) {
+TEST(ImplicitEulerNewtonTimeIntegratorTest, FdProbeNeverEvaluatesResidualAtInfeasibleState) {
     // Core regression test: var 1 starts at a near-zero value. max_physical_step enforces
     // var1 >= 0. rhs_func asserts
     // (via a captured flag) that it is NEVER called with var1 < 0 -- neither by the FD probe nor
@@ -235,8 +234,8 @@ TEST(ImplicitEulerNewtonTimeIntegratorTest, ToleranceFloorUsesReferenceFromEarli
 
 TEST(ImplicitEulerNewtonTimeIntegratorTest,
      NearBoundaryDofProbesBothDirectionsForCentralDifference) {
-    // Regression test for Fix 2 (central-difference near-wall Jacobian accuracy, mirroring SA's
-    // nu_tilde pinned near its wall BC): when choose_feasible_eps finds neither pure +eps nor
+    // Regression test for Fix 2 (central-difference near-boundary Jacobian accuracy): when
+    // choose_feasible_eps finds neither pure +eps nor
     // -eps feasible, the Jacobian assembly must probe BOTH directions and central-difference
     // across them, not shrink to one side and discard the other's information (the pre-fix
     // behavior). Verified via EXACT expected probe values (not a magnitude heuristic, which would

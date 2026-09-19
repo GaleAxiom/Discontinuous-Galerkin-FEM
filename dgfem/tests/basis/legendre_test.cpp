@@ -197,7 +197,7 @@ TEST(LegendreBasisTest, GradientAtDomainEdgesMatchesExactEndpointDerivatives) {
     // every odd-degree derivative at x = +1 (P'_1(1) returned -1 instead of +1). Face
     // quadrature points of a quad element lie exactly on xi = +-1 / eta = +-1, so this
     // corrupted the sign of "dphi_dx_face" for every face on the reference xi=+1/eta=+1 edges
-    // -- confirmed as the root cause of the turbulent channel flow example's top-wall viscous
+    // -- confirmed as the root cause of the channel flow example's top-wall viscous
     // flux INJECTING momentum (anti-drag) instead of draining it.
     //
     // Checked through the public evaluate_gradient interface at points on the domain edges,

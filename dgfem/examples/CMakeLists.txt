@@ -38,7 +38,7 @@ dgfem_add_example(shear_flow_example steady/laminar_ns/shear_flow_example.cpp)
 # Viscous Couette flow example (no-slip wall BCs instead of far-field ghost states)
 dgfem_add_example(couette_flow_example steady/laminar_ns/couette_flow_example.cpp)
 
-# Wolf Dynamics "Guided Tutorial 1: Laminar-Turbulent Pipe" reproduced as a 2D planar periodic
+# Wolf Dynamics "Guided Tutorial 1: Laminar Pipe" reproduced as a 2D planar periodic
 # channel (this codebase has no axisymmetric equation set) at the laminar Re=100 target.
 dgfem_add_example(pipe_gt1_laminar_example steady/laminar_ns/pipe_gt1_laminar_example.cpp)
 

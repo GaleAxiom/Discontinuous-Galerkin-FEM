@@ -1,7 +1,6 @@
 /**
  * @file convergence_analysis_test.cpp
- * @brief Unit tests for compute_observed_orders (Stage 1 of the laminar-to-turbulent
- * methodology): pure synthetic data, no mesh/solver.
+ * @brief Unit tests for compute_observed_orders: pure synthetic data, no mesh/solver.
  */
 
 #include <cmath>

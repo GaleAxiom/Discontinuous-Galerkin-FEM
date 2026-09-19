@@ -94,8 +94,7 @@ public:
      * @brief Create a flat-plate-with-leading-edge mesh: a solid no-slip wall spanning only
      * [x_le, x_te] along y=0, with symmetry (inviscid slip) regions immediately upstream
      * ([xmin, x_le]) and downstream ([x_te, xmax]) of it on the SAME y=0 edge -- the standard
-     * NASA Turbulence Modeling Resource 2D zero-pressure-gradient flat-plate topology (see
-     * https://tmbwg.github.io/turbmodels/flatplate.html), as opposed to
+     * Standard 2D zero-pressure-gradient flat-plate topology, as opposed to
      * create_rectangular_mesh's single uniform-type bottom edge. Six boundary tags are produced:
      * "UpstreamSymmetry", "Wall", "DownstreamSymmetry" (all on y=0, left to right), "Right",
      * "Top", "Left" (matching create_rectangular_mesh's naming for the other three sides).

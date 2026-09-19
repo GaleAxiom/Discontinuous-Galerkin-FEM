@@ -78,7 +78,7 @@ DGSpace::DGSpace(std::string_view element_type, int order, std::string_view basi
 
 ElementData
 DGSpace::compute_element_data(const DView2& vertices,
-                              const std::vector<std::pair<int, int>>& face_neighbors) const {
+                              const std::vector<std::pair<int, int>>& /*face_neighbors*/) const {
     ElementData data;
 
     int n_vol_quad = volume_quad_->size();

@@ -62,7 +62,6 @@ NavierStokesWeakFormulation::compute_primitive_gradients(const Vec4& U,
     data.grad_v = (grad_rhov - data.v * data.grad_rho) * rho_inv;
 
     double kinetic_sq = data.u * data.u + data.v * data.v;
-    Vec2 grad_velocity_norm = 2.0 * data.u * data.grad_u + 2.0 * data.v * data.grad_v;
     Vec2 momentum_term = data.rho * (data.u * data.grad_u + data.v * data.grad_v);
     Vec2 grad_p = (get_gamma() - 1.0) * (grad_E - 0.5 * kinetic_sq * data.grad_rho - momentum_term);
 
@@ -301,8 +300,7 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
 
         auto [Fv_L, Gv_L] = compute_viscous_fluxes(elem_id, U_L_q, grad_UL);
         // Use the same shape-robust h_perp length scale as the interior-face version.
-        const double sigma =
-            compute_penalty_parameter(order, penalty_length_scale(face_data));
+        const double sigma = compute_penalty_parameter(order, penalty_length_scale(face_data));
         // Start with the interior state; boundary conditions below replace the prescribed
         // primitive variables.
         DynVec U_bc = U_L_q;

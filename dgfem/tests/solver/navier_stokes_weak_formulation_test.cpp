@@ -1238,7 +1238,7 @@ TEST(NavierStokesWeakFormulationTest,
     // Both walls must report the SAME outward-draining (negative) flux -mu*a. Case 2 is the
     // direct regression for the LegendreBasis endpoint-derivative sign bug: with P'_n(+1)
     // wrong-signed for odd n, the eta=+1 face gradient flipped and the top wall reported +mu*a
-    // (momentum INJECTION) -- exactly the anti-drag observed at the turbulent channel example's
+    // (momentum INJECTION) -- exactly the anti-drag observed at the channel example's
     // top wall before the fix.
     const double gamma = 1.4;
     const double mu = 1.0e-3, prandtl = 0.72, sigma0 = 5.0;

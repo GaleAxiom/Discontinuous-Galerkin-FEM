@@ -10,7 +10,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # can resolve Trilinos/Kokkos/GMSH include paths the same way the real build does.
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Trilinos: sole linear algebra dependency (see TRILINOS.md for the build recipe --
+# Trilinos: sole linear algebra dependency (see docs/TRILINOS.md for the build recipe --
 # no prebuilt package exists for macOS ARM64, so it must be built from source).
 find_package(Trilinos REQUIRED)
 message(STATUS "Found Trilinos ${Trilinos_VERSION} at ${Trilinos_DIR}")
@@ -131,10 +131,13 @@ if(BUILD_TESTS)
     add_subdirectory(tests)
 endif()
 
-# Trilinos toolchain smoke test (Milestone 1 of the migration -- see plan/TRILINOS.md):
+# Trilinos toolchain smoke test (Milestone 1 of the migration -- see docs/TRILINOS.md):
 # proves Kokkos init + Tpetra assembly + Amesos2 solve work end to end, independent of the
-# rest of the library.
-add_subdirectory(trilinos_smoke_test)
+# rest of the library. Keep it with the test build so BUILD_TESTS=OFF remains a library/examples
+# configuration and does not unexpectedly add a test executable.
+if(BUILD_TESTS)
+    add_subdirectory(trilinos_smoke_test)
+endif()
 
 # Installation
 install(TARGETS dgfem

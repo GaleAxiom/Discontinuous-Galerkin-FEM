@@ -35,7 +35,7 @@ double LegendreBasis::legendre_derivative(int n, double x) const noexcept {
     // returned -1 instead of +1). Faces of a quad element lying on the reference xi=+1 or
     // eta=+1 edges evaluate basis gradients exactly at this endpoint, so every such face's
     // "dphi_dx_face" carried wrong-signed odd-mode gradients -- confirmed as the root cause of
-    // the top-wall viscous boundary flux in the turbulent channel example INJECTING x-momentum
+    // the top-wall viscous boundary flux in the channel example INJECTING x-momentum
     // (anti-drag) instead of draining it, while the bottom wall (eta=-1, where the old formula
     // happened to be correct) behaved fine.
     constexpr double eps = 1e-12;
