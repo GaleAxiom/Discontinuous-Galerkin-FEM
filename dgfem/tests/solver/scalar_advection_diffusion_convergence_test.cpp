@@ -30,6 +30,18 @@ std::shared_ptr<DGMesh> make_mesh(int cells_per_side, int order) {
     return mesh;
 }
 
+std::shared_ptr<DGMesh> make_graded_anisotropic_mesh(int order) {
+    try {
+        gmsh::clear();
+        gmsh::finalize();
+    } catch (...) {}
+    gmsh::initialize();
+    auto mesh = MeshCreator::create_rectangular_mesh(0.25, false, 0.0, 1.0, 0.0, 0.5,
+                                                     MeshGrading::ProgressionToBottom, 3.0);
+    mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", order));
+    return mesh;
+}
+
 double exact(const Vec2& x) {
     return std::sin(M_PI * x[0]) * std::sin(M_PI * x[1]);
 }
@@ -64,6 +76,29 @@ ErrorPair solve_variable_coefficient_error(int cells_per_side) {
     const auto errors = solver.compute_error(exact, exact_gradient);
     return {errors.at("L2"), errors.at("H1")};
 }
+
+ErrorPair solve_graded_anisotropic_error() {
+    auto mesh = make_graded_anisotropic_mesh(1);
+    const auto diffusion = [](const Vec2& x) { return 1.0 + 0.5 * x[0]; };
+    const auto exact_graded = [](const Vec2& x) {
+        return std::sin(M_PI * x[0]) * std::sin(2.0 * M_PI * x[1]);
+    };
+    const auto gradient_graded = [](const Vec2& x) {
+        return Vec2{M_PI * std::cos(M_PI * x[0]) * std::sin(2.0 * M_PI * x[1]),
+                    2.0 * M_PI * std::sin(M_PI * x[0]) * std::cos(2.0 * M_PI * x[1])};
+    };
+    ScalarAdvectionDiffusionDGSolver solver(
+        mesh, [](const Vec2&) { return Vec2{0.0, 0.0}; }, diffusion);
+    solver.set_verbose(false);
+    solver.solve(
+        [diffusion, exact_graded](const Vec2& x) {
+            const double u_x = M_PI * std::cos(M_PI * x[0]) * std::sin(2.0 * M_PI * x[1]);
+            return 5.0 * M_PI * M_PI * diffusion(x) * exact_graded(x) - 0.5 * u_x;
+        },
+        exact_graded);
+    const auto errors = solver.compute_error(exact_graded, gradient_graded);
+    return {errors.at("L2"), errors.at("H1")};
+}
 }  // namespace
 
 TEST(ScalarAdvectionDiffusionConvergenceTest, HRefinementHasExpectedSIPGScaling) {
@@ -92,4 +127,13 @@ TEST(ScalarAdvectionDiffusionConvergenceTest, VariableDiffusionRetainsManufactur
 
     EXPECT_GT(l2_rate, 1.0);
     EXPECT_GT(h1_rate, 0.6);
+}
+
+TEST(ScalarAdvectionDiffusionConvergenceTest,
+     VariableDiffusionRemainsStableOnGradedAnisotropicMesh) {
+    const ErrorPair error = solve_graded_anisotropic_error();
+    EXPECT_TRUE(std::isfinite(error.l2));
+    EXPECT_TRUE(std::isfinite(error.h1));
+    EXPECT_LT(error.l2, 0.2);
+    EXPECT_LT(error.h1, 2.0);
 }
