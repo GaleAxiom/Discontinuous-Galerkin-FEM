@@ -58,6 +58,7 @@ add_executable(dgfem_tests
     weak_forms/scalar_advection_diffusion_weak_formulation_test.cpp
     turbulence/sst_frozen_mean_model_test.cpp
     turbulence/sst_state_layout_test.cpp
+    turbulence/sst_frozen_mean_transport_test.cpp
 )
 
 # Link against Google Test and our library
