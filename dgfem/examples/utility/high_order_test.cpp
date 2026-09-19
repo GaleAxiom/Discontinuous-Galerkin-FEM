@@ -3,11 +3,11 @@
  * @brief Test high-order elements (order 1-7) with Laplace solver
  */
 
-#include "dgfem/config/config.hpp"
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
 #include "dgfem/solver/dg_solver.hpp"
 #include "dgfem/utils/example_helpers.hpp"
+#include "dgfem/utils/yaml_config.hpp"
 
 #include <Kokkos_Core.hpp>
 #include <cmath>
@@ -25,19 +25,22 @@ int main(int argc, char** argv) {
 
         dgfem::MeshCreator::initialize_gmsh();
 
+        dgfem::config::YamlConfig cfg(dgfem::config::resolve_config_path(
+            argc, argv, DGFEM_EXAMPLE_CONFIG_DIR "/high_order_test_config.yaml"));
+        const int order_min = cfg.require<int>("sweep", "order_min");
+        const int order_max = cfg.require<int>("sweep", "order_max");
+        const double dx = cfg.require<double>("mesh", "dx");
+        const double sigma = cfg.require<double>("physics", "sigma");
+
         // Store convergence data
         std::vector<int> orders;
         std::vector<double> l2_errors;
         std::vector<double> h1_errors;
         std::vector<int> dofs;
 
-        // Test all orders from 1 to 7
-        for (int order = 1; order <= 7; ++order) {
+        // Test all orders from order_min to order_max
+        for (int order = order_min; order <= order_max; ++order) {
             std::cout << "--- Testing Polynomial Order " << order << " ---" << std::endl;
-
-            auto& config = dgfem::Config::instance();
-            config.sigma = 10.0;        // Penalty parameter
-            constexpr double dx = 0.1;  // Fixed mesh size for comparison
 
             // Create mesh + DG space (1 variable for scalar Laplace)
             auto mesh = dgfem::MeshSetup::create_standard_mesh(/*use_triangles=*/true, order, dx,
@@ -77,7 +80,7 @@ int main(int argc, char** argv) {
             };
 
             // Create Laplace solver
-            dgfem::LaplaceDGSolver solver(mesh, config.sigma);
+            dgfem::LaplaceDGSolver solver(mesh, sigma);
 
             try {
                 // Solve

@@ -21,6 +21,7 @@
 #include "dgfem/solver/dg_solver.hpp"
 #include "dgfem/utils/example_helpers.hpp"
 #include "dgfem/utils/vtk_writer.hpp"
+#include "dgfem/utils/yaml_config.hpp"
 
 #include <Kokkos_Core.hpp>
 #include <cmath>
@@ -102,22 +103,25 @@ int main(int argc, char** argv) {
     try {
         std::cout << "=== DGFEM Navier-Stokes Shear Flow Example ===" << std::endl;
 
+        dgfem::config::YamlConfig cfg(dgfem::config::resolve_config_path(
+            argc, argv, DGFEM_EXAMPLE_CONFIG_DIR "/shear_flow_example_config.yaml"));
+
         // Physical parameters matching the analytic test case
-        constexpr double gamma = 1.4;
-        constexpr double mu = 5.0e-6;
-        constexpr double prandtl = 0.72;
-        constexpr double penalty = 10000.0;
+        const double gamma = cfg.require<double>("physics", "gamma");
+        const double mu = cfg.require<double>("physics", "mu");
+        const double prandtl = cfg.require<double>("physics", "prandtl");
+        const double penalty = cfg.require<double>("physics", "penalty");
 
         // Build a modest triangular mesh over [0, 1] x [0, 1] with P1 basis
         auto mesh = dgfem::MeshSetup::create_standard_mesh(
-            /*use_triangles=*/false,
-            /*order=*/2,
-            /*dx=*/0.05,
+            /*use_triangles=*/cfg.require<bool>("mesh", "use_triangles"),
+            /*order=*/cfg.require<int>("mesh", "order"),
+            /*dx=*/cfg.require<double>("mesh", "dx"),
             /*n_vars=*/4,
-            /*xmin=*/0.0,
-            /*xmax=*/1.0,
-            /*ymin=*/0.0,
-            /*ymax=*/1.0);
+            /*xmin=*/cfg.require<double>("mesh", "xmin"),
+            /*xmax=*/cfg.require<double>("mesh", "xmax"),
+            /*ymin=*/cfg.require<double>("mesh", "ymin"),
+            /*ymax=*/cfg.require<double>("mesh", "ymax"));
         dgfem::MeshSetup::print_info(mesh);
 
         ShearFlowAnalytic exact{gamma};
@@ -135,9 +139,9 @@ int main(int argc, char** argv) {
         }
 
         // Time integration settings
-        constexpr double dt = 1e-5;
-        constexpr double T_final = 0.02;
-        constexpr int save_every = 20;
+        const double dt = cfg.require<double>("time", "dt");
+        const double T_final = cfg.require<double>("time", "t_final");
+        const int save_every = cfg.require<int>("time", "save_every");
 
         std::cout << "\n--- Solving viscous shear flow ---" << std::endl;
         std::cout << "  dt = " << dt << ", T_final = " << T_final << std::endl;

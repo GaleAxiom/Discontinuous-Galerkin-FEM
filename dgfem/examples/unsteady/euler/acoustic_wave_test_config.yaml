@@ -1,0 +1,16 @@
+config:
+  mesh:
+    order: 2
+    use_triangles: true
+  physics:
+    gamma: 1.4
+    rho0: 1.0
+    p0: 1.0
+  wave:
+    wavelength: 1.0
+    amplitude_fraction: 0.01
+    n_wavelengths: 4
+  solver:
+    cfl: 0.1
+  sweep:
+    ppw_values: [20.0, 15.0, 10.0]

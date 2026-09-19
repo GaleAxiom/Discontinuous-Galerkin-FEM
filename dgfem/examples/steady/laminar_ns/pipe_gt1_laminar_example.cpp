@@ -1,31 +1,36 @@
 /**
  * @file pipe_gt1_laminar_example.cpp
- * @brief Laminar counterpart of Wolf Dynamics' "Guided Tutorial 1: Laminar-Turbulent Pipe"
+ * @brief Laminar version of Wolf Dynamics' "Guided Tutorial 1: Laminar-Turbulent Pipe"
  * (turbulence modeling training material, https://www.wolfdynamics.com/) -- reproduced as a 2D
  * PLANAR periodic channel (this codebase has no axisymmetric equation set) rather than their
- * true axisymmetric pipe, at the same target bulk Reynolds number (Re=100).
+ * true axisymmetric pipe, at the target bulk Reynolds number (Re=100).
  *
  * Periodic in x, driven by a constant volumetric body force (BodyForcedNavierStokesWeakFormulation,
- * the laminar analog of BodyForcedKOmegaSSTWeakFormulation), both walls no-slip. For a fully-
+ * the four-variable BodyForcedNavierStokesWeakFormulation), both walls no-slip. For a fully-
  * developed laminar channel flow this has an EXACT closed-form solution -- the classic Poiseuille
  * parabola u(y) = (force_x/(2*mu))*y*(H-y) -- giving a clean, unambiguous pass/fail unlike the
- * turbulence-model cases elsewhere in this codebase.
+ * laminar channel flow this gives a clean, unambiguous pass/fail.
  *
- * Re_bulk = rho*U_bulk*H/mu = 100 (H = full channel height), with U_bulk = (2/3)*U_max the
+ * Re_bulk = rho*U_bulk*H/mu = re_target (H = full channel height), with U_bulk = (2/3)*U_max the
  * cross-sectionally-averaged velocity; force_x is chosen to hit this target exactly via
  * U_bulk = force_x*H^2/(12*mu) (integrating the analytic profile).
  *
- * Default (no flags): single-resolution run (dx=0.025, order=1), exactly as before -- full
- * per-point profile printout + validation-methodology bootstrap.
+ * All parameters are read from pipe_gt1_laminar_config.yaml (see
+ * dgfem::config::YamlConfig/resolve_config_path) -- edit that file to change mesh/physics/solver
+ * settings or select a refinement study; no CLI flags.
  *
- * --h-refinement: Stage 1 of the laminar-to-turbulent methodology (see the plan) -- a formal
- * order-of-accuracy verification via mesh refinement at fixed order=1, using
- * dgfem/diagnostics/convergence_analysis.hpp's compute_observed_orders instead of a single lucky-grid
- * match. dx in {0.05, 0.025, 0.0125}, bracketing the already-tested 0.025 point.
+ * mode.study: "none" -- single-resolution run (default: dx=0.025, order=1) -- full per-point
+ * profile printout + validation-methodology bootstrap.
  *
- * --p-refinement: same idea via polynomial-order refinement (order in {1,2,3}) at a fixed,
- * deliberately coarse dx=0.1 -- higher-order NS is already proven functional elsewhere in this
- * codebase (shear_flow_accuracy_test.cpp, compressible_blasius_accuracy_test.cpp run order=2).
+ * mode.study: "h_refinement" -- Stage 1 of the laminar-to-turbulent methodology (see the plan) --
+ * a formal order-of-accuracy verification via mesh refinement at fixed order (h_study.order),
+ * using dgfem/diagnostics/convergence_analysis.hpp's compute_observed_orders instead of a single
+ * lucky-grid match. h_study.dxs brackets the default 0.025 point.
+ *
+ * mode.study: "p_refinement" -- same idea via polynomial-order refinement (p_study.orders) at a
+ * fixed, deliberately coarse mesh (p_study.dx) -- higher-order NS is already proven functional
+ * elsewhere in this codebase (shear_flow_accuracy_test.cpp, compressible_blasius_accuracy_test.cpp
+ * run order=2).
  */
 
 #include "dgfem/boundary/conditions.hpp"
@@ -33,86 +38,84 @@
 #include "dgfem/diagnostics/convergence_analysis.hpp"
 #include "dgfem/solver/dg_solver.hpp"
 #include "dgfem/utils/example_helpers.hpp"
+#include "dgfem/utils/yaml_config.hpp"
 #include "dgfem/weak_forms/body_forced_navier_stokes_weak_formulation.hpp"
 
 #include <Kokkos_Core.hpp>
 #include <cmath>
-#include <cstring>
 
 #include <algorithm>
 #include <iomanip>
 #include <iostream>
+#include <stdexcept>
 #include <vector>
 
 using namespace dgfem;
 
 namespace {
 
-constexpr double kGamma = 1.4;
-constexpr double kHeight = 1.0;
-constexpr double kMu = 1.0e-3;
-constexpr double kReTarget = 100.0;
-constexpr double kUBulkTarget = kReTarget * kMu / kHeight;  // rho=1
-constexpr double kForceX = 12.0 * kMu * kUBulkTarget / (kHeight * kHeight);
-constexpr double kPrandtl = 0.72;
-constexpr double kPenalty = 1.0;
-// Isothermal-wall temperature. Adiabatic walls (the default) give viscous dissipation no sink in
-// this body-forced, streamwise-periodic channel, so internal energy accumulates without bound and
-// the energy equation has no steady state. Pin the wall to the reference temperature
-// T = p/(rho*R) = 1/(1*1) = 1.0 (gas_constant_ = 1.0), matching the uniform initial temperature, so
-// the energy budget closes (dissipation balanced by wall conduction) and a true thermal steady
-// state exists.
-constexpr double kWallTemperature = 1.0;
+struct PhysicsParams {
+    double gamma;
+    double height;
+    double mu;
+    double force_x;
+    double prandtl;
+    double penalty;
+    double wall_temperature;
+};
 
-constexpr int kMaxSteps = 40000;
-constexpr double kResidualTol = 1e-12;
-constexpr int kSaveEvery = 2000;
-constexpr double kTargetCfl = 0.6;
+struct SolverParams {
+    int max_steps;
+    double residual_tol;
+    int save_every;
+};
 
 /**
  * @brief Runs one (dx, order) resolution of the laminar Poiseuille case and returns the profile-
- * vs-analytic comparison. Factored out of main() so --h-refinement/--p-refinement can loop over
- * it without duplicating the mesh/BC/solver/IC setup.
+ * vs-analytic comparison. Factored out of main() so h_refinement/p_refinement can loop over it
+ * without duplicating the mesh/BC/solver/IC setup.
  */
-AnalyticLaminarComparison run_one_resolution(double dx, int order, double target_cfl = kTargetCfl) {
-    auto mesh = MeshSetup::create_standard_mesh(false, order, dx, 4, 0.0, dx, 0.0, kHeight);
+AnalyticLaminarComparison run_one_resolution(double dx, int order, double target_cfl,
+                                             const PhysicsParams& phys, const SolverParams& solv) {
+    auto mesh = MeshSetup::create_standard_mesh(false, order, dx, 4, 0.0, dx, 0.0, phys.height);
     mesh->set_periodic_boundaries("Left", "Right");
 
     DynVec wall_state{1.0, 0.0, 0.0, 1.0};
     auto wall_bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL, wall_state);
-    wall_bc->set_isothermal_wall_temperature(kWallTemperature);
+    wall_bc->set_isothermal_wall_temperature(phys.wall_temperature);
     mesh->set_boundary_condition_euler("Bottom", wall_bc);
     mesh->set_boundary_condition_euler("Top", wall_bc);
 
-    auto weak_form = std::make_shared<BodyForcedNavierStokesWeakFormulation>(kGamma, kMu, kPrandtl,
-                                                                             kPenalty, kForceX);
+    auto weak_form = std::make_shared<BodyForcedNavierStokesWeakFormulation>(
+        phys.gamma, phys.mu, phys.prandtl, phys.penalty, phys.force_x);
     NavierStokesDGSolver solver(mesh, weak_form);
 
-    auto ic = [](const Vec2& x) -> DynVec {
+    auto ic = [&phys](const Vec2& x) -> DynVec {
         double y = x[1];
-        double u = kForceX / (2.0 * kMu) * y * (kHeight - y);
-        return primitive_to_conserved(Vec4{1.0, u, 0.0, 1.0}, kGamma);
+        double u = phys.force_x / (2.0 * phys.mu) * y * (phys.height - y);
+        return primitive_to_conserved(Vec4{1.0, u, 0.0, 1.0}, phys.gamma);
     };
 
-    auto solutions =
-        solver.solve_to_steady_state(ic, kMaxSteps, kResidualTol, kSaveEvery, target_cfl);
+    auto solutions = solver.solve_to_steady_state(ic, solv.max_steps, solv.residual_tol,
+                                                  solv.save_every, target_cfl);
     DView2 sol = solutions.back();
-    auto profile = extract_channel_profile(mesh, sol, weak_form->get_n_vars());
     // cell_height=dx: profile.u is a cell AVERAGE (mode-0 coefficient), regardless of order --
     // compare against the exact cell-averaged analytic solution, not the bare pointwise value at
     // the centroid, so the h/p-refinement sweeps measure genuine discretization error, not this
     // O(h^2) averaging artifact. See compare_profile_to_analytic_laminar's doc comment.
-    return compare_profile_to_analytic_laminar(profile, kForceX, kMu, kHeight, dx);
+    auto profile = extract_channel_profile(mesh, sol, weak_form->get_n_vars());
+    return compare_profile_to_analytic_laminar(profile, phys.force_x, phys.mu, phys.height, dx);
 }
 
 /// Prints a per-level error + observed-order table, using compute_observed_orders (Stage 1 of
 /// the laminar-to-turbulent methodology) instead of a single-grid pass/fail.
 void run_refinement_study(const std::vector<double>& param, const std::vector<int>& orders,
                           const std::vector<double>& dxs, double expected_order,
-                          const std::string& param_label, double target_cfl = kTargetCfl) {
+                          const std::string& param_label, double target_cfl,
+                          const PhysicsParams& phys, const SolverParams& solv) {
     std::vector<double> errors;
     for (std::size_t i = 0; i < param.size(); ++i) {
-        auto cmp = run_one_resolution(dxs[i], orders[i], target_cfl);
+        auto cmp = run_one_resolution(dxs[i], orders[i], target_cfl, phys, solv);
         errors.push_back(cmp.max_rel_error);
         std::cout << "  [" << param_label << "=" << param[i] << ", dx=" << dxs[i]
                   << ", order=" << orders[i] << "] max_rel_error=" << std::scientific
@@ -140,57 +143,83 @@ void run_refinement_study(const std::vector<double>& param, const std::vector<in
 int main(int argc, char** argv) {
     Kokkos::ScopeGuard kokkos_guard(argc, argv);
     try {
-        bool h_refinement = false;
-        bool p_refinement = false;
-        double target_cfl_opt = kTargetCfl;
-        for (int a = 1; a < argc; ++a) {
-            if (!std::strcmp(argv[a], "--h-refinement"))
-                h_refinement = true;
-            else if (!std::strcmp(argv[a], "--p-refinement"))
-                p_refinement = true;
-            else if (!std::strcmp(argv[a], "--target-cfl") && a + 1 < argc)
-                target_cfl_opt = std::atof(argv[++a]);
+        dgfem::config::YamlConfig cfg(dgfem::config::resolve_config_path(
+            argc, argv, DGFEM_EXAMPLE_CONFIG_DIR "/pipe_gt1_laminar_config.yaml"));
+
+        const std::string study = cfg.require<std::string>("mode", "study");
+        if (study != "none" && study != "h_refinement" && study != "p_refinement") {
+            throw std::runtime_error("pipe_gt1_laminar_example: mode.study must be one of "
+                                     "none|h_refinement|p_refinement, got '" +
+                                     study + "'");
         }
 
-        if (h_refinement) {
+        const double dx_opt = cfg.require<double>("mesh", "dx");
+        const int order_opt = cfg.require<int>("mesh", "order");
+        const int max_steps = cfg.require<int>("solver", "max_steps");
+        const double residual_tol = cfg.require<double>("solver", "residual_tol");
+        const int save_every = cfg.require<int>("solver", "save_every");
+        const double target_cfl_opt = cfg.require<double>("solver", "target_cfl");
+
+        const double gamma = cfg.require<double>("physics", "gamma");
+        const double height = cfg.require<double>("physics", "height");
+        const double mu = cfg.require<double>("physics", "mu");
+        const double re_target = cfg.require<double>("physics", "re_target");
+        const double prandtl = cfg.require<double>("physics", "prandtl");
+        const double penalty = cfg.require<double>("physics", "penalty");
+        const double wall_temperature = cfg.require<double>("physics", "wall_temperature");
+
+        // Re_bulk = rho*U_bulk*H/mu = re_target (rho=1); force_x chosen to hit this target
+        // exactly via U_bulk = force_x*H^2/(12*mu) (integrating the analytic profile).
+        const double u_bulk_target = re_target * mu / height;
+        const double force_x = 12.0 * mu * u_bulk_target / (height * height);
+
+        const PhysicsParams phys{gamma, height, mu, force_x, prandtl, penalty, wall_temperature};
+        const SolverParams solv{max_steps, residual_tol, save_every};
+
+        if (study == "h_refinement") {
             std::cout << "=== Pipe GT1 laminar h-refinement study (order=1 fixed) ===\n";
-            std::vector<double> dxs{0.05, 0.025, 0.0125};
-            std::vector<int> orders{1, 1, 1};
-            run_refinement_study(dxs, orders, dxs, /*expected_order=*/2.0, "dx", target_cfl_opt);
+            auto h_dx_arr = cfg.require<Teuchos::Array<double>>("h_study", "dxs");
+            const std::vector<double> dxs(h_dx_arr.begin(), h_dx_arr.end());
+            const int h_order = cfg.require<int>("h_study", "order");
+            std::vector<int> orders(dxs.size(), h_order);
+            run_refinement_study(dxs, orders, dxs, /*expected_order=*/2.0, "dx", target_cfl_opt,
+                                 phys, solv);
             std::cout << "=== H-REFINEMENT STUDY COMPLETED ===\n";
             return 0;
         }
 
-        if (p_refinement) {
-            std::cout << "=== Pipe GT1 laminar p-refinement study (dx=0.1 fixed, target_cfl="
-                      << target_cfl_opt << ") ===\n";
-            std::vector<double> orders_d{1.0, 2.0, 3.0};
-            std::vector<int> orders{1, 2, 3};
-            std::vector<double> dxs{0.1, 0.1, 0.1};
+        if (study == "p_refinement") {
+            const double p_dx = cfg.require<double>("p_study", "dx");
+            std::cout << "=== Pipe GT1 laminar p-refinement study (dx=" << p_dx
+                      << " fixed, target_cfl=" << target_cfl_opt << ") ===\n";
+            auto p_orders_arr = cfg.require<Teuchos::Array<int>>("p_study", "orders");
+            const std::vector<int> orders(p_orders_arr.begin(), p_orders_arr.end());
+            const std::vector<double> orders_d(orders.begin(), orders.end());
+            const std::vector<double> dxs(orders.size(), p_dx);
             run_refinement_study(orders_d, orders, dxs, /*expected_order=*/0.0, "order",
-                                 target_cfl_opt);
+                                 target_cfl_opt, phys, solv);
             std::cout << "=== P-REFINEMENT STUDY COMPLETED ===\n";
             return 0;
         }
 
         std::cout << "=== Pipe GT1 laminar validation (2D planar channel, Re=100) ===\n";
-        std::cout << "  mu=" << kMu << " force_x=" << kForceX << " U_bulk_target=" << kUBulkTarget
-                  << " U_max_target=" << 1.5 * kUBulkTarget << "\n";
+        std::cout << "  mu=" << mu << " force_x=" << force_x << " U_bulk_target=" << u_bulk_target
+                  << " U_max_target=" << 1.5 * u_bulk_target << "\n";
 
-        constexpr double dx = 0.025;  // 40 elements across the height
-        auto mesh = MeshSetup::create_standard_mesh(false, 1, dx, 4, 0.0, dx, 0.0, kHeight);
+        auto mesh =
+            MeshSetup::create_standard_mesh(false, order_opt, dx_opt, 4, 0.0, dx_opt, 0.0, height);
         MeshSetup::print_info(mesh);
         mesh->set_periodic_boundaries("Left", "Right");
 
         DynVec wall_state{1.0, 0.0, 0.0, 1.0};
         auto wall_bc =
             std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL, wall_state);
-        wall_bc->set_isothermal_wall_temperature(kWallTemperature);
+        wall_bc->set_isothermal_wall_temperature(wall_temperature);
         mesh->set_boundary_condition_euler("Bottom", wall_bc);
         mesh->set_boundary_condition_euler("Top", wall_bc);
 
-        auto weak_form = std::make_shared<BodyForcedNavierStokesWeakFormulation>(
-            kGamma, kMu, kPrandtl, kPenalty, kForceX);
+        auto weak_form = std::make_shared<BodyForcedNavierStokesWeakFormulation>(gamma, mu, prandtl,
+                                                                                 penalty, force_x);
         NavierStokesDGSolver solver(mesh, weak_form);
 
         std::vector<double> residual_history;
@@ -200,15 +229,15 @@ int main(int argc, char** argv) {
                 residual_history.push_back(residual_norm);
             });
 
-        auto ic = [](const Vec2& x) -> DynVec {
+        auto ic = [gamma, mu, force_x, height](const Vec2& x) -> DynVec {
             double y = x[1];
-            double u = kForceX / (2.0 * kMu) * y * (kHeight - y);
-            return primitive_to_conserved(Vec4{1.0, u, 0.0, 1.0}, kGamma);
+            double u = force_x / (2.0 * mu) * y * (height - y);
+            return primitive_to_conserved(Vec4{1.0, u, 0.0, 1.0}, gamma);
         };
 
         Timer solve_timer("Pipe GT1 laminar solve");
         auto solutions =
-            solver.solve_to_steady_state(ic, kMaxSteps, kResidualTol, kSaveEvery, kTargetCfl);
+            solver.solve_to_steady_state(ic, max_steps, residual_tol, save_every, target_cfl_opt);
         DView2 sol = solutions.back();
 
         auto profile = extract_channel_profile(mesh, sol, weak_form->get_n_vars());
@@ -216,15 +245,16 @@ int main(int argc, char** argv) {
         std::cout << "\n--- Final velocity profile vs. analytic Poiseuille ---\n";
         std::cout << "     y        u_computed   u_analytic     rel_err\n";
         for (const auto& p : profile) {
-            double u_analytic = kForceX / (2.0 * kMu) * p.y * (kHeight - p.y);
+            double u_analytic = force_x / (2.0 * mu) * p.y * (height - p.y);
             double rel_err = (u_analytic > 1e-8) ? std::abs(p.u - u_analytic) / u_analytic : 0.0;
             std::cout << std::scientific << std::setprecision(4) << "  " << p.y << "  " << p.u
                       << "  " << u_analytic << "  " << rel_err << "\n";
         }
 
-        auto analytic_cmp = compare_profile_to_analytic_laminar(profile, kForceX, kMu, kHeight, dx);
+        auto analytic_cmp =
+            compare_profile_to_analytic_laminar(profile, force_x, mu, height, dx_opt);
         std::cout << "\nFINAL: u_max_computed=" << analytic_cmp.u_max_computed
-                  << " u_max_target=" << 1.5 * kUBulkTarget
+                  << " u_max_target=" << 1.5 * u_bulk_target
                   << " u_max_analytic=" << analytic_cmp.u_max_analytic
                   << " ratio=" << analytic_cmp.u_max_ratio
                   << "\n  max relative error across profile = " << analytic_cmp.max_rel_error
@@ -265,8 +295,8 @@ int main(int argc, char** argv) {
                       << " same effect identified during the Couette validation.\n";
         }
 
-        constexpr double delta = kHeight / 2.0;
-        auto wall_shear = compute_channel_wall_shear(mesh, weak_form, sol, profile, kForceX, delta);
+        const double delta = height / 2.0;
+        auto wall_shear = compute_channel_wall_shear(mesh, weak_form, sol, profile, force_x, delta);
         std::cout << "  (a) Wall shear: tau_wall_naive=" << wall_shear.tau_wall_naive
                   << " tau_wall_flux=" << wall_shear.tau_wall_flux
                   << " (visc=" << wall_shear.tau_wall_visc

@@ -10,33 +10,34 @@
 #include <memory>
 
 // Include DGFEM headers
-#include "dgfem/config/config.hpp"
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
 #include "dgfem/solver/dg_solver.hpp"
 #include "dgfem/utils/example_helpers.hpp"
 #include "dgfem/utils/vtk_writer.hpp"
+#include "dgfem/utils/yaml_config.hpp"
 
 int main(int argc, char** argv) {
     Kokkos::ScopeGuard kokkos_guard(argc, argv);
     try {
         std::cout << "=== DGFEM C++ Laplace Solver Test ===" << std::endl;
 
-        // Get configuration
-        auto& config = dgfem::Config::instance();
-        config.order = 4;
-        config.dx = 0.1;
-        config.sigma = 10.0;
+        dgfem::config::YamlConfig cfg(dgfem::config::resolve_config_path(
+            argc, argv, DGFEM_EXAMPLE_CONFIG_DIR "/laplace_solver_test_config.yaml"));
+        const int order = cfg.require<int>("mesh", "order");
+        const double dx = cfg.require<double>("mesh", "dx");
+        const bool use_triangles = cfg.require<bool>("mesh", "use_triangles");
+        const double sigma = cfg.require<double>("physics", "sigma");
 
         std::cout << "Configuration:" << std::endl;
-        std::cout << "  Element type: triangles" << std::endl;
-        std::cout << "  Order: " << config.order << std::endl;
-        std::cout << "  Mesh size: " << config.dx << std::endl;
+        std::cout << "  Element type: " << (use_triangles ? "triangles" : "quads") << std::endl;
+        std::cout << "  Order: " << order << std::endl;
+        std::cout << "  Mesh size: " << dx << std::endl;
 
         // Create mesh + DG space (1 variable for scalar Laplace)
         std::cout << "\nCreating rectangular mesh..." << std::endl;
-        auto mesh = dgfem::MeshSetup::create_standard_mesh(
-            /*use_triangles=*/true, config.order, config.dx, /*n_vars=*/1, 0.0, 1.0, 0.0, 1.0);
+        auto mesh = dgfem::MeshSetup::create_standard_mesh(use_triangles, order, dx, /*n_vars=*/1,
+                                                           0.0, 1.0, 0.0, 1.0);
         dgfem::MeshSetup::print_info(mesh);
 
         // Set up boundary conditions (homogeneous Dirichlet)
@@ -63,7 +64,7 @@ int main(int argc, char** argv) {
 
         // Create solver
         std::cout << "\nCreating Laplace DG solver..." << std::endl;
-        dgfem::LaplaceDGSolver solver(mesh, config.sigma);
+        dgfem::LaplaceDGSolver solver(mesh, sigma);
 
         // Time the assembly and solve
         std::cout << "\nAssembling and solving..." << std::endl;

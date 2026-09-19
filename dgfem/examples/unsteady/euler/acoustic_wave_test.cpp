@@ -41,9 +41,10 @@
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
 #include "dgfem/solver/dg_solver.hpp"
-#include "dgfem/weak_forms/weak_form.hpp"
 #include "dgfem/utils/mesh_creation.hpp"
 #include "dgfem/utils/vtk_writer.hpp"
+#include "dgfem/utils/yaml_config.hpp"
+#include "dgfem/weak_forms/weak_form.hpp"
 
 // Acoustic wave analytical solution
 struct AcousticWave {
@@ -331,23 +332,28 @@ int main(int argc, char** argv) {
         // Initialize GMSH
         dgfem::MeshCreator::initialize_gmsh();
 
+        dgfem::config::YamlConfig cfg(dgfem::config::resolve_config_path(
+            argc, argv, DGFEM_EXAMPLE_CONFIG_DIR "/acoustic_wave_test_config.yaml"));
+
         // Configuration
         auto& config = dgfem::Config::instance();
-        config.use_triangles = true;
-        config.order = 2;
+        config.use_triangles = cfg.require<bool>("mesh", "use_triangles");
+        config.order = cfg.require<int>("mesh", "order");
 
         // Physics parameters
-        const double gamma = 1.4;
-        const double rho0 = 1.0;
-        const double p0 = 1.0;
+        const double gamma = cfg.require<double>("physics", "gamma");
+        const double rho0 = cfg.require<double>("physics", "rho0");
+        const double p0 = cfg.require<double>("physics", "p0");
         const double c0 = std::sqrt(gamma * p0 / rho0);  // Speed of sound
 
         // Wave parameters - FIXED wavelength, varying resolution
-        const double wavelength = 1.0;         // Keep wave properties constant
-        const double amplitude = 0.01 * rho0;  // 1% perturbation (linear regime)
+        const double wavelength =
+            cfg.require<double>("wave", "wavelength");  // Keep wave properties constant
+        const double amplitude =
+            cfg.require<double>("wave", "amplitude_fraction") * rho0;  // linear-regime perturbation
 
         // Domain size must be multiple of wavelength for periodic BC
-        const int n_wavelengths = 4;  // Fit 6 wavelengths in domain
+        const int n_wavelengths = cfg.require<int>("wave", "n_wavelengths");
         const double L = n_wavelengths * wavelength;
 
         config.xmin = 0.0;
@@ -355,8 +361,11 @@ int main(int argc, char** argv) {
         config.ymin = 0.0;
         config.ymax = L;
 
+        const double CFL = cfg.require<double>("solver", "cfl");
+
         // Test multiple resolutions - vary mesh size only
-        std::vector<double> ppw_values = {20.0, 15.0, 10.0};  // Points per wavelength
+        auto ppw_arr = cfg.require<Teuchos::Array<double>>("sweep", "ppw_values");
+        std::vector<double> ppw_values(ppw_arr.begin(), ppw_arr.end());
         std::vector<std::string> resolution_names = {"fine", "medium", "coarse"};
 
         std::cout << "--- Physics Parameters ---" << std::endl;
@@ -376,7 +385,6 @@ int main(int argc, char** argv) {
 
         // FIXED timestep for all resolutions - choose based on finest mesh
         double finest_dx = wavelength / ppw_values[0];  // Finest resolution
-        double CFL = 0.1;
         double dt_base = CFL * finest_dx / (c0 * (2.0 * config.order + 1.0));
 
         // Make dt an exact divisor of the period for exact periodic ending
@@ -402,7 +410,9 @@ int main(int argc, char** argv) {
         // Test each resolution
         for (size_t r_idx = 0; r_idx < ppw_values.size(); ++r_idx) {
             double target_ppw = ppw_values[r_idx];
-            std::string resolution_name = resolution_names[r_idx];
+            std::string resolution_name = r_idx < resolution_names.size()
+                                              ? resolution_names[r_idx]
+                                              : "res" + std::to_string(r_idx);
 
             std::cout << "\n" << std::string(60, '=') << std::endl;
             std::cout << "TEST " << (r_idx + 1) << ": " << resolution_name

@@ -34,6 +34,12 @@ option(BUILD_TESTS "Build test programs" ON)
 # on with -DDGFEM_ENABLE_PROFILING=ON to get a wall-clock breakdown report from any instrumented
 # hot path (see dgfem::profiling::report()).
 option(DGFEM_ENABLE_PROFILING "Enable internal wall-clock profiling instrumentation" OFF)
+# ON by default to preserve current behavior/performance on this project's dev machines;
+# -march=native makes the resulting Release binary non-portable (tied to the building CPU's
+# instruction set), which is at odds with the install()/export targets below aiming at a
+# redistributable package -- turn this OFF when building for distribution or a different
+# target machine than the one compiling.
+option(DGFEM_NATIVE_ARCH "Compile Release with -march=native (faster, but ties the binary to the build machine's CPU)" ON)
 
 include(CTest)
 
@@ -62,17 +68,26 @@ endif()
 # Include directories
 include_directories(include)
 
-# Collect source files
-file(GLOB_RECURSE DGFEM_SOURCES 
+# Collect source files. CONFIGURE_DEPENDS asks CMake to re-glob (and thus notice added/removed
+# .cpp files) on the next build, not only on an explicit re-run of `cmake` -- most generators
+# honor this, though it's not a hard guarantee (a build system that ignores it would still need
+# a manual reconfigure, same as before this option existed).
+file(GLOB_RECURSE DGFEM_SOURCES CONFIGURE_DEPENDS
     "src/*.cpp"
 )
 
 # Create library
 add_library(dgfem ${DGFEM_SOURCES})
 
+# Compiler warnings, on for every configuration (not just Release) so Debug/test builds catch
+# them too. Not -Werror: this codebase predates enabling these, so promoting existing warnings
+# to hard errors would need its own separate cleanup pass rather than being bundled here.
+target_compile_options(dgfem PRIVATE -Wall -Wextra)
+
 # Compiler optimization flags
 target_compile_options(dgfem PRIVATE
-    $<$<CONFIG:Release>:-O3 -ffast-math -march=native>
+    $<$<CONFIG:Release>:-O3 -ffast-math>
+    $<$<CONFIG:Release>:$<$<BOOL:${DGFEM_NATIVE_ARCH}>:-march=native>>
     $<$<CONFIG:Debug>:-O0 -g>
 )
 
@@ -107,6 +122,7 @@ target_include_directories(dgfem
 
 # Add examples (optional)
 if(BUILD_EXAMPLES)
+    include(cmake/DgfemExample.cmake)
     add_subdirectory(examples)
 endif()
 

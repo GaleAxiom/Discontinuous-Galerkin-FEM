@@ -10,6 +10,7 @@
 #include "dgfem/solver/dg_solver.hpp"
 #include "dgfem/utils/example_helpers.hpp"
 #include "dgfem/utils/vtk_writer.hpp"
+#include "dgfem/utils/yaml_config.hpp"
 
 #include <Kokkos_Core.hpp>
 #include <cmath>
@@ -54,12 +55,24 @@ int main(int argc, char** argv) {
     try {
         std::cout << "=== DGFEM C++ Euler Vortex Test ===" << std::endl;
 
+        dgfem::config::YamlConfig cfg(dgfem::config::resolve_config_path(
+            argc, argv, DGFEM_EXAMPLE_CONFIG_DIR "/euler_vortex_test_config.yaml"));
+
         // Physics and vortex parameters
-        const double gamma = 1.4;  // Ratio of specific heats
+        const double gamma = cfg.require<double>("physics", "gamma");  // Ratio of specific heats
         const double beta = 5.0 / (2.0 * M_PI * std::sqrt(gamma)) * std::exp(0.5);
 
+        const bool use_triangles = cfg.require<bool>("mesh", "use_triangles");
+        const int order = cfg.require<int>("mesh", "order");
+        const double dx = cfg.require<double>("mesh", "dx");
+        const double xmin = cfg.require<double>("mesh", "xmin");
+        const double xmax = cfg.require<double>("mesh", "xmax");
+        const double ymin = cfg.require<double>("mesh", "ymin");
+        const double ymax = cfg.require<double>("mesh", "ymax");
+
         // Create mesh using helper (triangles, order 3, spacing 0.2, 4 variables)
-        auto mesh = dgfem::MeshSetup::create_standard_mesh(true, 3, 0.2, 4, -5.0, 5.0, -5.0, 5.0);
+        auto mesh = dgfem::MeshSetup::create_standard_mesh(use_triangles, order, dx, 4, xmin, xmax,
+                                                           ymin, ymax);
         dgfem::MeshSetup::print_info(mesh);
 
         // Set periodic boundaries for stationary vortex
@@ -70,17 +83,25 @@ int main(int argc, char** argv) {
         // Time stepping parameters -- scaled down from the original T_final=100 (40000 steps
         // on a 0.1-spacing mesh) for a quick sanity/visualization run rather than a long-time
         // drift study; still several vortex advection times given the O(1) vortex core size.
-        const double dt = 0.0025;
-        const double T_final = 5.0;
-        const int save_every = 100;
+        const double dt = cfg.require<double>("time", "dt");
+        const double T_final = cfg.require<double>("time", "t_final");
+        const int save_every = cfg.require<int>("time", "save_every");
 
         std::cout << "\n--- Time Stepping ---" << std::endl;
         std::cout << "  dt = " << dt << ", T_final = " << T_final
                   << ", frames = " << static_cast<int>(T_final / dt) / save_every + 1 << std::endl;
 
         // Initial condition: stationary vortex at origin
-        auto ic =
-            create_vortex_initial_condition(gamma, 0.0, 0.0, 1.0, 1.0, 0.0, beta, 0.0, 1.0, 1.0);
+        const double x_c = cfg.require<double>("vortex", "x_c");
+        const double y_c = cfg.require<double>("vortex", "y_c");
+        const double radius = cfg.require<double>("vortex", "radius");
+        const double sigma = cfg.require<double>("vortex", "sigma");
+        const double alpha = cfg.require<double>("vortex", "alpha");
+        const double m_inf = cfg.require<double>("vortex", "m_inf");
+        const double u_inf = cfg.require<double>("vortex", "u_inf");
+        const double v_inf = cfg.require<double>("vortex", "v_inf");
+        auto ic = create_vortex_initial_condition(gamma, x_c, y_c, radius, sigma, alpha, beta,
+                                                  m_inf, u_inf, v_inf);
 
         // Solve
         dgfem::Timer solve_timer("Euler solve");

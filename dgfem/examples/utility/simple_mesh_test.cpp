@@ -9,11 +9,11 @@
 #include <memory>
 
 // Include the main DGFEM headers
-#include "dgfem/config/config.hpp"
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
 #include "dgfem/kokkos_math.hpp"
 #include "dgfem/utils/example_helpers.hpp"
+#include "dgfem/utils/yaml_config.hpp"
 
 #include <cstdlib>
 
@@ -22,15 +22,19 @@ int main(int argc, char** argv) {
     try {
         std::cout << "=== DGFEM C++ Simple Test ===" << std::endl;
 
-        // Report configuration defaults before use
-        auto& config = dgfem::Config::instance();
-        std::cout << "Using element order: " << config.order << std::endl;
-        std::cout << "Using triangles: " << (config.use_triangles ? "true" : "false") << std::endl;
+        dgfem::config::YamlConfig cfg(dgfem::config::resolve_config_path(
+            argc, argv, DGFEM_EXAMPLE_CONFIG_DIR "/simple_mesh_test_config.yaml"));
+        const int order = cfg.require<int>("mesh", "order");
+        const double dx = cfg.require<double>("mesh", "dx");
+        const bool use_triangles = cfg.require<bool>("mesh", "use_triangles");
+
+        std::cout << "Using element order: " << order << std::endl;
+        std::cout << "Using triangles: " << (use_triangles ? "true" : "false") << std::endl;
 
         // Create mesh + DG space (1 variable, e.g. for Laplace) in one call
         std::cout << "\nCreating rectangular mesh..." << std::endl;
-        auto mesh = dgfem::MeshSetup::create_standard_mesh(
-            config.use_triangles, config.order, config.dx, /*n_vars=*/1, 0.0, 1.0, 0.0, 1.0);
+        auto mesh = dgfem::MeshSetup::create_standard_mesh(use_triangles, order, dx, /*n_vars=*/1,
+                                                           0.0, 1.0, 0.0, 1.0);
         auto dg_space = mesh->get_dg_space();
 
         dgfem::MeshSetup::print_info(mesh);

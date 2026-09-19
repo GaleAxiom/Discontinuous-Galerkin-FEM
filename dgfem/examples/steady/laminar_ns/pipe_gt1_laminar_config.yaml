@@ -1,0 +1,25 @@
+config:
+  mode:
+    study: "none"   # none | h_refinement | p_refinement
+  mesh:
+    dx: 0.025
+    order: 1
+  solver:
+    max_steps: 40000
+    residual_tol: 1.0e-12
+    save_every: 2000
+    target_cfl: 0.6
+  physics:
+    gamma: 1.4
+    height: 1.0
+    mu: 1.0e-3
+    re_target: 100.0
+    prandtl: 0.72
+    penalty: 1.0
+    wall_temperature: 1.0
+  h_study:
+    dxs: [0.05, 0.025, 0.0125]
+    order: 1
+  p_study:
+    dx: 0.1
+    orders: [1, 2, 3]

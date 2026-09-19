@@ -1,0 +1,8 @@
+config:
+  sweep:
+    order_min: 1
+    order_max: 7
+  mesh:
+    dx: 0.1
+  physics:
+    sigma: 10.0

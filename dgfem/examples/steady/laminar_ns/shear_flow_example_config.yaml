@@ -1,0 +1,18 @@
+config:
+  mesh:
+    use_triangles: false
+    order: 2
+    dx: 0.05
+    xmin: 0.0
+    xmax: 1.0
+    ymin: 0.0
+    ymax: 1.0
+  physics:
+    gamma: 1.4
+    mu: 5.0e-6
+    prandtl: 0.72
+    penalty: 10000.0
+  time:
+    dt: 1.0e-5
+    t_final: 0.02
+    save_every: 20

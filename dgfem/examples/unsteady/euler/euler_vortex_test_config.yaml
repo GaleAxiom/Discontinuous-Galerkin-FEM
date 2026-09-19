@@ -1,0 +1,24 @@
+config:
+  mesh:
+    use_triangles: true
+    order: 3
+    dx: 0.2
+    xmin: -5.0
+    xmax: 5.0
+    ymin: -5.0
+    ymax: 5.0
+  physics:
+    gamma: 1.4
+  vortex:
+    x_c: 0.0
+    y_c: 0.0
+    radius: 1.0
+    sigma: 1.0
+    alpha: 0.0
+    m_inf: 0.0
+    u_inf: 1.0
+    v_inf: 1.0
+  time:
+    dt: 0.0025
+    t_final: 5.0
+    save_every: 100

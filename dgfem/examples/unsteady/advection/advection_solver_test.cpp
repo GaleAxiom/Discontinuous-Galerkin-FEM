@@ -7,6 +7,7 @@
 #include "dgfem/solver/dg_solver.hpp"
 #include "dgfem/utils/example_helpers.hpp"
 #include "dgfem/utils/vtk_writer.hpp"
+#include "dgfem/utils/yaml_config.hpp"
 
 #include <Kokkos_Core.hpp>
 #include <cmath>
@@ -18,12 +19,25 @@ int main(int argc, char** argv) {
     try {
         std::cout << "=== DGFEM Advection Solver Test ===" << std::endl;
 
+        dgfem::config::YamlConfig cfg(dgfem::config::resolve_config_path(
+            argc, argv, DGFEM_EXAMPLE_CONFIG_DIR "/advection_solver_test_config.yaml"));
+
+        const bool use_triangles = cfg.require<bool>("mesh", "use_triangles");
+        const int order = cfg.require<int>("mesh", "order");
+        const double dx = cfg.require<double>("mesh", "dx");
+        const double xmin = cfg.require<double>("mesh", "xmin");
+        const double xmax = cfg.require<double>("mesh", "xmax");
+        const double ymin = cfg.require<double>("mesh", "ymin");
+        const double ymax = cfg.require<double>("mesh", "ymax");
+
         // Create mesh (triangles, order 2, spacing 0.01, 1 variable, domain [0,1]x[0,1])
-        auto mesh = dgfem::MeshSetup::create_standard_mesh(true, 1, 0.01, 1, 0.0, 1.0, 0.0, 1.0);
+        auto mesh = dgfem::MeshSetup::create_standard_mesh(use_triangles, order, dx, 1, xmin, xmax,
+                                                           ymin, ymax);
         dgfem::MeshSetup::print_info(mesh);
 
         // Advection velocity (diagonal flow)
-        dgfem::Vec2 velocity{0.1, 0.1};
+        dgfem::Vec2 velocity{cfg.require<double>("advection", "velocity_x"),
+                             cfg.require<double>("advection", "velocity_y")};
         std::cout << "  Advection velocity: [" << velocity[0] << ", " << velocity[1] << "]"
                   << std::endl;
 
@@ -33,15 +47,18 @@ int main(int argc, char** argv) {
         mesh->set_boundary_condition("Left", bc_zero);
 
         // Initial condition: Gaussian pulse at center
-        auto initial_condition = [](const dgfem::Vec2& x) -> double {
-            double r2 = std::pow(x[0] - 0.5, 2) + std::pow(x[1] - 0.5, 2);
-            return std::exp(-r2 / (2.0 * 0.05 * 0.05));
+        const double center_x = cfg.require<double>("initial_condition", "center_x");
+        const double center_y = cfg.require<double>("initial_condition", "center_y");
+        const double ic_sigma = cfg.require<double>("initial_condition", "sigma");
+        auto initial_condition = [center_x, center_y, ic_sigma](const dgfem::Vec2& x) -> double {
+            double r2 = std::pow(x[0] - center_x, 2) + std::pow(x[1] - center_y, 2);
+            return std::exp(-r2 / (2.0 * ic_sigma * ic_sigma));
         };
 
         // Time stepping
-        constexpr double T_final = 2.0;
-        constexpr double dt = 0.001;
-        constexpr int save_every = 20;
+        const double T_final = cfg.require<double>("time", "t_final");
+        const double dt = cfg.require<double>("time", "dt");
+        const int save_every = cfg.require<int>("time", "save_every");
 
         std::cout << "\n--- Solving ---" << std::endl;
         std::cout << "  T_final = " << T_final << ", dt = " << dt
