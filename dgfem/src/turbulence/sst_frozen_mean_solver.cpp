@@ -7,6 +7,7 @@
 
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
+#include "dgfem/time_integration/point_implicit_time_integrator.hpp"
 
 #include <cmath>
 
@@ -133,6 +134,58 @@ SSTFrozenMeanSolver::State SSTFrozenMeanSolver::compute_rhs(const State& state) 
     return rhs;
 }
 
+std::vector<DynVec> SSTFrozenMeanSolver::source_jacobian_diag(const State& state) const {
+    validate_state(state, "state");
+    const auto dg_space = mesh_->get_dg_space();
+    const DView2& phi = dg_space->get_volume_basis_values();
+    const int n_quad = static_cast<int>(phi.extent(0));
+    std::vector<DynVec> jacobian(mesh_->get_n_elements(), DynVec(2));
+    for (DynVec& element : jacobian) {
+        element[0] = 0.0;
+        element[1] = 0.0;
+    }
+
+    for (int elem_id = 0; elem_id < mesh_->get_n_elements(); ++elem_id) {
+        const auto& elem_data = mesh_->get_element_data(elem_id);
+        const DView1 k_coefficients = column(state[elem_id], 0);
+        const DView1 omega_coefficients = column(state[elem_id], 1);
+        for (int q = 0; q < n_quad; ++q) {
+            double k = 0.0;
+            double omega = 0.0;
+            Vec2 grad_k{0.0, 0.0};
+            Vec2 grad_omega{0.0, 0.0};
+            for (int basis = 0; basis < static_cast<int>(phi.extent(1)); ++basis) {
+                const Vec2 grad_basis =
+                    row2(elem_data.dphi_dx_vol, q * static_cast<int>(phi.extent(1)) + basis);
+                k += k_coefficients[basis] * phi(q, basis);
+                omega += omega_coefficients[basis] * phi(q, basis);
+                grad_k += k_coefficients[basis] * grad_basis;
+                grad_omega += omega_coefficients[basis] * grad_basis;
+            }
+            SSTFrozenMeanState model_state;
+            const auto fields = mean_field_(row2(elem_data.quad_points_vol, q));
+            model_state.density = fields.density;
+            model_state.turbulent_kinetic_energy = k;
+            model_state.specific_dissipation_rate = omega;
+            model_state.molecular_viscosity = fields.molecular_viscosity;
+            model_state.wall_distance = fields.wall_distance;
+            model_state.strain_rate = fields.strain_rate;
+            model_state.vorticity = fields.vorticity;
+            model_state.grad_turbulent_kinetic_energy = grad_k;
+            model_state.grad_specific_dissipation_rate = grad_omega;
+            const auto evaluation = SSTFrozenMeanModel{}.evaluate(model_state);
+            // Only pointwise destruction is represented here. Production and cross-diffusion are
+            // left explicit because their Jacobians are state/gradient coupled rather than
+            // diagonal. Taking the strongest local rate gives a conservative element estimate.
+            jacobian[elem_id][0] =
+                std::min(jacobian[elem_id][0], -SSTFrozenMeanModel::beta_star() * omega);
+            jacobian[elem_id][1] =
+                std::min(jacobian[elem_id][1], -2.0 * evaluation.coefficients.beta * omega);
+        }
+    }
+    return jacobian;
+}
+
 bool SSTFrozenMeanSolver::admissible_trial(const State& state, const State& delta,
                                            double alpha) const {
     validate_state(state, "base state");
@@ -203,6 +256,32 @@ SSTFrozenMeanSolver::State SSTFrozenMeanSolver::advance(const State& state,
     ResidualContext context;
     context.rhs_func = [this](const State& current) { return compute_rhs(current); };
     context.rhs_at_u_n = compute_rhs(state);
+    context.max_physical_step = [this](const State& current, const State& delta) {
+        return max_admissible_step(current, delta);
+    };
+    return integrator.step(state, dt, context);
+}
+
+SSTFrozenMeanSolver::State
+SSTFrozenMeanSolver::advance_point_implicit(const State& state,
+                                            const std::vector<double>& dt) const {
+    validate_state(state, "state");
+    if (dt.size() != state.size()) {
+        throw std::invalid_argument("SST frozen-mean timestep vector size mismatch");
+    }
+    for (double value : dt) {
+        if (!is_finite_strict(value) || value <= 0.0) {
+            throw std::invalid_argument("SST frozen-mean timesteps must be finite and positive");
+        }
+    }
+
+    PointImplicitTimeIntegrator integrator;
+    ResidualContext context;
+    context.rhs_func = [this](const State& current) { return compute_rhs(current); };
+    context.rhs_at_u_n = compute_rhs(state);
+    context.source_jacobian_diag_func = [this](const State& current) {
+        return source_jacobian_diag(current);
+    };
     context.max_physical_step = [this](const State& current, const State& delta) {
         return max_admissible_step(current, delta);
     };

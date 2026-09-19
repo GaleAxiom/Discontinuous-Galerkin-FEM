@@ -34,12 +34,17 @@ public:
 
     [[nodiscard]] State advance(const State& state, const std::vector<double>& dt) const;
 
+    /** Advance with the project's point-implicit SSPRK source correction. */
+    [[nodiscard]] State advance_point_implicit(const State& state,
+                                               const std::vector<double>& dt) const;
+
     [[nodiscard]] double max_admissible_step(const State& state, const State& delta) const;
 
 private:
     void validate_state(const State& state, const char* name) const;
     [[nodiscard]] static DView1 column(const DView2& state, int variable);
     [[nodiscard]] State assemble_spatial_residual(const State& state) const;
+    [[nodiscard]] std::vector<DynVec> source_jacobian_diag(const State& state) const;
     [[nodiscard]] bool admissible_trial(const State& state, const State& delta, double alpha) const;
 
     std::shared_ptr<DGMesh> mesh_;

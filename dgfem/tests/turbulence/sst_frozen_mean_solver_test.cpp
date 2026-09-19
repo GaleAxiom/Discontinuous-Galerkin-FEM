@@ -61,3 +61,16 @@ TEST(SSTFrozenMeanSolverTest, SSPRKAdvanceRetainsPositiveTurbulenceState) {
         EXPECT_GT(element(0, 1), 0.0);
     }
 }
+
+TEST(SSTFrozenMeanSolverTest, PointImplicitAdvanceRetainsPositiveTurbulenceState) {
+    auto mesh = make_mesh();
+    SSTFrozenMeanSolver solver(mesh, mean_field());
+    const auto state = constant_state(mesh);
+    const auto advanced =
+        solver.advance_point_implicit(state, std::vector<double>(state.size(), 1.0));
+
+    for (const DView2& element : advanced) {
+        EXPECT_GT(element(0, 0), 0.0);
+        EXPECT_GT(element(0, 1), 0.0);
+    }
+}
