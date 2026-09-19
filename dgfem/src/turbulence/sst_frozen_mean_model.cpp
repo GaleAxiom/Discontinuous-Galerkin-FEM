@@ -1,0 +1,107 @@
+/**
+ * @file sst_frozen_mean_model.cpp
+ * @brief Frozen-mean Menter SST coefficient and source evaluation.
+ */
+
+#include "dgfem/turbulence/sst_frozen_mean_model.hpp"
+
+#include <cmath>
+
+#include <algorithm>
+#include <stdexcept>
+#include <string>
+
+namespace dgfem {
+namespace {
+
+double blend(double inner, double outer, double F1) {
+    return F1 * inner + (1.0 - F1) * outer;
+}
+
+void require_positive_finite(double value, const char* name) {
+    if (!std::isfinite(value) || value <= 0.0) {
+        throw std::invalid_argument(std::string("SST ") + name + " must be finite and positive");
+    }
+}
+
+void require_nonnegative_finite(double value, const char* name) {
+    if (!std::isfinite(value) || value < 0.0) {
+        throw std::invalid_argument(std::string("SST ") + name +
+                                    " must be finite and non-negative");
+    }
+}
+
+}  // namespace
+
+void SSTFrozenMeanModel::validate(const SSTFrozenMeanState& state) {
+    require_positive_finite(state.density, "density");
+    require_positive_finite(state.turbulent_kinetic_energy, "k");
+    require_positive_finite(state.specific_dissipation_rate, "omega");
+    require_positive_finite(state.molecular_viscosity, "molecular viscosity");
+    require_positive_finite(state.wall_distance, "wall distance");
+    require_nonnegative_finite(state.strain_rate, "strain rate");
+    require_nonnegative_finite(state.vorticity, "vorticity");
+    for (double component :
+         {state.grad_turbulent_kinetic_energy[0], state.grad_turbulent_kinetic_energy[1],
+          state.grad_specific_dissipation_rate[0], state.grad_specific_dissipation_rate[1]}) {
+        if (!std::isfinite(component)) {
+            throw std::invalid_argument("SST turbulence gradients must be finite");
+        }
+    }
+}
+
+SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate(const SSTFrozenMeanState& state) const {
+    validate(state);
+
+    const double rho = state.density;
+    const double k = state.turbulent_kinetic_energy;
+    const double omega = state.specific_dissipation_rate;
+    const double mu = state.molecular_viscosity;
+    const double d = state.wall_distance;
+    const double nu = mu / rho;
+    const double grad_dot =
+        dot(state.grad_turbulent_kinetic_energy, state.grad_specific_dissipation_rate);
+
+    const double cd_kw_raw = 2.0 * rho * sigma_omega2() * grad_dot / omega;
+    const double cd_kw = std::max(cd_kw_raw, 1.0e-20);
+    const double arg1 =
+        std::min(std::max(std::sqrt(k) / (beta_star() * omega * d), 500.0 * nu / (d * d * omega)),
+                 4.0 * rho * sigma_omega2() * k / (cd_kw * d * d));
+    const double arg2 =
+        std::max(2.0 * std::sqrt(k) / (beta_star() * omega * d), 500.0 * nu / (d * d * omega));
+
+    SSTFrozenMeanEvaluation evaluation;
+    evaluation.coefficients.F1 = std::tanh(std::pow(arg1, 4.0));
+    evaluation.coefficients.F2 = std::tanh(std::pow(arg2, 2.0));
+    evaluation.coefficients.sigma_k =
+        blend(sigma_k_inner(), sigma_k_outer(), evaluation.coefficients.F1);
+    evaluation.coefficients.sigma_omega =
+        blend(sigma_omega_inner(), sigma_omega_outer(), evaluation.coefficients.F1);
+    evaluation.coefficients.beta = blend(beta_inner(), beta_outer(), evaluation.coefficients.F1);
+    evaluation.coefficients.gamma = blend(gamma_inner(), gamma_outer(), evaluation.coefficients.F1);
+
+    const double viscosity_denominator =
+        std::max(a1() * omega, state.vorticity * evaluation.coefficients.F2);
+    evaluation.coefficients.turbulent_viscosity = rho * a1() * k / viscosity_denominator;
+    evaluation.coefficients.diffusion_k =
+        mu + evaluation.coefficients.sigma_k * evaluation.coefficients.turbulent_viscosity;
+    evaluation.coefficients.diffusion_omega =
+        mu + evaluation.coefficients.sigma_omega * evaluation.coefficients.turbulent_viscosity;
+
+    evaluation.production_k_raw =
+        2.0 * evaluation.coefficients.turbulent_viscosity * state.strain_rate * state.strain_rate;
+    evaluation.sources.production_k =
+        std::min(evaluation.production_k_raw, 10.0 * beta_star() * rho * k * omega);
+    evaluation.sources.destruction_k = beta_star() * rho * k * omega;
+    evaluation.sources.production_omega = evaluation.coefficients.gamma * rho /
+                                          evaluation.coefficients.turbulent_viscosity *
+                                          evaluation.sources.production_k;
+    evaluation.sources.destruction_omega = evaluation.coefficients.beta * rho * omega * omega;
+    evaluation.cross_diffusion_coefficient =
+        2.0 * (1.0 - evaluation.coefficients.F1) * rho * sigma_omega2() / omega;
+    evaluation.sources.cross_diffusion_omega = evaluation.cross_diffusion_coefficient * grad_dot;
+
+    return evaluation;
+}
+
+}  // namespace dgfem

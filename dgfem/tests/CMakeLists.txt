@@ -56,6 +56,7 @@ add_executable(dgfem_tests
     utils/yaml_config_test.cpp
     weak_forms/numeric_floors_test.cpp
     weak_forms/scalar_advection_diffusion_weak_formulation_test.cpp
+    turbulence/sst_frozen_mean_model_test.cpp
 )
 
 # Link against Google Test and our library
