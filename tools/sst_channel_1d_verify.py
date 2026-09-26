@@ -214,3 +214,50 @@ def omega_wall_sensitivity(re_tau, delta_d1_plus_values=(3.0, 1.0, 0.3, 0.1, 0.0
         rows.append((d, a.omega_wall_plus, a.cf, b.cf, b.cf / a.cf - 1.0))
     fine = sc.solve_channel(re_tau, n=n, omega_wall_menter=True)
     return rows, fine
+
+
+# --------------------------------------------------------------------------------------
+# pointwise cross-check against the C++ closure (SSTFrozenMeanModel)
+# --------------------------------------------------------------------------------------
+CLOSURE_SNAPSHOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests", "data",
+                                "sst_closure_1d_cpp.csv")
+# CSV column -> key of sc.sst_closure(); the SST (STRESS) columns are compared with the same
+# Python values, since P = tau_ij du_i/dx_j = mu_t Omega^2 in 1D.
+CLOSURE_COLUMNS = dict(
+    k_bar="k_bar", F1="F1", F2="F2", sigma_k="sigma_k", sigma_w="sigma_w", beta="beta",
+    gamma="gamma", mu_t="mut", P_raw="P_raw", P_k="P_k", D_k="D_k", P_w="P_w", D_w="D_w",
+    CD_w="CD_w", CD_kw="CD_kw", P_raw_stress="P_raw", P_k_stress="P_k", P_w_stress="P_w")
+CLOSURE_FLAGS = dict(limiter_active="limiter_active", production_limited="production_limited",
+                     k_clipped="k_clipped")
+
+
+def read_closure_snapshot(path=CLOSURE_SNAPSHOT):
+    """dict column -> array (the 'case' column as a string array)."""
+    with open(path) as fh:
+        lines = [ln.rstrip("\n") for ln in fh if ln.strip() and not ln.startswith("#")]
+    header = lines[0].split(",")
+    rows = [ln.split(",") for ln in lines[1:]]
+    out = {}
+    for j, name in enumerate(header):
+        col = [r[j] for r in rows]
+        out[name] = np.array(col) if name == "case" else np.array([float(v) for v in col])
+    return out
+
+
+def closure_crosscheck(path=CLOSURE_SNAPSHOT):
+    """Evaluate the Python closure on the snapshot's inputs.
+
+    Returns (rel, flags, snap, py): rel[column] = per-row |py - cpp| / |cpp| (0 where both are
+    0), flags[column] = number of rows whose boolean flag differs."""
+    snap = read_closure_snapshot(path)
+    py = sc.sst_closure(snap["rho"], snap["k"], snap["omega"], snap["mu"], snap["d"],
+                        snap["dudy"], snap["dkdy"], snap["dwdy"])
+    rel = {}
+    for col, key in CLOSURE_COLUMNS.items():
+        a = np.asarray(np.real(py[key]), dtype=float) * np.ones_like(snap[col])
+        b = snap[col]
+        diff = np.abs(a - b)
+        rel[col] = np.where(diff == 0.0, 0.0, diff / np.maximum(np.abs(b), 1e-300))
+    flags = {col: int(np.sum(np.asarray(py[key], dtype=bool) != (snap[col] != 0.0)))
+             for col, key in CLOSURE_FLAGS.items()}
+    return rel, flags, snap, py

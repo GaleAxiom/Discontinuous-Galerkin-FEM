@@ -72,7 +72,7 @@ def plot_profiles(sols, fine, dns, path):
     ax = axes[0, 0]
     for re, s in sols.items():
         m = s.y_plus > 0
-        ax.semilogx(s.y_plus[m], s.u[m], color=C_RE[re], label=f"SST, Re_tau {re} (Delta_d1+ = 1)")
+        ax.semilogx(s.y_plus[m], s.u[m], color=C_RE[re], label=f"SST, Re_tau {re} (Delta_d1+ = {sc.DEFAULT_DELTA_D1_PLUS:g}, D6)")
         f = fine[re]
         ax.semilogx(f.y_plus[m], f.u[m], color=C_RE[re], lw=1.0, ls=":",
                     label=f"SST, Re_tau {re}, fine omega_wall limit")
@@ -174,10 +174,12 @@ def plot_sensitivity(sens, path):
         ch = np.array([r[4] for r in rows])
         axes[0].semilogx(d, 100 * (cf / fine.cf - 1), "o-", ms=5, color=C_RE[re], label=f"Re_tau {re}")
         axes[1].semilogx(d, 100 * np.abs(ch), "o-", ms=5, color=C_RE[re], label=f"Re_tau {re}")
+    d6 = sc.DEFAULT_DELTA_D1_PLUS
     for ax in axes:
-        ax.axvline(1.0, color=MUTED, lw=1.0, ls="--")
-        ax.text(0.93, ax.get_ylim()[1] * 0.97, "D6 proposal\nh+ = 3, p = 2 ->",
-                fontsize=7.5, color=MUTED, va="top", ha="right")
+        ax.axvline(d6, color=MUTED, lw=1.0, ls="--")
+        ax.text(d6 * 1.12, ax.get_ylim()[1] * 0.97,
+                f"<- D6 default\nDelta_d1+ = {d6:g}", fontsize=7.5, color=MUTED, va="top",
+                ha="left")
         ax.set_xlabel("Delta_d1+  (omega_wall = 10*6nu/(beta1 Delta_d1^2))")
         ax.legend(fontsize=8)
     axes[1].axhline(0.5, color=MUTED, lw=1.0, ls=":")
@@ -229,10 +231,16 @@ def main(argv=None):
                 fh.write(f"{re},{r[0]},{r[1]:.6e},{r[2]:.10e},{r[3]:.10e},{r[4]:.6e},{f.cf:.10e}\n")
     plot_sensitivity(sens, o("omega_wall_sensitivity.png"))
 
-    lines = []
+    d6 = sc.DEFAULT_DELTA_D1_PLUS
+    lines = [f"omega_wall = 10*6 nu_w/(beta1 Delta_d1^2), fixed mesh-independent Delta_d1 = "
+             f"{d6:g} nu_w/u_tau (decision D6, revised); grid n = {a.n}"]
     for re in (180, 550):
         s, f = sols[re], fine[re]
-        lines.append(f"Re_tau {re} (Delta_d1+ = 1): cf {s.cf:.6e}  U_b+ {s.U_b:.5f}  Re_b {s.re_b:.1f}"
+        row = [r for r in sens[re][0] if abs(r[0] - d6) < 1e-12]
+        if row:
+            lines.append(f"Re_tau {re} D6 check: cf / cf(fine limit) - 1 = {100 * (s.cf / f.cf - 1):+.3f}%,"
+                         f" cf change for omega_wall x10 = {100 * row[0][4]:+.3f}% (target |.| < 0.5%)")
+        lines.append(f"Re_tau {re} (Delta_d1+ = {s.delta_d1 * re:.3g}, D6 default): cf {s.cf:.6e}  U_b+ {s.U_b:.5f}  Re_b {s.re_b:.1f}"
                      f"  u_c+ {s.u_centre_plus:.4f}  tau_w {s.tau_w}")
         lines.append(f"Re_tau {re} (fine limit):   cf {f.cf:.6e}  U_b+ {f.U_b:.5f}  Re_b {f.re_b:.1f}"
                      f"  u_c+ {f.u_centre_plus:.4f}")

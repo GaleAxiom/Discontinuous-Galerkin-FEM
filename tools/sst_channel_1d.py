@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Exact 1D reference solver: fully developed turbulent channel flow, TMR k-omega SST.
 
-Model: TMR "SST" (Menter 1994), matching dgfem/src/turbulence/sst_frozen_mean_model.cpp:
+Model: TMR "SST" (Menter 1994), matching dgfem/src/turbulence/sst_frozen_mean_model.cpp
+(checked pointwise against the C++ closure to rounding by test_closure_matches_cpp_pointwise,
+see tools/README.md):
   * constants sigma_k1=0.85, sigma_w1=0.5, beta1=0.075, sigma_k2=1.0, sigma_w2=0.856,
     beta2=0.0828, beta*=0.09, kappa=0.41, a1=0.31; gamma_{1,2} COMPUTED as
     beta_i/beta* - sigma_wi kappa^2/sqrt(beta*);
@@ -22,9 +24,23 @@ Problem (half channel 0 <= y <= delta, symmetry at y = delta, wall distance d = 
 with u = 0, k = 0, omega = omega_wall at y = 0. Nondimensionalisation: delta = 1, u_tau = 1,
 rho_wall = 1, nu_wall = 1/Re_tau, and f = rho_w u_tau^2/delta = 1, so tau_w = f delta = 1.
 
-omega_wall = 10 * 6 nu/(beta1 Delta_d1^2) (TMR), with Delta_d1 an input (decision D6: the DG
-code uses Delta_d1 = h_perp,wall/(p+1)); --omega-wall-menter instead uses the reference grid's
-own first spacing (Menter's rule), which approximates the singular omega_wall -> infinity limit.
+Wall omega (decision D6, revised 2026-09-26): omega_wall = 10 * 6 nu_w/(beta1 Delta_d1^2) (the
+TMR/Menter formula) with a FIXED, mesh-independent length Delta_d1. DEFAULT: Delta_d1+ = 0.1,
+i.e. Delta_d1 = 0.1 nu_w/u_tau, so omega_wall = 60 nu_w/(beta1 Delta_d1^2)
+= 6000 u_tau^2/(beta1 nu_w) = 8e4 u_tau^2/nu_w (omega_wall+ = 8e4). Delta_d1 is a physical
+length, not a grid spacing: the DG code and this reference must use the same Delta_d1,
+independent of h and p. At Delta_d1+ = 0.1 cf moves by
+~0.24 % when omega_wall is multiplied by 10 and lies ~0.36 % above the omega_wall -> infinity
+limit (Re_tau 180 and 550; Delta_d1+ = 1 gives ~2.4 % / ~3.7 %).
+When u_tau is not known a priori (the DG channel prescribes the body force, a flat plate does
+not know u_tau at all), give Delta_d1 directly as a length (--delta-d1, in units of delta), or
+pick a y+ target with an ESTIMATED friction velocity, Delta_d1 = 0.1 nu_w/u_tau,est (e.g.
+u_tau,est = sqrt(tau_w/rho_w) from the imposed force, or from a cf correlation). The target is
+not critical: an error of a factor 2 in u_tau,est changes omega_wall by a factor 4, which
+moves cf by less than ~0.15 % at Delta_d1+ ~ 0.1 (the sensitivity per decade of omega_wall is
+~0.24 %). In this solver u_tau = 1 by construction, so Delta_d1 = Delta_d1+/Re_tau.
+--omega-wall-menter instead uses the reference grid's own first spacing (Menter's rule), which
+approximates the singular omega_wall -> infinity limit ("fine limit").
 
 Compressible option (low Mach, as the DG channel will run): ideal gas, R = 1, gamma = 1.4,
 constant mu (the C++ code has no Sutherland law), Pr = 0.72, Pr_t = 0.9 (C++ defaults),
@@ -68,6 +84,9 @@ GAMMA1 = BETA1 / BETA_STAR - SIGMA_W1 * KAPPA**2 / SQRT_BETA_STAR
 GAMMA2 = BETA2 / BETA_STAR - SIGMA_W2 * KAPPA**2 / SQRT_BETA_STAR
 PRODUCTION_LIMITER = 20.0
 CD_FLOOR = 1.0e-20
+
+# decision D6 (revised): fixed, mesh-independent Delta_d1 = 0.1 nu_w/u_tau for omega_wall
+DEFAULT_DELTA_D1_PLUS = 0.1
 
 GAS_GAMMA = 1.4
 PRANDTL = 0.72
@@ -551,7 +570,7 @@ def _package(problem, x, info, re_tau, mach, delta_d1, mode, stretch):
 
 
 def solve_channel(re_tau: float = 550.0, *, n: int = 4000, stretch: float = 3.5,
-                  delta_d1_plus: Optional[float] = 1.0, delta_d1: Optional[float] = None,
+                  delta_d1_plus: Optional[float] = DEFAULT_DELTA_D1_PLUS, delta_d1: Optional[float] = None,
                   omega_wall: Optional[float] = None, omega_wall_menter: bool = False,
                   compressible: bool = False, mach: float = 0.1, verbose: bool = False,
                   x0: Optional[np.ndarray] = None) -> ChannelSolution:
@@ -571,7 +590,7 @@ def solve_channel(re_tau: float = 550.0, *, n: int = 4000, stretch: float = 3.5,
         ow, mode = omega_wall_from_delta_d1(dd1, mu), "Menter: Delta_d1 = reference grid first spacing (fine limit)"
     else:
         dd1 = float(delta_d1) if delta_d1 is not None else float(delta_d1_plus) / re_tau
-        ow, mode = omega_wall_from_delta_d1(dd1, mu), "TMR 10*6nu/(beta1 Delta_d1^2), Delta_d1 given (D6)"
+        ow, mode = omega_wall_from_delta_d1(dd1, mu), "TMR 10*6nu/(beta1 Delta_d1^2), fixed mesh-independent Delta_d1 (D6)"
     base = Problem(y=y, mu=mu, omega_wall=ow)
     xi = initial_guess(y, re_tau, ow, 3) if x0 is None else x0[:, :3].copy()
     x, info = newton_solve(base, xi, verbose=verbose)
@@ -648,8 +667,8 @@ def main(argv=None) -> int:
     ap.add_argument("--stretch", type=float, default=3.5, help="tanh clustering parameter")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--delta-d1", type=float, help="Delta_d1 in y/delta units (D6)")
-    g.add_argument("--delta-d1-plus", type=float, default=1.0,
-                   help="Delta_d1 in wall units (default 1.0)")
+    g.add_argument("--delta-d1-plus", type=float, default=DEFAULT_DELTA_D1_PLUS,
+                   help=f"Delta_d1 in wall units (default {DEFAULT_DELTA_D1_PLUS}, decision D6)")
     g.add_argument("--omega-wall", type=float, help="omega_wall in u_tau/delta units")
     g.add_argument("--omega-wall-menter", action="store_true",
                    help="Delta_d1 = reference grid first spacing (fine/omega_wall->inf limit)")
