@@ -7,9 +7,11 @@
  * here is byte-identical to before the split, just relocated.
  */
 #include "dgfem/solver/dg_solver.hpp"
+#include "dgfem/weak_forms/euler_weak_formulation.hpp"
 #include "dgfem/weak_forms/numeric_floors.hpp"
 
 #include <cmath>
+#include <optional>
 
 #include <algorithm>
 #include <chrono>
@@ -323,8 +325,19 @@ CompressibleDGSolverBase::run_time_integration(std::function<DynVec(const Vec2&)
         double dt_step = std::min(dt, T_final - t);
         bool step_failed = false;
         for (int attempt = 0;; ++attempt) {
-            StateVector u_trial = time_step_ssp_rk3(u_current, dt_step);
-            const auto diag = time_integrator_->last_step_diagnostics();
+            StateVector u_trial;
+            std::optional<StepDiagnostics> diag;
+            try {
+                u_trial = time_step_ssp_rk3(u_current, dt_step);
+                diag = time_integrator_->last_step_diagnostics();
+            } catch (const NonPhysicalStateError& e) {
+                // A stage reached a non-physical state (e.g. p <= 0 at a face trace): treat it
+                // as a rejected step, exactly like an unconverged/limited one.
+                log(Stage::TimeStep,
+                    std::string("Step attempt hit a non-physical state: ") + e.what());
+                diag = StepDiagnostics{};
+                diag->converged = false;
+            }
             if (diag) {
                 step_stats_.admissibility_limited_stages += diag->admissibility_limited_stages;
             }

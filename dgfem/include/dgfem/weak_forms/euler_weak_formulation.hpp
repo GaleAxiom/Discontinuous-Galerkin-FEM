@@ -8,6 +8,7 @@
 #include "dgfem/boundary/conditions.hpp"
 #include "dgfem/weak_forms/weak_formulation_base.hpp"
 
+#include <stdexcept>
 #include <utility>
 
 namespace dgfem {
@@ -230,6 +231,15 @@ private:
     mutable DView2 scratch_r_face_l_;
     mutable DView2 scratch_r_face_r_;
     mutable DView2 scratch_r_face_bc_;
+};
+
+/// Thrown when a flux evaluation meets a non-physical state (rho <= 0, p <= 0 or non-finite)
+/// that would otherwise produce a NaN wave speed. Derives from std::runtime_error, so callers
+/// that treat any runtime_error as divergence keep working; the time-accurate driver catches it
+/// to reject the step and retry with a smaller dt.
+class NonPhysicalStateError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
 };
 
 // Utility functions for Euler equations

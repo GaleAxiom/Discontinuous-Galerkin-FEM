@@ -123,3 +123,30 @@ TEST(EulerBoundaryConventionTest, SlipWallPreservesFluidAtRest) {
                                                        Vec4{123.0, 7.0, 8.0, 456.0});
     EXPECT_LT(max_uniform_state_residual(W, bc), 1e-11);
 }
+
+// T6: the Rusanov wave-speed estimate took sqrt(gamma*p/rho) of a negative pressure and
+// silently returned NaN. A non-physical trace must be rejected with a clear error instead.
+TEST(EulerRusanovFluxTest, NegativePressureTraceThrowsClearError) {
+    EulerWeakFormulation weak_form(kGamma);
+    const DynVec U_ok{1.0, 0.0, 0.0, 2.5};   // rho=1, p=1
+    const DynVec U_bad{1.0, 2.0, 0.0, 1.0};  // p = 0.4*(1 - 0.5*4) = -0.4
+    const Vec2 n{1.0, 0.0};
+    for (const bool bad_on_left : {true, false}) {
+        try {
+            const DynVec F = bad_on_left ? weak_form.rusanov_flux(U_bad, U_ok, n)
+                                         : weak_form.rusanov_flux(U_ok, U_bad, n);
+            ADD_FAILURE() << "expected an exception, got flux[0]=" << F[0]
+                          << " (bad_on_left=" << bad_on_left << ")";
+        } catch (const std::runtime_error& e) {
+            const std::string msg = e.what();
+            EXPECT_NE(msg.find("pressure"), std::string::npos) << msg;
+        }
+    }
+}
+
+TEST(EulerRusanovFluxTest, NonPositiveDensityTraceThrowsClearError) {
+    EulerWeakFormulation weak_form(kGamma);
+    const DynVec U_ok{1.0, 0.0, 0.0, 2.5};
+    const DynVec U_bad{0.0, 0.0, 0.0, 2.5};
+    EXPECT_THROW((void)weak_form.rusanov_flux(U_ok, U_bad, Vec2{1.0, 0.0}), std::runtime_error);
+}

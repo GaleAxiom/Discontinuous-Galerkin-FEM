@@ -105,6 +105,20 @@ DynVec EulerWeakFormulation::rusanov_flux(const DynVec& U_L, const DynVec& U_R,
     DynVec Fn_L = F_L * normal[0] + G_L * normal[1];
     DynVec Fn_R = F_R * normal[0] + G_R * normal[1];
 
+    // sqrt(gamma*p/rho) of a non-physical trace is NaN (or, under fast-math, silent garbage):
+    // reject it with a clear error instead. No pressure floor is applied on purpose -- flooring
+    // would hide a diverging solution behind a plausible-looking flux.
+    auto check_trace = [](const Vec4& W, const char* side) {
+        if (!(W[0] > 0.0) || !(W[3] > 0.0) || !is_finite_strict(W[0]) || !is_finite_strict(W[3])) {
+            throw NonPhysicalStateError(
+                std::string("EulerWeakFormulation::rusanov_flux: ") + side +
+                " trace is non-physical (density = " + std::to_string(W[0]) +
+                ", pressure = " + std::to_string(W[3]) + "); cannot compute a wave speed");
+        }
+    };
+    check_trace(W_L, "left");
+    check_trace(W_R, "right");
+
     double c_L = std::sqrt(gamma_ * W_L[3] / W_L[0]);  // speed of sound
     double c_R = std::sqrt(gamma_ * W_R[3] / W_R[0]);
 
