@@ -11,8 +11,12 @@
 #include <dgfem/solver/dg_solver.hpp>
 #include <dgfem/utils/example_helpers.hpp>
 #include <dgfem/weak_forms/euler_weak_formulation.hpp>
+#include <optional>
 
+#include <limits>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -124,4 +128,129 @@ TEST(CompressibleRunTimeIntegrationTest, RoundoffInAccumulatedTimeDoesNotAddASli
     EXPECT_EQ(solver.telemetry().steps_completed, 10);
     EXPECT_NEAR(solver.step_control_stats().final_time, 1.0, 1e-12);
     MeshCreator::finalize_gmsh();
+}
+
+namespace {
+
+ResidualContext constant_rhs_ctx(const std::vector<DView2>& u_n, double alpha, int* hook_calls) {
+    ResidualContext ctx;
+    ctx.rhs_func = [](const std::vector<DView2>&) {
+        std::vector<DView2> result(1, DView2("rhs", 1, 1));
+        result[0](0, 0) = 1.0;
+        return result;
+    };
+    ctx.rhs_at_u_n = ctx.rhs_func(u_n);
+    ctx.max_physical_step = [alpha, hook_calls](const std::vector<DView2>&,
+                                                const std::vector<DView2>&) {
+        ++*hook_calls;
+        return alpha;
+    };
+    return ctx;
+}
+
+// Wraps SSPRK3 and rejects (converged=false, garbage state) every step whose dt exceeds a
+// threshold -- a stand-in for any integrator-side rejection the solver must honour.
+class RejectLargeStepIntegrator : public TimeIntegrator {
+public:
+    explicit RejectLargeStepIntegrator(double max_dt) : max_dt_(max_dt) {}
+    [[nodiscard]] std::string get_type() const override { return "RejectLargeStep"; }
+    [[nodiscard]] std::vector<DView2> step(const std::vector<DView2>& u_n,
+                                           const std::vector<double>& dt,
+                                           const ResidualContext& ctx) const override {
+        StepDiagnostics diag;
+        diag.converged = dt[0] <= max_dt_;
+        last_diag_ = diag;
+        if (!diag.converged) {
+            std::vector<DView2> garbage(u_n.size());
+            for (size_t e = 0; e < u_n.size(); ++e) {
+                garbage[e] = DView2("garbage", u_n[e].extent(0), u_n[e].extent(1));
+                Kokkos::deep_copy(garbage[e], std::numeric_limits<double>::quiet_NaN());
+            }
+            return garbage;
+        }
+        return inner_.step(u_n, dt, ctx);
+    }
+    [[nodiscard]] std::optional<StepDiagnostics> last_step_diagnostics() const override {
+        return last_diag_;
+    }
+
+private:
+    double max_dt_;
+    SSPRK3TimeIntegrator inner_;
+    mutable std::optional<StepDiagnostics> last_diag_;
+};
+
+}  // namespace
+
+// T3: in time-accurate mode, an SSPRK3 stage whose increment the realizability limiter scales by
+// alpha < 1 silently advanced the state by less than dt. It must reject the step instead.
+TEST(SSPRK3AdmissibilityTest, TimeAccurateStepIsRejectedInsteadOfSilentlyShortened) {
+    SSPRK3TimeIntegrator integrator;
+    std::vector<DView2> u_n(1, DView2("u", 1, 1));
+    u_n[0](0, 0) = 1.0;
+    int hook_calls = 0;
+    ResidualContext ctx = constant_rhs_ctx(u_n, /*alpha=*/0.5, &hook_calls);
+    ctx.time_accurate = true;
+
+    const auto result = integrator.step(u_n, std::vector<double>{1.0}, ctx);
+    EXPECT_DOUBLE_EQ(result[0](0, 0), 1.0) << "a rejected step must leave the state unchanged";
+    auto diag = integrator.last_step_diagnostics();
+    ASSERT_TRUE(diag.has_value());
+    EXPECT_FALSE(diag->converged);
+    EXPECT_EQ(diag->admissibility_limited_stages, 1);
+    EXPECT_DOUBLE_EQ(diag->min_admissibility_alpha, 0.5);
+    EXPECT_EQ(hook_calls, 1) << "the step is abandoned at the first limited stage";
+}
+
+TEST(SSPRK3AdmissibilityTest, SteadyModeKeepsAlphaScalingAndCountsActivations) {
+    SSPRK3TimeIntegrator integrator;
+    std::vector<DView2> u_n(1, DView2("u", 1, 1));
+    u_n[0](0, 0) = 1.0;
+    int hook_calls = 0;
+    ResidualContext ctx = constant_rhs_ctx(u_n, /*alpha=*/0.5, &hook_calls);
+
+    const auto result = integrator.step(u_n, std::vector<double>{1.0}, ctx);
+    EXPECT_NEAR(result[0](0, 0), 1.5, 1e-12);  // same as the alpha-scaled Shu-Osher update
+    auto diag = integrator.last_step_diagnostics();
+    ASSERT_TRUE(diag.has_value());
+    EXPECT_TRUE(diag->converged);
+    EXPECT_EQ(diag->admissibility_limited_stages, 3);
+}
+
+TEST(CompressibleRunTimeIntegrationTest, RejectedStepsAreRetriedWithHalvedDt) {
+    auto mesh = make_periodic_quad_mesh();
+    EulerDGSolver solver(mesh, kGamma);
+    solver.set_verbose(false);
+    solver.set_time_integrator(std::make_shared<RejectLargeStepIntegrator>(/*max_dt=*/0.06));
+    auto frames = solver.solve(uniform_conserved, /*T_final=*/0.2, /*dt=*/0.1, /*save_every=*/100);
+    EXPECT_FALSE(solver.has_diverged()) << "the rejected (NaN) trial states must be discarded";
+    EXPECT_EQ(solver.telemetry().steps_completed, 4);  // 4 accepted steps of 0.05
+    // dt=0.1 is rejected at t=0, 0.05, 0.1; the last step is clipped to 0.05 and accepted.
+    EXPECT_EQ(solver.step_control_stats().rejected_steps, 3);
+    EXPECT_DOUBLE_EQ(solver.step_control_stats().final_time, 0.2);
+    const Vec4 U = primitive_to_conserved(Vec4{1.0, 0.1, 0.0, 1.0}, kGamma);
+    EXPECT_NEAR(frames.back()(0, 0), U[0], 1e-10);
+    MeshCreator::finalize_gmsh();
+}
+
+TEST(CompressibleRunTimeIntegrationTest,
+     PersistentlyRejectedStepFlagsDivergenceAfterBoundedRetries) {
+    auto mesh = make_periodic_quad_mesh();
+    EulerDGSolver solver(mesh, kGamma);
+    solver.set_verbose(false);
+    solver.set_time_integrator(std::make_shared<RejectLargeStepIntegrator>(/*max_dt=*/0.0));
+    auto frames = solver.solve(uniform_conserved, 0.2, 0.1, 100);
+    EXPECT_TRUE(solver.has_diverged());
+    EXPECT_EQ(solver.telemetry().steps_completed, 0);
+    EXPECT_EQ(solver.step_control_stats().rejected_steps, 11);  // 1 attempt + 10 retries
+    MeshCreator::finalize_gmsh();
+}
+
+TEST(CompressibleMaxPhysicalStepTest, NonRealizableBasePointsDoNotPinAlphaToZero) {
+    // p < 0 at the base state: the fraction-to-boundary bound cannot hold for any alpha > 0.
+    auto mesh = make_p1_mesh();
+    ExposedEulerSolver solver(mesh, kGamma);
+    auto u = constant_state(mesh, Vec4{1.0, 2.0, 0.0, 1.0});  // p = 0.4*(1 - 2) < 0
+    auto delta = constant_state(mesh, Vec4{1e-3, 0.0, 0.0, 1e-3});
+    EXPECT_DOUBLE_EQ(solver.compute_max_physical_step(u, delta), 1.0);
 }

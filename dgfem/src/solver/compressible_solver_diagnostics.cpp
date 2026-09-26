@@ -194,12 +194,21 @@ double CompressibleDGSolverBase::compute_max_physical_step(const StateVector& u,
                 const double d_rho_v = D_quad(q, 2);
                 const double d_E = D_quad(q, 3);
 
+                const double p = pressure_from_conserved(rho, rho_u, rho_v, E, gamma_);
+                // The fraction-to-boundary bound is relative to a realizable base state. Where the
+                // base itself is already non-realizable (rho <= 0 or p <= 0, e.g. a near-vacuum
+                // point after reconstruction) no alpha > 0 can satisfy it, and returning alpha=0
+                // would only freeze the update (or, for a time-accurate step, make dt-halving
+                // retries futile): such points do not constrain alpha.
+                if (!(rho > 0.0) || !(p > 0.0) || !std::isfinite(rho) || !std::isfinite(p)) {
+                    continue;
+                }
+
                 const double rho_new = rho + alpha * d_rho;
                 if (!std::isfinite(rho_new) || !(rho_new >= kFractionToBoundary * rho)) {
                     return false;
                 }
 
-                const double p = pressure_from_conserved(rho, rho_u, rho_v, E, gamma_);
                 const double p_new =
                     pressure_from_conserved(rho_new, rho_u + alpha * d_rho_u,
                                             rho_v + alpha * d_rho_v, E + alpha * d_E, gamma_);

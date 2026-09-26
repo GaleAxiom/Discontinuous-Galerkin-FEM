@@ -255,6 +255,14 @@ public:
         /// Simulated time actually reached by the last time-accurate solve() (equals T_final on
         /// a completed run: the last step is clipped so the run never overshoots T_final).
         double final_time = 0.0;
+        /// Step attempts rejected and retried with dt/2 (any cause), and how many of them were
+        /// rejected because an SSPRK3 stage needed its increment scaled by alpha < 1 to stay
+        /// realizable (time-accurate mode only).
+        int rejected_steps = 0;
+        int admissibility_rejections = 0;
+        /// Stages whose increment the realizability limiter scaled by alpha < 1 (in time-accurate
+        /// mode each such stage triggers a rejection; in steady mode the scaling is accepted).
+        int admissibility_limited_stages = 0;
     };
     [[nodiscard]] const StepControlStats& step_control_stats() const noexcept {
         return step_stats_;

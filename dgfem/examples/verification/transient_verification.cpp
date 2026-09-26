@@ -117,7 +117,13 @@ void write_frames(const std::shared_ptr<DGMesh>& mesh, const std::string& dir,
 }
 
 void report_stats(const EulerDGSolver& solver) {
-    (void)solver;
+    const auto& st = solver.step_control_stats();
+    std::cout << "  steps=" << solver.telemetry().steps_completed
+              << " final_time=" << std::setprecision(10) << st.final_time
+              << " rejected_steps=" << st.rejected_steps
+              << " admissibility_rejections=" << st.admissibility_rejections
+              << " limited_stages=" << st.admissibility_limited_stages
+              << " diverged=" << (solver.has_diverged() ? "yes" : "no") << std::endl;
 }
 
 void run_vortex(const std::string& name, const VortexParams& vp, int order, double h,

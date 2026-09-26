@@ -60,10 +60,14 @@ std::vector<DView2> scaled_increment(const std::vector<DView2>& rhs,
     return result;
 }
 
+// base + alpha*dt*rhs, alpha = min(1, max_physical_step(base, dt*rhs)); the alpha actually used
+// is written to *alpha_out.
 std::vector<DView2> apply_admissibility_step(
     const std::vector<DView2>& base, const std::vector<DView2>& rhs, const std::vector<double>& dt,
     const std::function<double(const std::vector<DView2>&, const std::vector<DView2>&)>&
-        max_physical_step) {
+        max_physical_step,
+    double* alpha_out) {
+    *alpha_out = 1.0;
     if (!max_physical_step) {
         return add_scaled_local(base, dt, rhs);
     }
@@ -73,6 +77,7 @@ std::vector<DView2> apply_admissibility_step(
         throw std::runtime_error("SSPRK3 admissibility hook returned an invalid step fraction");
     }
     const double bounded_alpha = std::min(alpha, 1.0);
+    *alpha_out = bounded_alpha;
     std::vector<DView2> result(base.size());
     for (size_t e = 0; e < base.size(); ++e) {
         result[e] = DView2("rk_admissible_stage", base[e].extent(0), base[e].extent(1));
@@ -97,11 +102,35 @@ std::vector<DView2> SSPRK3TimeIntegrator::step(const std::vector<DView2>& u_n,
         return limiter_func ? limiter_func(u) : u;
     };
 
+    StepDiagnostics diag;
+    diag.converged = true;
+    last_diag_ = diag;
+    // Records one stage's limiter alpha; returns true if the step must be aborted (time-accurate
+    // mode: a shortened stage increment would silently shrink the effective dt).
+    auto record_alpha = [&](double alpha) {
+        if (alpha < 1.0) {
+            ++diag.admissibility_limited_stages;
+            diag.min_admissibility_alpha = std::min(diag.min_admissibility_alpha, alpha);
+            if (ctx.time_accurate) {
+                diag.converged = false;
+                last_diag_ = diag;
+                return true;
+            }
+        }
+        last_diag_ = diag;
+        return false;
+    };
+    double alpha = 1.0;
+
     // u^(1) = u^n + dt*L(u^n) -- ctx.rhs_at_u_n is mandatory (see ResidualContext's doc comment):
     // the caller always supplies rhs_func(u_n) already computed, so stage 1 never redundantly
     // re-assembles it.
     std::vector<DView2> u1 =
-        apply_post_stage(apply_admissibility_step(u_n, ctx.rhs_at_u_n, dt, max_physical_step));
+        apply_admissibility_step(u_n, ctx.rhs_at_u_n, dt, max_physical_step, &alpha);
+    if (record_alpha(alpha)) {
+        return u_n;
+    }
+    u1 = apply_post_stage(u1);
 
     // u^(2) = 3/4*u^n + 1/4*u^(1) + 1/4*dt*L(u^(1))
     std::vector<DView2> k2 = rhs_func(u1);
@@ -110,8 +139,11 @@ std::vector<DView2> SSPRK3TimeIntegrator::step(const std::vector<DView2>& u_n,
     for (double& value : dt2) {
         value *= 0.25;
     }
-    std::vector<DView2> u2 =
-        apply_post_stage(apply_admissibility_step(base2, k2, dt2, max_physical_step));
+    std::vector<DView2> u2 = apply_admissibility_step(base2, k2, dt2, max_physical_step, &alpha);
+    if (record_alpha(alpha)) {
+        return u_n;
+    }
+    u2 = apply_post_stage(u2);
 
     // u^(n+1) = 1/3*u^n + 2/3*u^(2) + 2/3*dt*L(u^(2))
     std::vector<DView2> k3 = rhs_func(u2);
@@ -120,10 +152,11 @@ std::vector<DView2> SSPRK3TimeIntegrator::step(const std::vector<DView2>& u_n,
     for (double& value : dt3) {
         value *= 2.0 / 3.0;
     }
-    std::vector<DView2> u_np1 =
-        apply_post_stage(apply_admissibility_step(base3, k3, dt3, max_physical_step));
-
-    return u_np1;
+    std::vector<DView2> u_np1 = apply_admissibility_step(base3, k3, dt3, max_physical_step, &alpha);
+    if (record_alpha(alpha)) {
+        return u_n;
+    }
+    return apply_post_stage(u_np1);
 }
 
 }  // namespace dgfem

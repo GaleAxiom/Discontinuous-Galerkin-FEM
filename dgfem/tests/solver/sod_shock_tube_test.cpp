@@ -51,6 +51,7 @@
 #include <array>
 #include <iostream>
 #include <memory>
+#include <tuple>
 #include <vector>
 
 #include <gmsh.h>
@@ -220,7 +221,7 @@ TEST(SodShockTubeTest, IndicatorWenoSurvivesNearVacuumWhereUnlimitedFails) {
     EXPECT_LT(exact.p_star, 0.01);  // confirms this is genuinely a deep near-vacuum case
 
     auto build_and_solve =
-        [&](bool use_indicator_weno) -> std::pair<std::shared_ptr<DGMesh>, DView2> {
+        [&](bool use_indicator_weno) -> std::tuple<std::shared_ptr<DGMesh>, DView2, bool> {
         try {
             gmsh::clear();
             gmsh::finalize();
@@ -251,20 +252,26 @@ TEST(SodShockTubeTest, IndicatorWenoSurvivesNearVacuumWhereUnlimitedFails) {
         }
         auto solutions = solver.solve(ic, strong_t_final, 1e-4, 1000);
         DView2 final_sol = solutions.back();
+        const bool diverged = solver.has_diverged();
 
         try {
             gmsh::clear();
             gmsh::finalize();
         } catch (...) {}
-        return {mesh, final_sol};
+        return {mesh, final_sol, diverged};
     };
 
-    auto [mesh_unlimited, unlimited_final] = build_and_solve(/*use_indicator_weno=*/false);
-    EXPECT_FALSE(all_finite(unlimited_final))
+    // Unlimited fails either by producing a non-finite state or -- now that time-accurate steps
+    // are rejected rather than silently shortened -- by exhausting its dt-halving retries on a
+    // step whose residual is no longer finite (reported via has_diverged()).
+    auto [mesh_unlimited, unlimited_final, unlimited_diverged] =
+        build_and_solve(/*use_indicator_weno=*/false);
+    EXPECT_TRUE(unlimited_diverged || !all_finite(unlimited_final))
         << "expected unlimited to blow up on this near-vacuum case -- if it no longer does, "
            "the premise of this test needs revisiting";
 
-    auto [mesh_weno, weno_final] = build_and_solve(/*use_indicator_weno=*/true);
+    auto [mesh_weno, weno_final, weno_diverged] = build_and_solve(/*use_indicator_weno=*/true);
+    ASSERT_FALSE(weno_diverged);
     ASSERT_TRUE(all_finite(weno_final));
     auto [l2_rho, max_rho] =
         compute_riemann_solution_error(mesh_weno, weno_final, exact, kGamma, strong_t_final, 0);

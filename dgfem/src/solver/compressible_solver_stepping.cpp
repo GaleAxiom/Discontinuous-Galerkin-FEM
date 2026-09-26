@@ -23,9 +23,17 @@ namespace dgfem {
 
 using Stage = DGSolverBase::Stage;
 
+namespace {
+// Rejected-step retries (each halving dt) before a solve gives up and throws.
+constexpr int kMaxStepRetries = 10;
+}  // namespace
+
 CompressibleDGSolverBase::StateVector
 CompressibleDGSolverBase::time_step_ssp_rk3(const StateVector& u_n, double dt) const {
     ResidualContext ctx = make_residual_context();
+    // Physical-time step: the integrator must reject (not silently shorten) a step that would
+    // need its increment scaled down to stay realizable -- run_time_integration then halves dt.
+    ctx.time_accurate = true;
     // ctx.rhs_at_u_n is mandatory (ResidualContext's doc comment) -- this IS stage 1's residual,
     // computed once here rather than redundantly inside step().
     ctx.rhs_at_u_n = ctx.rhs_func(u_n);
@@ -268,10 +276,54 @@ CompressibleDGSolverBase::run_time_integration(std::function<DynVec(const Vec2&)
         }
 
         const auto step_start = std::chrono::high_resolution_clock::now();
-        const double dt_step = std::min(dt, T_final - t);
-        u_current = time_step_ssp_rk3(u_current, dt_step);
+        // Rejected steps (integrator reports converged=false: an SSPRK3 stage needed its
+        // increment scaled below the requested dt to stay realizable, or an implicit solve did
+        // not converge) are retried from the same state with dt halved, a bounded number of
+        // times. The next step starts again from the nominal dt.
+        double dt_step = std::min(dt, T_final - t);
+        bool step_failed = false;
+        for (int attempt = 0;; ++attempt) {
+            StateVector u_trial = time_step_ssp_rk3(u_current, dt_step);
+            const auto diag = time_integrator_->last_step_diagnostics();
+            if (diag) {
+                step_stats_.admissibility_limited_stages += diag->admissibility_limited_stages;
+            }
+            if (!diag || diag->converged) {
+                u_current = std::move(u_trial);
+                break;
+            }
+            ++step_stats_.rejected_steps;
+            if (diag->admissibility_limited_stages > 0) {
+                ++step_stats_.admissibility_rejections;
+            }
+            if (attempt >= kMaxStepRetries) {
+                // Same contract as a non-finite state below: flag divergence and stop, so the
+                // caller sees has_diverged() rather than a silently accepted bad step.
+                std::ostringstream err;
+                err << "ERROR: step at t = " << t << " rejected " << attempt + 1
+                    << " times (last dt = " << dt_step
+                    << ", min admissibility alpha = " << diag->min_admissibility_alpha
+                    << "); aborting integration.";
+                log(Stage::TimeStep, err.str());
+                step_failed = true;
+                break;
+            }
+            std::ostringstream msg;
+            msg << "Step " << step << " at t = " << t << " rejected with dt = " << dt_step
+                << (diag->admissibility_limited_stages > 0
+                        ? " (realizability limiter needed alpha = " +
+                              std::to_string(diag->min_admissibility_alpha) + " < 1)"
+                        : " (integrator did not converge)")
+                << "; retrying with dt/2";
+            log(Stage::TimeStep, msg.str());
+            dt_step *= 0.5;
+        }
         const auto step_end = std::chrono::high_resolution_clock::now();
         total_timestep_time += std::chrono::duration<double>(step_end - step_start).count();
+        if (step_failed) {
+            diverged_ = true;
+            break;
+        }
 
         t += dt_step;
         step++;
@@ -291,6 +343,13 @@ CompressibleDGSolverBase::run_time_integration(std::function<DynVec(const Vec2&)
     }
 
     step_stats_.final_time = t;
+    if (step_stats_.rejected_steps > 0 || step_stats_.admissibility_limited_stages > 0) {
+        std::ostringstream msg;
+        msg << "Step control: " << step_stats_.rejected_steps << " rejected step attempt(s) ("
+            << step_stats_.admissibility_rejections << " from the realizability limiter), "
+            << step_stats_.admissibility_limited_stages << " limited stage(s).";
+        log(Stage::TimeStep, msg.str());
+    }
 
     // Always push the true final state (converged or diverged-and-broken-out-of) after the
     // loop. The in-loop push above only ever appends the state as of the *previous* iteration
