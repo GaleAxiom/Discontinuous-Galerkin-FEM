@@ -6,7 +6,7 @@ tmbwg.github.io/turbmodels/ (sst.html and flatplate_sst.html). Changes from rev.
 **[rev2]**.
 
 ## Progress tracker (single source of truth; update on every merge, agent result or decision)
-Last updated: 2026-09-26 18:40, `SA` @ `73ec887` (526/526 tests pass). Not pushed: `origin/SA` is behind by 72 commits.
+Last updated: 2026-09-26 17:40, `SA` @ `a103a1b` (526/526 tests pass). Not pushed: `origin/SA` is behind by 72 commits.
 
 | Item | Status | Branch / worktree | Commits | Evidence (output/verification/…) | Waiting on |
 |---|---|---|---|---|---|
@@ -17,8 +17,8 @@ Last updated: 2026-09-26 18:40, `SA` @ `73ec887` (526/526 tests pass). Not pushe
 | W6-B exact 1D channel reference, C++ closure cross-check, D6 default | ✅ merged | w6b/channel-1d-reference | 0f6201a | sst_channel_1d/ | — |
 | Wave 2 SIPG (Hartmann–Houston 2008: adjoint term, G-weighted penalty), S3, isothermal wall, NS MMS | ✅ merged 73ec887 (526/526 tests) | wave2/sipg | 0c86e9e..27d0f50 | ns_sipg_mms/diagnosis/*.png; sst_stability/dt_crit_wave2.png; examples_run_wave2/ | Laminar form checked against HH08 full text: matches. Examples after the merge: couette/shear unchanged (≤4e-8); pipe profile error 0.69%→0.76%, wall shear 1.6e-4→1.8e-4 (still PASS, still 'NOT converged' due to the absolute tolerance). SST decay unchanged. dt_crit in the acoustic regime is down 8–25% (the artificial density diffusion is gone), and max_stable_dt can now be up to 12% optimistic there, so keep cfl ≤ 0.8. |
 | W4 step 1 log-ω spec | ✅ merged; the user accepted all recommendations (spec §L12) | w4/logomega-spec | 6ff3520, b6a7863 | spec chapter "Log-omega formulation (W4)" | — |
-| **W3b** SST turbulent penalty → G_t-weighted {G_t}[[U]] (HH08; found by the paper check), laminar FAR_FIELD consistency flux at U_b, moving adiabatic wall, frozen-μt SST≡laminar equivalence test (Gate 5), aspect-ratio ≥100 h⊥ check, regenerate MMS/dt_crit/decay | 🟡 running | w3b/penalty-consistency (dgfem-wt-A-transient) | — | ns_sipg_mms/w3b/, sst_stability/dt_crit_w3b.png, sst_decaying_turbulence/after_w3b/ | Agent |
-| W4 steps 2–5: log-ω code, R1 flux consistency, D7 admissibility, realizability (default ON, with counter), D6 wall helper, equivalence and near-wall tests | ⏳ blocked | — | — | — | Wave 2 merge (the spec is approved) |
+| **W3b** SST turbulent penalty → G_t-weighted {G_t}[[U]] (HH08; found by the paper check), laminar FAR_FIELD consistency flux at U_b, moving adiabatic wall, frozen-μt SST≡laminar equivalence test (Gate 5), aspect-ratio ≥100 h⊥ check, regenerate MMS/dt_crit/decay | 🟡 running | w3b/penalty-consistency (dgfem-wt-A-transient) | — | ns_sipg_mms/w3b/, sst_stability/dt_crit_w3b.png, sst_decaying_turbulence/after_w3b/ | Agent (relaunched 17:40 by session 208529bb: the first run was killed at 17:35 by the session limit with no changes) |
+| W4 steps 2–5: log-ω code, R1 flux consistency, D7 admissibility, realizability (default ON, with counter), D6 wall helper, equivalence and near-wall tests | ⏳ blocked | — | — | — | W3b (Wave 2 is merged and the spec is approved; W4 edits sst_coupled_residual.cpp, so it runs after W3b) |
 | W5 implicit solver for 6 variables (rescoped) | ⏳ blocked | — | — | — | W4 |
 | W6-A DG channel Re_τ 180/550 | ⏳ blocked | — | — | — | W5 |
 | W7 MMS gates 3 and 5 (trimmed) | ⏳ blocked | — | — | — | W4 (runs in parallel with W5/W6) |
