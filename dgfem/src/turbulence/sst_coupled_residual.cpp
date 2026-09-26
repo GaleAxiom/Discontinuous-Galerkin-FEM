@@ -87,16 +87,14 @@ struct SSTCoupledResidualOperator::TurbulentFlux {
     double penalty_scale = 0.0;
 };
 
-SSTCoupledResidualOperator::SSTCoupledResidualOperator(double gamma, double molecular_viscosity,
-                                                       double prandtl, double turbulent_prandtl,
-                                                       double penalty_prefactor,
-                                                       WallDistanceField wall_distance,
-                                                       SSTBoundaryProvider boundary_provider,
-                                                       double turbulent_flux_scale)
+SSTCoupledResidualOperator::SSTCoupledResidualOperator(
+    double gamma, double molecular_viscosity, double prandtl, double turbulent_prandtl,
+    double penalty_prefactor, WallDistanceField wall_distance,
+    SSTBoundaryProvider boundary_provider, double turbulent_flux_scale, double wall_distance_floor)
     : gamma_(gamma), molecular_viscosity_(molecular_viscosity),
       turbulent_prandtl_(turbulent_prandtl), penalty_prefactor_(penalty_prefactor),
       turbulent_flux_scale_(turbulent_flux_scale), wall_distance_(std::move(wall_distance)),
-      boundary_provider_(std::move(boundary_provider)),
+      boundary_provider_(std::move(boundary_provider)), wall_distance_floor_(wall_distance_floor),
       laminar_form_(gamma, molecular_viscosity, prandtl, penalty_prefactor) {
     require_positive(gamma_ - 1.0, "gamma-1");
     require_positive(molecular_viscosity_, "molecular viscosity");
@@ -106,7 +104,12 @@ SSTCoupledResidualOperator::SSTCoupledResidualOperator(double gamma, double mole
         throw std::invalid_argument("SST turbulent flux scale must be finite and non-negative");
     }
     if (!wall_distance_) {
-        wall_distance_ = [](const Vec2&) { return 1.0; };
+        throw std::invalid_argument(
+            "SST coupled residual requires an explicit wall-distance field (for example "
+            "make_wall_distance_field(mesh)); a missing field must not default to a constant");
+    }
+    if (!is_finite_strict(wall_distance_floor_) || wall_distance_floor_ <= 0.0) {
+        throw std::invalid_argument("SST wall-distance floor must be finite and positive");
     }
 }
 
@@ -114,6 +117,19 @@ void SSTCoupledResidualOperator::validate_state_shape(const DView2& state) {
     if (state.extent(1) != kSSTVariables) {
         throw std::invalid_argument("SST coupled residual state must have six variables");
     }
+}
+
+double SSTCoupledResidualOperator::floored_wall_distance(const Vec2& x) const {
+    const double raw = wall_distance_(x);
+    if (!is_finite_strict(raw) || raw < 0.0) {
+        throw std::invalid_argument(
+            "SST wall-distance field must return finite, non-negative values");
+    }
+    if (raw < wall_distance_floor_) {
+        wall_distance_floor_activations_->fetch_add(1, std::memory_order_relaxed);
+        return wall_distance_floor_;
+    }
+    return raw;
 }
 
 SSTCoupledResidualOperator::PointData
@@ -150,8 +166,7 @@ SSTCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn& 
         std::sqrt(std::max(0.0, grad_u[0] * grad_u[0] + grad_v[1] * grad_v[1] +
                                     0.5 * (grad_u[1] + grad_v[0]) * (grad_u[1] + grad_v[0])));
     const double vorticity = std::abs(grad_v[0] - grad_u[1]);
-    const double wall_distance = wall_distance_(x);
-    require_positive(wall_distance, "wall distance");
+    const double wall_distance = floored_wall_distance(x);
     SSTFrozenMeanState model_state;
     model_state.density = rho;
     model_state.turbulent_kinetic_energy = k;

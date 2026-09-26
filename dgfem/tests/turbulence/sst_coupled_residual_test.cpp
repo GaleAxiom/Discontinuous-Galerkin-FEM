@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -295,4 +296,56 @@ TEST(SSTCoupledResidualTest, PointImplicitDiagonalMatchesFiniteDifferenceDestruc
     for (int v = 0; v < 4; ++v) {
         EXPECT_EQ(diag[v], 0.0);
     }
+}
+
+// K3: a missing wall-distance field used to silently become d = 1 everywhere.
+TEST(SSTCoupledResidualTest, RequiresAnExplicitWallDistanceField) {
+    EXPECT_THROW(static_cast<void>(SSTCoupledResidualOperator(1.4, 1.0e-3, 0.72, 0.9, 5.0, {},
+                                                              matching_turbulence_boundary())),
+                 std::invalid_argument);
+    EXPECT_THROW(static_cast<void>(SSTCoupledResidualOperator(
+                     1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return 0.1; },
+                     matching_turbulence_boundary(), 1.0, 0.0)),
+                 std::invalid_argument);
+}
+
+// K3: the geometric distance is exactly zero at wall-face quadrature points. The residual must
+// evaluate there (using the documented floor) instead of throwing, and must report the floor.
+TEST(SSTCoupledResidualTest, WallFaceWithZeroDistanceEvaluatesWithTheDocumentedFloor) {
+    auto mesh = make_mesh();
+    set_far_field_boundaries(mesh);
+    auto op = std::make_shared<SSTCoupledResidualOperator>(
+        1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2& x) { return x[1]; },
+        matching_turbulence_boundary());
+    EXPECT_DOUBLE_EQ(op->wall_distance_floor(),
+                     SSTCoupledResidualOperator::kDefaultWallDistanceFloor);
+    EXPECT_EQ(op->wall_distance_floor_activations(), 0);
+    const DView2 state = constant_state(mesh);
+    bool found_wall_face = false;
+    for (const auto& [elem_id, face_id] : mesh->get_boundary_faces()) {
+        const auto& face_data = mesh->get_element_face_data(elem_id, face_id);
+        if (std::abs(row2(face_data.quad_points, 0)[1]) > 1e-14) {
+            continue;
+        }
+        found_wall_face = true;
+        DView2 residual;
+        ASSERT_NO_THROW(residual = op->boundary_face_residual(
+                            elem_id, face_id, state, face_data,
+                            mesh->get_boundary_condition_euler(elem_id, face_id),
+                            mesh->get_dg_space()));
+        for (int i = 0; i < static_cast<int>(residual.extent(0)); ++i) {
+            for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+                EXPECT_TRUE(std::isfinite(residual(i, v)));
+            }
+        }
+    }
+    EXPECT_TRUE(found_wall_face);
+    EXPECT_GT(op->wall_distance_floor_activations(), 0);
+
+    auto negative = std::make_shared<SSTCoupledResidualOperator>(
+        1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return -1.0; },
+        matching_turbulence_boundary());
+    EXPECT_THROW(static_cast<void>(negative->volume_residual(0, state, mesh->get_element_data(0),
+                                                             mesh->get_dg_space())),
+                 std::invalid_argument);
 }
