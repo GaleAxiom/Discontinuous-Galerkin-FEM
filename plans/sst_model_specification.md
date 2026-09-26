@@ -43,15 +43,30 @@ coupling therefore preserves the current four-variable energy convention; adding
 turbulent kinetic energy to \(\rho E\) would require a separate conservative energy
 exchange design.
 
-The turbulence variables must satisfy
+The closure requires
 
 \[
-\rho>0,\qquad k>0,\qquad \omega>0,\qquad d>0,\qquad \mu>0.
+\rho>0,\qquad \omega>0,\qquad d>0,\qquad \mu>0,
 \]
 
-The prototype evaluates formulas only on admissible states. It does not silently
-clip a negative state. A later positivity policy must report every limiter or
-regularization activation.
+and rejects (throws on) any state that violates them or is not finite.
+
+**Negative-k policy (decision D7, user-approved 2026-09-26; Bassi et al.).** A negative
+\(k\) is *not* rejected. The closure uses \(\bar k=\max(k,0)\) everywhere it needs \(k\):
+in \(\mu_t\), in every source (destruction \(\beta^*\rho\omega\bar k\), the
+\(-\tfrac23\rho\bar k\nabla\cdot\boldsymbol u\) production term, the limiter
+\(20\beta^*\rho\omega\bar k\)) and in \(F_1,F_2\). The conserved \(\rho k\) is never modified,
+so conservation holds. At \(\bar k=0\): \(\mu_t=0\), \(P=P_k=0\), \(\Gamma_{k,\omega}=\mu\),
+\(F_1=0\), and the \(\omega\) production takes its finite \(k\to0^+\) limit because it is
+evaluated with \(k\) cancelled,
+\(P_\omega=\gamma\rho\big(2S_{ij}S_{ij}-\tfrac23(\nabla\cdot\boldsymbol u)^2\big)
+-\tfrac23\gamma\rho\,\nabla\cdot\boldsymbol u\,\max(a_1\omega,\Omega F_2)/a_1\) (SST) or
+\(\gamma\rho\Omega^2\) (SST-Vm). Every clip and every limiter activation is counted
+(`SSTFrozenMeanModel::activation_counts()`, reported in the solver step-control stats).
+
+Implementation status: the frozen-mean evaluator, transport and solver follow D7. The
+six-state coupled path (`SSTStateLayout::validate`, `SSTAdmissibility`) still rejects
+\(\rho k\le0\); W4 extends D7 there.
 
 ## Strong form
 

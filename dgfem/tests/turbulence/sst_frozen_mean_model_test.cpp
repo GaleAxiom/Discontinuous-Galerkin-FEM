@@ -60,7 +60,11 @@ TEST(SSTFrozenMeanModelTest, ZeroGradientsRemoveCrossDiffusion) {
 
 TEST(SSTFrozenMeanModelTest, RejectsNonAdmissibleInputs) {
     auto state = reference_state();
-    state.turbulent_kinetic_energy = 0.0;
+    state.turbulent_kinetic_energy = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW(SSTFrozenMeanModel{}.evaluate(state), std::invalid_argument);
+
+    state = reference_state();
+    state.specific_dissipation_rate = 0.0;
     EXPECT_THROW(SSTFrozenMeanModel{}.evaluate(state), std::invalid_argument);
 
     state = reference_state();
@@ -227,4 +231,63 @@ TEST(SSTFrozenMeanModelTest, ProductionFormsAgreeInPureShear) {
     EXPECT_NEAR(sst.sources.source_omega(), vm.sources.source_omega(), 1e-12);
     EXPECT_STREQ(sst_variant_name(SSTProductionForm::STRESS), "SST");
     EXPECT_STREQ(sst_variant_name(SSTProductionForm::VORTICITY), "SST-Vm");
+}
+
+// D7 (Bassi et al.): k_bar = max(k, 0) inside the closure (mu_t, every source, F1/F2, the
+// limiter); a slightly negative k is accepted, never rejected, and the clip is counted.
+TEST(SSTFrozenMeanModelTest, NegativeKIsClippedInsideTheClosureAndCounted) {
+    const SSTFrozenMeanModel model;
+    auto state = reference_state();
+    state.velocity_divergence = 0.4;
+    state.turbulent_kinetic_energy = -1.0e-6;
+    SSTFrozenMeanEvaluation clipped;
+    ASSERT_NO_THROW(clipped = model.evaluate(state));
+    EXPECT_TRUE(clipped.k_clipped);
+    EXPECT_EQ(clipped.coefficients.turbulent_viscosity, 0.0);
+    EXPECT_EQ(clipped.sources.destruction_k, 0.0);
+    EXPECT_EQ(clipped.production_k_raw, 0.0);
+    EXPECT_EQ(clipped.sources.production_k, 0.0);
+    EXPECT_TRUE(std::isfinite(clipped.coefficients.F1));
+    EXPECT_TRUE(std::isfinite(clipped.coefficients.F2));
+    EXPECT_TRUE(std::isfinite(clipped.sources.source_omega()));
+    EXPECT_DOUBLE_EQ(clipped.coefficients.diffusion_k, state.molecular_viscosity);
+    EXPECT_DOUBLE_EQ(clipped.coefficients.diffusion_omega, state.molecular_viscosity);
+
+    // The omega production gamma rho P/mu_t has a finite k -> 0+ limit (k cancels); the clipped
+    // state must give that limit, not 0/0.
+    state.turbulent_kinetic_energy = 1.0e-14;
+    const auto limit = model.evaluate(state);
+    EXPECT_FALSE(limit.k_clipped);
+    EXPECT_NEAR(clipped.sources.production_omega, limit.sources.production_omega,
+                1e-8 * std::abs(limit.sources.production_omega));
+    EXPECT_NEAR(clipped.sources.source_omega(), limit.sources.source_omega(),
+                1e-8 * std::abs(limit.sources.source_omega()));
+
+    const auto counts = model.activation_counts();
+    EXPECT_EQ(counts.evaluations, 2);
+    EXPECT_EQ(counts.k_clipped, 1);
+    EXPECT_EQ(counts.production_limited, 0);
+}
+
+TEST(SSTFrozenMeanModelTest, CountsProductionLimiterActivationsAndResets) {
+    const SSTFrozenMeanModel model;
+    auto state = reference_state();
+    state.strain_rate = strain_for_production_ratio(state, 25.0);
+    const auto limited = model.evaluate(state);
+    EXPECT_TRUE(limited.production_limited);
+    state.strain_rate = strain_for_production_ratio(state, 5.0);
+    EXPECT_FALSE(model.evaluate(state).production_limited);
+    auto counts = model.activation_counts();
+    EXPECT_EQ(counts.evaluations, 2);
+    EXPECT_EQ(counts.production_limited, 1);
+    EXPECT_EQ(counts.k_clipped, 0);
+
+    // Copies share the counters (a solver copies its model into the transport operator).
+    const SSTFrozenMeanModel copy = model;
+    static_cast<void>(copy.evaluate(state));
+    EXPECT_EQ(model.activation_counts().evaluations, 3);
+    model.reset_activation_counts();
+    counts = model.activation_counts();
+    EXPECT_EQ(counts.evaluations, 0);
+    EXPECT_EQ(counts.production_limited, 0);
 }

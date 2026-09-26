@@ -35,7 +35,9 @@ void require_nonnegative_finite(double value, const char* name) {
 
 void SSTFrozenMeanModel::validate(const SSTFrozenMeanState& state) {
     require_positive_finite(state.density, "density");
-    require_positive_finite(state.turbulent_kinetic_energy, "k");
+    if (!is_finite_strict(state.turbulent_kinetic_energy)) {
+        throw std::invalid_argument("SST k must be finite");  // D7: sign handled by k_bar
+    }
     require_positive_finite(state.specific_dissipation_rate, "omega");
     require_positive_finite(state.molecular_viscosity, "molecular viscosity");
     require_positive_finite(state.wall_distance, "wall distance");
@@ -57,7 +59,10 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate(const SSTFrozenMeanState& s
     validate(state);
 
     const double rho = state.density;
-    const double k = state.turbulent_kinetic_energy;
+    // D7 (Bassi et al.): k_bar = max(k, 0) everywhere in the closure; the conserved rho k is
+    // untouched by the caller, so conservation holds, and every clip is counted.
+    const bool k_clipped = state.turbulent_kinetic_energy < 0.0;
+    const double k = std::max(state.turbulent_kinetic_energy, 0.0);
     const double omega = state.specific_dissipation_rate;
     const double mu = state.molecular_viscosity;
     const double d = state.wall_distance;
@@ -74,6 +79,8 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate(const SSTFrozenMeanState& s
         std::max(2.0 * std::sqrt(k) / (beta_star() * omega * d), 500.0 * nu / (d * d * omega));
 
     SSTFrozenMeanEvaluation evaluation;
+    evaluation.k_closure = k;
+    evaluation.k_clipped = k_clipped;
     evaluation.coefficients.F1 = std::tanh(std::pow(arg1, 4.0));
     evaluation.coefficients.F2 = std::tanh(std::pow(arg2, 2.0));
     evaluation.coefficients.sigma_k =
@@ -108,9 +115,27 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate(const SSTFrozenMeanState& s
     evaluation.sources.production_k = std::min(
         evaluation.production_k_raw, production_limiter_factor() * beta_star() * rho * k * omega);
     evaluation.sources.destruction_k = beta_star() * rho * k * omega;
-    evaluation.sources.production_omega = evaluation.coefficients.gamma * rho /
-                                          evaluation.coefficients.turbulent_viscosity *
-                                          evaluation.production_k_raw;
+    // P_omega = gamma rho P/mu_t with the unlimited P, written with k cancelled
+    // (rho k/mu_t = max(a1 omega, Omega F2)/a1) so that it keeps its finite k -> 0+ limit when
+    // the D7 clip gives k_bar = 0 and mu_t = 0. Algebraically identical for k > 0.
+    const double gamma = evaluation.coefficients.gamma;
+    if (production_form_ == SSTProductionForm::VORTICITY) {
+        evaluation.sources.production_omega = gamma * rho * state.vorticity * state.vorticity;
+    } else {
+        const double div = state.velocity_divergence;
+        evaluation.sources.production_omega =
+            gamma * rho *
+            (2.0 * state.strain_rate * state.strain_rate - 2.0 / 3.0 * div * div -
+             2.0 / 3.0 * div * viscosity_denominator / a1());
+    }
+    evaluation.production_limited = evaluation.production_k_raw > evaluation.sources.production_k;
+    counters_->evaluations.fetch_add(1, std::memory_order_relaxed);
+    if (k_clipped) {
+        counters_->k_clipped.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (evaluation.production_limited) {
+        counters_->production_limited.fetch_add(1, std::memory_order_relaxed);
+    }
     evaluation.sources.destruction_omega = evaluation.coefficients.beta * rho * omega * omega;
     evaluation.cross_diffusion_coefficient =
         2.0 * (1.0 - evaluation.coefficients.F1) * rho * sigma_omega2() / omega;

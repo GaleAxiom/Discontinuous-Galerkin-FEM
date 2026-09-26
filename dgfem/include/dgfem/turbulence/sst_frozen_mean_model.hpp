@@ -7,6 +7,11 @@
 
 #include "dgfem/kokkos_math.hpp"
 
+#include <cstdint>
+
+#include <atomic>
+#include <memory>
+
 namespace dgfem {
 
 /**
@@ -78,20 +83,53 @@ struct SSTFrozenMeanEvaluation {
     SSTFrozenMeanSources sources;
     double production_k_raw = 0.0;
     double cross_diffusion_coefficient = 0.0;
+    /** k_bar = max(k, 0) actually used by the closure (decision D7). */
+    double k_closure = 0.0;
+    /** True when the input k was negative and was clipped to k_bar = 0 (D7). */
+    bool k_clipped = false;
+    /** True when min(P, 20 beta* rho omega k_bar) cut the k production. */
+    bool production_limited = false;
+};
+
+/** Snapshot of how often the closure's regularizations were active. */
+struct SSTModelActivationCounts {
+    std::int64_t evaluations = 0;
+    std::int64_t k_clipped = 0;
+    std::int64_t production_limited = 0;
+};
+
+/** Thread-safe activation counters shared by all copies of one SSTFrozenMeanModel. */
+struct SSTModelActivationCounters {
+    std::atomic<std::int64_t> evaluations{0};
+    std::atomic<std::int64_t> k_clipped{0};
+    std::atomic<std::int64_t> production_limited{0};
 };
 
 /**
- * @brief Evaluates the fixed baseline SST closure without assembling a coupled residual.
+ * @brief Evaluates the TMR SST closure (Menter 1994) at one point.
  *
- * The evaluator rejects inadmissible inputs instead of clipping them. This makes the first
- * frozen-mean tests expose positivity and regularization failures before a time integrator or
- * coupled six-variable state is introduced.
+ * Non-finite inputs and non-positive rho, omega, mu, d are rejected. A negative k is NOT rejected
+ * (decision D7, Bassi et al.): the closure uses k_bar = max(k, 0) in mu_t, every source, F1/F2
+ * and the limiter, and counts each clip. The counters are shared by copies of the model, so a
+ * solver that hands its model to a transport or residual operator reads one set of counts.
  */
 class SSTFrozenMeanModel {
 public:
     SSTFrozenMeanModel() = default;
     explicit SSTFrozenMeanModel(SSTProductionForm production_form)
         : production_form_(production_form) {}
+
+    /** Evaluations / k clips / limiter activations since construction or the last reset. */
+    [[nodiscard]] SSTModelActivationCounts activation_counts() const noexcept {
+        return {counters_->evaluations.load(std::memory_order_relaxed),
+                counters_->k_clipped.load(std::memory_order_relaxed),
+                counters_->production_limited.load(std::memory_order_relaxed)};
+    }
+    void reset_activation_counts() const noexcept {
+        counters_->evaluations.store(0, std::memory_order_relaxed);
+        counters_->k_clipped.store(0, std::memory_order_relaxed);
+        counters_->production_limited.store(0, std::memory_order_relaxed);
+    }
 
     [[nodiscard]] SSTFrozenMeanEvaluation evaluate(const SSTFrozenMeanState& state) const;
 
@@ -132,6 +170,8 @@ private:
     static void validate(const SSTFrozenMeanState& state);
 
     SSTProductionForm production_form_ = SSTProductionForm::STRESS;
+    std::shared_ptr<SSTModelActivationCounters> counters_ =
+        std::make_shared<SSTModelActivationCounters>();
 };
 
 }  // namespace dgfem
