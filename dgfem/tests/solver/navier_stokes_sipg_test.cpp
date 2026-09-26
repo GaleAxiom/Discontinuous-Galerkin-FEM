@@ -387,3 +387,21 @@ TEST(NavierStokesSIPGTest, ManufacturedSolveAcceptsResidualBelowAcceptTolerance)
     EXPECT_TRUE(r.converged);
     EXPECT_TRUE(std::isfinite(r.l2_error_total));
 }
+
+// Same diffusion-dominated box at odd p = 3 (n = 4 -> 6): optimal p + 1 for velocity and T
+// (observed 3.90 / 3.91).
+TEST(NavierStokesSIPGTest, DiffusionDominatedBoxVelocityRateIsOptimalAtP3) {
+    NSManufacturedOptions opts;
+    opts.family = NSManufacturedFamily::Box;
+    opts.order = 3;
+    opts.mu = 1.0;
+    opts.cells_per_side = 4;
+    const NSManufacturedResult coarse = run_ns_manufactured_solution(opts);
+    opts.cells_per_side = 6;
+    const NSManufacturedResult fine = run_ns_manufactured_solution(opts);
+    EXPECT_TRUE(coarse.converged) << coarse.failure;
+    EXPECT_TRUE(fine.converged) << fine.failure;
+    const double ratio = std::log(1.5);
+    EXPECT_GT(std::log(coarse.l2_error_velocity / fine.l2_error_velocity) / ratio, 3.7);
+    EXPECT_GT(std::log(coarse.l2_error_temperature / fine.l2_error_temperature) / ratio, 3.7);
+}
