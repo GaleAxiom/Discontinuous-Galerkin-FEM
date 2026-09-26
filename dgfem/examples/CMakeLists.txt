@@ -44,3 +44,7 @@ dgfem_add_example(pipe_gt1_laminar_example steady/laminar_ns/pipe_gt1_laminar_ex
 
 # Archived examples (examples/archive/unsteady/euler: taylor_green_test,
 # von_karman_vortices_example, sod_shock_tube_example) are intentionally not built.
+
+# --- verification/ (short VTK drivers for visually checking SST fixes; see the file header) ---
+
+dgfem_add_example(sst_verification verification/sst_verification.cpp)
