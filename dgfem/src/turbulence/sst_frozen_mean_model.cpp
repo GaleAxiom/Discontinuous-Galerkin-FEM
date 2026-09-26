@@ -80,6 +80,7 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate(const SSTFrozenMeanState& s
 
     SSTFrozenMeanEvaluation evaluation;
     evaluation.k_closure = k;
+    evaluation.cross_diffusion_kw = cd_kw;
     evaluation.k_clipped = k_clipped;
     evaluation.coefficients.F1 = std::tanh(std::pow(arg1, 4.0));
     evaluation.coefficients.F2 = std::tanh(std::pow(arg2, 2.0));

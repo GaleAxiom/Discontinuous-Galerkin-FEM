@@ -83,6 +83,8 @@ struct SSTFrozenMeanEvaluation {
     SSTFrozenMeanSources sources;
     double production_k_raw = 0.0;
     double cross_diffusion_coefficient = 0.0;
+    /** CD_kw = max(2 rho sigma_omega2 grad k . grad omega / omega, 1e-20), as used in F1. */
+    double cross_diffusion_kw = 0.0;
     /** k_bar = max(k, 0) actually used by the closure (decision D7). */
     double k_closure = 0.0;
     /** True when the input k was negative and was clipped to k_bar = 0 (D7). */
