@@ -36,6 +36,21 @@ public:
                                                const std::vector<double>& dt) const;
     [[nodiscard]] double max_admissible_step(const State& state, const State& delta) const;
 
+    /**
+     * Per-element explicit stability rates (1/time) from
+     * SSTCoupledResidualOperator::local_stability_rate, with h_elem the shortest
+     * vertex-to-vertex distance of the element.
+     */
+    [[nodiscard]] std::vector<double> local_stability_rates(const State& state) const;
+    /** Per-element stable steps cfl / rate_e (for local time stepping). */
+    [[nodiscard]] std::vector<double> local_max_stable_dt(const State& state,
+                                                          double cfl = 1.0) const;
+    /**
+     * Global stable SSPRK3 step cfl / max_e rate_e. cfl = 1 is the nominal limit of the
+     * estimate; see sst_stability_study (examples/verification) for the measured safety margin.
+     */
+    [[nodiscard]] double max_stable_dt(const State& state, double cfl = 1.0) const;
+
     [[nodiscard]] std::shared_ptr<DGMesh> mesh() const noexcept { return mesh_; }
     [[nodiscard]] std::shared_ptr<SSTCoupledResidualOperator> residual_operator() const noexcept {
         return residual_operator_;
@@ -44,8 +59,7 @@ public:
 private:
     void validate_state(const State& state, const char* name) const;
     void validate_timesteps(const State& state, const std::vector<double>& dt) const;
-    [[nodiscard]] std::vector<DynVec>
-    source_jacobian_diag(const State& state) const;
+    [[nodiscard]] std::vector<DynVec> source_jacobian_diag(const State& state) const;
 
     std::shared_ptr<DGMesh> mesh_;
     std::shared_ptr<SSTCoupledResidualOperator> residual_operator_;

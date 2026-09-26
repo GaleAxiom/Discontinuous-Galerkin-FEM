@@ -194,6 +194,14 @@ over-penalisation alone set the explicit limit in the eddy-viscosity-dominated r
 \(dt_{crit}\approx0.2\) of the viscous estimate, and \(\approx1\) with the turbulent
 penalty removed. The laminar four-state penalty is unchanged.
 
+`SSTCoupledSolver::max_stable_dt(state, cfl)` returns \(\mathrm{cfl}/\max_e r_e\) with
+\(r_e=(2p+1)(|\boldsymbol u|+c)/h+2\max(\sigma_0,1)(p+1)^4\nu_{max}/h^2
++\max(\beta^*\omega,2\beta\omega)\),
+\(\nu_{max}=\max\big(\tfrac43(\mu+\mu_t)/\rho,\ \gamma(\mu/Pr+\mu_t/Pr_t)/\rho,\
+\Gamma_k/\rho,\ \Gamma_\omega/\rho\big)\), maximised over the element's volume
+quadrature points; the factor 2 is the spatial dimension (the laminar 1D-form estimate
+under-predicted the measured 2D viscous limit by about 2).
+
 ## Verification gates
 
 Before coupling to the mean flow, the model evaluator must pass:

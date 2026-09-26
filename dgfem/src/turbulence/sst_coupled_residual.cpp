@@ -95,13 +95,14 @@ SSTCoupledResidualOperator::SSTCoupledResidualOperator(
     double gamma, double molecular_viscosity, double prandtl, double turbulent_prandtl,
     double penalty_prefactor, WallDistanceField wall_distance,
     SSTBoundaryProvider boundary_provider, double turbulent_flux_scale, double wall_distance_floor)
-    : gamma_(gamma), molecular_viscosity_(molecular_viscosity),
+    : gamma_(gamma), molecular_viscosity_(molecular_viscosity), prandtl_(prandtl),
       turbulent_prandtl_(turbulent_prandtl), penalty_prefactor_(penalty_prefactor),
       turbulent_flux_scale_(turbulent_flux_scale), wall_distance_(std::move(wall_distance)),
       boundary_provider_(std::move(boundary_provider)), wall_distance_floor_(wall_distance_floor),
       laminar_form_(gamma, molecular_viscosity, prandtl, penalty_prefactor) {
     require_positive(gamma_ - 1.0, "gamma-1");
     require_positive(molecular_viscosity_, "molecular viscosity");
+    require_positive(prandtl_, "Prandtl number");
     require_positive(turbulent_prandtl_, "turbulent Prandtl number");
     require_positive(penalty_prefactor_, "penalty prefactor");
     if (!is_finite_strict(turbulent_flux_scale_) || turbulent_flux_scale_ < 0.0) {
@@ -614,6 +615,57 @@ DynVec SSTCoupledResidualOperator::source_jacobian_diag(int /*elem_id*/, const D
                      -2.0 * point.evaluation.coefficients.beta * point.omega);
     }
     return jacobian;
+}
+
+double SSTCoupledResidualOperator::local_stability_rate(int /*elem_id*/, const DView2& state,
+                                                        const ElementData& elem_data,
+                                                        std::shared_ptr<DGSpace> dg_space,
+                                                        double h_elem) const {
+    validate_state_shape(state);
+    if (!dg_space) {
+        throw std::invalid_argument("SST stability rate requires a DG space");
+    }
+    const DView2& phi = dg_space->get_volume_basis_values();
+    const int n_quad = static_cast<int>(phi.extent(0));
+    const int p = dg_space->get_order();
+    double max_wave_speed = 0.0;
+    double max_nu = 0.0;
+    double max_source_rate = 0.0;
+    for (int q = 0; q < n_quad; ++q) {
+        const PointData point =
+            evaluate_point(interpolate(state, phi, q), gradient(state, elem_data.dphi_dx_vol, q),
+                           row2(elem_data.quad_points_vol, q));
+        const double rho = point.density;
+        const double sound_speed = std::sqrt(gamma_ * point.pressure / rho);
+        max_wave_speed = std::max(max_wave_speed, norm(point.velocity) + sound_speed);
+
+        const auto& coefficients = point.evaluation.coefficients;
+        const double mu = molecular_viscosity_;
+        // The mean-flow turbulent stress/heat flux carry turbulent_flux_scale; the k/omega
+        // diffusivities always use the full mu_t (as in the residual).
+        const double mu_t = turbulent_flux_scale_ * coefficients.turbulent_viscosity;
+        const double nu_momentum = (4.0 / 3.0) * (mu + mu_t) / rho;
+        const double nu_energy = gamma_ * (mu / prandtl_ + mu_t / turbulent_prandtl_) / rho;
+        const double nu_k = coefficients.diffusion_k / rho;
+        const double nu_omega = coefficients.diffusion_omega / rho;
+        max_nu = std::max({max_nu, nu_momentum, nu_energy, nu_k, nu_omega});
+
+        // Destruction Jacobian magnitudes (source_jacobian_diag): beta* omega, 2 beta omega.
+        max_source_rate = std::max({max_source_rate, SSTFrozenMeanModel::beta_star() * point.omega,
+                                    2.0 * coefficients.beta * point.omega});
+    }
+    const double h = std::max(h_elem, kMeshSizeFloor);
+    const double p1 = p + 1.0;
+    // Advective part: EulerWeakFormulation's (2p+1)(|u|+c)/h. Viscous part: the laminar
+    // NavierStokesWeakFormulation form max(sigma0,1)(p+1)^4 nu/h^2 times the spatial dimension
+    // (2): in 2D the discrete diffusion eigenvalues add over both directions, and the
+    // sst_stability_study measurements (examples/verification) put the SSPRK3 viscous limit at
+    // ~0.5x the 1D-form estimate with the diffusivity-consistent penalty.
+    constexpr double kSpatialDimension = 2.0;
+    const double advective_rate = (2.0 * p + 1.0) * max_wave_speed / h;
+    const double viscous_rate = kSpatialDimension * std::max(penalty_prefactor_, 1.0) * p1 * p1 *
+                                p1 * p1 * max_nu / (h * h);
+    return advective_rate + viscous_rate + max_source_rate;
 }
 
 }  // namespace dgfem

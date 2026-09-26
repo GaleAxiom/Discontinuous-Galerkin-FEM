@@ -250,7 +250,7 @@ int main(int argc, char** argv) {
                     const auto t0 = std::chrono::steady_clock::now();
                     const SSTDecayingTurbulenceCase decay(prm);
                     const Estimates est = analytic_estimates(prm);
-                    const double dt_solver = NAN;  // SSTCoupledSolver has no stability estimate yet
+                    const double dt_solver = decay.solver().max_stable_dt(decay.initial_state());
 
                     // Bracket geometrically from the analytic estimate, then bisect in log dt.
                     int trials = 0;

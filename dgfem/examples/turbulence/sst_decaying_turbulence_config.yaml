@@ -46,6 +46,10 @@ config:
     # The example warns if the uniform state is not preserved.
     # Convergence study: n_steps * {1, 2, 4, 8}.
     n_steps: 200
+    # Optional: derive the base step from SSTCoupledSolver::max_stable_dt(initial state, cfl)
+    # instead of n_steps (default false keeps the fixed dt above and the published results).
+    use_stable_dt: false
+    cfl: 0.5
     sample_every: 1
     refinement_levels: 4
   vtk:
