@@ -248,6 +248,19 @@ public:
     [[nodiscard]] bool has_diverged() const noexcept { return diverged_; }
 
     /**
+     * @brief Step-control outcome of the most recent solve()/solve_to_steady_state() call.
+     * Reset at the start of each call.
+     */
+    struct StepControlStats {
+        /// Simulated time actually reached by the last time-accurate solve() (equals T_final on
+        /// a completed run: the last step is clipped so the run never overshoots T_final).
+        double final_time = 0.0;
+    };
+    [[nodiscard]] const StepControlStats& step_control_stats() const noexcept {
+        return step_stats_;
+    }
+
+    /**
      * @brief Enable/disable the troubled-cell-indicator + reconstruction-technique limiter,
      * applied after every RK stage.
      *
@@ -405,6 +418,7 @@ private:
     std::string solver_label_;
     mutable StateVector residual_buffer_;
     bool diverged_{false};
+    StepControlStats step_stats_;
 
     bool limiter_enabled_{false};
     mutable NeighborConnectivity neighbor_connectivity_;

@@ -9,6 +9,7 @@
 #include <dgfem/core/space.hpp>
 #include <dgfem/kokkos_math.hpp>
 #include <dgfem/solver/dg_solver.hpp>
+#include <dgfem/utils/example_helpers.hpp>
 #include <dgfem/weak_forms/euler_weak_formulation.hpp>
 
 #include <memory>
@@ -81,4 +82,46 @@ TEST(CompressibleMaxPhysicalStepTest, EnergyDecrementIsLimitedByFractionToBounda
     auto delta = constant_state(mesh, Vec4{0.0, 0.0, 0.0, -p / (kGamma - 1.0)});
 
     EXPECT_NEAR(solver.compute_max_physical_step(u, delta), 0.5, 1e-8);
+}
+
+namespace {
+
+// Uniform flow on a fully periodic 4x4 quad mesh: an exact steady solution, so any dt is
+// stable and only the step bookkeeping is being tested.
+std::shared_ptr<DGMesh> make_periodic_quad_mesh(int order = 1) {
+    auto mesh = MeshSetup::create_standard_mesh(false, order, 0.25, 4, 0.0, 1.0, 0.0, 1.0);
+    mesh->set_periodic_boundaries("Left", "Right");
+    mesh->set_periodic_boundaries("Bottom", "Top");
+    return mesh;
+}
+
+DynVec uniform_conserved(const Vec2& /*x*/) {
+    const Vec4 U = primitive_to_conserved(Vec4{1.0, 0.1, 0.0, 1.0}, kGamma);
+    return DynVec{U[0], U[1], U[2], U[3]};
+}
+
+}  // namespace
+
+// T2: `while (t < T) t += dt` never clipped the last step, so T=1, dt=0.3 ended at t=1.2.
+TEST(CompressibleRunTimeIntegrationTest, LastStepIsClippedToLandExactlyOnFinalTime) {
+    auto mesh = make_periodic_quad_mesh();
+    EulerDGSolver solver(mesh, kGamma);
+    solver.set_verbose(false);
+    auto frames = solver.solve(uniform_conserved, /*T_final=*/1.0, /*dt=*/0.3, /*save_every=*/100);
+    ASSERT_FALSE(frames.empty());
+    EXPECT_EQ(solver.telemetry().steps_completed, 4);
+    EXPECT_DOUBLE_EQ(solver.step_control_stats().final_time, 1.0);
+    MeshCreator::finalize_gmsh();
+}
+
+TEST(CompressibleRunTimeIntegrationTest, RoundoffInAccumulatedTimeDoesNotAddASliverStep) {
+    // 10 * 0.1 accumulates to 0.9999999999999999 < 1.0 in floating point.
+    auto mesh = make_periodic_quad_mesh();
+    EulerDGSolver solver(mesh, kGamma);
+    solver.set_verbose(false);
+    auto frames = solver.solve(uniform_conserved, /*T_final=*/1.0, /*dt=*/0.1, /*save_every=*/100);
+    ASSERT_FALSE(frames.empty());
+    EXPECT_EQ(solver.telemetry().steps_completed, 10);
+    EXPECT_NEAR(solver.step_control_stats().final_time, 1.0, 1e-12);
+    MeshCreator::finalize_gmsh();
 }

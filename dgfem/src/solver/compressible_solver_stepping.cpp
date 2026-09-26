@@ -184,6 +184,7 @@ CompressibleDGSolverBase::run_time_integration(std::function<DynVec(const Vec2&)
         throw std::invalid_argument("T_final must be positive");
     }
     diverged_ = false;
+    step_stats_ = StepControlStats{};
 
     std::ostringstream intro;
     intro << "Starting " << solver_label_ << " integration (T_final = " << T_final
@@ -239,7 +240,11 @@ CompressibleDGSolverBase::run_time_integration(std::function<DynVec(const Vec2&)
         log(Stage::TimeStep, "WARNING: Initial CFL exceeds 1.0; results may be unstable.");
     }
 
-    while (t < T_final) {
+    // Stop once T_final is reached to within round-off (10 * 0.1 accumulates to
+    // 0.9999999999999999, which must not trigger an extra 1e-16 sliver step), and clip the last
+    // step so the run ends exactly at T_final instead of overshooting by up to one dt.
+    const double t_tol = 1e-12 * T_final;
+    while (T_final - t > t_tol) {
         if (step % save_every == 0 && step > 0) {
             raw_frames.push_back(u_current);
         }
@@ -263,11 +268,12 @@ CompressibleDGSolverBase::run_time_integration(std::function<DynVec(const Vec2&)
         }
 
         const auto step_start = std::chrono::high_resolution_clock::now();
-        u_current = time_step_ssp_rk3(u_current, dt);
+        const double dt_step = std::min(dt, T_final - t);
+        u_current = time_step_ssp_rk3(u_current, dt_step);
         const auto step_end = std::chrono::high_resolution_clock::now();
         total_timestep_time += std::chrono::duration<double>(step_end - step_start).count();
 
-        t += dt;
+        t += dt_step;
         step++;
         increment_steps();
 
@@ -283,6 +289,8 @@ CompressibleDGSolverBase::run_time_integration(std::function<DynVec(const Vec2&)
             break;
         }
     }
+
+    step_stats_.final_time = t;
 
     // Always push the true final state (converged or diverged-and-broken-out-of) after the
     // loop. The in-loop push above only ever appends the state as of the *previous* iteration
