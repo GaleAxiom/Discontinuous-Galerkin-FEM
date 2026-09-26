@@ -32,6 +32,7 @@ add_executable(dgfem_tests
     solver/scalar_advection_inflow_test.cpp
     solver/laplace_orientation_test.cpp
     solver/navier_stokes_weak_formulation_test.cpp
+    solver/navier_stokes_sipg_test.cpp
     solver/body_forced_navier_stokes_weak_formulation_test.cpp
     solver/shear_flow_accuracy_test.cpp
     solver/compressible_blasius_accuracy_test.cpp

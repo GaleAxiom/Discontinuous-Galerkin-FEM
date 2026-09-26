@@ -61,6 +61,7 @@ dgfem_add_example(sst_tmr_alignment verification/sst_tmr_alignment.cpp)
 # Pointwise C++ SST closure on 1D shear states (snapshot for the Python 1D channel reference):
 #   sst_closure_dump tools/tests/data/sst_closure_1d_cpp.csv
 dgfem_add_example(sst_closure_dump verification/sst_closure_dump.cpp)
+dgfem_add_example(ns_sipg_mms verification/ns_sipg_mms.cpp)
 
 # --- turbulence/ (SST verification examples; small, seconds-long runs) ---
 

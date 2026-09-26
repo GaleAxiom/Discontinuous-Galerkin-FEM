@@ -8,6 +8,7 @@
 #include "dgfem/core/space.hpp"
 #include "dgfem/weak_forms/numeric_floors.hpp"
 #include "dgfem/weak_forms/quadrature_loop.hpp"
+#include "dgfem/weak_forms/sipg_adjoint.hpp"
 
 #include <cmath>
 
@@ -76,9 +77,8 @@ NavierStokesWeakFormulation::compute_primitive_gradients(const Vec4& U,
     return data;
 }
 
-std::pair<DynVec, DynVec>
-NavierStokesWeakFormulation::compute_viscous_fluxes(int elem_id, const DynVec& U,
-                                                    const GradUDyn& grad_U) const {
+std::pair<DynVec, DynVec> NavierStokesWeakFormulation::compute_viscous_fluxes(
+    int elem_id, const DynVec& U, const GradUDyn& grad_U, bool include_heat_flux) const {
     const int n_vars = U.size();
     if (n_vars != 4 || grad_U.size() != 4) {
         throw std::invalid_argument("Navier-Stokes viscous fluxes require four variables");
@@ -95,7 +95,8 @@ NavierStokesWeakFormulation::compute_viscous_fluxes(int elem_id, const DynVec& U
     data.tau_yy = 2.0 * mu_eff * data.grad_v[1] + lambda * data.divergence;
     data.tau_xy = mu_eff * (data.grad_u[1] + data.grad_v[0]);
 
-    const double kappa_eff = mu_ * get_gamma() / (prandtl_ * (get_gamma() - 1.0));
+    const double kappa_eff =
+        include_heat_flux ? mu_ * get_gamma() / (prandtl_ * (get_gamma() - 1.0)) : 0.0;
     data.q_x = -kappa_eff * data.grad_T[0];
     data.q_y = -kappa_eff * data.grad_T[1];
 
@@ -118,6 +119,81 @@ NavierStokesWeakFormulation::compute_viscous_fluxes(int elem_id, const DynVec& U
     Gv[3] = data.u * data.tau_xy + data.v * data.tau_yy - data.q_y;
 
     return {Fv, Gv};
+}
+
+std::pair<DynVec, DynVec> NavierStokesWeakFormulation::viscous_flux(const DynVec& U,
+                                                                    const GradUDyn& grad_U,
+                                                                    bool include_heat_flux) const {
+    return compute_viscous_fluxes(-1, U, grad_U, include_heat_flux);
+}
+
+NavierStokesWeakFormulation::ViscousBoundaryState
+NavierStokesWeakFormulation::viscous_boundary_state(
+    const DynVec& U_interior, const Vec2& x,
+    const std::shared_ptr<BoundaryConditionEuler>& bc) const {
+    ViscousBoundaryState result;
+    for (int v = 0; v < 4; ++v) {
+        result.state[v] = U_interior[v];
+    }
+    if (!bc) {
+        return result;
+    }
+    const DynVec bc_data = bc->evaluate(x);
+    const Vec4 bc_data4{bc_data[0], bc_data[1], bc_data[2], bc_data[3]};
+    switch (bc->get_type()) {
+    case BCTypeEuler::NO_SLIP_WALL: {
+        // Only velocity is a physically prescribed Dirichlet quantity at a no-slip wall;
+        // density/pressure are extrapolated from the interior (matching the Euler ghost-state fix
+        // in euler_weak_formulation.cpp), not pinned to the BC's stored value.
+        result.no_slip_wall = true;
+        const Vec4 U_L4{U_interior[0], U_interior[1], U_interior[2], U_interior[3]};
+        const Vec4 W_L4 = conserved_to_primitive(U_L4, get_gamma());
+        const Vec4 U_bc4 =
+            primitive_to_conserved(Vec4{W_L4[0], bc_data4[1], bc_data4[2], W_L4[3]}, get_gamma());
+        for (int v = 0; v < 4; ++v) {
+            result.state[v] = U_bc4[v];
+        }
+        if (auto T_wall = bc->get_isothermal_wall_temperature()) {
+            // Isothermal wall: total energy from the wall's (extrapolated) density, prescribed
+            // velocity and prescribed temperature.
+            const double rho_bc = std::max(result.state[0], kDensityFloor);
+            const double e_internal = rho_bc * gas_constant_ * (*T_wall) / (get_gamma() - 1.0);
+            const double e_kinetic =
+                0.5 * (result.state[1] * result.state[1] + result.state[2] * result.state[2]) /
+                rho_bc;
+            result.state[3] = e_internal + e_kinetic;
+        } else {
+            // Adiabatic wall: zero heat flux (Neumann) -- no energy datum, and the heat flux is
+            // excluded from the wall's viscous flux Jacobian G.
+            result.heat_flux = false;
+        }
+        break;
+    }
+    case BCTypeEuler::FAR_FIELD: {
+        // PRIMITIVE {rho, u, v, p} (see conditions.hpp).
+        const Vec4 U_ff = primitive_to_conserved(bc_data4, get_gamma());
+        for (int v = 0; v < 4; ++v) {
+            result.state[v] = U_ff[v];
+        }
+        break;
+    }
+    case BCTypeEuler::SLIP_WALL:
+        // A true free-slip/symmetry viscous wall has zero tangential shear and zero normal flux,
+        // not a Dirichlet pin toward an arbitrary stored value: keep the interior trace so the
+        // penalty and adjoint jumps are zero. (No example/test exercises a viscous SLIP_WALL.)
+        break;
+    case BCTypeEuler::OUTFLOW:
+        // Fixed back-pressure only affects the INVISCID flux (euler_weak_formulation.cpp's
+        // boundary_face_residual); no viscous datum is imposed at an outflow.
+        break;
+    case BCTypeEuler::PERIODIC:
+        throw std::runtime_error(
+            "PERIODIC BC encountered in viscous_boundary_face_residual - periodic "
+            "boundaries should be treated as interior faces");
+    default:
+        throw std::runtime_error("Unsupported BC type for viscous Navier-Stokes boundary");
+    }
+    return result;
 }
 
 DView2
@@ -229,10 +305,20 @@ std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_re
         // alongside the heat-flux sign error in compute_viscous_fluxes.
         DynVec flux_avg = 0.5 * ((Fv_L + Fv_R) * normal[0] + (Gv_L + Gv_R) * normal[1]);
 
-        DynVec penalty(n_vars);
-        for (int v = 0; v < 4; ++v) {
-            penalty[v] = sigma * (U_R_q[v] - U_L_q[v]);
-        }
+        // Hartmann--Houston interior penalty C_IP (p+1)^2/h {G(U)} [U] (x) n . n: the jump is
+        // weighted by the viscous flux Jacobian itself (G(U)(J (x) n) = F(U, J (x) n)), not a
+        // scalar on every conserved component. Each equation is then penalised with its own
+        // diffusivity (mu/rho for momentum, gamma mu/(Pr rho) for energy), and nothing acts on
+        // the continuity equation or on a jump along G's null space (the entropy/density
+        // direction U -> (1+eps) U), which has no viscous flux and is left to the upwind
+        // inviscid flux. The former scalar sigma [U] acted on the density jump with strength
+        // sigma0 mu (p+1)^2/h: for mu = O(1) that forced a continuous-Galerkin-like density
+        // (checkerboard error, suboptimal rates in the box MMS). sigma / mu is C_IP (p+1)^2/h.
+        const GradUDyn jump_n = jump_gradient(U_L_q - U_R_q, normal);
+        const auto [GJ_L_x, GJ_L_y] = compute_viscous_fluxes(elem_L, U_L_q, jump_n);
+        const auto [GJ_R_x, GJ_R_y] = compute_viscous_fluxes(elem_R, U_R_q, jump_n);
+        const DynVec penalty =
+            (-0.5 * sigma / mu_) * ((GJ_L_x + GJ_R_x) * normal[0] + (GJ_L_y + GJ_R_y) * normal[1]);
         // The overall equation has dU/dt = +div(F_visc) (opposite sign from the inviscid
         // dU/dt = -div(F_inv)), so unlike the Euler interior_face_residual's "R_L -= H, R_R +=
         // H" convention, the viscous face term needs the OPPOSITE overall sign: R_L += H_visc,
@@ -253,6 +339,18 @@ std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_re
                 R_face_L(i, v) += scale_L * Fn[v];
                 R_face_R(i, v) -= scale_R * Fn[v];
             }
+        }
+
+        // SIPG adjoint-consistency term -theta <{G^T(U) grad v} : [U]>, [U] = (U_L - U_R) (x) n
+        // (see sipg_adjoint.hpp). G is evaluated at each side's own trace; the 1/2 is the
+        // average. Its transposed partner is the consistency term above: together they make the
+        // face bilinear form symmetric for a constant-coefficient operator (the property that
+        // gives adjoint consistency and optimal L2 rates for every p).
+        if (theta_ != 0.0) {
+            add_adjoint_consistency_term(R_face_L, grad_phi_L, q, n_basis, 0.5 * theta_ * w_q,
+                                         GJ_L_x, GJ_L_y, 0, n_vars);
+            add_adjoint_consistency_term(R_face_R, grad_phi_R, qR, n_basis, 0.5 * theta_ * w_q,
+                                         GJ_R_x, GJ_R_y, 0, n_vars);
         }
     }
 
@@ -301,88 +399,31 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
         auto [Fv_L, Gv_L] = compute_viscous_fluxes(elem_id, U_L_q, grad_UL);
         // Use the same shape-robust h_perp length scale as the interior-face version.
         const double sigma = compute_penalty_parameter(order, penalty_length_scale(face_data));
-        // Start with the interior state; boundary conditions below replace the prescribed
-        // primitive variables.
-        DynVec U_bc = U_L_q;
-        if (bc) {
-            Vec2 x_q = row2(quad_points, q);
+        const ViscousBoundaryState boundary =
+            viscous_boundary_state(U_L_q, row2(quad_points, q), bc);
+        const DynVec& U_bc = boundary.state;
 
-            DynVec bc_data = bc->evaluate(x_q);
-            Vec4 bc_data4{bc_data[0], bc_data[1], bc_data[2], bc_data[3]};
-            switch (bc->get_type()) {
-            case BCTypeEuler::NO_SLIP_WALL: {
-                // Only velocity is a physically prescribed Dirichlet quantity at a no-slip
-                // wall; density/pressure are extrapolated from the interior (matching the
-                // Euler ghost-state fix in euler_weak_formulation.cpp), not pinned to the BC's
-                // stored value -- see that file for the full rationale (confirmed root cause,
-                // alongside the adiabatic penalty fix below, of a penalty- and dt-independent
-                // growing instability in long-duration viscous wall-bounded flows).
-                Vec4 U_L4{U_L_q[0], U_L_q[1], U_L_q[2], U_L_q[3]};
-                Vec4 W_L4 = conserved_to_primitive(U_L4, get_gamma());
-                Vec4 W_bc4{W_L4[0], bc_data4[1], bc_data4[2], W_L4[3]};
-                Vec4 U_bc4 = primitive_to_conserved(W_bc4, get_gamma());
-                for (int v = 0; v < 4; ++v) {
-                    U_bc[v] = U_bc4[v];
-                }
-                break;
-            }
-            case BCTypeEuler::FAR_FIELD: {
-                // PRIMITIVE {rho, u, v, p} (see conditions.hpp).
-                const Vec4 U_ff = primitive_to_conserved(bc_data4, get_gamma());
-                for (int v = 0; v < 4; ++v) {
-                    U_bc[v] = U_ff[v];
-                }
-                break;
-            }
-            case BCTypeEuler::SLIP_WALL:
-                // A true free-slip/symmetry viscous wall has zero tangential shear and zero
-                // normal flux, not a Dirichlet pin toward an arbitrary stored value -- leave
-                // U_bc at its interior-copy default (above) so the penalty below is naturally
-                // zero. (No example/test currently exercises a viscous SLIP_WALL; this branch
-                // was previously a latent landmine that would have silently pinned the wall to
-                // whatever placeholder value a caller happened to store for it.)
-                break;
-            case BCTypeEuler::OUTFLOW:
-                // Fixed back-pressure only affects the INVISCID flux (see
-                // euler_weak_formulation.cpp's boundary_face_residual); the viscous flux
-                // naturally vanishes by leaving U_bc at its interior-copy default (above),
-                // matching SLIP_WALL's rationale -- imposing a Dirichlet viscous penalty
-                // against a ghost state that mostly just copies the interior anyway would be
-                // redundant, and there is no physical wall/shear to enforce at an outflow.
-                break;
-            case BCTypeEuler::PERIODIC:
-                throw std::runtime_error(
-                    "PERIODIC BC encountered in viscous_boundary_face_residual - periodic "
-                    "boundaries should be treated as interior faces");
-            default:
-                throw std::runtime_error("Unsupported BC type for viscous Navier-Stokes boundary");
-            }
+        // Same Hartmann--Houston penalty as the interior faces, with G at the boundary state
+        // (and without the heat flux at an adiabatic wall): C_IP (p+1)^2/h G(U_b)(U_b - U_L)
+        // (x) n . n. The continuity row is identically zero (density has no viscous flux).
+        const GradUDyn jump_n = jump_gradient(U_L_q - U_bc, normal);
+        const auto [GJ_x, GJ_y] = compute_viscous_fluxes(elem_id, U_bc, jump_n, boundary.heat_flux);
+        DynVec penalty = (-sigma / mu_) * (GJ_x * normal[0] + GJ_y * normal[1]);
+        if (!boundary.heat_flux) {
+            // Adiabatic wall: zero heat flux is a Neumann condition, not a Dirichlet-fixed
+            // energy/temperature value -- no energy penalty.
+            penalty[3] = 0.0;
         }
-
-        DynVec penalty(n_vars);
-        for (int v = 0; v < 4; ++v) {
-            penalty[v] = sigma * (U_bc[v] - U_L_q[v]);
-        }
-        if (bc && bc->get_type() == BCTypeEuler::NO_SLIP_WALL) {
-            // Density has no diffusive/viscous term at all in the compressible NS equations.
-            penalty[0] = 0.0;
-            if (auto T_wall = bc->get_isothermal_wall_temperature()) {
-                // Opt-in isothermal wall: target energy built from the wall's own (extrapolated)
-                // density and prescribed velocity -- already encoded in U_bc[0..2] above -- plus
-                // the prescribed wall temperature, giving a genuine heat sink instead of the
-                // adiabatic default below.
-                const double rho_bc = std::max(U_bc[0], kDensityFloor);
-                const double e_internal = rho_bc * gas_constant_ * (*T_wall) / (get_gamma() - 1.0);
-                const double e_kinetic = 0.5 * (U_bc[1] * U_bc[1] + U_bc[2] * U_bc[2]) / rho_bc;
-                penalty[3] = sigma * (e_internal + e_kinetic - U_L_q[3]);
-            } else {
-                // Implicitly adiabatic (no heat source/sink modeled) -- the physically correct
-                // condition there is zero heat flux (Neumann), not a Dirichlet-fixed energy/
-                // temperature value. Confirmed (alongside the ghost-state fix above) as the
-                // dominant root cause of a penalty- and dt-independent growing instability in
-                // long-duration viscous wall-bounded flows.
-                penalty[3] = 0.0;
-            }
+        if (boundary.no_slip_wall) {
+            // S3: the wall flux is evaluated at the wall state (Hartmann & Houston's
+            // F_v(u_Gamma(u+), grad u+)): the energy flux uses the wall velocity, not the
+            // interior trace velocity, and an adiabatic wall carries no heat flux at all. With
+            // the interior trace (u_h . tau - q_h . n) an adiabatic wall leaked energy whenever
+            // the discrete wall velocity or normal temperature gradient was nonzero.
+            auto [Fv_wall, Gv_wall] =
+                compute_viscous_fluxes(elem_id, U_bc, grad_UL, boundary.heat_flux);
+            Fv_L = std::move(Fv_wall);
+            Gv_L = std::move(Gv_wall);
         }
         // Same overall sign convention fix as the interior-face version above: dU/dt =
         // +div(F_visc) needs "R += Fn" (not "-="), with the penalty added (not subtracted) into
@@ -396,6 +437,14 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
             for (int v = 0; v < n_vars; ++v) {
                 R_face(i, v) += scale * Fn[v];
             }
+        }
+
+        // SIPG adjoint-consistency term -theta <G^T(U_bc) grad v : (U_L - U_bc) (x) n>, with the
+        // same G as the boundary flux (no heat flux at an adiabatic wall). Density never enters
+        // the jump at a no-slip wall (U_bc keeps the interior density).
+        if (theta_ != 0.0) {
+            add_adjoint_consistency_term(R_face, grad_phi, q, n_basis, theta_ * w_q, GJ_x, GJ_y, 0,
+                                         n_vars);
         }
     }
 
@@ -440,20 +489,19 @@ std::pair<double, double> NavierStokesWeakFormulation::compute_wall_momentum_flu
             }
         }
 
-        auto [Fv_L, Gv_L] = compute_viscous_fluxes(elem_id, U_L_q, grad_UL);
-        // Mirrors viscous_boundary_face_residual's sigma exactly (h_perp length scale).
+        // Mirrors viscous_boundary_face_residual exactly: h_perp penalty length scale and the
+        // wall flux evaluated at the wall state.
         const double sigma = compute_penalty_parameter(order, penalty_length_scale(face_data));
+        const ViscousBoundaryState boundary =
+            viscous_boundary_state(U_L_q, row2(quad_points, q), bc);
+        auto [Fv_wall, Gv_wall] =
+            compute_viscous_fluxes(elem_id, boundary.state, grad_UL, boundary.heat_flux);
 
-        Vec2 x_q = row2(quad_points, q);
-        DynVec bc_data = bc->evaluate(x_q);
-        Vec4 bc_data4{bc_data[0], bc_data[1], bc_data[2], bc_data[3]};
-        Vec4 U_L4{U_L_q[0], U_L_q[1], U_L_q[2], U_L_q[3]};
-        Vec4 W_L4 = conserved_to_primitive(U_L4, get_gamma());
-        Vec4 W_bc4{W_L4[0], bc_data4[1], bc_data4[2], W_L4[3]};
-        Vec4 U_bc4 = primitive_to_conserved(W_bc4, get_gamma());
-
-        double consistency = Fv_L[1] * normal[0] + Gv_L[1] * normal[1];
-        double penalty = sigma * (U_bc4[1] - U_L_q[1]);
+        double consistency = Fv_wall[1] * normal[0] + Gv_wall[1] * normal[1];
+        const auto [GJ_x, GJ_y] = compute_viscous_fluxes(
+            elem_id, boundary.state, jump_gradient(U_L_q - boundary.state, normal),
+            boundary.heat_flux);
+        double penalty = (-sigma / mu_) * (GJ_x[1] * normal[0] + GJ_y[1] * normal[1]);
 
         double w_q = weights(q, 0) * face_length * 0.5;
         sum_consistency += w_q * consistency;

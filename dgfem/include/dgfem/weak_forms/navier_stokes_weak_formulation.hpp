@@ -22,7 +22,14 @@ using GradU4 = std::array<Vec2, 4>;
 using GradUDyn = std::vector<Vec2>;
 
 /**
- * @brief Navier-Stokes weak formulation with laminar viscous fluxes using SIPG-style penalties
+ * @brief Navier-Stokes weak formulation with laminar viscous fluxes, symmetric interior penalty
+ * (SIPG) discretisation of Hartmann & Houston (J. Comput. Phys. 227, 2008): consistency flux
+ * average, adjoint-consistency term -theta <{G^T grad v} : [U]> (dgfem/weak_forms/
+ * sipg_adjoint.hpp) and the Hartmann--Houston interior penalty sigma0 (p+1)^2 / h_perp
+ * {G(U)} [U] (x) n . n (the conserved jump weighted by the viscous flux Jacobian, so the
+ * continuity equation and the entropy/density direction are not penalised).
+ * compute_penalty_parameter() returns sigma0 mu (p+1)^2 / h; the G-weighted penalty uses it
+ * divided by mu.
  */
 class NavierStokesWeakFormulation : public EulerWeakFormulation {
 public:
@@ -85,6 +92,36 @@ public:
                                           std::shared_ptr<BoundaryConditionEuler> bc,
                                           std::shared_ptr<DGSpace> dg_space) const override;
 
+    /**
+     * @brief Boundary state U_b used by the viscous boundary terms (consistency flux, adjoint
+     * term and penalty), after Hartmann & Houston's u_Gamma(u^+):
+     *  - NO_SLIP_WALL: interior density, wall velocity; total energy from the interior pressure
+     *    (adiabatic) or rho c_v T_wall + wall kinetic energy (isothermal). The density row is
+     *    never penalised, and at an adiabatic wall the heat flux is excluded (heat_flux=false).
+     *  - FAR_FIELD: the prescribed state.
+     *  - SLIP_WALL, OUTFLOW: the interior trace (no viscous data imposed; zero jump).
+     */
+    struct ViscousBoundaryState {
+        DynVec state = DynVec(4);
+        bool heat_flux = true;
+        bool no_slip_wall = false;
+    };
+    [[nodiscard]] ViscousBoundaryState
+    viscous_boundary_state(const DynVec& U_interior, const Vec2& x,
+                           const std::shared_ptr<BoundaryConditionEuler>& bc) const;
+
+    /**
+     * @brief Laminar viscous flux {F_x, F_y}(U, grad_U). Linear in grad_U at fixed U, so with
+     * grad_U = jump_gradient(J, n) it returns G(U)(J (x) n) for the SIPG adjoint term. With
+     * include_heat_flux=false the Fourier heat flux is dropped (adiabatic-wall flux).
+     */
+    [[nodiscard]] std::pair<DynVec, DynVec> viscous_flux(const DynVec& U, const GradUDyn& grad_U,
+                                                         bool include_heat_flux = true) const;
+
+    /// SIPG symmetry parameter theta (1 = SIPG, default; 0 = IIPG; -1 = NIPG).
+    void set_symmetry_parameter(double theta) { theta_ = theta; }
+    [[nodiscard]] double get_symmetry_parameter() const noexcept { return theta_; }
+
     [[nodiscard]] double get_dynamic_viscosity() const noexcept { return mu_; }
     [[nodiscard]] double get_prandtl() const noexcept { return prandtl_; }
     [[nodiscard]] double get_gas_constant() const noexcept { return gas_constant_; }
@@ -114,13 +151,15 @@ protected:
 
 private:
     // Four-component viscous flux used by the volume and face residuals.
-    [[nodiscard]] std::pair<DynVec, DynVec> compute_viscous_fluxes(int elem_id, const DynVec& U,
-                                                                   const GradUDyn& grad_U) const;
+    [[nodiscard]] std::pair<DynVec, DynVec>
+    compute_viscous_fluxes(int elem_id, const DynVec& U, const GradUDyn& grad_U,
+                           bool include_heat_flux = true) const;
 
     double mu_;
     double prandtl_;
     double sigma0_;
     double gas_constant_;
+    double theta_ = 1.0;
 
     // Reused scratch buffers for the viscous residuals, mirroring EulerWeakFormulation's own
     // scratch members. The same Kokkos::Serial-only caller contract applies here.
