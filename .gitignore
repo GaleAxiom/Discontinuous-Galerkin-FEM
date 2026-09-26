@@ -67,3 +67,6 @@ CTestTestfile.cmake
 *.temp
 tmp/
 .tmp/
+
+# Python bytecode
+__pycache__/
