@@ -5,10 +5,13 @@
  * overshoot, SSPRK3 admissibility rejection, unconverged-Newton handling).
  */
 
+#include <cmath>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
 #include <dgfem/kokkos_math.hpp>
 #include <dgfem/solver/dg_solver.hpp>
+#include <dgfem/time_integration/implicit_euler_jfnk_time_integrator.hpp>
+#include <dgfem/time_integration/implicit_euler_newton_time_integrator.hpp>
 #include <dgfem/utils/example_helpers.hpp>
 #include <dgfem/weak_forms/euler_weak_formulation.hpp>
 #include <optional>
@@ -253,4 +256,128 @@ TEST(CompressibleMaxPhysicalStepTest, NonRealizableBasePointsDoNotPinAlphaToZero
     auto u = constant_state(mesh, Vec4{1.0, 2.0, 0.0, 1.0});  // p = 0.4*(1 - 2) < 0
     auto delta = constant_state(mesh, Vec4{1e-3, 0.0, 0.0, 1e-3});
     EXPECT_DOUBLE_EQ(solver.compute_max_physical_step(u, delta), 1.0);
+}
+
+namespace {
+
+// Rejects (converged=false, NaN state) every other call, starting with the first -- an
+// integrator whose inner solve sometimes fails but succeeds on retry.
+class RejectEveryOtherCallIntegrator : public TimeIntegrator {
+public:
+    [[nodiscard]] std::string get_type() const override { return "RejectEveryOtherCall"; }
+    [[nodiscard]] std::vector<DView2> step(const std::vector<DView2>& u_n,
+                                           const std::vector<double>& dt,
+                                           const ResidualContext& ctx) const override {
+        StepDiagnostics diag;
+        diag.converged = (calls_++ % 2) == 1;
+        last_diag_ = diag;
+        if (!diag.converged) {
+            std::vector<DView2> garbage(u_n.size());
+            for (size_t e = 0; e < u_n.size(); ++e) {
+                garbage[e] = DView2("garbage", u_n[e].extent(0), u_n[e].extent(1));
+                Kokkos::deep_copy(garbage[e], std::numeric_limits<double>::quiet_NaN());
+            }
+            return garbage;
+        }
+        return inner_.step(u_n, dt, ctx);
+    }
+    [[nodiscard]] std::optional<StepDiagnostics> last_step_diagnostics() const override {
+        return last_diag_;
+    }
+
+private:
+    SSPRK3TimeIntegrator inner_;
+    mutable int calls_ = 0;
+    mutable std::optional<StepDiagnostics> last_diag_;
+};
+
+DynVec perturbed_conserved(const Vec2& x) {
+    const Vec4 U = primitive_to_conserved(
+        Vec4{1.0 + 0.05 * std::sin(2.0 * M_PI * x[0]), 0.1, 0.0, 1.0}, kGamma);
+    return DynVec{U[0], U[1], U[2], U[3]};
+}
+
+}  // namespace
+
+// T4: solve_to_steady_state accepted whatever an unconverged integrator step returned.
+TEST(SolveToSteadyStateStepControlTest, UnconvergedIntegratorStepIsRejectedAndRetried) {
+    auto mesh = make_periodic_quad_mesh();
+    EulerDGSolver solver(mesh, kGamma);
+    solver.set_verbose(false);
+    solver.set_time_integrator(std::make_shared<RejectEveryOtherCallIntegrator>());
+    constexpr int max_steps = 5;
+    std::vector<DView2> frames;
+    ASSERT_NO_THROW(frames = solver.solve_to_steady_state(perturbed_conserved, max_steps,
+                                                          /*residual_tol=*/0.0,
+                                                          /*save_every=*/1000, /*target_cfl=*/0.3))
+        << "the NaN state of a converged=false step must be discarded, not accepted";
+    EXPECT_EQ(solver.step_control_stats().rejected_steps, max_steps);
+    EXPECT_TRUE(all_finite_and_bounded(frames.back(), 1e10));
+    MeshCreator::finalize_gmsh();
+}
+
+TEST(SolveToSteadyStateStepControlTest, ReportsMaxStepsReachedWithoutConvergence) {
+    auto mesh = make_periodic_quad_mesh();
+    EulerDGSolver solver(mesh, kGamma);
+    solver.set_verbose(false);
+    (void)solver.solve_to_steady_state(perturbed_conserved, /*max_steps=*/3, /*residual_tol=*/0.0,
+                                       1000, 0.3);
+    EXPECT_TRUE(solver.step_control_stats().reached_max_steps);
+    EXPECT_FALSE(solver.step_control_stats().steady_converged);
+
+    (void)solver.solve_to_steady_state(uniform_conserved, /*max_steps=*/50,
+                                       /*residual_tol=*/1e-8, 1000, 0.3);
+    EXPECT_FALSE(solver.step_control_stats().reached_max_steps);
+    EXPECT_TRUE(solver.step_control_stats().steady_converged);
+    MeshCreator::finalize_gmsh();
+}
+
+TEST(SolveToSteadyStateStepControlTest, PersistentlyUnconvergedNewtonThrows) {
+    // max_newton_iters=0: Newton never iterates, so any non-steady state is "not converged".
+    auto mesh = make_periodic_quad_mesh();
+    EulerDGSolver solver(mesh, kGamma);
+    solver.set_verbose(false);
+    ImplicitEulerNewtonConfig cfg;
+    cfg.max_newton_iters = 0;
+    solver.set_time_integrator(std::make_shared<ImplicitEulerNewtonTimeIntegrator>(cfg));
+    EXPECT_THROW((void)solver.solve_to_steady_state(perturbed_conserved, 5, 0.0, 1000, 0.3),
+                 std::runtime_error);
+    MeshCreator::finalize_gmsh();
+}
+
+TEST(CompressibleRunTimeIntegrationTest, UnconvergedNewtonStepIsNotSilentlyAccepted) {
+    auto mesh = make_periodic_quad_mesh();
+    EulerDGSolver solver(mesh, kGamma);
+    solver.set_verbose(false);
+    ImplicitEulerNewtonConfig cfg;
+    cfg.max_newton_iters = 0;
+    solver.set_time_integrator(std::make_shared<ImplicitEulerNewtonTimeIntegrator>(cfg));
+    (void)solver.solve(perturbed_conserved, 0.02, 0.01, 100);
+    EXPECT_TRUE(solver.has_diverged());
+    EXPECT_EQ(solver.telemetry().steps_completed, 0);
+    MeshCreator::finalize_gmsh();
+}
+
+TEST(ImplicitEulerJFNKStepControlTest, UnconvergedGmresIsReportedInDiagnostics) {
+    // Two coupled, very differently scaled modes: one GMRES iteration cannot reach 1e-14.
+    ImplicitEulerJFNKConfig cfg;
+    cfg.gmres_max_iters = 1;
+    cfg.linear_tol = 1e-14;
+    cfg.use_preconditioner = false;
+    ImplicitEulerJFNKTimeIntegrator integrator(cfg);
+    std::vector<DView2> u_n(1, DView2("u", 1, 2));
+    u_n[0](0, 0) = 1.0;
+    u_n[0](0, 1) = 1.0;
+    ResidualContext ctx;
+    ctx.rhs_func = [](const std::vector<DView2>& u) {
+        std::vector<DView2> R(1, DView2("R", 1, 2));
+        R[0](0, 0) = -u[0](0, 0) - 10.0 * u[0](0, 1);
+        R[0](0, 1) = -100.0 * u[0](0, 1);
+        return R;
+    };
+    ctx.rhs_at_u_n = ctx.rhs_func(u_n);
+    (void)integrator.step(u_n, std::vector<double>{1.0}, ctx);
+    auto diag = integrator.last_step_diagnostics();
+    ASSERT_TRUE(diag.has_value());
+    EXPECT_FALSE(diag->linear_solve_converged);
 }

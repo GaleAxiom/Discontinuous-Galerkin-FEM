@@ -58,6 +58,7 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
         timestep_controller_ = std::make_shared<LocalTimestepController>();
     }
 
+    step_stats_ = StepControlStats{};
     compute_mass_matrix_inverse_blocks();
     StateVector u_current = project_initial_condition(std::move(initial_condition));
     std::vector<DView2> saved_frames;
@@ -148,6 +149,7 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
         if (residual_norm < residual_tol) {
             log(Stage::TimeStep, "Converged: residual_norm below residual_tol at step " +
                                      std::to_string(step) + ".");
+            step_stats_.steady_converged = true;
             break;
         }
 
@@ -157,7 +159,35 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
         // residual (cheap: small per-element dense solves, not another quadrature-loop assembly)
         // avoids a redundant full residual assembly every single step.
         ctx.rhs_at_u_n = apply_mass_inv(residual);
-        u_current = time_integrator_->step(u_current, dt_local, ctx);
+        // An integrator reporting converged=false (unconverged Newton solve) is rejected: its
+        // state is discarded and the pseudo-step retried with every local dt halved, a bounded
+        // number of times, before giving up with an exception.
+        std::vector<double> dt_try = dt_local;
+        for (int attempt = 0;; ++attempt) {
+            StateVector u_trial = time_integrator_->step(u_current, dt_try, ctx);
+            const auto diag = time_integrator_->last_step_diagnostics();
+            if (diag) {
+                step_stats_.admissibility_limited_stages += diag->admissibility_limited_stages;
+            }
+            if (!diag || diag->converged) {
+                u_current = std::move(u_trial);
+                break;
+            }
+            ++step_stats_.rejected_steps;
+            if (attempt >= kMaxStepRetries) {
+                throw std::runtime_error(
+                    "solve_to_steady_state: pseudo-step " + std::to_string(step) + " rejected " +
+                    std::to_string(attempt + 1) +
+                    " times (time integrator did not converge, newton_iters = " +
+                    std::to_string(diag->newton_iters) + ") -- not converged.");
+            }
+            log(Stage::TimeStep, "Pseudo-step " + std::to_string(step) +
+                                     " rejected (time integrator did not converge); retrying "
+                                     "with local dt/2");
+            for (double& value : dt_try) {
+                value *= 0.5;
+            }
+        }
 
         // Diagnostic-only: if the active integrator reports per-step Newton/line-search
         // diagnostics (currently only ImplicitEulerNewtonTimeIntegrator), surface them at the
@@ -172,10 +202,20 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
                          << (diag->converged ? "true" : "false")
                          << ", newton_iters=" << diag->newton_iters
                          << ", min_line_search_alpha=" << diag->min_line_search_alpha
-                         << ", krylov_iters=" << diag->krylov_iters;
+                         << ", krylov_iters=" << diag->krylov_iters << ", linear_solve_converged="
+                         << (diag->linear_solve_converged ? "true" : "false")
+                         << ", admissibility_limited_stages=" << diag->admissibility_limited_stages;
                 log(Stage::TimeStep, oss_diag.str());
             }
         }
+    }
+
+    if (!step_stats_.steady_converged) {
+        step_stats_.reached_max_steps = true;
+        log(Stage::TimeStep,
+            "WARNING: solve_to_steady_state reached max_steps = " + std::to_string(max_steps) +
+                " without the residual dropping below residual_tol -- NOT "
+                "converged (see step_control_stats().reached_max_steps).");
     }
 
     saved_frames.push_back(flatten_frames({u_current})[0]);

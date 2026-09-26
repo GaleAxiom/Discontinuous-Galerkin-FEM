@@ -121,6 +121,10 @@ struct StepDiagnostics {
     // it has no iterative residual/iteration count to report). Populated by
     // ImplicitEulerJFNKTimeIntegrator's Belos GMRES solve.
     int krylov_iters = 0;
+    // False if any Newton iteration's iterative linear solve (JFNK's GMRES) stopped short of its
+    // tolerance. Informational: an inexact Newton direction is legitimate, so acceptance is
+    // decided by `converged` (the nonlinear residual test), not by this flag.
+    bool linear_solve_converged = true;
     // SSPRK3 realizability limiter: number of stages whose increment max_physical_step limited
     // (alpha < 1), and the smallest such alpha (1.0 if none). In time-accurate mode the first
     // limited stage aborts the step, so admissibility_limited_stages is then at most 1.

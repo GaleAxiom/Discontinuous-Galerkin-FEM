@@ -263,6 +263,11 @@ public:
         /// Stages whose increment the realizability limiter scaled by alpha < 1 (in time-accurate
         /// mode each such stage triggers a rejection; in steady mode the scaling is accepted).
         int admissibility_limited_stages = 0;
+        /// solve_to_steady_state only: whether the residual dropped below residual_tol, or the
+        /// loop instead stopped because max_steps was exhausted (the returned frames are then
+        /// NOT a converged steady state).
+        bool steady_converged = false;
+        bool reached_max_steps = false;
     };
     [[nodiscard]] const StepControlStats& step_control_stats() const noexcept {
         return step_stats_;
