@@ -71,6 +71,7 @@ add_executable(dgfem_tests
     turbulence/sst_coupled_residual_test.cpp
     turbulence/sst_coupled_solver_test.cpp
     turbulence/sst_boundary_test.cpp
+    turbulence/sst_decaying_turbulence_test.cpp
 )
 
 # Link against Google Test and our library
