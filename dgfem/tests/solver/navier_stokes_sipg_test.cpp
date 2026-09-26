@@ -13,6 +13,7 @@
 #include <dgfem/weak_forms/navier_stokes_weak_formulation.hpp>
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -77,6 +78,71 @@ StateVector uniform_coefficients(const std::shared_ptr<DGMesh>& mesh, const Vec4
         }
     }
     return coeffs;
+}
+
+/** Per-element L2 projection of a conserved-state function. */
+StateVector project(const std::shared_ptr<DGMesh>& mesh,
+                    const std::function<Vec4(const Vec2&)>& f) {
+    auto space = mesh->get_dg_space();
+    const int n_basis = space->get_basis()->get_n_basis();
+    const DView1& weights = space->get_volume_quad()->weights;
+    const DView2& phi = space->get_volume_basis_values();
+    StateVector coeffs(mesh->get_n_elements());
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        const auto& elem = mesh->get_element_data(e);
+        std::vector<double> M(n_basis * n_basis, 0.0);
+        std::vector<double> b(n_basis * 4, 0.0);
+        for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+            const double w = weights[q] * std::abs(elem.J_det_vol(q, 0));
+            const Vec4 U = f(row2(elem.quad_points_vol, q));
+            for (int i = 0; i < n_basis; ++i) {
+                for (int j = 0; j < n_basis; ++j) {
+                    M[i * n_basis + j] += w * phi(q, i) * phi(q, j);
+                }
+                for (int v = 0; v < 4; ++v) {
+                    b[i * 4 + v] += w * phi(q, i) * U[v];
+                }
+            }
+        }
+        for (int c = 0; c < n_basis; ++c) {
+            for (int r = c + 1; r < n_basis; ++r) {
+                const double factor = M[r * n_basis + c] / M[c * n_basis + c];
+                for (int k = c; k < n_basis; ++k) {
+                    M[r * n_basis + k] -= factor * M[c * n_basis + k];
+                }
+                for (int v = 0; v < 4; ++v) {
+                    b[r * 4 + v] -= factor * b[c * 4 + v];
+                }
+            }
+        }
+        coeffs[e] = DView2("c", n_basis, 4);
+        for (int r = n_basis - 1; r >= 0; --r) {
+            for (int v = 0; v < 4; ++v) {
+                double sum = b[r * 4 + v];
+                for (int k = r + 1; k < n_basis; ++k) {
+                    sum -= M[r * n_basis + k] * coeffs[e](k, v);
+                }
+                coeffs[e](r, v) = sum / M[r * n_basis + r];
+            }
+        }
+    }
+    return coeffs;
+}
+
+/** Observed L2 rate of the total conserved-state error between meshes n_coarse and n_fine. */
+double observed_rate(NSManufacturedFamily family, int order, int n_coarse, int n_fine,
+                     double mu = NSManufacturedOptions{}.mu) {
+    NSManufacturedOptions opts;
+    opts.family = family;
+    opts.order = order;
+    opts.mu = mu;
+    opts.cells_per_side = n_coarse;
+    const NSManufacturedResult coarse = run_ns_manufactured_solution(opts);
+    opts.cells_per_side = n_fine;
+    const NSManufacturedResult fine = run_ns_manufactured_solution(opts);
+    EXPECT_TRUE(coarse.converged) << coarse.failure;
+    EXPECT_TRUE(fine.converged) << fine.failure;
+    return std::log(coarse.l2_error_total / fine.l2_error_total) / std::log(coarse.h / fine.h);
 }
 
 }  // namespace
@@ -153,4 +219,73 @@ TEST(NavierStokesSIPGTest, LinearizedViscousOperatorIsSymmetricAtRest) {
     ASSERT_GT(max_entry, 0.0);
     EXPECT_LT(max_asymmetry / max_entry, 1.0e-7)
         << "max |J - J^T| / max |J| = " << max_asymmetry / max_entry;
+}
+
+// S3: at a stationary adiabatic no-slip wall the viscous energy flux is u_wall . tau - q . n = 0
+// (zero velocity, zero heat flux). Hartmann & Houston evaluate the wall flux at the boundary
+// state, F_v(U_wall, grad U_h) with the heat flux removed. Using the interior trace instead
+// (u_h . tau(U_h) - q(U_h) . n) leaks energy through an adiabatic wall whenever the discrete
+// wall velocity or the discrete normal temperature gradient is nonzero.
+TEST(NavierStokesSIPGTest, AdiabaticNoSlipWallCarriesNoEnergyFlux) {
+    const double gamma = 1.4;
+    auto mesh = make_unit_square_quad_mesh(2, 0.0);
+    mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 2), 4);
+    auto far_field = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD,
+                                                              DynVec{1.0, 0.3, 0.0, 1.0});
+    for (const auto& [name, _] : mesh->get_boundary_tags()) {
+        mesh->set_boundary_condition_euler(name, far_field);
+    }
+    auto wall = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
+                                                         DynVec{1.0, 0.0, 0.0, 1.0});
+    mesh->set_boundary_condition_euler("Bottom", wall);
+    const NavierStokesWeakFormulation form(gamma, 0.05, 0.72, 5.0);
+    // Nonzero wall-trace velocity and a wall-normal temperature gradient.
+    const StateVector coeffs = project(mesh, [gamma](const Vec2& x) {
+        const double rho = 1.0 + 0.1 * x[0];
+        const double T = 1.0 + 0.5 * x[1] + 0.2 * x[0];
+        return primitive_to_conserved(Vec4{rho, 0.3 + 0.2 * x[1], 0.1 * x[0], rho * T}, gamma);
+    });
+    auto space = mesh->get_dg_space();
+    const int n_basis = space->get_basis()->get_n_basis();
+    int wall_faces = 0;
+    for (const auto& face : mesh->get_boundary_face_data()) {
+        if (face.bc_tag != "Bottom") {
+            continue;
+        }
+        ++wall_faces;
+        const auto& fd = mesh->get_element_face_data(face.elem_L, face.face_L);
+        // The interior-trace energy flux is genuinely nonzero here.
+        double interior_energy_flux = 0.0;
+        for (int q = 0; q < static_cast<int>(fd.weights.extent(0)); ++q) {
+            DynVec U(4);
+            GradUDyn grad(4, Vec2{0.0, 0.0});
+            for (int i = 0; i < n_basis; ++i) {
+                for (int v = 0; v < 4; ++v) {
+                    U[v] += fd.phi(q, i) * coeffs[face.elem_L](i, v);
+                    grad[v] += coeffs[face.elem_L](i, v) * row2(fd.dphi_dx_face, q * n_basis + i);
+                }
+            }
+            const auto [F, G] = form.viscous_flux(U, grad);
+            interior_energy_flux = std::max(
+                interior_energy_flux, std::abs(F[3] * fd.normal(0, 0) + G[3] * fd.normal(0, 1)));
+        }
+        ASSERT_GT(interior_energy_flux, 1.0e-3);
+
+        const DView2 R = form.viscous_boundary_face_residual(face.elem_L, coeffs[face.elem_L], fd,
+                                                             face.bc_euler, space);
+        for (int i = 0; i < n_basis; ++i) {
+            EXPECT_NEAR(R(i, 3), 0.0, 1.0e-14) << "energy residual, basis " << i;
+        }
+    }
+    EXPECT_EQ(wall_faces, 2);
+}
+
+// S3 at the level of the solution: manufactured solution with an adiabatic no-slip wall at
+// y = 0 (u = v = 0, dT/dy = 0 there). With the interior-trace wall flux the density error
+// stagnated at ~1.3e-2 for p = 1 (observed rate 0.1-0.2 on n = 4..12) and at ~1e-3 for p = 3.
+TEST(NavierStokesSIPGTest, AdiabaticWallManufacturedSolutionConverges) {
+    const double rate_p1 = observed_rate(NSManufacturedFamily::AdiabaticWall, 1, 4, 8);
+    const double rate_p3 = observed_rate(NSManufacturedFamily::AdiabaticWall, 3, 4, 6);
+    EXPECT_GT(rate_p1, 1.8);
+    EXPECT_GT(rate_p3, 3.4);
 }

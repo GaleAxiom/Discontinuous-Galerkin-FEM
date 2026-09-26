@@ -409,6 +409,17 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
             // energy/temperature value -- no energy penalty.
             penalty[3] = 0.0;
         }
+        if (boundary.no_slip_wall) {
+            // S3: the wall flux is evaluated at the wall state (Hartmann & Houston's
+            // F_v(u_Gamma(u+), grad u+)): the energy flux uses the wall velocity, not the
+            // interior trace velocity, and an adiabatic wall carries no heat flux at all. With
+            // the interior trace (u_h . tau - q_h . n) an adiabatic wall leaked energy whenever
+            // the discrete wall velocity or normal temperature gradient was nonzero.
+            auto [Fv_wall, Gv_wall] =
+                compute_viscous_fluxes(elem_id, U_bc, grad_UL, boundary.heat_flux);
+            Fv_L = std::move(Fv_wall);
+            Gv_L = std::move(Gv_wall);
+        }
         // Same overall sign convention fix as the interior-face version above: dU/dt =
         // +div(F_visc) needs "R += Fn" (not "-="), with the penalty added (not subtracted) into
         // the common flux so the net effect is still a damping "+sigma*(U_bc-U_L)" pulling U_L
@@ -476,20 +487,16 @@ std::pair<double, double> NavierStokesWeakFormulation::compute_wall_momentum_flu
             }
         }
 
-        auto [Fv_L, Gv_L] = compute_viscous_fluxes(elem_id, U_L_q, grad_UL);
-        // Mirrors viscous_boundary_face_residual's sigma exactly (h_perp length scale).
+        // Mirrors viscous_boundary_face_residual exactly: h_perp penalty length scale and the
+        // wall flux evaluated at the wall state.
         const double sigma = compute_penalty_parameter(order, penalty_length_scale(face_data));
+        const ViscousBoundaryState boundary =
+            viscous_boundary_state(U_L_q, row2(quad_points, q), bc);
+        auto [Fv_wall, Gv_wall] =
+            compute_viscous_fluxes(elem_id, boundary.state, grad_UL, boundary.heat_flux);
 
-        Vec2 x_q = row2(quad_points, q);
-        DynVec bc_data = bc->evaluate(x_q);
-        Vec4 bc_data4{bc_data[0], bc_data[1], bc_data[2], bc_data[3]};
-        Vec4 U_L4{U_L_q[0], U_L_q[1], U_L_q[2], U_L_q[3]};
-        Vec4 W_L4 = conserved_to_primitive(U_L4, get_gamma());
-        Vec4 W_bc4{W_L4[0], bc_data4[1], bc_data4[2], W_L4[3]};
-        Vec4 U_bc4 = primitive_to_conserved(W_bc4, get_gamma());
-
-        double consistency = Fv_L[1] * normal[0] + Gv_L[1] * normal[1];
-        double penalty = sigma * (U_bc4[1] - U_L_q[1]);
+        double consistency = Fv_wall[1] * normal[0] + Gv_wall[1] * normal[1];
+        double penalty = sigma * (boundary.state[1] - U_L_q[1]);
 
         double w_q = weights(q, 0) * face_length * 0.5;
         sum_consistency += w_q * consistency;
