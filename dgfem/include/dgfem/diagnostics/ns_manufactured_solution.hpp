@@ -98,6 +98,8 @@ struct NSManufacturedOptions {
     double mu = 0.01;
     double prandtl = 0.72;
     double penalty_prefactor = 5.0;
+    /// SIPG symmetry parameter theta (1 = SIPG, 0 = IIPG, -1 = NIPG).
+    double symmetry = 1.0;
     int max_pseudo_steps = 4;
     /// Steady solve stops once the raw residual L2 norm drops below
     /// max(residual_tol_abs, residual_tol_rel x residual of the projected exact solution).
@@ -111,6 +113,11 @@ struct NSManufacturedResult {
     int n_dofs = 0;   ///< n_elements * n_basis * 4
     Vec4 l2_error{};  ///< per conserved variable, ||U_h - U_exact||_L2(Omega)
     double l2_error_total = 0.0;
+    /// Primitive-variable errors: ||u_h - u||_L2 of the velocity vector and ||T_h - T||_L2. They
+    /// exclude the entropy/density direction delta U ~ (1, u, v, E/rho), which carries no
+    /// viscous flux and is transported by the (upwinded) inviscid part alone.
+    double l2_error_velocity = 0.0;
+    double l2_error_temperature = 0.0;
     bool converged = false;  ///< steady residual below the tolerance (see options)
     int pseudo_steps = 0;
     double initial_residual = 0.0;  ///< residual of the projected exact solution

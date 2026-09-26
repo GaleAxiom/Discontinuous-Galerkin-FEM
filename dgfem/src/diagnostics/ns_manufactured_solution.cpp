@@ -320,6 +320,7 @@ NSManufacturedResult run_ns_manufactured_solution(const NSManufacturedOptions& o
 
     auto weak_form =
         std::make_shared<NSManufacturedWeakFormulation>(solution, opts.penalty_prefactor);
+    weak_form->set_symmetry_parameter(opts.symmetry);
     NavierStokesDGSolver solver(mesh, weak_form);
     solver.set_verbose(false);
     ImplicitEulerNewtonConfig newton;
@@ -364,6 +365,8 @@ NSManufacturedResult run_ns_manufactured_solution(const NSManufacturedOptions& o
         const double nan = std::numeric_limits<double>::quiet_NaN();
         result.l2_error = Vec4{nan, nan, nan, nan};
         result.l2_error_total = nan;
+        result.l2_error_velocity = nan;
+        result.l2_error_temperature = nan;
         return result;
     }
     result.converged = solver.step_control_stats().steady_converged;
@@ -382,21 +385,32 @@ NSManufacturedResult run_ns_manufactured_solution(const NSManufacturedOptions& o
         phi_error[q] = basis->evaluate(row2(error_quad->points, q));
     }
     Vec4 err_sq{};
+    double err_vel_sq = 0.0;
+    double err_T_sq = 0.0;
     for (int e = 0; e < mesh->get_n_elements(); ++e) {
         const DView2 vertices = mesh->get_element_vertices(e);
         for (int q = 0; q < n_error_quad; ++q) {
             const MappingData map = mapping->compute_mapping(vertices, row2(error_quad->points, q));
             const Vec4 exact = solution->conserved(map.x_phys);
             const double w = error_quad->weights[q] * std::abs(map.J_T_det);
+            Vec4 U_h{};
             for (int v = 0; v < 4; ++v) {
-                double U_h = 0.0;
                 for (int i = 0; i < n_basis; ++i) {
-                    U_h += phi_error[q][i] * result.state(e, i * 4 + v);
+                    U_h[v] += phi_error[q][i] * result.state(e, i * 4 + v);
                 }
-                err_sq[v] += w * (U_h - exact[v]) * (U_h - exact[v]);
+                err_sq[v] += w * (U_h[v] - exact[v]) * (U_h[v] - exact[v]);
             }
+            const Vec4 W_h = conserved_to_primitive(U_h, opts.gamma);
+            const Vec4 W = solution->primitive(map.x_phys);
+            const double du = W_h[1] - W[1];
+            const double dv = W_h[2] - W[2];
+            const double dT = W_h[3] / W_h[0] - W[3] / W[0];
+            err_vel_sq += w * (du * du + dv * dv);
+            err_T_sq += w * dT * dT;
         }
     }
+    result.l2_error_velocity = std::sqrt(err_vel_sq);
+    result.l2_error_temperature = std::sqrt(err_T_sq);
     double total = 0.0;
     for (int v = 0; v < 4; ++v) {
         result.l2_error[v] = std::sqrt(err_sq[v]);
