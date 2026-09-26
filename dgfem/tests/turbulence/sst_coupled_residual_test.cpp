@@ -843,3 +843,31 @@ TEST(SSTCoupledResidualTest, FrozenUniformEddyViscosityMatchesLaminarWithEffecti
     EXPECT_LT(face_difference / face_entry, 1.0e-12) << "interior-face terms";
     EXPECT_LT(boundary_difference / boundary_entry, 1.0e-12) << "boundary-face terms";
 }
+
+// W3b: same as NavierStokesSIPGTest.MovingAdiabaticWallPenaltyDoesWorkAtTheWallVelocity for the
+// turbulent fluxes: at a moving adiabatic wall the turbulent penalty is the full
+// sigma0 (p+1)^2/h G_t,ad(U_b)(U_h - U_b) (x) n . n (no turbulent heat flux), whose energy row is
+// the work of the momentum penalty at the wall velocity; it used to be zeroed.
+TEST(SSTCoupledResidualTest, MovingAdiabaticWallTurbulentPenaltyDoesWorkAtTheWallVelocity) {
+    const double wall_speed = 0.3;
+    auto wall = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
+                                                         Vec4{1.0, wall_speed, 0.0, 1.0});
+    auto mesh = make_bottom_wall_mesh(wall);
+    const Vec4 mean = primitive_to_conserved(Vec4{1.0, -0.1, 0.05, 0.8});
+    const auto state = project_six(mesh, [&](const Vec2&) {
+        return std::array<double, 6>{mean[0], mean[1], mean[2], mean[3], 1.0, 10.0};
+    });
+    int wall_faces = 0;
+    for (const auto& face : mesh->get_boundary_face_data()) {
+        if (face.bc_tag != "Bottom") {
+            continue;
+        }
+        ++wall_faces;
+        const DView2 turbulent = turbulent_boundary_part(mesh, face, state[face.elem_L]);
+        const double momentum = turbulent(0, SSTStateLayout::MOMENTUM_X);
+        ASSERT_GT(std::abs(momentum), 1.0e-3);
+        EXPECT_NEAR(turbulent(0, SSTStateLayout::MEAN_TOTAL_ENERGY), wall_speed * momentum,
+                    1.0e-10 * std::abs(momentum));
+    }
+    EXPECT_EQ(wall_faces, 2);
+}

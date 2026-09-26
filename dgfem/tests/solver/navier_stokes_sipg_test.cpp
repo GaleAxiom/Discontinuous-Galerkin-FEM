@@ -11,6 +11,7 @@
 #include <dgfem/diagnostics/ns_manufactured_solution.hpp>
 #include <dgfem/kokkos_math.hpp>
 #include <dgfem/weak_forms/navier_stokes_weak_formulation.hpp>
+#include <dgfem/weak_forms/sipg_adjoint.hpp>
 
 #include <algorithm>
 #include <functional>
@@ -404,4 +405,108 @@ TEST(NavierStokesSIPGTest, DiffusionDominatedBoxVelocityRateIsOptimalAtP3) {
     const double ratio = std::log(1.5);
     EXPECT_GT(std::log(coarse.l2_error_velocity / fine.l2_error_velocity) / ratio, 3.7);
     EXPECT_GT(std::log(coarse.l2_error_temperature / fine.l2_error_temperature) / ratio, 3.7);
+}
+
+// W3b / Hartmann--Houston (JCP 2008): on every Dirichlet boundary the viscous consistency flux
+// is F_v(U_b(U_h), grad U_h), the flux at the boundary state, as already done on no-slip walls.
+// On a FAR_FIELD side it used the interior trace U_h, so the boundary flux was not the
+// transpose partner of the adjoint term G^T(U_b) grad v : (U_h - U_b) (x) n. For the constant
+// test mode (grad phi_0 = 0) the boundary residual is exactly
+//   int phi_0 [F_v(U_b, grad U_h) . n - sigma0 (p+1)^2/h_perp G(U_b)(U_h - U_b) (x) n . n].
+TEST(NavierStokesSIPGTest, FarFieldViscousFluxIsEvaluatedAtTheBoundaryState) {
+    const double gamma = 1.4;
+    const double mu = 0.05;
+    const double sigma0 = 5.0;
+    const int order = 2;
+    auto mesh = make_unit_square_quad_mesh(2, 0.0);
+    mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", order), 4);
+    auto far_field = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD,
+                                                              DynVec{1.1, 0.2, -0.1, 0.9});
+    for (const auto& [name, _] : mesh->get_boundary_tags()) {
+        mesh->set_boundary_condition_euler(name, far_field);
+    }
+    const NavierStokesWeakFormulation form(gamma, mu, 0.72, sigma0);
+    const StateVector coeffs = project(mesh, [gamma](const Vec2& x) {
+        const double rho = 1.0 + 0.1 * x[0];
+        const double T = 1.0 + 0.5 * x[1] + 0.2 * x[0];
+        return primitive_to_conserved(
+            Vec4{rho, 0.3 + 0.4 * x[1] * x[1], 0.1 * x[0] - 0.2 * x[1], rho * T}, gamma);
+    });
+    auto space = mesh->get_dg_space();
+    const int n_basis = space->get_basis()->get_n_basis();
+    ASSERT_NEAR(space->get_volume_basis_values()(0, 0), 1.0, 1e-14);
+    double max_difference = 0.0;
+    double max_entry = 0.0;
+    for (const auto& face : mesh->get_boundary_face_data()) {
+        const auto& fd = mesh->get_element_face_data(face.elem_L, face.face_L);
+        const Vec2 n{fd.normal(0, 0), fd.normal(0, 1)};
+        const double sigma = sigma0 * (order + 1) * (order + 1) /
+                             NavierStokesWeakFormulation::penalty_length_scale(fd);
+        Vec4 expected{};
+        for (int q = 0; q < static_cast<int>(fd.weights.extent(0)); ++q) {
+            DynVec U(4);
+            GradUDyn grad(4, Vec2{0.0, 0.0});
+            for (int i = 0; i < n_basis; ++i) {
+                for (int v = 0; v < 4; ++v) {
+                    U[v] += fd.phi(q, i) * coeffs[face.elem_L](i, v);
+                    grad[v] += coeffs[face.elem_L](i, v) * row2(fd.dphi_dx_face, q * n_basis + i);
+                }
+            }
+            const auto boundary =
+                form.viscous_boundary_state(U, row2(fd.quad_points, q), face.bc_euler);
+            const auto [F, G] = form.viscous_flux(boundary.state, grad);
+            const auto [GJ_x, GJ_y] =
+                form.viscous_flux(boundary.state, jump_gradient(U - boundary.state, n));
+            const double w = fd.weights(q, 0) * fd.length(0, 0) * 0.5 * fd.phi(q, 0);
+            for (int v = 0; v < 4; ++v) {
+                expected[v] +=
+                    w * (F[v] * n[0] + G[v] * n[1] - sigma * (GJ_x[v] * n[0] + GJ_y[v] * n[1]));
+            }
+        }
+        const DView2 R = form.viscous_boundary_face_residual(face.elem_L, coeffs[face.elem_L], fd,
+                                                             face.bc_euler, space);
+        for (int v = 1; v < 4; ++v) {
+            max_difference = std::max(max_difference, std::abs(R(0, v) - expected[v]));
+            max_entry = std::max(max_entry, std::abs(expected[v]));
+        }
+    }
+    ASSERT_GT(max_entry, 1.0e-3);
+    EXPECT_LT(max_difference / max_entry, 1.0e-12)
+        << "max |R_0 - expected| / max |expected| = " << max_difference / max_entry;
+}
+
+// W3b: at an adiabatic no-slip wall Hartmann & Houston use the full penalty vector
+// sigma0 (p+1)^2/h G_ad(U_b)(U_h - U_b) (x) n . n with G_ad the flux Jacobian WITHOUT the heat
+// flux; its energy row is then the work u_wall . (momentum penalty) of the penalty traction. The
+// energy row used to be zeroed, which is harmless on a stationary wall (u_wall = 0) but on a
+// moving wall breaks the symmetry with the adjoint term G_ad^T(U_b) grad v : (U_h - U_b) (x) n,
+// whose energy row is kept. For a uniform interior state the constant test mode sees the
+// penalty only (grad U_h = 0, grad phi_0 = 0).
+TEST(NavierStokesSIPGTest, MovingAdiabaticWallPenaltyDoesWorkAtTheWallVelocity) {
+    const double gamma = 1.4;
+    const double wall_speed = 0.3;
+    auto mesh = make_unit_square_quad_mesh(2, 0.0);
+    mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 2), 4);
+    auto wall = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
+                                                         DynVec{1.0, wall_speed, 0.0, 1.0});
+    for (const auto& [name, _] : mesh->get_boundary_tags()) {
+        mesh->set_boundary_condition_euler(name, wall);
+    }
+    const NavierStokesWeakFormulation form(gamma, 0.05, 0.72, 5.0);
+    const StateVector coeffs =
+        uniform_coefficients(mesh, primitive_to_conserved(Vec4{1.0, -0.1, 0.05, 0.8}, gamma));
+    auto space = mesh->get_dg_space();
+    int wall_faces = 0;
+    for (const auto& face : mesh->get_boundary_face_data()) {
+        if (face.bc_tag != "Bottom") {
+            continue;
+        }
+        ++wall_faces;
+        const auto& fd = mesh->get_element_face_data(face.elem_L, face.face_L);
+        const DView2 R = form.viscous_boundary_face_residual(face.elem_L, coeffs[face.elem_L], fd,
+                                                             face.bc_euler, space);
+        ASSERT_GT(std::abs(R(0, 1)), 1.0e-3);
+        EXPECT_NEAR(R(0, 3), wall_speed * R(0, 1), 1.0e-12 * std::abs(R(0, 1)));
+    }
+    EXPECT_EQ(wall_faces, 2);
 }

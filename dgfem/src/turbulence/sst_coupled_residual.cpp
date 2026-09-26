@@ -556,24 +556,21 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
         // (wall velocity and interior density at a no-slip wall, T_wall at an isothermal one,
         // the prescribed state at a far field, the interior trace at slip walls and outflows),
         // with mu_t frozen at the interior trace:
-        //  * consistency flux: at a no-slip wall F_t(U_b, grad U_h) -- wall velocity and, at an
-        //    adiabatic wall, no turbulent heat flux (S3); the interior flux elsewhere;
+        //  * consistency flux F_t(U_b, grad U_h) on every boundary -- wall velocity and, at an
+        //    adiabatic wall, no turbulent heat flux (S3); the prescribed state at a far field
+        //    (W3b); the interior trace (U_b = U_h) at slip walls and outflows;
         //  * Hartmann--Houston penalty -sigma0 (p+1)^2/h_perp G_t(U_b)(U_L - U_b) (x) n . n
-        //    (without the turbulent heat flux, and no energy penalty, at an adiabatic wall);
+        //    (without the turbulent heat flux at an adiabatic wall; its energy row is then the
+        //    work of the momentum penalty at the wall velocity, zero on a stationary wall);
         //  * SIPG adjoint term G_t(U_b)^T grad v : (U_L - U_b) (x) n.
         // This matches NavierStokesWeakFormulation::viscous_boundary_face_residual term by term.
         const NavierStokesWeakFormulation::ViscousBoundaryState boundary =
             laminar_form_.viscous_boundary_state(first_four(U_L), x, mean_boundary);
         const DynVec& U_b = boundary.state;
-        TurbulentFlux turbulent = turbulent_flux(point);
-        if (boundary.no_slip_wall) {
-            const MeanGradients wall = mean_gradients(U_b, gradient_L, gamma_);
-            const TurbulentFlux wall_flux =
-                turbulent_flux(point, wall.velocity, wall.grad_u, wall.grad_v,
-                               wall.grad_temperature, boundary.heat_flux);
-            turbulent.F = wall_flux.F;
-            turbulent.G = wall_flux.G;
-        }
+        const MeanGradients boundary_gradients = mean_gradients(U_b, gradient_L, gamma_);
+        const TurbulentFlux turbulent = turbulent_flux(
+            point, boundary_gradients.velocity, boundary_gradients.grad_u,
+            boundary_gradients.grad_v, boundary_gradients.grad_temperature, boundary.heat_flux);
         const DynVec mean_R = mean_ghost(U_L, normal, x, mean_boundary);
         const Vec4 primitive_R =
             conserved_to_primitive(Vec4{mean_R[0], mean_R[1], mean_R[2], mean_R[3]}, gamma_);
@@ -605,11 +602,8 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
         const MeanGradients jump = mean_gradients(U_b, jump_n, gamma_);
         const TurbulentFlux GJ = turbulent_flux(point, jump.velocity, jump.grad_u, jump.grad_v,
                                                 jump.grad_temperature, boundary.heat_flux);
-        DynVec turbulent_penalty = (-penalty_prefactor_ * (p + 1) * (p + 1) / h_mean) *
-                                   (GJ.F * normal[0] + GJ.G * normal[1]);
-        if (!boundary.heat_flux) {
-            turbulent_penalty[3] = 0.0;
-        }
+        const DynVec turbulent_penalty = (-penalty_prefactor_ * (p + 1) * (p + 1) / h_mean) *
+                                         (GJ.F * normal[0] + GJ.G * normal[1]);
         const double weight = weights[q] * face_length * 0.5;
         if (theta != 0.0) {
             add_adjoint_consistency_term(residual, face_data.dphi_dx_face, q, n_basis,
