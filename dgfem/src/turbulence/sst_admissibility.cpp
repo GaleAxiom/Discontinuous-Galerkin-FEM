@@ -1,6 +1,7 @@
 /**
  * @file sst_admissibility.cpp
- * @brief Quadrature-point admissibility checks for the six-variable SST state.
+ * @brief Quadrature-point (volume and face-trace) admissibility checks for the six-variable SST
+ * state.
  */
 
 #include "dgfem/turbulence/sst_admissibility.hpp"
@@ -58,6 +59,12 @@ void validate_dimensions(const std::vector<DView2>& coefficients,
     const DView2& phi = dg_space->get_volume_basis_values();
     if (static_cast<int>(phi.extent(0)) <= 0 || static_cast<int>(phi.extent(1)) != n_basis) {
         throw std::invalid_argument("SST DG space has an invalid volume basis table");
+    }
+
+    for (const DView2& phi_face : dg_space->get_face_basis_values()) {
+        if (static_cast<int>(phi_face.extent(1)) != n_basis) {
+            throw std::invalid_argument("SST DG space has an invalid face basis table");
+        }
     }
 
     for (size_t element = 0; element < coefficients.size(); ++element) {
@@ -155,7 +162,7 @@ void update_minimum(double value, double& minimum) {
 }
 
 void update_report(SSTAdmissibilityReport& report, const PointMetrics& metrics, int element,
-                   int quadrature_point) {
+                   int face, int quadrature_point) {
     update_minimum(metrics.density, report.min_density);
     update_minimum(metrics.pressure, report.min_pressure);
     update_minimum(metrics.turbulent_kinetic_energy, report.min_turbulent_kinetic_energy);
@@ -165,38 +172,62 @@ void update_report(SSTAdmissibilityReport& report, const PointMetrics& metrics, 
         report.admissible = false;
         if (report.first_invalid_element < 0) {
             report.first_invalid_element = element;
+            report.first_invalid_face = face;
             report.first_invalid_quadrature_point = quadrature_point;
             report.first_failure = metrics.failure;
         }
     }
 }
 
+/**
+ * Every point at which the coupled residual reconstructs the state: the volume quadrature points
+ * (face = -1) and the quadrature traces of every local reference face (face = 0..n_faces-1).
+ * The residual evaluates k and omega at face traces and rejects non-positive values there, so an
+ * admissibility check restricted to volume points can accept a state the residual then throws on.
+ */
+struct TraceTable {
+    int face;
+    const DView2* phi;
+};
+
+std::vector<TraceTable> trace_tables(const std::shared_ptr<DGSpace>& dg_space) {
+    std::vector<TraceTable> tables;
+    tables.push_back({-1, &dg_space->get_volume_basis_values()});
+    const auto& face_tables = dg_space->get_face_basis_values();
+    for (size_t face = 0; face < face_tables.size(); ++face) {
+        tables.push_back({static_cast<int>(face), &face_tables[face]});
+    }
+    return tables;
+}
+
 bool trial_is_feasible(const std::vector<DView2>& state, const std::vector<DView2>& delta,
                        std::shared_ptr<DGSpace> dg_space, const SSTAdmissibilityOptions& options,
                        double alpha) {
-    const DView2& phi = dg_space->get_volume_basis_values();
-    const int n_quad = static_cast<int>(phi.extent(0));
-
+    const std::vector<TraceTable> tables = trace_tables(dg_space);
     for (size_t element = 0; element < state.size(); ++element) {
-        for (int quadrature_point = 0; quadrature_point < n_quad; ++quadrature_point) {
-            const SSTConservativeState base = SSTStateLayout::unpack(
-                reconstruct(state[element], nullptr, 0.0, phi, quadrature_point));
-            const SSTConservativeState candidate = SSTStateLayout::unpack(
-                reconstruct(state[element], &delta[element], alpha, phi, quadrature_point));
-            const PointMetrics base_metrics = evaluate_point(base, options);
-            const PointMetrics candidate_metrics = evaluate_point(candidate, options);
-            if (!base_metrics.admissible || !candidate_metrics.admissible) {
-                return false;
-            }
+        for (const TraceTable& table : tables) {
+            const DView2& phi = *table.phi;
+            for (int quadrature_point = 0; quadrature_point < static_cast<int>(phi.extent(0));
+                 ++quadrature_point) {
+                const SSTConservativeState base = SSTStateLayout::unpack(
+                    reconstruct(state[element], nullptr, 0.0, phi, quadrature_point));
+                const SSTConservativeState candidate = SSTStateLayout::unpack(
+                    reconstruct(state[element], &delta[element], alpha, phi, quadrature_point));
+                const PointMetrics base_metrics = evaluate_point(base, options);
+                const PointMetrics candidate_metrics = evaluate_point(candidate, options);
+                if (!base_metrics.admissible || !candidate_metrics.admissible) {
+                    return false;
+                }
 
-            const double fraction = options.fraction_to_boundary;
-            if (candidate_metrics.density < fraction * base_metrics.density ||
-                candidate_metrics.pressure < fraction * base_metrics.pressure ||
-                candidate_metrics.turbulent_kinetic_energy <
-                    fraction * base_metrics.turbulent_kinetic_energy ||
-                candidate_metrics.specific_dissipation_rate <
-                    fraction * base_metrics.specific_dissipation_rate) {
-                return false;
+                const double fraction = options.fraction_to_boundary;
+                if (candidate_metrics.density < fraction * base_metrics.density ||
+                    candidate_metrics.pressure < fraction * base_metrics.pressure ||
+                    candidate_metrics.turbulent_kinetic_energy <
+                        fraction * base_metrics.turbulent_kinetic_energy ||
+                    candidate_metrics.specific_dissipation_rate <
+                        fraction * base_metrics.specific_dissipation_rate) {
+                    return false;
+                }
             }
         }
     }
@@ -213,14 +244,19 @@ SSTAdmissibilityReport SSTAdmissibility::inspect(const std::vector<DView2>& coef
 
     SSTAdmissibilityReport report;
     report.admissible = true;
-    const DView2& phi = dg_space->get_volume_basis_values();
-    const int n_quad = static_cast<int>(phi.extent(0));
+    const std::vector<TraceTable> tables = trace_tables(dg_space);
     for (size_t element = 0; element < coefficients.size(); ++element) {
-        for (int quadrature_point = 0; quadrature_point < n_quad; ++quadrature_point) {
-            const DynVec conserved =
-                reconstruct(coefficients[element], nullptr, 0.0, phi, quadrature_point);
-            const PointMetrics metrics = evaluate_point(SSTStateLayout::unpack(conserved), options);
-            update_report(report, metrics, static_cast<int>(element), quadrature_point);
+        for (const TraceTable& table : tables) {
+            const DView2& phi = *table.phi;
+            for (int quadrature_point = 0; quadrature_point < static_cast<int>(phi.extent(0));
+                 ++quadrature_point) {
+                const DynVec conserved =
+                    reconstruct(coefficients[element], nullptr, 0.0, phi, quadrature_point);
+                const PointMetrics metrics =
+                    evaluate_point(SSTStateLayout::unpack(conserved), options);
+                update_report(report, metrics, static_cast<int>(element), table.face,
+                              quadrature_point);
+            }
         }
     }
     return report;

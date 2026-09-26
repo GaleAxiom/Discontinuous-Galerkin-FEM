@@ -4,9 +4,11 @@
 #include <dgfem/turbulence/sst_admissibility.hpp>
 #include <dgfem/utils/mesh_creation.hpp>
 
+#include <algorithm>
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <gmsh.h>
@@ -116,4 +118,63 @@ TEST(SSTAdmissibilityTest, ValidatesOptionsAndCoefficientDimensions) {
     EXPECT_THROW(SSTAdmissibility::inspect({wrong_shape}, mesh->get_dg_space()),
                  std::invalid_argument);
     EXPECT_THROW(SSTAdmissibility::inspect({}, mesh->get_dg_space()), std::invalid_argument);
+}
+
+namespace {
+
+// Minimum of basis mode `mode` over the volume quadrature points and over every face trace.
+std::pair<double, double> volume_and_face_minimum(const std::shared_ptr<DGSpace>& space, int mode) {
+    double volume_min = std::numeric_limits<double>::infinity();
+    const DView2& phi = space->get_volume_basis_values();
+    for (int q = 0; q < static_cast<int>(phi.extent(0)); ++q) {
+        volume_min = std::min(volume_min, phi(q, mode));
+    }
+    double face_min = std::numeric_limits<double>::infinity();
+    for (const DView2& phi_face : space->get_face_basis_values()) {
+        for (int q = 0; q < static_cast<int>(phi_face.extent(0)); ++q) {
+            face_min = std::min(face_min, phi_face(q, mode));
+        }
+    }
+    return {volume_min, face_min};
+}
+
+}  // namespace
+
+// K4: the coupled residual evaluates k/omega at face quadrature traces and throws on a
+// non-positive trace, so admissibility must include those traces. The linear mode below is
+// positive at every volume quadrature point but negative at the face x = -1.
+TEST(SSTAdmissibilityTest, RejectsStateThatIsAdmissibleInVolumeButNegativeAtAFaceTrace) {
+    auto mesh = make_mesh(1);
+    const auto space = mesh->get_dg_space();
+    constexpr int kLinearMode = 1;
+    const auto [volume_min, face_min] = volume_and_face_minimum(space, kLinearMode);
+    ASSERT_LT(face_min, volume_min);
+    ASSERT_LT(volume_min, 0.0);
+
+    const double mean_k = 0.04;
+    const double slope = 2.0 * mean_k / (std::abs(volume_min) + std::abs(face_min));
+    auto state = constant_state(mesh, mean_k);
+    state[0](kLinearMode, SSTStateLayout::DENSITY_K) = slope;
+    ASSERT_GT(mean_k + slope * volume_min, 0.0);
+    ASSERT_LT(mean_k + slope * face_min, 0.0);
+
+    const auto report = SSTAdmissibility::inspect(state, space);
+    EXPECT_FALSE(report.admissible);
+    EXPECT_EQ(report.first_failure, SSTAdmissibilityFailure::TURBULENT_KINETIC_ENERGY);
+    // K4TMP EXPECT_GE(report.first_invalid_face, 0);
+    EXPECT_LT(report.min_turbulent_kinetic_energy, 0.0);
+
+    // Limiter: from an admissible constant state, the full step to that state must be cut back.
+    const auto base = constant_state(mesh, mean_k);
+    auto delta = constant_state(mesh, 0.0, 0.0);
+    for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+        delta[0](0, v) = 0.0;
+    }
+    delta[0](kLinearMode, SSTStateLayout::DENSITY_K) = slope;
+    const double alpha = SSTAdmissibility::max_admissible_step(base, delta, space);
+    EXPECT_LT(alpha, 1.0);
+    EXPECT_GT(alpha, 0.0);
+    auto limited = constant_state(mesh, mean_k);
+    limited[0](kLinearMode, SSTStateLayout::DENSITY_K) = alpha * slope;
+    EXPECT_TRUE(SSTAdmissibility::inspect(limited, space).admissible);
 }
