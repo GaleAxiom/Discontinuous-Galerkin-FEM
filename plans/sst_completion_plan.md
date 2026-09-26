@@ -6,7 +6,7 @@ tmbwg.github.io/turbmodels/ (sst.html and flatplate_sst.html). Changes from rev.
 **[rev2]**.
 
 ## Progress tracker (single source of truth; update on every merge, agent result or decision)
-Last updated: 2026-09-26 20:45, `SA` @ `8b5693e` (W3b merged; 533/533 tests pass). Not pushed: `origin/SA` is behind by 81 commits.
+Last updated: 2026-09-26 20:16, `SA` @ `8b5693e` (W3b merged; 533/533 tests pass). Not pushed: `origin/SA` is behind by 81 commits.
 
 | Item | Status | Branch / worktree | Commits | Evidence (output/verification/…) | Waiting on |
 |---|---|---|---|---|---|
