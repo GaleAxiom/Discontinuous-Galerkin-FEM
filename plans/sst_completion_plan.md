@@ -1,13 +1,43 @@
 # k-omega SST completion plan (rev. 2)
 
-Status as of 2026-09-26, branch `SA` @ `7281199`. This plan follows the Wave 1 fixes (K1–K4, wall
-distance, decaying-turbulence verification) and the running `fix/sst-penalty-stability` work
-(per-equation penalty scaling and an SST stable-dt estimate). Gate numbers refer to
-`plans/komega_sst_dgfem_research.md`.
+Gate numbers refer to `plans/komega_sst_dgfem_research.md`. Rev. 2 incorporates an independent
+review, which checked the plan against the TMR pages. Those pages now live at
+tmbwg.github.io/turbmodels/ (sst.html and flatplate_sst.html). Changes from rev. 1 are marked
+**[rev2]**.
 
-Rev. 2 incorporates an independent review. That review checked the plan against the TMR pages,
-which now live at tmbwg.github.io/turbmodels/: sst.html and flatplate_sst.html. The rev. 1 claims
-that turned out wrong are corrected below, and the changes are marked **[rev2]**.
+## Progress tracker (single source of truth; update on every merge, agent result or decision)
+Last updated: 2026-09-26 17:10, `SA` @ `0f6201a` (515/515 tests pass). Not pushed: `origin/SA` is behind by about 40 commits.
+
+| Item | Status | Branch / worktree | Commits | Evidence (output/verification/…) | Waiting on |
+|---|---|---|---|---|---|
+| Wave 1 bug fixes (T1–T6, S1–S5, K1–K4) | ✅ merged | fix/A-transient, fix/B-steady, fix/C-sst | 547ed45, 5f383ee, c733dbd | dense_vortex, isentropic_vortex, sod, s1_, s2_, s4_, sst_wall_distance, sst_outflow_k | — |
+| SST decaying-turbulence verification | ✅ merged | feat/sst-decaying-turbulence | 7281199 | sst_decaying_turbulence/ | — |
+| SST penalty scaling and stable-dt estimate | ✅ merged | fix/sst-penalty-stability | 96bd41c | sst_stability/dt_crit.png | — |
+| W3a TMR SST alignment (γ, limiter, P, SST/SST-Vm, D2, D3, D7 clip) | ✅ merged (peer session) | w3a/tmr-alignment | 3cd9f2d | sst_tmr_alignment/ | — |
+| W6-B exact 1D channel reference, C++ closure cross-check, D6 default | ✅ merged | w6b/channel-1d-reference | 0f6201a | sst_channel_1d/ | — |
+| **Wave 2** SIPG adjoint term (laminar and SST), S3, isothermal wall, NS MMS | 🟡 being diagnosed | wave2/sipg (dgfem-wt-A-transient) | 0c86e9e..b929a00 | ns_sipg_mms/{before,after,diagnosis} | Agent: heat_conduction plateau (MMS harness bug, fixed in b929a00) and box rates ≈p (is SIPG effective? SIPG/IIPG/NIPG at μ=1). Then the user's visual check. |
+| **W4 step 1** log-ω spec (documentation only) | 🟡 running | w4/logomega-spec (dgfem-wt-C-sst) | — | — | Agent, then the user reviews the maths and answers its open questions |
+| W3b h⊥ check; laminar boundary-penalty check (turbulent side done in 48f819a) | ⏳ blocked | — | — | — | Wave 2 merge |
+| W4 steps 2–5: log-ω code, equivalence, near-wall test | ⏳ blocked | — | — | — | Wave 2 merge and user approval of the W4 spec |
+| W5 implicit solver for 6 variables (rescoped) | ⏳ blocked | — | — | — | W4 |
+| W6-A DG channel Re_τ 180/550 | ⏳ blocked | — | — | — | W5 |
+| W7 MMS gates 3 and 5 (trimmed) | ⏳ blocked | — | — | — | W4 (runs in parallel with W5/W6) |
+| W8 TMR flat plate, SST-Vm | ⏳ blocked | — | — | — | W5, W6 |
+| Phase 2 non-SST convergence tests (vortex, SSPRK3 order, Sod, advection β≠0, graded Laplace, tautological tests) | ⏸ deprioritised by the user 2026-09-26 | phase2/convergence-tests (empty) | — | — | the user |
+| Cleanup (clang-tidy hook, Dockerfile, CI, stale branches, pipe tolerance, acoustic > 10 min) | ⏸ not started | — | — | — | the user |
+
+**Decisions log:**
+- D1–D5 approved.
+- D7 = Bassi (decided).
+- D6 = fixed Δd₁⁺ = 0.1 (decided; 5d22f09).
+
+**Housekeeping:**
+- Tag `backup/w3a-duplicate-run` holds the discarded duplicate W3a commits, which reverted D7.
+- The θ-switch experiment patch is at `scratchpad/main/wave2_theta_experiment.patch`.
+
+**Open observations:**
+- In the 1D channel at Re_τ 550, the μt-limiter ratio sits at ≈1.00 across the log layer, where ~0.97 would be expected at equilibrium. It is model behaviour (Python and C++ agree), but keep it in mind when comparing the DG channel with DNS.
+- The `max_stable_dt` estimate at cfl=1 can be up to 10% optimistic at μt/μ=100, so use cfl ≤ 0.8.
 
 ## TMR SST reference facts (copy exactly; verified by the review against the TMR SST page)
 - **Constants:**
