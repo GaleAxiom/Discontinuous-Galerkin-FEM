@@ -21,6 +21,7 @@ add_executable(dgfem_tests
     core/mesh_test.cpp
     core/space_test.cpp
     core/solution_test.cpp
+    core/periodic_mesh_test.cpp
     solver/assembler_test.cpp
     solver/weak_form_test.cpp
     solver/dg_solver_test.cpp
@@ -28,6 +29,8 @@ add_executable(dgfem_tests
     solver/p_convergence_test.cpp
     solver/time_dependent_test.cpp
     solver/scalar_advection_diffusion_convergence_test.cpp
+    solver/scalar_advection_inflow_test.cpp
+    solver/laplace_orientation_test.cpp
     solver/navier_stokes_weak_formulation_test.cpp
     solver/body_forced_navier_stokes_weak_formulation_test.cpp
     solver/shear_flow_accuracy_test.cpp

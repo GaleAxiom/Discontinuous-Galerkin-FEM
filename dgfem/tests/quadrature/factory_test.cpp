@@ -1,6 +1,11 @@
 #include <cmath>
+#include <dgfem/core/space.hpp>
 #include <dgfem/kokkos_math.hpp>
 #include <dgfem/quadrature/factory.hpp>
+
+#include <algorithm>
+#include <memory>
+#include <vector>
 
 namespace {
 double weights_sum(const dgfem::DView1& w) {
@@ -8,6 +13,54 @@ double weights_sum(const dgfem::DView1& w) {
     for (int i = 0; i < static_cast<int>(w.extent(0)); ++i)
         s += w(i);
     return s;
+}
+
+// Exact integral of x^a y^b over the reference triangle {x,y >= 0, x+y <= 1}: a! b! / (a+b+2)!
+double triangle_monomial(int a, int b) {
+    double value = 1.0;
+    for (int i = 1; i <= b; ++i) {
+        value *= static_cast<double>(i) / static_cast<double>(a + i);
+    }
+    // value = a! b! / (a+b)!; divide by (a+b+1)(a+b+2)
+    return value / static_cast<double>((a + b + 1) * (a + b + 2));
+}
+
+// Exact integral of x^k over [-1, 1].
+double interval_monomial(int k) {
+    return (k % 2 == 1) ? 0.0 : 2.0 / static_cast<double>(k + 1);
+}
+
+// Largest total degree d such that the triangle rule integrates every monomial of degree <= d
+// to relative accuracy tol (capped at max_degree).
+int triangle_exact_degree(const dgfem::QuadratureRule& rule, int max_degree, double tol = 1e-12) {
+    for (int d = 0; d <= max_degree; ++d) {
+        for (int a = 0; a <= d; ++a) {
+            const int b = d - a;
+            double sum = 0.0;
+            for (int q = 0; q < rule.size(); ++q) {
+                sum += rule.weights(q) * std::pow(rule.points(q, 0), a) *
+                       std::pow(rule.points(q, 1), b);
+            }
+            const double exact = triangle_monomial(a, b);
+            if (std::abs(sum - exact) > tol * exact) {
+                return d - 1;
+            }
+        }
+    }
+    return max_degree;
+}
+
+int interval_exact_degree(const dgfem::QuadratureRule& rule, int max_degree, double tol = 1e-13) {
+    for (int k = 0; k <= max_degree; ++k) {
+        double sum = 0.0;
+        for (int q = 0; q < rule.size(); ++q) {
+            sum += rule.weights(q) * std::pow(rule.points(q, 0), k);
+        }
+        if (std::abs(sum - interval_monomial(k)) > tol) {
+            return k - 1;
+        }
+    }
+    return max_degree;
 }
 }  // namespace
 
@@ -453,4 +506,101 @@ TEST(QuadratureFactoryTest, QuadraticFunctionIntegration) {
                 << "Order " << order << " failed for quadratic with a=" << a << ", b=" << b;
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exactness over every supported order (regression for the capped / under-resolved rules).
+// ---------------------------------------------------------------------------------------------
+
+TEST(QuadratureFactoryTest, GaussLegendreExactForEveryPointCountUpTo24) {
+    for (int n = 1; n <= 24; ++n) {
+        std::unique_ptr<QuadratureRule> rule;
+        ASSERT_NO_THROW(rule = QuadratureFactory::gauss_legendre_1d(n)) << "n=" << n;
+        ASSERT_EQ(rule->size(), n);
+        EXPECT_EQ(interval_exact_degree(*rule, 2 * n - 1), 2 * n - 1) << "n=" << n;
+        for (int i = 0; i < n; ++i) {
+            EXPECT_GT(rule->weights(i), 0.0) << "n=" << n;
+            EXPECT_GT(rule->points(i, 0), -1.0) << "n=" << n;
+            EXPECT_LT(rule->points(i, 0), 1.0) << "n=" << n;
+            if (i > 0) {
+                EXPECT_LT(rule->points(i - 1, 0), rule->points(i, 0)) << "n=" << n;
+            }
+        }
+    }
+}
+
+TEST(QuadratureFactoryTest, DunavantTriangleExactToRequestedOrderForAllTabulatedOrders) {
+    for (int order = 0; order <= QuadratureFactory::MAX_DUNAVANT_ORDER; ++order) {
+        auto rule = QuadratureFactory::dunavant_triangle(order);
+        EXPECT_GE(triangle_exact_degree(*rule, order), order)
+            << "dunavant_triangle(" << order << ") is not exact to degree " << order;
+    }
+}
+
+TEST(QuadratureFactoryTest, DGSpaceTriangleRulesExactForEverySupportedOrder) {
+    // Mass matrix integrand phi_i*phi_j has degree 2p; face traces need 1D degree 2p.
+    for (int p = 1; p <= 10; ++p) {
+        std::shared_ptr<DGSpace> space;
+        ASSERT_NO_THROW(space = std::make_shared<DGSpace>("triangle", p)) << "p=" << p;
+        const auto& vol = *space->get_volume_quad();
+        EXPECT_GE(triangle_exact_degree(vol, 2 * p), 2 * p) << "triangle volume rule, p=" << p;
+        for (int q = 0; q < vol.size(); ++q) {
+            EXPECT_GE(vol.points(q, 0), -1e-14) << "p=" << p;
+            EXPECT_GE(vol.points(q, 1), -1e-14) << "p=" << p;
+            EXPECT_LE(vol.points(q, 0) + vol.points(q, 1), 1.0 + 1e-14) << "p=" << p;
+        }
+        EXPECT_GE(interval_exact_degree(*space->get_face_quad(), 2 * p), 2 * p)
+            << "triangle face rule, p=" << p;
+    }
+}
+
+TEST(QuadratureFactoryTest, DGSpaceQuadRulesExactForEverySupportedOrder) {
+    for (int p = 1; p <= 10; ++p) {
+        std::shared_ptr<DGSpace> space;
+        ASSERT_NO_THROW(space = std::make_shared<DGSpace>("quad", p)) << "p=" << p;
+        const auto& vol = *space->get_volume_quad();
+        // Tensor rule: exact for x^a y^b with a, b <= 2p+1 (Q_p mass matrix needs a, b <= 2p).
+        for (int a = 0; a <= 2 * p; ++a) {
+            for (int b = 0; b <= 2 * p; ++b) {
+                double sum = 0.0;
+                for (int q = 0; q < vol.size(); ++q) {
+                    sum += vol.weights(q) * std::pow(vol.points(q, 0), a) *
+                           std::pow(vol.points(q, 1), b);
+                }
+                EXPECT_NEAR(sum, interval_monomial(a) * interval_monomial(b), 1e-13)
+                    << "quad volume rule p=" << p << " x^" << a << " y^" << b;
+            }
+        }
+        EXPECT_GE(interval_exact_degree(*space->get_face_quad(), 2 * p), 2 * p)
+            << "quad face rule, p=" << p;
+    }
+}
+
+TEST(QuadratureFactoryTest, TriangleMassMatrixIsExactAtP5) {
+    // The Dubiner basis is orthogonal on the reference triangle, so the exact reference mass
+    // matrix is diagonal with a constant diagonal. An under-integrating rule breaks both.
+    DGSpace space("triangle", 5);
+    const auto& quad = *space.get_volume_quad();
+    const DView2& phi = space.get_volume_basis_values();
+    const int n_basis = space.get_basis()->get_n_basis();
+    ASSERT_EQ(n_basis, 21);
+
+    std::vector<double> mass(n_basis * n_basis, 0.0);
+    for (int q = 0; q < quad.size(); ++q) {
+        for (int i = 0; i < n_basis; ++i) {
+            for (int j = 0; j < n_basis; ++j) {
+                mass[i * n_basis + j] += quad.weights(q) * phi(q, i) * phi(q, j);
+            }
+        }
+    }
+    const double diag = mass[0];
+    ASSERT_GT(diag, 0.0);
+    double max_dev = 0.0;
+    for (int i = 0; i < n_basis; ++i) {
+        for (int j = 0; j < n_basis; ++j) {
+            const double expected = (i == j) ? diag : 0.0;
+            max_dev = std::max(max_dev, std::abs(mass[i * n_basis + j] - expected) / diag);
+        }
+    }
+    EXPECT_LT(max_dev, 1e-12) << "p=5 triangle mass matrix deviates from exact by " << max_dev;
 }

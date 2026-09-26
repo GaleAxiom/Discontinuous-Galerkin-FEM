@@ -48,7 +48,7 @@ DGSpace::DGSpace(std::string_view element_type, int order, std::string_view basi
         // Rule must be exact for polynomials of degree 2*p for the mass matrix.
         // (Stiffness matrix needs 2*(p-1) but mass matrix needs 2*p)
         int quad_order = 2 * order;
-        volume_quad_ = QuadratureFactory::dunavant_triangle(quad_order);
+        volume_quad_ = QuadratureFactory::triangle_rule(quad_order);
 
         // N points integrate up to degree 2N-1. We need to integrate up to 2*p.
         // 2N-1 >= 2p  => N >= p + 0.5 => N = p+1

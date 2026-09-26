@@ -366,8 +366,11 @@ void DGMesh::build_precomputed_faces() {
     interior_faces_.clear();
     boundary_face_data_.clear();
 
-    // Track processed interior faces to avoid duplicates
-    std::set<std::pair<int, int>> processed_interior_faces;
+    // Track processed interior faces to avoid duplicates. Key on the (elem, face) pair of BOTH
+    // sides, not just (elem_L, elem_R): with periodic pairing two elements can share more than
+    // one face (e.g. a 2-cell-wide periodic mesh, where cells 0 and 1 meet at an ordinary face
+    // AND across the periodic seam), and an element-pair key silently drops the second face.
+    std::set<std::pair<std::pair<int, int>, std::pair<int, int>>> processed_interior_faces;
 
     // Process all faces
     for (int elem_L = 0; elem_L < n_elements_; ++elem_L) {
@@ -382,8 +385,8 @@ void DGMesh::build_precomputed_faces() {
 
             if (elem_R >= 0) {
                 // Interior face - only process once
-                std::pair<int, int> face_sig = (elem_L < elem_R) ? std::make_pair(elem_L, elem_R)
-                                                                 : std::make_pair(elem_R, elem_L);
+                const auto face_sig =
+                    std::minmax(std::make_pair(elem_L, face_L), std::make_pair(elem_R, face_R));
 
                 if (processed_interior_faces.find(face_sig) == processed_interior_faces.end()) {
                     processed_interior_faces.insert(face_sig);
@@ -519,6 +522,14 @@ void DGMesh::set_periodic_boundaries(std::string_view tag_name_1, std::string_vi
 
     std::cout << "  Set up " << periodic_face_map_.size() / 2 << " periodic face pairs"
               << std::endl;
+
+    // Paired faces are now interior faces: drop them from the boundary face list too, so every
+    // assembler that iterates get_boundary_faces() (TimeDependentWeakFormulation::assemble,
+    // DGResidualAssembler, SSTFrozenMeanSolver) agrees with get_boundary_face_data() and never
+    // applies a boundary flux on top of the interior flux across the periodic seam.
+    std::erase_if(boundary_faces_, [this](const std::pair<int, int>& face) {
+        return face_neighbors_(face.first, face.second * 2) != -1;
+    });
 
     // Mark periodic boundary conditions
     Vec4 zero_vec{0.0, 0.0, 0.0, 0.0};
