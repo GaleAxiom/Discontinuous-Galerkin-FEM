@@ -6,7 +6,7 @@ tmbwg.github.io/turbmodels/ (sst.html and flatplate_sst.html). Changes from rev.
 **[rev2]**.
 
 ## Progress tracker (single source of truth; update on every merge, agent result or decision)
-Last updated: 2026-09-26, `SA` @ `aaf5b7e` (W5/W7 merged; 568/568 tests pass). Not pushed: `origin/SA` is behind by 96 commits.
+Last updated: 2026-09-26, `SA` @ `bf7692e` (W5/W7 merged; 568/568 tests pass; W6-B reference reverified). Not pushed: `origin/SA` is behind by 97 commits.
 
 | Item | Status | Branch / worktree | Commits | Evidence (output/verification/…) | Waiting on |
 |---|---|---|---|---|---|
@@ -38,6 +38,7 @@ Last updated: 2026-09-26, `SA` @ `aaf5b7e` (W5/W7 merged; 568/568 tests pass). N
 - The default `SSTCoupledSolver::max_stable_dt`/`local_max_stable_dt` CFL was calibrated from `1.0` to `0.8` based on the measured safety margin; callers can still request the raw `cfl=1` estimate explicitly. The integrated focused run after both merges is **12/12** (7 coupled-solver + 5 MMS tests).
 - Both completed branches are merged into `SA` as merge commits `9f337ae` (W5) and `7f9d3c4` (W7); no push was performed.
 - W6-A is now unblocked by W5. A fresh managed worktree was created from `SA` (`w6-channel`), with one coding subagent assigned the C++ channel driver and one independent subagent assigned a read-only acceptance review. Neither may modify `SA` or the tracker.
+- Re-ran the W6-B Python reference suite after merging W5/W7: the C++ closure snapshot was stale, so `build/examples/sst_closure_dump` regenerated `tools/tests/data/sst_closure_1d_cpp.csv` (654 rows; limiter 199, production-limited 140, k-clipped 54); the full W6-B suite then passed **14/14**, including the 1D MMS, total-shear identity (≤6.2e-13 face error), grid independence, D6 wall sensitivity, and low-Mach checks. Snapshot refresh committed as `bf7692e`.
 
 **Decisions log:**
 - D1–D5 approved.
