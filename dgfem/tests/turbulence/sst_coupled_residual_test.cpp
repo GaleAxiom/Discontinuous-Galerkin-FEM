@@ -871,3 +871,34 @@ TEST(SSTCoupledResidualTest, MovingAdiabaticWallTurbulentPenaltyDoesWorkAtTheWal
     }
     EXPECT_EQ(wall_faces, 2);
 }
+
+// W3b / Gate 5 at the level of a steady solve: the box manufactured solution solved with the SST
+// mean-flow residual at a frozen uniform eddy viscosity (mu = 0.01, mu_t0 = 0.2; see
+// NSManufacturedOptions::frozen_turbulent_viscosity) on a wall-graded mesh with bottom-row
+// aspect ratio >= 100 converges to the same discrete solution as the laminar solve with
+// mu_eff = 0.21 and Pr_eff = mu_eff/(mu/Pr + mu_t0/Pr_t) (identical discrete operators, so the
+// errors agree to the Newton tolerance).
+TEST(SSTCoupledResidualTest, FrozenEddyViscositySteadySolveMatchesLaminarOnGradedMesh) {
+    NSManufacturedOptions opts;
+    opts.family = NSManufacturedFamily::Box;
+    opts.order = 1;
+    opts.cells_per_side = 4;
+    opts.y_stretch = 5.0;
+    opts.y_cells_factor = 4;
+    opts.mu = 0.01;
+    opts.frozen_turbulent_viscosity = 0.2;
+    const NSManufacturedResult sst = run_ns_manufactured_solution(opts);
+    NSManufacturedOptions laminar_opts = opts;
+    laminar_opts.frozen_turbulent_viscosity = 0.0;
+    laminar_opts.mu = 0.21;
+    laminar_opts.prandtl = 0.21 / (0.01 / opts.prandtl + 0.2 / opts.turbulent_prandtl);
+    const NSManufacturedResult laminar = run_ns_manufactured_solution(laminar_opts);
+    ASSERT_TRUE(sst.converged) << sst.failure;
+    ASSERT_TRUE(laminar.converged) << laminar.failure;
+    EXPECT_GE(sst.max_aspect_ratio, 100.0);
+    EXPECT_NEAR(sst.l2_error_velocity, laminar.l2_error_velocity,
+                1.0e-6 * laminar.l2_error_velocity);
+    EXPECT_NEAR(sst.l2_error_temperature, laminar.l2_error_temperature,
+                1.0e-6 * laminar.l2_error_temperature);
+    EXPECT_NEAR(sst.l2_error_total, laminar.l2_error_total, 1.0e-6 * laminar.l2_error_total);
+}

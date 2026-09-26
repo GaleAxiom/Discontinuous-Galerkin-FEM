@@ -86,8 +86,14 @@ private:
  * Structured n x n quad mesh of the unit square with boundary tags Bottom/Right/Top/Left.
  * distortion > 0 moves interior vertices by distortion * h * sin(2 pi x) sin(2 pi y) in both
  * directions (boundary vertices stay on the boundary), giving a smoothly non-affine mesh.
+ * y_cells_factor = m gives n x (m n) cells (n in x, m n in y). y_stretch = beta > 0 then maps
+ * y -> (exp(beta y) - 1) / (exp(beta) - 1), a smooth wall-normal grading toward y = 0 refined
+ * consistently with n: the bottom-row aspect ratio dx/dy tends to m (exp(beta) - 1)/beta and the
+ * top-row one to m (1 - exp(-beta))/beta (m = 4, beta = 5: 118 and 0.79).
  */
-[[nodiscard]] std::shared_ptr<DGMesh> make_unit_square_quad_mesh(int n, double distortion = 0.0);
+[[nodiscard]] std::shared_ptr<DGMesh> make_unit_square_quad_mesh(int n, double distortion = 0.0,
+                                                                 double y_stretch = 0.0,
+                                                                 int y_cells_factor = 1);
 
 struct NSManufacturedOptions {
     NSManufacturedFamily family = NSManufacturedFamily::Box;
@@ -112,12 +118,26 @@ struct NSManufacturedOptions {
     /// accepted pseudo-steps are replayed and their final state is used.
     double residual_accept_rel = 1.0e-5;
     double target_cfl = 1.0e8;
+    /// Wall-normal grading beta and y-cell multiplier of make_unit_square_quad_mesh.
+    double y_stretch = 0.0;
+    int y_cells_factor = 1;
+    /// > 0: evaluate every viscous term with the six-state SST coupled residual
+    /// (SSTCoupledResidualOperator, turbulent_flux_scale = 1) at a frozen, spatially uniform eddy
+    /// viscosity mu_t0 = frozen_turbulent_viscosity: rho k = mu_t0 omega0 and rho omega =
+    /// omega0 rho, so that mu_t = rho k / omega = mu_t0 exactly for every mean state (F2 ~ 0
+    /// through a large wall distance). The manufactured forcing then uses mu_eff = mu + mu_t0
+    /// and Pr_eff = mu_eff / (mu/Pr + mu_t0/Pr_t), i.e. the exact solution solves the SST mean
+    /// flow with this frozen mu_t.
+    double frozen_turbulent_viscosity = 0.0;
+    double frozen_omega = 50.0;
+    double turbulent_prandtl = 0.9;
 };
 
 struct NSManufacturedResult {
-    double h = 0.0;   ///< 1 / cells_per_side
-    int n_dofs = 0;   ///< n_elements * n_basis * 4
-    Vec4 l2_error{};  ///< per conserved variable, ||U_h - U_exact||_L2(Omega)
+    double h = 0.0;                 ///< 1 / cells_per_side
+    double max_aspect_ratio = 1.0;  ///< largest cell edge-length ratio of the mesh
+    int n_dofs = 0;                 ///< n_elements * n_basis * 4
+    Vec4 l2_error{};                ///< per conserved variable, ||U_h - U_exact||_L2(Omega)
     double l2_error_total = 0.0;
     /// Primitive-variable errors: ||u_h - u||_L2 of the velocity vector and ||T_h - T||_L2. They
     /// exclude the entropy/density direction delta U ~ (1, u, v, E/rho), which carries no

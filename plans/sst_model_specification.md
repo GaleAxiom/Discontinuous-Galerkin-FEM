@@ -273,6 +273,15 @@ state at a far field, the interior trace at slip walls and outflows) the terms a
 \(\sigma_0(p+1)^2/h_\perp\,G_t(U_b)(U_h-U_b)\otimes n\cdot n\); at an adiabatic wall \(G_t\) and
 \(F_t\) exclude the turbulent heat flux.
 
+Anisotropy (W3b h\(_\perp\) check): on a wall-graded mesh with bottom-row aspect ratio 100-112
+(\(n\times4n\) cells, \(y\mapsto(e^{5y}-1)/(e^5-1)\)) the box MMS (\(\mu_{eff}=0.21\)) keeps the
+velocity rates of the aspect-ratio-1 mesh (p = 1: 1.83-1.89 vs 1.91-1.95; p = 2: 2.88 vs 2.74 on
+n = 4 to 6), laminar and frozen-\(\mu_t\) SST giving the same errors
+(`ns_manufactured_solution.hpp` options `y_stretch`, `y_cells_factor`,
+`frozen_turbulent_viscosity`). The FD-Jacobian steady Newton stalls near a relative residual of
+1e-7 on these meshes and fails at p = 2, n = 8 (an implicit-solver issue for W5, not a
+coercivity one: raising \(\sigma_0\) to 20 did not help).
+
 The \(k,\omega\) equations keep a scalar SIPG penalty
 \(\sigma_0(p+1)^2\max(\Gamma_{k,\omega}/h_{\perp,L},\Gamma_{k,\omega}/h_{\perp,R})\) on the jumps of
 \(k,\omega\).

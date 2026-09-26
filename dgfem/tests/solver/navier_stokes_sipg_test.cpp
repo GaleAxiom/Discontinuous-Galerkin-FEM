@@ -510,3 +510,28 @@ TEST(NavierStokesSIPGTest, MovingAdiabaticWallPenaltyDoesWorkAtTheWallVelocity) 
     }
     EXPECT_EQ(wall_faces, 2);
 }
+
+// W3b h_perp check: on a wall-graded mesh with bottom-row aspect ratio >= 100 (n x 4n cells,
+// y -> (e^{5y} - 1)/(e^5 - 1)) the SIPG penalty sigma0 (p+1)^2/h_perp keeps the steady problem
+// solvable and the p = 1 velocity rate optimal in the diffusion-dominated box (mu = 0.21).
+// Observed 1.83 (n = 4 -> 6) against 1.91 on the uniform aspect-ratio-1 mesh, with smaller
+// errors (more cells).
+TEST(NavierStokesSIPGTest, GradedAspectRatio100MeshKeepsTheP1VelocityRate) {
+    NSManufacturedOptions opts;
+    opts.family = NSManufacturedFamily::Box;
+    opts.order = 1;
+    opts.mu = 0.21;
+    opts.y_stretch = 5.0;
+    opts.y_cells_factor = 4;
+    opts.cells_per_side = 4;
+    const NSManufacturedResult coarse = run_ns_manufactured_solution(opts);
+    opts.cells_per_side = 6;
+    const NSManufacturedResult fine = run_ns_manufactured_solution(opts);
+    ASSERT_TRUE(coarse.converged) << coarse.failure;
+    ASSERT_TRUE(fine.converged) << fine.failure;
+    EXPECT_GE(coarse.max_aspect_ratio, 100.0);
+    EXPECT_GE(fine.max_aspect_ratio, 100.0);
+    const double rate =
+        std::log(coarse.l2_error_velocity / fine.l2_error_velocity) / std::log(6.0 / 4.0);
+    EXPECT_GT(rate, 1.75);
+}
