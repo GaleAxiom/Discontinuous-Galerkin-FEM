@@ -25,6 +25,7 @@ struct SSTFrozenMeanTransportFields {
     double wall_distance = 0.0;
     double strain_rate = 0.0;
     double vorticity = 0.0;
+    double velocity_divergence = 0.0;
 };
 
 struct SSTFrozenMeanVolumeResidual {
@@ -76,7 +77,10 @@ class SSTFrozenMeanTransport {
 public:
     using MeanField = std::function<SSTFrozenMeanTransportFields(const Vec2&)>;
 
-    explicit SSTFrozenMeanTransport(double penalty_prefactor = 10.0);
+    explicit SSTFrozenMeanTransport(double penalty_prefactor = 10.0,
+                                    SSTFrozenMeanModel model = SSTFrozenMeanModel{});
+
+    [[nodiscard]] const SSTFrozenMeanModel& model() const noexcept { return model_; }
 
     [[nodiscard]] SSTFrozenMeanVolumeResidual
     compute_volume_residual(const ElementData& elem_data, std::shared_ptr<DGSpace> dg_space,

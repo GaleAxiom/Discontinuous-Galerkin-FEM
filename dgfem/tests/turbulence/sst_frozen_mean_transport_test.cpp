@@ -1,3 +1,4 @@
+#include <cmath>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
 #include <dgfem/turbulence/sst_frozen_mean_transport.hpp>
@@ -89,11 +90,35 @@ TEST(SSTFrozenMeanTransportTest, RejectsInvalidReconstructedTurbulenceState) {
     const int n_basis = mesh->get_dg_space()->get_basis()->get_n_basis();
     DView1 k("k_coefficients", n_basis);
     DView1 omega("omega_coefficients", n_basis);
-    k[0] = -0.01;
-    omega[0] = 2.0;
+    k[0] = 0.04;
+    omega[0] = -2.0;
     EXPECT_THROW(SSTFrozenMeanTransport{}.compute_volume_residual(
                      mesh->get_element_data(0), mesh->get_dg_space(), k, omega, constant_mean()),
                  std::invalid_argument);
+}
+
+// D7: a negative reconstructed k is not rejected; the closure clips k_bar = max(k, 0) at every
+// quadrature point and counts it.
+TEST(SSTFrozenMeanTransportTest, NegativeReconstructedKIsClippedAndCounted) {
+    auto mesh = make_mesh();
+    const int n_basis = mesh->get_dg_space()->get_basis()->get_n_basis();
+    DView1 k("k_coefficients", n_basis);
+    DView1 omega("omega_coefficients", n_basis);
+    k[0] = -0.01;
+    omega[0] = 2.0;
+    const SSTFrozenMeanTransport transport;
+    SSTFrozenMeanVolumeResidual residual;
+    ASSERT_NO_THROW(residual = transport.compute_volume_residual(mesh->get_element_data(0),
+                                                                 mesh->get_dg_space(), k, omega,
+                                                                 constant_mean()));
+    const int n_quad = static_cast<int>(mesh->get_dg_space()->get_volume_quad()->weights.extent(0));
+    const auto counts = transport.model().activation_counts();
+    EXPECT_EQ(counts.evaluations, n_quad);
+    EXPECT_EQ(counts.k_clipped, n_quad);
+    for (int i = 0; i < n_basis; ++i) {
+        EXPECT_TRUE(std::isfinite(residual.turbulent_kinetic_energy[i]));
+        EXPECT_TRUE(std::isfinite(residual.specific_dissipation_rate[i]));
+    }
 }
 
 TEST(SSTFrozenMeanTransportTest, InteriorFaceConservesConstantTransportState) {

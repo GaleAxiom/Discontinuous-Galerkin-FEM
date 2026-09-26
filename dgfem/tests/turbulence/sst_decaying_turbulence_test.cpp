@@ -72,10 +72,13 @@ void expect_decay_matches(double wall_distance, double expected_F1) {
         EXPECT_NEAR(s.omega_rel_error, 0.0, 1.0e-3) << "t = " << s.t;
         EXPECT_NEAR(s.F1_min, expected_F1, 1.0e-10) << "t = " << s.t;
         EXPECT_NEAR(s.F1_max, expected_F1, 1.0e-10) << "t = " << s.t;
-        // Production is evaluated from round-off gradients (~1e-12), so P_k = 2 mu_t S^2 is
-        // ~1e-26 rather than exactly 0; compare it with the destruction beta* rho k omega.
+        // Production is evaluated from round-off gradients (~1e-12). The exact TMR SST
+        // production P = 2 mu_t S_ij S_ij - 2/3 mu_t div^2 - 2/3 rho k div (W3a) is LINEAR in
+        // div u through its -2/3 rho k div term, so P ~ 1e-12 x (rho k omega) rather than the
+        // ~1e-26 of the former quadratic-only 2 mu_t S^2; compare it with the destruction
+        // beta* rho k omega (measured ratio ~1e-12).
         EXPECT_LT(s.production_k_max,
-                  1.0e-16 * SSTFrozenMeanModel::beta_star() * s.k_mean * s.omega_mean)
+                  1.0e-10 * SSTFrozenMeanModel::beta_star() * s.k_mean * s.omega_mean)
             << "t = " << s.t;
         EXPECT_LT(s.k_max_deviation, kUniformTolerance * s.k_mean) << "t = " << s.t;
         EXPECT_LT(s.omega_max_deviation, kUniformTolerance * s.omega_mean) << "t = " << s.t;

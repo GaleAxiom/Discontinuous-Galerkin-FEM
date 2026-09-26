@@ -49,8 +49,8 @@ DView2 constant_state(const std::shared_ptr<DGMesh>& mesh, double rho = 1.0, dou
 }
 
 void set_far_field_boundaries(const std::shared_ptr<DGMesh>& mesh) {
-    const auto bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD,
-                                                             Vec4{1.0, 0.0, 0.0, 1.2});
+    const auto bc =
+        std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, Vec4{1.0, 0.0, 0.0, 1.2});
     for (const auto& [name, unused] : mesh->get_boundary_tags()) {
         (void)unused;
         mesh->set_boundary_condition_euler(name, bc);
@@ -349,4 +349,56 @@ TEST(SSTCoupledResidualTest, WallFaceWithZeroDistanceEvaluatesWithTheDocumentedF
     EXPECT_THROW(static_cast<void>(negative->volume_residual(0, state, mesh->get_element_data(0),
                                                              mesh->get_dg_space())),
                  std::invalid_argument);
+}
+
+// W3a/D1: the coupled residual passes div(u) to the closure, so the default (SST) production
+// includes -2/3 mu_t div^2 - 2/3 rho k div, and set_model(SST-Vm) switches to mu_t Omega^2.
+// A purely dilatational velocity (rho u linear in one basis mode, v = 0) has Omega = 0, so the
+// SST-Vm k production vanishes and the SST one equals 2 mu_t S_ij S_ij - 2/3 mu_t div^2
+// - 2/3 rho k div at every quadrature point.
+TEST(SSTCoupledResidualTest, ProductionFormSwitchAndDilatationReachTheResidual) {
+    auto mesh = make_mesh();
+    DView2 state = constant_state(mesh);
+    state(1, SSTStateLayout::MOMENTUM_X) = 0.3;
+    auto op = make_operator();
+    EXPECT_STREQ(op->model().variant_name(), "SST");
+    const auto& element = mesh->get_element_data(0);
+    const auto space = mesh->get_dg_space();
+    const DView2 residual_sst = op->volume_residual(0, state, element, space);
+    op->set_model(SSTFrozenMeanModel(SSTProductionForm::VORTICITY));
+    EXPECT_STREQ(op->model().variant_name(), "SST-Vm");
+    const DView2 residual_vm = op->volume_residual(0, state, element, space);
+
+    const auto& weights = space->get_volume_quad()->weights;
+    const DView2& phi = space->get_volume_basis_values();
+    const int n_basis = static_cast<int>(phi.extent(1));
+    double expected = 0.0;
+    double max_divergence = 0.0;
+    for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+        Vec2 grad_rhou{0.0, 0.0};
+        for (int i = 0; i < n_basis; ++i) {
+            grad_rhou +=
+                state(i, SSTStateLayout::MOMENTUM_X) * row2(element.dphi_dx_vol, q * n_basis + i);
+        }
+        const Vec2 grad_u = grad_rhou;  // rho = 1 uniform
+        SSTFrozenMeanState s;
+        s.density = 1.0;
+        s.turbulent_kinetic_energy = 0.04;
+        s.specific_dissipation_rate = 2.0;
+        s.molecular_viscosity = 1.0e-3;
+        s.wall_distance = 0.1;
+        s.strain_rate = std::sqrt(grad_u[0] * grad_u[0] + 0.5 * grad_u[1] * grad_u[1]);
+        s.vorticity = std::abs(grad_u[1]);
+        s.velocity_divergence = grad_u[0];
+        max_divergence = std::max(max_divergence, std::abs(grad_u[0]));
+        const auto sst = SSTFrozenMeanModel{}.evaluate(s);
+        const auto vm = SSTFrozenMeanModel(SSTProductionForm::VORTICITY).evaluate(s);
+        expected += weights[q] * std::abs(element.J_det_vol(q, 0)) * phi(q, 0) *
+                    (sst.sources.source_k() - vm.sources.source_k());
+    }
+    ASSERT_GT(max_divergence, 0.1);
+    ASSERT_GT(std::abs(expected), 1e-6);
+    EXPECT_NEAR(residual_sst(0, SSTStateLayout::DENSITY_K) -
+                    residual_vm(0, SSTStateLayout::DENSITY_K),
+                expected, 1e-12);
 }

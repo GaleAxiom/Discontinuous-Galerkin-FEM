@@ -133,9 +133,14 @@ SSTCoupledSolver::State SSTCoupledSolver::advance(const State& state,
     context.rhs_func = [this](const State& current) { return compute_rhs(current); };
     context.rhs_at_u_n = compute_rhs(state);
     context.max_physical_step = [this](const State& current, const State& delta) {
-        return max_admissible_step(current, delta);
+        const double alpha = max_admissible_step(current, delta);
+        stats_.record_step_fraction(alpha);
+        return alpha;
     };
-    return integrator.step(state, dt, context);
+    State next = integrator.step(state, dt, context);
+    ++stats_.steps;
+    stats_.set_closure_counts(residual_operator_->model().activation_counts());
+    return next;
 }
 
 SSTCoupledSolver::State
@@ -150,9 +155,19 @@ SSTCoupledSolver::advance_point_implicit(const State& state, const std::vector<d
         return source_jacobian_diag(current);
     };
     context.max_physical_step = [this](const State& current, const State& delta) {
-        return max_admissible_step(current, delta);
+        const double alpha = max_admissible_step(current, delta);
+        stats_.record_step_fraction(alpha);
+        return alpha;
     };
-    return integrator.step(state, dt, context);
+    State next = integrator.step(state, dt, context);
+    ++stats_.steps;
+    stats_.set_closure_counts(residual_operator_->model().activation_counts());
+    return next;
+}
+
+void SSTCoupledSolver::reset_step_control_stats() const {
+    stats_ = SSTStepControlStats{};
+    residual_operator_->model().reset_activation_counts();
 }
 
 }  // namespace dgfem

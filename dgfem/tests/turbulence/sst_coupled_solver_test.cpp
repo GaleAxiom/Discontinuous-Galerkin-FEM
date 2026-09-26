@@ -158,3 +158,36 @@ TEST(SSTCoupledSolverTest, StableStepShrinksWithTheEddyViscosity) {
     const double dt_high = solver.max_stable_dt(state);
     EXPECT_LT(dt_high, 0.2 * dt_low);
 }
+
+// W3a item 5: the coupled solver reports steps, step-fraction activations and the closure's
+// clip/limiter counts (read from the residual operator's model).
+TEST(SSTCoupledSolverTest, StepControlStatsCountStepsClosureAndStepFraction) {
+    auto mesh = make_mesh();
+    set_boundaries(mesh);
+    auto solver = SSTCoupledSolver(mesh, make_operator());
+    const auto state = constant_state(mesh);
+    solver.reset_step_control_stats();
+    static_cast<void>(solver.advance(state, std::vector<double>{1.0e-5}));
+    auto stats = solver.step_control_stats();
+    EXPECT_EQ(stats.steps, 1);
+    EXPECT_EQ(stats.step_fraction_evaluations, 3);  // one per SSPRK3 stage
+    EXPECT_EQ(stats.step_fraction_limited, 0);
+    EXPECT_GT(stats.closure_evaluations, 0);
+    EXPECT_EQ(stats.k_clipped, 0);
+    EXPECT_EQ(stats.production_limited, 0);
+    EXPECT_EQ(stats.closure_evaluations,
+              solver.residual_operator()->model().activation_counts().evaluations);
+
+    // A step far beyond the source time scale drives omega through the fraction-to-boundary
+    // margin: the step fraction is limited.
+    static_cast<void>(solver.advance_point_implicit(state, std::vector<double>{50.0}));
+    static_cast<void>(solver.advance(state, std::vector<double>{50.0}));
+    stats = solver.step_control_stats();
+    EXPECT_EQ(stats.steps, 3);
+    EXPECT_GT(stats.step_fraction_limited, 0);
+    EXPECT_LT(stats.min_step_fraction, 1.0);
+
+    solver.reset_step_control_stats();
+    EXPECT_EQ(solver.step_control_stats().steps, 0);
+    EXPECT_EQ(solver.residual_operator()->model().activation_counts().evaluations, 0);
+}

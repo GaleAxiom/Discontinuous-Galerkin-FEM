@@ -9,6 +9,7 @@
 #include "dgfem/time_integration/time_integrator_base.hpp"
 #include "dgfem/turbulence/sst_admissibility.hpp"
 #include "dgfem/turbulence/sst_coupled_residual.hpp"
+#include "dgfem/turbulence/sst_step_control_stats.hpp"
 
 #include <memory>
 #include <vector>
@@ -51,6 +52,14 @@ public:
      */
     [[nodiscard]] double max_stable_dt(const State& state, double cfl = 1.0) const;
 
+    /**
+     * Steps, step-fraction (admissibility alpha < 1) activations, and the closure's evaluation /
+     * D7 k-clip / production-limiter counts (from residual_operator()->model()) since the last
+     * reset_step_control_stats().
+     */
+    [[nodiscard]] const SSTStepControlStats& step_control_stats() const noexcept { return stats_; }
+    void reset_step_control_stats() const;
+
     [[nodiscard]] std::shared_ptr<DGMesh> mesh() const noexcept { return mesh_; }
     [[nodiscard]] std::shared_ptr<SSTCoupledResidualOperator> residual_operator() const noexcept {
         return residual_operator_;
@@ -65,6 +74,7 @@ private:
     std::shared_ptr<SSTCoupledResidualOperator> residual_operator_;
     DGResidualAssembler assembler_;
     std::vector<DView2> mass_inverse_blocks_;
+    mutable SSTStepControlStats stats_;
 };
 
 }  // namespace dgfem

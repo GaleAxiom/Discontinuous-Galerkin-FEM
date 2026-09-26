@@ -7,6 +7,7 @@
 
 #include "dgfem/time_integration/time_integrator_base.hpp"
 #include "dgfem/turbulence/sst_frozen_mean_transport.hpp"
+#include "dgfem/turbulence/sst_step_control_stats.hpp"
 
 #include <functional>
 #include <memory>
@@ -28,7 +29,8 @@ public:
     using BoundaryProvider = std::function<SSTFrozenMeanBoundaryData(int elem_id, int face_id)>;
 
     SSTFrozenMeanSolver(std::shared_ptr<DGMesh> mesh, SSTFrozenMeanTransport::MeanField mean_field,
-                        BoundaryProvider boundary_provider = {}, double penalty_prefactor = 10.0);
+                        BoundaryProvider boundary_provider = {}, double penalty_prefactor = 10.0,
+                        SSTFrozenMeanModel model = SSTFrozenMeanModel{});
 
     [[nodiscard]] State compute_rhs(const State& state) const;
 
@@ -38,7 +40,19 @@ public:
     [[nodiscard]] State advance_point_implicit(const State& state,
                                                const std::vector<double>& dt) const;
 
+    /**
+     * Largest alpha in [0,1] keeping omega admissible along state + alpha delta at every volume
+     * quadrature point AND every face-quadrature trace (omega > 1e-12 and a 0.5
+     * fraction-to-boundary margin). k is only required to be finite: a negative k is clipped
+     * inside the closure (decision D7), never rejected.
+     */
     [[nodiscard]] double max_admissible_step(const State& state, const State& delta) const;
+
+    /** Step-fraction, D7 k-clip and production-limiter counts since the last reset. */
+    [[nodiscard]] const SSTStepControlStats& step_control_stats() const noexcept { return stats_; }
+    void reset_step_control_stats() const;
+
+    [[nodiscard]] const SSTFrozenMeanModel& model() const noexcept { return transport_.model(); }
 
 private:
     void validate_state(const State& state, const char* name) const;
@@ -52,6 +66,7 @@ private:
     SSTFrozenMeanTransport::MeanField mean_field_;
     BoundaryProvider boundary_provider_;
     std::vector<DView2> mass_inverse_blocks_;
+    mutable SSTStepControlStats stats_;
 };
 
 }  // namespace dgfem

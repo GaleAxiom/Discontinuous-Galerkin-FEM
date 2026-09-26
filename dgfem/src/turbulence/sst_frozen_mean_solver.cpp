@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace dgfem {
 namespace {
@@ -36,9 +37,9 @@ void copy_column(DView1& destination, const DView2& source, int column_index) {
 SSTFrozenMeanSolver::SSTFrozenMeanSolver(std::shared_ptr<DGMesh> mesh,
                                          SSTFrozenMeanTransport::MeanField mean_field,
                                          BoundaryProvider boundary_provider,
-                                         double penalty_prefactor)
-    : mesh_(std::move(mesh)), transport_(penalty_prefactor), mean_field_(std::move(mean_field)),
-      boundary_provider_(std::move(boundary_provider)) {
+                                         double penalty_prefactor, SSTFrozenMeanModel model)
+    : mesh_(std::move(mesh)), transport_(penalty_prefactor, model),
+      mean_field_(std::move(mean_field)), boundary_provider_(std::move(boundary_provider)) {
     if (!mesh_ || !mesh_->get_dg_space() || !mean_field_) {
         throw std::invalid_argument("SST frozen-mean solver requires a mesh and mean field");
     }
@@ -171,9 +172,10 @@ std::vector<DynVec> SSTFrozenMeanSolver::source_jacobian_diag(const State& state
             model_state.wall_distance = fields.wall_distance;
             model_state.strain_rate = fields.strain_rate;
             model_state.vorticity = fields.vorticity;
+            model_state.velocity_divergence = fields.velocity_divergence;
             model_state.grad_turbulent_kinetic_energy = grad_k;
             model_state.grad_specific_dissipation_rate = grad_omega;
-            const auto evaluation = SSTFrozenMeanModel{}.evaluate(model_state);
+            const auto evaluation = transport_.model().evaluate(model_state);
             // Only pointwise destruction is represented here. Production and cross-diffusion are
             // left explicit because their Jacobians are state/gradient coupled rather than
             // diagonal. Taking the strongest local rate gives a conservative element estimate.
@@ -191,29 +193,35 @@ bool SSTFrozenMeanSolver::admissible_trial(const State& state, const State& delt
     validate_state(state, "base state");
     validate_state(delta, "state increment");
     const auto dg_space = mesh_->get_dg_space();
-    const DView2& phi = dg_space->get_volume_basis_values();
+    // Every point where the transport evaluates the closure: the volume quadrature points and
+    // the face-quadrature traces of every local face (a DG polynomial can violate a bound on
+    // the element boundary while staying admissible at the interior points).
+    std::vector<const DView2*> tables{&dg_space->get_volume_basis_values()};
+    for (const DView2& phi_face : dg_space->get_face_basis_values()) {
+        tables.push_back(&phi_face);
+    }
     for (int elem_id = 0; elem_id < mesh_->get_n_elements(); ++elem_id) {
-        for (int q = 0; q < static_cast<int>(phi.extent(0)); ++q) {
-            double base_k = 0.0;
-            double base_omega = 0.0;
-            double candidate_k = 0.0;
-            double candidate_omega = 0.0;
-            for (int basis = 0; basis < static_cast<int>(phi.extent(1)); ++basis) {
-                const double basis_value = phi(q, basis);
-                base_k += basis_value * state[elem_id](basis, 0);
-                base_omega += basis_value * state[elem_id](basis, 1);
-                candidate_k +=
-                    basis_value * (state[elem_id](basis, 0) + alpha * delta[elem_id](basis, 0));
-                candidate_omega +=
-                    basis_value * (state[elem_id](basis, 1) + alpha * delta[elem_id](basis, 1));
-            }
-            if (!is_finite_strict(base_k) || !is_finite_strict(base_omega) ||
-                !is_finite_strict(candidate_k) || !is_finite_strict(candidate_omega) ||
-                base_k <= kTurbulenceFloor || base_omega <= kTurbulenceFloor ||
-                candidate_k < kFractionToBoundary * base_k ||
-                candidate_omega < kFractionToBoundary * base_omega ||
-                candidate_k <= kTurbulenceFloor || candidate_omega <= kTurbulenceFloor) {
-                return false;
+        for (const DView2* table : tables) {
+            const DView2& phi = *table;
+            for (int q = 0; q < static_cast<int>(phi.extent(0)); ++q) {
+                double candidate_k = 0.0;
+                double base_omega = 0.0;
+                double candidate_omega = 0.0;
+                for (int basis = 0; basis < static_cast<int>(phi.extent(1)); ++basis) {
+                    const double basis_value = phi(q, basis);
+                    base_omega += basis_value * state[elem_id](basis, 1);
+                    candidate_k +=
+                        basis_value * (state[elem_id](basis, 0) + alpha * delta[elem_id](basis, 0));
+                    candidate_omega +=
+                        basis_value * (state[elem_id](basis, 1) + alpha * delta[elem_id](basis, 1));
+                }
+                // D7: k only has to be finite (the closure clips k_bar = max(k, 0)).
+                if (!is_finite_strict(candidate_k) || !is_finite_strict(base_omega) ||
+                    !is_finite_strict(candidate_omega) || base_omega <= kTurbulenceFloor ||
+                    candidate_omega < kFractionToBoundary * base_omega ||
+                    candidate_omega <= kTurbulenceFloor) {
+                    return false;
+                }
             }
         }
     }
@@ -257,9 +265,14 @@ SSTFrozenMeanSolver::State SSTFrozenMeanSolver::advance(const State& state,
     context.rhs_func = [this](const State& current) { return compute_rhs(current); };
     context.rhs_at_u_n = compute_rhs(state);
     context.max_physical_step = [this](const State& current, const State& delta) {
-        return max_admissible_step(current, delta);
+        const double alpha = max_admissible_step(current, delta);
+        stats_.record_step_fraction(alpha);
+        return alpha;
     };
-    return integrator.step(state, dt, context);
+    State next = integrator.step(state, dt, context);
+    ++stats_.steps;
+    stats_.set_closure_counts(transport_.model().activation_counts());
+    return next;
 }
 
 SSTFrozenMeanSolver::State
@@ -283,9 +296,19 @@ SSTFrozenMeanSolver::advance_point_implicit(const State& state,
         return source_jacobian_diag(current);
     };
     context.max_physical_step = [this](const State& current, const State& delta) {
-        return max_admissible_step(current, delta);
+        const double alpha = max_admissible_step(current, delta);
+        stats_.record_step_fraction(alpha);
+        return alpha;
     };
-    return integrator.step(state, dt, context);
+    State next = integrator.step(state, dt, context);
+    ++stats_.steps;
+    stats_.set_closure_counts(transport_.model().activation_counts());
+    return next;
+}
+
+void SSTFrozenMeanSolver::reset_step_control_stats() const {
+    stats_ = SSTStepControlStats{};
+    transport_.model().reset_activation_counts();
 }
 
 }  // namespace dgfem

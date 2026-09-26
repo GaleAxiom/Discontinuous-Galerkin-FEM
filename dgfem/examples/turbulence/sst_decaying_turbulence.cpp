@@ -203,6 +203,14 @@ int main(int argc, char** argv) {
                             dt_stable, n_steps);
             }
             std::printf("base dt = %g (n_steps = %d)\n", t_final / n_steps, n_steps);
+            const SSTFrozenMeanModel& model = decay.solver().residual_operator()->model();
+            std::printf("model: TMR %s (gamma1 = %.7f, gamma2 = %.7f, k-production limiter "
+                        "%g beta* rho omega k in the k equation only)\n",
+                        model.variant_name(), SSTFrozenMeanModel::gamma_inner(),
+                        SSTFrozenMeanModel::gamma_outer(),
+                        SSTFrozenMeanModel::production_limiter_factor());
+            std::ofstream(out_dir + "/sst_decay_model.txt")
+                << "variant " << model.variant_name() << '\n';
             std::printf("\n--- variant %s: d = %g, analytic beta = %.6f (expected F1 = %g), "
                         "%d elements ---\n",
                         variant.name.c_str(), variant.wall_distance, decay.analytic_beta(),
@@ -210,6 +218,7 @@ int main(int argc, char** argv) {
 
             for (const auto& integrator : integrators) {
                 const auto t0 = std::chrono::steady_clock::now();
+                decay.solver().reset_step_control_stats();
                 SSTCoupledSolver::State final_state;
                 const auto samples =
                     decay.run(integrator.kind, t_final, n_steps, sample_every, &final_state);
@@ -234,6 +243,14 @@ int main(int argc, char** argv) {
                             "max mean drift %.2e; max |P_k| %.2e\n",
                             r.F1_min, r.F1_max, r.max_abs_k_err, r.max_abs_omega_err, r.max_k_dev,
                             r.max_omega_dev, r.max_mean_dev, r.max_mean_drift, r.max_production);
+                const auto& stats = decay.solver().step_control_stats();
+                std::printf("    step control: %d steps, step fraction limited %d/%d (min %.3g); "
+                            "closure evaluations %lld, k clipped %lld, production limited %lld\n",
+                            stats.steps, stats.step_fraction_limited,
+                            stats.step_fraction_evaluations, stats.min_step_fraction,
+                            static_cast<long long>(stats.closure_evaluations),
+                            static_cast<long long>(stats.k_clipped),
+                            static_cast<long long>(stats.production_limited));
                 if (r.max_mean_dev > 1.0e-8 || r.max_k_dev > 1.0e-8 * base.k0) {
                     std::printf("    WARNING: the uniform state was not preserved -- round-off "
                                 "perturbations grew, dt is above the explicit stability limit "
