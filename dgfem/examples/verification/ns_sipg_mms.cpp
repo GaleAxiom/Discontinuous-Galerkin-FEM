@@ -201,6 +201,9 @@ int main(int argc, char** argv) {
             if (!r.failure.empty()) {
                 std::cout << "FAILURE " << r.failure << std::endl;
             }
+            if (!r.recovered_newton_failure.empty()) {
+                std::cout << "RECOVERED " << r.recovered_newton_failure << std::endl;
+            }
             if (n == order_sizes.back() && r.failure.empty()) {
                 const std::string base =
                     (out / (stem + "_p" + std::to_string(p) + "_n" + std::to_string(n))).string();

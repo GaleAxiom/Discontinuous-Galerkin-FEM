@@ -349,6 +349,10 @@ NSManufacturedResult run_ns_manufactured_solution(const NSManufacturedOptions& o
         return DynVec{U[0], U[1], U[2], U[3]};
     };
     std::vector<DView2> frames;
+    double accept_tol = 0.0;
+    auto fresh_integrator = [&solver, &newton]() {
+        solver.set_time_integrator(std::make_shared<ImplicitEulerNewtonTimeIntegrator>(newton));
+    };
     try {
         // First call: max_steps = 1 with an infinite tolerance only evaluates the residual of the
         // projected exact solution (the callback fires, then the loop exits before stepping).
@@ -356,8 +360,33 @@ NSManufacturedResult run_ns_manufactured_solution(const NSManufacturedOptions& o
                                            /*save_every=*/1000000, opts.target_cfl);
         const double tol =
             std::max(opts.residual_tol_abs, opts.residual_tol_rel * result.initial_residual);
-        frames = solver.solve_to_steady_state(ic, opts.max_pseudo_steps, tol,
-                                              /*save_every=*/1000000, opts.target_cfl);
+        accept_tol =
+            std::max(opts.residual_tol_abs, opts.residual_accept_rel * result.initial_residual);
+        try {
+            fresh_integrator();
+            frames = solver.solve_to_steady_state(ic, opts.max_pseudo_steps, tol,
+                                                  /*save_every=*/1000000, opts.target_cfl);
+        } catch (const std::runtime_error& error) {
+            // A pseudo-step after the last accepted one was rejected (Newton stalled). If the
+            // accepted steps already reached the accept tolerance, replay exactly those steps
+            // with a fresh integrator (bit-identical to the failed run up to that point). The
+            // callback fired once per evaluated residual: step 0 (projected exact solution) and
+            // after each accepted pseudo-step, so pseudo_steps - 1 steps were accepted, and
+            // max_steps = k takes exactly k steps (the residual after the last one is not
+            // re-evaluated, so the failed run's final residual is kept).
+            if (!(result.pseudo_steps > 1 && result.final_residual <= accept_tol)) {
+                throw;
+            }
+            result.recovered_newton_failure = error.what();
+            const int accepted_steps = result.pseudo_steps - 1;
+            const int pseudo_steps = result.pseudo_steps;
+            const double final_residual = result.final_residual;
+            fresh_integrator();
+            frames = solver.solve_to_steady_state(ic, accepted_steps, tol,
+                                                  /*save_every=*/1000000, opts.target_cfl);
+            result.pseudo_steps = pseudo_steps;
+            result.final_residual = final_residual;
+        }
     } catch (const std::runtime_error& error) {
         // Newton failure: report it instead of aborting a convergence sweep.
         result.converged = false;
@@ -369,7 +398,8 @@ NSManufacturedResult run_ns_manufactured_solution(const NSManufacturedOptions& o
         result.l2_error_temperature = nan;
         return result;
     }
-    result.converged = solver.step_control_stats().steady_converged;
+    result.converged =
+        solver.step_control_stats().steady_converged || result.final_residual <= accept_tol;
     result.state = frames.back();
 
     // Error norms on an over-integrated rule ((p+3)^2 Gauss points), independent of the

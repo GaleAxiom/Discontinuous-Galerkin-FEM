@@ -368,3 +368,22 @@ TEST(NavierStokesSIPGTest, DiffusionDominatedBoxVelocityRateIsOptimalAtP2) {
     EXPECT_GT(rate_velocity, 2.75);
     EXPECT_GT(rate_temperature, 2.75);
 }
+
+// Solve-tolerance semantics of the MMS harness: a residual target below the FD-Jacobian Newton's
+// round-off floor (here 1e-13 absolute) is unreachable, but once the residual is below
+// residual_accept_rel x the initial residual the algebraic error is negligible next to the
+// discretisation error and the run counts as converged (previously converged = false, and at
+// p = 3, mu = 1, n = 8 a stalled extra pseudo-step threw and discarded the solution).
+TEST(NavierStokesSIPGTest, ManufacturedSolveAcceptsResidualBelowAcceptTolerance) {
+    NSManufacturedOptions opts;
+    opts.family = NSManufacturedFamily::Box;
+    opts.order = 1;
+    opts.mu = 1.0;
+    opts.cells_per_side = 6;
+    opts.residual_tol_rel = 1.0e-15;
+    const NSManufacturedResult r = run_ns_manufactured_solution(opts);
+    EXPECT_TRUE(r.failure.empty()) << r.failure;
+    EXPECT_LE(r.final_residual, 1.0e-5 * r.initial_residual);  // default residual_accept_rel
+    EXPECT_TRUE(r.converged);
+    EXPECT_TRUE(std::isfinite(r.l2_error_total));
+}

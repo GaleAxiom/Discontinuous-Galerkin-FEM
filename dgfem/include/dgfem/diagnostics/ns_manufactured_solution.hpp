@@ -105,6 +105,12 @@ struct NSManufacturedOptions {
     /// max(residual_tol_abs, residual_tol_rel x residual of the projected exact solution).
     double residual_tol_rel = 1.0e-7;
     double residual_tol_abs = 1.0e-13;
+    /// The result counts as converged once the residual is below
+    /// max(residual_tol_abs, residual_accept_rel x initial residual), even if the tighter target
+    /// above was not reached (the FD-Jacobian Newton can stall near round-off, e.g. p = 3 at
+    /// mu = 1, where a further pseudo-step is then rejected and throws). In that case the
+    /// accepted pseudo-steps are replayed and their final state is used.
+    double residual_accept_rel = 1.0e-5;
     double target_cfl = 1.0e8;
 };
 
@@ -118,11 +124,14 @@ struct NSManufacturedResult {
     /// viscous flux and is transported by the (upwinded) inviscid part alone.
     double l2_error_velocity = 0.0;
     double l2_error_temperature = 0.0;
-    bool converged = false;  ///< steady residual below the tolerance (see options)
+    bool converged = false;  ///< steady residual below the accept tolerance (see options)
     int pseudo_steps = 0;
     double initial_residual = 0.0;  ///< residual of the projected exact solution
     double final_residual = 0.0;
     std::string failure;  ///< non-empty if the Newton path threw (errors are then NaN)
+    /// Non-empty if a pseudo-step failed after the accept tolerance was reached and the accepted
+    /// steps were replayed (see NSManufacturedOptions::residual_accept_rel); errors are valid.
+    std::string recovered_newton_failure;
     std::shared_ptr<DGMesh> mesh;
     DView2 state;  ///< flat final state, n_elem x (n_basis * 4)
 };
