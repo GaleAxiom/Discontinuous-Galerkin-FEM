@@ -726,6 +726,27 @@ Files and functions to change:
   \(\tfrac23\rho k\) convention of D2 means it constrains the model tensor, not the momentum flux.
 - O1–O8 are listed inline above.
 
+### L12. Resolved decisions (user, 2026-09-26)
+These answers to the L11 questions are binding for the W4 implementation.
+
+- **O1 (gradient in Γ_ω|∇ω̃|²):** use the broken element gradient at volume points. If the
+  log-ω manufactured-solution test loses an order, switch to the lifted BR2 gradient.
+- **O3 (realizability bound):** use the bound derived in L4, ω̃_r0 = ln(3λ_max(S\*)/ω_ref),
+  marked as *derived from Bassi's stated criterion, not checked against the paper's formula*.
+  Count every activation.
+- **O4 (realizability switch):** add a switch, **default ON**, with an activation counter. The
+  verification cases (decaying turbulence, channel) must report zero activations, which keeps
+  them equivalent to TMR SST. Report the count for the flat plate.
+- **O5 (|Δω̃| trust region):** yes, implemented in W5 (the Newton path), not in W4.
+- **O6/O7 (point-implicit Jacobian):** destruction terms only, as in the ρω path, but with exact
+  derivatives with respect to the ω̃ variables. Verify them with the finite-difference Jacobian test.
+- **O8 (near-wall exact test):** run both cases: the natural F1 = 0 (β₂) and a test hook that
+  forces F1 = 1 (β₁).
+- **R1 (scalar/continuity flux consistency): fix in W4.** The ρk and ρω̃ advective fluxes are
+  built as the continuity mass flux times the upwinded specific scalar (k, ω̃), so a uniform
+  ω̃ (or k) is preserved exactly when ρ varies. Add a regression test with varying ρ and constant ω̃.
+- **R3 (F1 = 0 where k is clipped to 0):** accepted. TMR also gives F1 = tanh(0) = 0 wherever k = 0.
+
 ## References
 
 - F. R. Menter, “Two-Equation Eddy-Viscosity Turbulence Models for Engineering
