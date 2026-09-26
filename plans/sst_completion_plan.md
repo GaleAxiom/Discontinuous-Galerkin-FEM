@@ -1,0 +1,159 @@
+# k-omega SST completion plan (rev. 2)
+
+Status as of 2026-09-26, branch `SA` @ `7281199`. This plan follows the Wave 1 fixes (K1–K4, wall
+distance, decaying-turbulence verification) and the running `fix/sst-penalty-stability` work
+(per-equation penalty scaling and an SST stable-dt estimate). Gate numbers refer to
+`plans/komega_sst_dgfem_research.md`.
+
+Rev. 2 incorporates an independent review. That review checked the plan against the TMR pages,
+which now live at tmbwg.github.io/turbmodels/: sst.html and flatplate_sst.html. The rev. 1 claims
+that turned out wrong are corrected below, and the changes are marked **[rev2]**.
+
+## TMR SST reference facts (copy exactly; verified by the review against the TMR SST page)
+- **Constants:**
+  - σk1 = 0.85, σω1 = 0.5, β₁ = 0.075
+  - σk2 = 1.0, σω2 = 0.856, β₂ = 0.0828
+  - β\* = 0.09, κ = 0.41, a₁ = 0.31
+- **γ₁,₂ = β₁,₂/β\* − σω₁,₂ κ²/√β\***, which gives γ₁ ≈ 0.55317 and γ₂ ≈ 0.44035.
+  - The code currently rounds these to 5/9 and 0.44 (`sst_frozen_mean_model.hpp:80-81`).
+- **μt = ρa₁k / max(a₁ω, ΩF₂)**, with Ω = √(2WᵢⱼWᵢⱼ) (vorticity) and S = √(2SᵢⱼSᵢⱼ).
+- **CDkω = max(2ρσω₂ (1/ω) ∇k·∇ω, 10⁻²⁰).**
+- **Blending functions:**
+  - arg₁ = min[max(√k/(β\*ωd), 500ν/(d²ω)), 4ρσω₂k/(CDkω d²)], F₁ = tanh(arg₁⁴)
+  - arg₂ = max(2√k/(β\*ωd), 500ν/(d²ω)), F₂ = tanh(arg₂²)
+- **Production:**
+  - P = τᵢⱼ ∂uᵢ/∂xⱼ, with τᵢⱼ = μt(2Sᵢⱼ − ⅔∇·u δᵢⱼ) − ⅔ρk δᵢⱼ.
+  - The limiter is **min(P, 20β\*ρωk), applied only in the k equation**.
+  - The ω equation's production is (γ/νt)·P with the **unlimited** P.
+  - The code currently uses the SST-2003 form instead: 10β\*, and the limited P fed into ω (`sst_frozen_mean_model.cpp:91-98`). **Bug.**
+- **Wall:** k = 0 and ω_wall = 10·6ν/(β₁Δd₁²), where Δd₁ is the first-cell distance.
+- **Farfield (SST page):** U∞/L < ω∞ < 10U∞/L and 10⁻⁵U∞²/Re_L < k∞ < 0.1U∞²/Re_L, with μt∞/μ from 10⁻⁵ to 10⁻².
+  - The flat-plate case uses k∞ = 9e-9 a∞² and ω∞ = 1e-6 ρ∞a∞²/μ∞, which gives μt/μ = 0.009. That ω∞ lies outside the page's range, so values are specified per case.
+- **The flat-plate reference data is SST-Vm, not SST [rev2].** The TMR page says the results "were reported as SST-V solutions, but more properly … SST-Vm". That variant uses P = μt Ω² (vorticity production) and drops ⅔ρk.
+
+## Decisions (user-approved 2026-09-26; rev2 refinements marked)
+| # | Decision |
+|---|---|
+| D1 | **Default model: TMR "SST", exact** (constants and limiter as listed above). **[rev2]** Add a production-form switch, `{SST: exact τᵢⱼ∂uᵢ/∂xⱼ, SST-Vm: μtΩ²}`. The flat-plate comparison (W8) runs **SST-Vm**, because that is the variant TMR's reference data uses. The variant name goes into the spec header and into every output file. |
+| D2 | ρE excludes ρk. **[rev2]** The −⅔ρk δᵢⱼ term is dropped **from momentum and energy only**, which TMR explicitly allows. P keeps the −⅔μt(∇·u)² − ⅔ρk∇·u terms in SST mode, so the model remains "SST" rather than "SSTm". |
+| D3 | A free-stream helper that follows TMR guidance but **also accepts values specified per case**, such as the flat-plate ones. |
+| D4 | **Log-ω:** ρω̃ with ω̃ = ln ω, following Bassi et al. **[rev2]** Include Bassi's robustness pieces (see W4). Bassi used Wilcox k-ω, so the SST blending on top of log-ω is our own extension and gets its own test. |
+| D5 | No DNS runs. The channel is checked against an exact 1D reference of the *same* model, and against published Lee & Moser DNS data used as data only. |
+| D6 **[rev2]** | **Mesh-independent wall ω.** Define Δd₁ once, **proposal: Δd₁ = h⊥,wall/(p+1)**, or use a fixed physical ω_wall. The DG code and the 1D reference must use the same definition. Test: multiplying ω_wall by 10 changes cf by less than 0.5%. |
+| D7 **[rev2] OPEN — user to confirm** | **Negative-k policy.** Bassi's approach: use k̄ = max(k,0) in μt and in all sources, never reject the state, and report how often clipping happens. The current approach rejects states with k ≤ 0 through admissibility. **Recommendation: Bassi's approach** (clip only inside the closure, keep the conserved ρk untouched so conservation holds, count every activation). |
+
+## Waves
+The rules are the same as in Wave 1:
+- Each agent works in its own worktree.
+- Each fix gets a test that fails before it and passes after.
+- Every run is in the background with a 10-minute cap.
+- The long examples are never run.
+- VTK and PNG output goes to `output/verification/<case>/{before,after}/`, and the user checks it visually before the merge.
+- Commits use `--no-verify` after clang-format.
+
+**Parallel phase [rev2]:** Wave 2 and W3a touch different files, so they run in parallel.
+
+### Wave 2: SIPG conversion (`navier_stokes_weak_formulation.cpp`, `sst_coupled_residual.cpp` turbulent fluxes)
+- Add the Hartmann–Houston adjoint term, with a shared G/Gᵀ helper.
+- S3 adiabatic wall.
+- **[rev2]** An isothermal no-slip wall. The channel needs it (W6), and the laminar path should have it anyway.
+- An NS manufactured-solution convergence test at p = 1–3.
+
+### W3a: Model alignment (`sst_frozen_mean_model.*`, spec, helpers, frozen-mean solver; in parallel with W2)
+1. Match the constants and limiter to the TMR facts above:
+   - computed γ;
+   - `min(P, 20β*ρωk)` in the k equation only;
+   - unlimited P in the ω equation;
+   - exact P, including the ⅔ terms, in SST mode;
+   - the D1 switch for SST-Vm.
+   - Regression tests that pin each value, and one that triggers the limiter.
+2. D2: document the convention. Add a test that p and T are computed identically in the fluxes, the BCs and the VTK writer.
+3. D3 free-stream helper, plus a test.
+4. Face-trace admissibility in the frozen-mean solver (`sst_frozen_mean_solver.cpp` ~198). The D7 decision may make this item moot.
+5. Report clipping, limiter and step-fraction activations in the step-control stats.
+6. Re-run decaying turbulence (short, allowed). Its analytic solution does not change, because P = 0.
+
+### W3b: Boundary and penalty consistency (`sst_coupled_residual.cpp`; after W2 and the penalty fix)
+1. Make the boundary penalties match the laminar form:
+   - use the wall value for the no-slip ghost state (it currently doubles the jump);
+   - no energy penalty at outflow;
+   - no normal-velocity penalty at slip walls.
+2. h⊥ check: the SST penalty uses the wall-normal size h⊥ with (p+1)² scaling. Test on a graded mesh with aspect ratio ≥ 100 for coercivity and the MMS rate.
+- **[rev2]** The dedicated wall ω boundary condition moves from W3 to W4, so that a ρω version isn't built only to be thrown away.
+
+### W4: Log-ω, including the wall BC and realizability (one agent; spec first)
+1. **Spec derivation, written in `sst_model_specification.md` before any code:**
+   - the ω̃ equation, including the Γ|∇ω̃|² source term, and **which gradient** it uses (broken or lifted);
+   - production γρP/(μt e^{ω̃});
+   - cross-diffusion 2(1−F1)ρσω₂ e^{−ω̃} ∇k·∇ω̃;
+   - CDkω = max(2ρσω₂∇k·∇ω̃, 10⁻²⁰), with the floor in the original units;
+   - destruction β ρ e^{ω̃};
+   - **realizability:** ω̃_r = max(ω̃, ω̃_r0), the bound that keeps the modelled normal stresses non-negative and satisfies the Schwarz inequality. It is used in μt, in **every** source term, and in F1/F2;
+   - the D7 k̄ policy;
+   - the wall BC with the D6 Δd₁.
+2. Convert `SSTStateLayout` (ρω → ρω̃) and every consumer: the evaluator, residual, boundaries, admissibility, the point-implicit Jacobian, and the K1 finite-difference Jacobian test.
+3. Re-verify against the pre-W4 results:
+   - decaying turbulence (still ~1e-6 at order 3);
+   - the frozen-mean MMS tests;
+   - the zero-μt limit;
+   - wall distance and outflow;
+   - **[rev2]** **equivalence:** the log-ω and ρω versions give the same answer on a case both can handle. Keep the old path behind a flag until this passes.
+4. **[rev2]** Near-wall exact solution ω = 6ν/(β₁(y+y₀)²), with y₀ set by the finite wall value (k→0, 1D). Note that ∇ω̃ ≈ −2/y still has a steep gradient near the wall. Test the rate on a coarse graded mesh.
+5. An SST-blending test on top of log-ω: F1 transitions correctly across a shear layer.
+
+### W5: Implicit solver for the 6-variable system [rev2 rescoped]
+- **Already generic:**
+  - the variable count comes from the state (`implicit_euler_newton_base.cpp:20`);
+  - `ctx.max_physical_step` and `limiter_func` are used (`:79`, `:110`);
+  - `sst_coupled_solver.cpp:96-120` already builds a StepContext.
+- **Real work:**
+  - extract the adjacency, coloring and retry logic from `CompressibleDGSolverBase` (`dg_solver.hpp:261`, `:415`) into something shared;
+  - handle the cost: the coloured finite-difference Jacobian needs about 9 basis functions × 6 variables × ~25 colours ≈ **1350 residual evaluations per Jacobian** at p=2.
+- **Channel:** Newton with a direct KLU2 solve and a pseudo-transient CFL ramp, starting from the W2 stable-dt estimate.
+- **Flat plate:** reuse the Jacobian across pseudo-time steps, and use an ILU preconditioner from Ifpack2 (already a dependency); block-Jacobi will be weak on stretched RANS meshes.
+- **One working implicit path is enough.** Agreement between JFNK and Newton is optional.
+- Normalised per-equation residuals and a steady-state stop criterion; this also fixes the pipe example.
+
+### W6: Channel (after W5; two agents)
+- **Agent B (Python, can start after W3a):**
+  - `tools/sst_channel_1d.py`, a 1D fully developed channel with the same model: D1 in SST mode, D2, D6, and log-ω once W4 lands (the solution is the same whichever variable is solved).
+  - A very fine or Chebyshev grid is enough, so no Richardson extrapolation **[rev2]**.
+  - **Verify the reference itself:** an MMS on the 1D BVP, and log-law κ and B.
+  - Restore the Lee & Moser profiles from `git show 952da26^:...` into `data/reference/`.
+- **Agent A (C++):** a body-forced periodic SST channel driver, `examples/turbulence/sst_channel.cpp` with a YAML config.
+  - **[rev2]** Isothermal walls, the body-force work f·u in the energy equation, and a bulk Mach number of 0.1–0.2. Otherwise there is no steady state: the flow would heat up forever.
+  - Re_τ ∈ {180, 550} on a 1-element strip at p = 2, with the **first element at y⁺ ≈ 2–4 [rev2]** (y⁺₁ < 1 per element isn't needed at p=2).
+  - **Start from the interpolated 1D reference solution [rev2].** An explicit run would need about 10⁶ steps, so it is implicit only.
+  - Post-processing: y⁺, u⁺(y⁺), cf/τ_w, bulk velocity.
+- **Checks:**
+  - **[rev2]** Total shear stress = τ_w(1 − y/δ). This is exact and costs nothing.
+  - Profiles and τ_w against the 1D reference, with h/p convergence of **cf and τ_w**.
+  - The log law.
+  - Global conservation.
+  - Against DNS: report the usual SST-level agreement only; don't assert it.
+- Plot: `output/verification/sst_channel/profiles.png`.
+
+### W7: Remaining MMS gates (trimmed; in parallel with W5/W6)
+- Gate 3: MMS for k alone and for ω̃ alone.
+- Gate 5: MMS for all six variables (after Eça et al.), global conservation on a periodic mesh, and the multi-element μt→0 limit.
+- **Deferred [rev2]:** Gate 2 coefficient-jump SIPG, and Gate 6, which is documentation only and is folded into W5.
+
+### W8: TMR flat plate, SST-Vm (after W5 and W6)
+- **Wall distance [rev2]:** analytic, |y| for x > 0 and √(x²+y²) upstream of the leading edge, or brute force computed once. **No kd-tree.**
+- **Grid levels [rev2]:** TMR 35×25 (816 cells) and 69×49 (3264 cells) at p = 1–2; 137×97 at p = 1 only with restarts.
+- Restart files are needed, so that each run stays at 10 minutes or less.
+- Compare cf(x) and u⁺ at x = 0.97 against the TMR SST-Vm CFL3D/FUN3D results, plus the grid-convergence order of cf.
+
+### Later
+- Bump-in-channel.
+- Backward-facing step or NASA hump.
+- MPI.
+
+## Order [rev2]
+```
+penalty fix (running) ─┐
+Wave 2 ────────────────┼─> W3b ─> W4 (log-ω + wall BC + realizability) ─> W5 ─> W6-A ─> W8
+W3a (parallel to W2) ──┘                     └─> W7 (parallel to W5/W6)
+W6-B (Python 1D reference): may start after W3a
+```
+`sst_coupled_residual.cpp` is edited by the penalty fix, W2, W3b, W4 and W5, which must therefore run strictly in sequence.
