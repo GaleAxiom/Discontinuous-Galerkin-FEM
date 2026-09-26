@@ -300,3 +300,71 @@ TEST(NavierStokesSIPGTest, HeatConductionManufacturedSolutionConverges) {
     EXPECT_GT(rate_p1, 1.7);
     EXPECT_GT(rate_p2, 2.5);
 }
+
+// Interior penalty in the Hartmann--Houston form C_IP (p+1)^2/h {G(U)} [U] (x) n . n rather than a
+// scalar sigma [U] on every conserved component. A jump purely along the entropy/density
+// direction delta U ~ U (same velocity and temperature on both sides, different density) lies in
+// the null space of the viscous flux Jacobian G: it carries no viscous flux, so the viscous face
+// terms must not act on it (it is controlled by the upwind inviscid flux). The scalar penalty
+// acted on it with strength sigma0 mu (p+1)^2/h, which for mu = O(1) turned the density
+// equation into a continuous-Galerkin-like convection problem (checkerboard density error,
+// p = 2 velocity rate ~1.9 in the box MMS at mu = 1).
+TEST(NavierStokesSIPGTest, ViscousFaceTermsIgnoreEntropyDirectionJump) {
+    const double gamma = 1.4;
+    auto mesh = make_unit_square_quad_mesh(2, 0.0);
+    mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 2), 4);
+    auto space = mesh->get_dg_space();
+    const int n_basis = space->get_basis()->get_n_basis();
+    const NavierStokesWeakFormulation form(gamma, 1.0, 0.72, 5.0);
+    const Vec4 U_L = primitive_to_conserved(Vec4{1.0, 0.4, -0.2, 0.8}, gamma);
+    const Vec4 U_R = 1.05 * U_L;  // rho scaled by 1.05, same u, v and T
+    const auto& face = mesh->get_interior_faces().front();
+    DView2 c_L("cL", n_basis, 4);
+    DView2 c_R("cR", n_basis, 4);
+    for (int v = 0; v < 4; ++v) {
+        c_L(0, v) = U_L[v];
+        c_R(0, v) = U_R[v];
+    }
+    auto [R_L, R_R] = form.viscous_interior_face_residual(
+        face.elem_L, face.elem_R, c_L, c_R, mesh->get_element_face_data(face.elem_L, face.face_L),
+        mesh->get_element_face_data(face.elem_R, face.face_R), space, face.permutation);
+    for (int i = 0; i < n_basis; ++i) {
+        for (int v = 0; v < 4; ++v) {
+            EXPECT_NEAR(R_L(i, v), 0.0, 1.0e-12) << "L basis " << i << " var " << v;
+            EXPECT_NEAR(R_R(i, v), 0.0, 1.0e-12) << "R basis " << i << " var " << v;
+        }
+    }
+    // A velocity jump is penalised (the penalty acts on the viscous directions).
+    DView2 c_R2("cR2", n_basis, 4);
+    const Vec4 U_R2 = primitive_to_conserved(Vec4{1.0, 0.5, -0.2, 0.8}, gamma);
+    for (int v = 0; v < 4; ++v) {
+        c_R2(0, v) = U_R2[v];
+    }
+    auto [R_L2, R_R2] = form.viscous_interior_face_residual(
+        face.elem_L, face.elem_R, c_L, c_R2, mesh->get_element_face_data(face.elem_L, face.face_L),
+        mesh->get_element_face_data(face.elem_R, face.face_R), space, face.permutation);
+    EXPECT_GT(std::abs(R_L2(0, 1)), 1.0e-3);
+}
+
+// Diffusion-dominated box MMS (mu = 1, Re ~ 0.5): SIPG must give the optimal p + 1 for the
+// viscous variables at even p. The velocity error excludes the inviscidly transported
+// entropy/density mode (see NSManufacturedResult::l2_error_velocity). With the scalar
+// conserved-jump penalty the p = 2 velocity rate was ~1.9 on n = 6..12.
+TEST(NavierStokesSIPGTest, DiffusionDominatedBoxVelocityRateIsOptimalAtP2) {
+    NSManufacturedOptions opts;
+    opts.family = NSManufacturedFamily::Box;
+    opts.order = 2;
+    opts.mu = 1.0;
+    opts.cells_per_side = 6;
+    const NSManufacturedResult coarse = run_ns_manufactured_solution(opts);
+    opts.cells_per_side = 12;
+    const NSManufacturedResult fine = run_ns_manufactured_solution(opts);
+    EXPECT_TRUE(coarse.converged) << coarse.failure;
+    EXPECT_TRUE(fine.converged) << fine.failure;
+    const double rate_velocity =
+        std::log(coarse.l2_error_velocity / fine.l2_error_velocity) / std::log(2.0);
+    const double rate_temperature =
+        std::log(coarse.l2_error_temperature / fine.l2_error_temperature) / std::log(2.0);
+    EXPECT_GT(rate_velocity, 2.75);
+    EXPECT_GT(rate_temperature, 2.75);
+}

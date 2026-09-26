@@ -25,8 +25,11 @@ using GradUDyn = std::vector<Vec2>;
  * @brief Navier-Stokes weak formulation with laminar viscous fluxes, symmetric interior penalty
  * (SIPG) discretisation of Hartmann & Houston (J. Comput. Phys. 227, 2008): consistency flux
  * average, adjoint-consistency term -theta <{G^T grad v} : [U]> (dgfem/weak_forms/
- * sipg_adjoint.hpp) and a scalar interior penalty sigma0 mu (p+1)^2 / h_perp on the conserved
- * jump.
+ * sipg_adjoint.hpp) and the Hartmann--Houston interior penalty sigma0 (p+1)^2 / h_perp
+ * {G(U)} [U] (x) n . n (the conserved jump weighted by the viscous flux Jacobian, so the
+ * continuity equation and the entropy/density direction are not penalised).
+ * compute_penalty_parameter() returns sigma0 mu (p+1)^2 / h; the G-weighted penalty uses it
+ * divided by mu.
  */
 class NavierStokesWeakFormulation : public EulerWeakFormulation {
 public:

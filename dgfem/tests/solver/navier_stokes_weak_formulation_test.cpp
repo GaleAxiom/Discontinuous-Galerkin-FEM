@@ -751,9 +751,6 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowBoundaryFaceResidualMatchesAnalyt
                     break;
                 }
             }
-            Vec4 penalty = sigma * (U_bc - U_L_q);
-            // Same overall sign fix as the interior-face version above.
-            Vec4 Fn = (Fv_L * normal[0] + Gv_L * normal[1]) + penalty;
             // SIPG adjoint term: + G^T(U_bc) grad(phi_i) : ((U_L - U_bc) (x) n), i.e. the
             // viscous flux of the gradient-shaped jump (U_L - U_bc) (x) n at the boundary state,
             // dotted with the test gradient. (P1 cannot represent the quadratic energy exactly,
@@ -761,6 +758,10 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowBoundaryFaceResidualMatchesAnalyt
             const Vec4 jump = U_L_q - U_bc;
             GradU4 jump_n{jump[0] * normal, jump[1] * normal, jump[2] * normal, jump[3] * normal};
             auto [FJ, GJ] = flux(U_bc, jump_n);
+            // Hartmann--Houston penalty (sigma / mu) G(U_bc)((U_bc - U_L) (x) n) . n.
+            Vec4 penalty = (-sigma / mu) * (FJ * normal[0] + GJ * normal[1]);
+            // Same overall sign fix as the interior-face version above.
+            Vec4 Fn = (Fv_L * normal[0] + Gv_L * normal[1]) + penalty;
 
             for (int i = 0; i < n_face_basis; ++i) {
                 const Vec2 grad_phi_i = row2(grad_phi, q * n_basis + i);
@@ -882,9 +883,6 @@ TEST(NavierStokesWeakFormulationTest,
                                                                   face.bc_euler, space);
         double face_length = face_data.length(0, 0);
         double sigma = weak_form->compute_penalty_parameter(space->get_order(), face_length);
-        double expected_penalty3 = sigma * (E_target - U3_interior);
-        ASSERT_NE(expected_penalty3, 0.0) << "test must exercise a genuinely nonzero target";
-
         const DView2& weights = face_data.weights;
         const DView2& phi = face_data.phi;
         const Vec2 normal = to_vec2(face_data.normal);
@@ -894,6 +892,11 @@ TEST(NavierStokesWeakFormulationTest,
         const double kappa = mu * gamma / (prandtl * (gamma - 1.0));
         const double adjoint_coefficient =
             kappa * (gamma - 1.0) * (U3_interior - E_target) / (rho_bc * gas_constant);
+        // Hartmann--Houston penalty (sigma / mu) G(U_bc)((U_bc - U_L) (x) n) . n: the same
+        // heat-conduction flux of the jump, with the opposite sign, i.e.
+        // (sigma / mu) kappa (gamma - 1) (E_target - U3_L) / (rho R).
+        const double expected_penalty3 = -(sigma / mu) * adjoint_coefficient;
+        ASSERT_NE(expected_penalty3, 0.0) << "test must exercise a genuinely nonzero target";
         int n_quad = static_cast<int>(weights.extent(0));
         for (int i = 0; i < n_basis; ++i) {
             double expected = 0.0;
@@ -916,7 +919,7 @@ TEST(NavierStokesWeakFormulationTest,
     // gradient everywhere) hitting a stationary NO_SLIP_WALL isolates the two terms cleanly:
     // consistency (Fv.n, proportional to du/dy) must be EXACTLY zero (no shear anywhere in a
     // spatially uniform field), while the penalty term is a simple, fully hand-computable
-    // sigma*(0 - rho*u0) (the wall BC's zero velocity minus the interior's rho*u0).
+    // G-weighted penalty of the wall-state velocity jump -u0 (see below).
     const double gamma = 1.4;
     const double mu = 1.0e-3, prandtl = 0.72, sigma0 = 5.0;
     const double rho0 = 1.0, u0 = 0.5, p0 = 1.0;
@@ -948,7 +951,11 @@ TEST(NavierStokesWeakFormulationTest,
 
         double face_length = face_data.length(0, 0);
         double sigma = weak_form->compute_penalty_parameter(space->get_order(), face_length);
-        double expected_penalty = sigma * (0.0 - rho0 * u0);
+        // Hartmann--Houston penalty (sigma / mu) G(U_wall)((U_wall - U_L) (x) n) . n, x-momentum
+        // row: the wall-state velocity jump is -u0 (density does not jump), so
+        // tau(jump) . n = -mu u0 (1 + n_x^2 / 3) (the 4/3 on the normal-normal component).
+        const Vec2 normal = to_vec2(face_data.normal);
+        double expected_penalty = -sigma * u0 * (1.0 + normal[0] * normal[0] / 3.0);
         EXPECT_NEAR(penalty_flux, expected_penalty, 1e-10);
         // Sign check per independent review: a moving interior fluid dragged to rest at the
         // wall must show a NEGATIVE (outward-draining) momentum flux here, not merely a nonzero

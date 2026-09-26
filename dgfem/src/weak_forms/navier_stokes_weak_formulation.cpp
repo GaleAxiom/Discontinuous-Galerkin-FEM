@@ -305,10 +305,20 @@ std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_re
         // alongside the heat-flux sign error in compute_viscous_fluxes.
         DynVec flux_avg = 0.5 * ((Fv_L + Fv_R) * normal[0] + (Gv_L + Gv_R) * normal[1]);
 
-        DynVec penalty(n_vars);
-        for (int v = 0; v < 4; ++v) {
-            penalty[v] = sigma * (U_R_q[v] - U_L_q[v]);
-        }
+        // Hartmann--Houston interior penalty C_IP (p+1)^2/h {G(U)} [U] (x) n . n: the jump is
+        // weighted by the viscous flux Jacobian itself (G(U)(J (x) n) = F(U, J (x) n)), not a
+        // scalar on every conserved component. Each equation is then penalised with its own
+        // diffusivity (mu/rho for momentum, gamma mu/(Pr rho) for energy), and nothing acts on
+        // the continuity equation or on a jump along G's null space (the entropy/density
+        // direction U -> (1+eps) U), which has no viscous flux and is left to the upwind
+        // inviscid flux. The former scalar sigma [U] acted on the density jump with strength
+        // sigma0 mu (p+1)^2/h: for mu = O(1) that forced a continuous-Galerkin-like density
+        // (checkerboard error, suboptimal rates in the box MMS). sigma / mu is C_IP (p+1)^2/h.
+        const GradUDyn jump_n = jump_gradient(U_L_q - U_R_q, normal);
+        const auto [GJ_L_x, GJ_L_y] = compute_viscous_fluxes(elem_L, U_L_q, jump_n);
+        const auto [GJ_R_x, GJ_R_y] = compute_viscous_fluxes(elem_R, U_R_q, jump_n);
+        const DynVec penalty =
+            (-0.5 * sigma / mu_) * ((GJ_L_x + GJ_R_x) * normal[0] + (GJ_L_y + GJ_R_y) * normal[1]);
         // The overall equation has dU/dt = +div(F_visc) (opposite sign from the inviscid
         // dU/dt = -div(F_inv)), so unlike the Euler interior_face_residual's "R_L -= H, R_R +=
         // H" convention, the viscous face term needs the OPPOSITE overall sign: R_L += H_visc,
@@ -337,9 +347,6 @@ std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_re
         // face bilinear form symmetric for a constant-coefficient operator (the property that
         // gives adjoint consistency and optimal L2 rates for every p).
         if (theta_ != 0.0) {
-            const GradUDyn jump_n = jump_gradient(U_L_q - U_R_q, normal);
-            const auto [GJ_L_x, GJ_L_y] = compute_viscous_fluxes(elem_L, U_L_q, jump_n);
-            const auto [GJ_R_x, GJ_R_y] = compute_viscous_fluxes(elem_R, U_R_q, jump_n);
             add_adjoint_consistency_term(R_face_L, grad_phi_L, q, n_basis, 0.5 * theta_ * w_q,
                                          GJ_L_x, GJ_L_y, 0, n_vars);
             add_adjoint_consistency_term(R_face_R, grad_phi_R, qR, n_basis, 0.5 * theta_ * w_q,
@@ -396,14 +403,12 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
             viscous_boundary_state(U_L_q, row2(quad_points, q), bc);
         const DynVec& U_bc = boundary.state;
 
-        DynVec penalty(n_vars);
-        for (int v = 0; v < 4; ++v) {
-            penalty[v] = sigma * (U_bc[v] - U_L_q[v]);
-        }
-        if (boundary.no_slip_wall) {
-            // Density has no diffusive/viscous term at all in the compressible NS equations.
-            penalty[0] = 0.0;
-        }
+        // Same Hartmann--Houston penalty as the interior faces, with G at the boundary state
+        // (and without the heat flux at an adiabatic wall): C_IP (p+1)^2/h G(U_b)(U_b - U_L)
+        // (x) n . n. The continuity row is identically zero (density has no viscous flux).
+        const GradUDyn jump_n = jump_gradient(U_L_q - U_bc, normal);
+        const auto [GJ_x, GJ_y] = compute_viscous_fluxes(elem_id, U_bc, jump_n, boundary.heat_flux);
+        DynVec penalty = (-sigma / mu_) * (GJ_x * normal[0] + GJ_y * normal[1]);
         if (!boundary.heat_flux) {
             // Adiabatic wall: zero heat flux is a Neumann condition, not a Dirichlet-fixed
             // energy/temperature value -- no energy penalty.
@@ -438,9 +443,6 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
         // same G as the boundary flux (no heat flux at an adiabatic wall). Density never enters
         // the jump at a no-slip wall (U_bc keeps the interior density).
         if (theta_ != 0.0) {
-            const GradUDyn jump_n = jump_gradient(U_L_q - U_bc, normal);
-            const auto [GJ_x, GJ_y] =
-                compute_viscous_fluxes(elem_id, U_bc, jump_n, boundary.heat_flux);
             add_adjoint_consistency_term(R_face, grad_phi, q, n_basis, theta_ * w_q, GJ_x, GJ_y, 0,
                                          n_vars);
         }
@@ -496,7 +498,10 @@ std::pair<double, double> NavierStokesWeakFormulation::compute_wall_momentum_flu
             compute_viscous_fluxes(elem_id, boundary.state, grad_UL, boundary.heat_flux);
 
         double consistency = Fv_wall[1] * normal[0] + Gv_wall[1] * normal[1];
-        double penalty = sigma * (boundary.state[1] - U_L_q[1]);
+        const auto [GJ_x, GJ_y] = compute_viscous_fluxes(
+            elem_id, boundary.state, jump_gradient(U_L_q - boundary.state, normal),
+            boundary.heat_flux);
+        double penalty = (-sigma / mu_) * (GJ_x[1] * normal[0] + GJ_y[1] * normal[1]);
 
         double w_q = weights(q, 0) * face_length * 0.5;
         sum_consistency += w_q * consistency;
