@@ -8,6 +8,7 @@
 #include "dgfem/solver/dg_residual_operator.hpp"
 #include "dgfem/turbulence/sst_boundary.hpp"
 #include "dgfem/turbulence/sst_frozen_mean_model.hpp"
+#include "dgfem/turbulence/sst_state_layout.hpp"
 #include "dgfem/weak_forms/navier_stokes_weak_formulation.hpp"
 
 #include <atomic>
@@ -15,6 +16,14 @@
 #include <memory>
 
 namespace dgfem {
+
+/**
+ * Gradient used in the log-omega source Gamma_omega |grad log_omega|^2 (spec L2, decision O1):
+ * the broken element gradient, or the BR2 globally lifted gradient grad_h lw + sum_f r_f([lw])
+ * with r_f from the SIPG trace average (Dirichlet data on boundary faces, none on flux faces).
+ * The lifted form needs neighbour traces, so it is computed in prepare_residual().
+ */
+enum class SSTLogOmegaGradientSource { BROKEN, BR2_LIFTED };
 
 /**
  * @brief U6 residual operator that keeps the existing four-state path independent.
@@ -26,6 +35,14 @@ namespace dgfem {
  * Hartmann--Houston adjoint term via dgfem/weak_forms/sipg_adjoint.hpp, per-equation penalty),
  * with mu_t frozen at each trace, and the laminar boundary state
  * (NavierStokesWeakFormulation::viscous_boundary_state) on boundary faces.
+ *
+ * Column 5 is rho*omega or, with SSTOmegaVariable::RHO_LOG_OMEGA (W4, decision D4, spec
+ * "Log-omega formulation"), rho*log_omega with log_omega = ln(omega/omega_ref): the same
+ * conservative advection (continuity mass flux x upwinded scalar, R1) and SIPG diffusion
+ * Gamma_omega grad(log_omega) on the primitive log_omega, plus the sources of
+ * SSTFrozenMeanModel::evaluate_log_omega (including Gamma_omega |grad log_omega|^2 with the broken
+ * gradient and the realizability limiter). Boundary omega data stay physical omega and are
+ * converted with ln(omega/omega_ref); Neumann/Robin data are log_omega-flux data (spec L6).
  */
 class SSTCoupledResidualOperator final : public DGResidualOperator {
 public:
@@ -52,9 +69,27 @@ public:
                                double penalty_prefactor = 5.0, WallDistanceField wall_distance = {},
                                SSTBoundaryProvider boundary_provider = {},
                                double turbulent_flux_scale = 1.0,
-                               double wall_distance_floor = kDefaultWallDistanceFloor);
+                               double wall_distance_floor = kDefaultWallDistanceFloor,
+                               SSTOmegaVariable omega_variable = kDefaultSSTOmegaVariable,
+                               double omega_ref = 1.0);
 
     [[nodiscard]] int get_n_vars() const noexcept override { return 6; }
+
+    /**
+     * Log path with BR2_LIFTED: computes the per-element lifting of the log_omega trace jumps for
+     * the Gamma_omega |grad log_omega|^2 source (DGResidualAssembler calls this before every
+     * assembly). volume_residual then requires a prepared, matching state and throws otherwise.
+     * No-op on the rho*omega path and for BROKEN.
+     */
+    void prepare_residual(const std::vector<DView2>& state, const DGMesh& mesh) const override;
+
+    [[nodiscard]] SSTLogOmegaGradientSource log_omega_gradient_source() const noexcept {
+        return gradient_source_;
+    }
+    void set_log_omega_gradient_source(SSTLogOmegaGradientSource source) {
+        gradient_source_ = source;
+        lift_.clear();
+    }
 
     /** Closure used for mu_t and the sources (W3a: SST or SST-Vm production form, D1). */
     [[nodiscard]] const SSTFrozenMeanModel& model() const noexcept { return model_; }
@@ -82,6 +117,11 @@ public:
     [[nodiscard]] double penalty_prefactor() const noexcept { return penalty_prefactor_; }
     [[nodiscard]] double turbulent_flux_scale() const noexcept { return turbulent_flux_scale_; }
     [[nodiscard]] double wall_distance_floor() const noexcept { return wall_distance_floor_; }
+    /** Meaning of column 5 and the log reference omega_ref (reported in every output). */
+    [[nodiscard]] SSTOmegaVariable omega_variable() const noexcept { return omega_variable_; }
+    [[nodiscard]] double omega_ref() const noexcept { return omega_ref_; }
+    /** Column-5 value of a physical omega: omega, or ln(omega/omega_ref). */
+    [[nodiscard]] double transported_omega(double omega) const;
     /** Number of closure evaluations (volume and face points) at which the floor was applied. */
     [[nodiscard]] long wall_distance_floor_activations() const noexcept {
         return wall_distance_floor_activations_->load(std::memory_order_relaxed);
@@ -92,7 +132,9 @@ public:
      *
      * Production and cross-diffusion remain explicit. The returned entries are non-positive
      * estimates for the pointwise k and omega destruction derivatives in variables 4 and 5;
-     * mean-flow entries are zero.
+     * mean-flow entries are zero. rho*omega path: -beta* omega and -2 beta omega. Log path (spec
+     * L8, decisions O6/O7): the exact destruction derivatives at frozen rho and F1,
+     * -beta* omega_r 1[k > 0] and -beta omega_r 1[realizability limiter inactive].
      */
     [[nodiscard]] DynVec source_jacobian_diag(int elem_id, const DView2& state,
                                               const ElementData& elem_data,
@@ -111,7 +153,8 @@ public:
      *                            gamma (mu/Pr + s mu_t/Pr_t)/rho,            energy (thermal)
      *                            (mu + sigma_k mu_t)/rho, (mu + sigma_omega mu_t)/rho )  k, omega
      *              (s = turbulent_flux_scale; the k/omega diffusivities always use mu_t)
-     *   source     max(beta* omega, 2 beta omega)   (destruction Jacobian magnitudes)
+     *   source     max(beta* omega, 2 beta omega)   (destruction Jacobian magnitudes; on the
+     *              log path max(beta* omega_r, beta omega_r), spec L8)
      *
      * rate = advective + viscous + source. h_elem is the element size used by the caller (the
      * shortest vertex-to-vertex distance, as in CompressibleDGSolverBase).
@@ -125,8 +168,12 @@ private:
     struct PointData;
     struct TurbulentFlux;
 
+    /** lifted_grad_phi5 (log path only): gradient used in Gamma_omega |grad lw|^2 instead of the
+     *  broken one (BR2_LIFTED, volume points). */
     [[nodiscard]] PointData evaluate_point(const DynVec& state, const GradUDyn& gradient,
-                                           const Vec2& x) const;
+                                           const Vec2& x,
+                                           const Vec2* lifted_grad_phi5 = nullptr) const;
+    [[nodiscard]] bool uses_lifted_gradient() const noexcept;
     [[nodiscard]] double floored_wall_distance(const Vec2& x) const;
     [[nodiscard]] TurbulentFlux turbulent_flux(const PointData& point) const;
     /** Turbulent stress/heat flux with mu_t frozen at `point` and the given mean-flow velocity
@@ -151,10 +198,21 @@ private:
     WallDistanceField wall_distance_;
     SSTBoundaryProvider boundary_provider_;
     double wall_distance_floor_;
+    SSTOmegaVariable omega_variable_;
+    double omega_ref_;
     std::shared_ptr<std::atomic<long>> wall_distance_floor_activations_ =
         std::make_shared<std::atomic<long>>(0);
     NavierStokesWeakFormulation laminar_form_;
     SSTFrozenMeanModel model_;
+    SSTLogOmegaGradientSource gradient_source_ = SSTLogOmegaGradientSource::BR2_LIFTED;
+    /// prepare_residual cache: per element the lifting coefficients (n_basis x 2) and the
+    /// (rho, rho lw) coefficients they were computed from (n_basis x 2), and mass inverses.
+    struct LiftCache {
+        DView2 lift;
+        DView2 snapshot;
+    };
+    mutable std::vector<LiftCache> lift_;
+    mutable std::vector<DView2> mass_inverse_;
 };
 
 }  // namespace dgfem

@@ -18,6 +18,14 @@ using namespace dgfem;
 
 namespace {
 
+// W4: the default omega variable is the log path; these tests (except the log-path one) check
+// the retained rho*omega semantics (omega floor and margin), so they pin RHO_OMEGA.
+SSTAdmissibilityOptions rho_omega_options() {
+    SSTAdmissibilityOptions options;
+    options.omega_variable = SSTOmegaVariable::RHO_OMEGA;
+    return options;
+}
+
 std::shared_ptr<DGMesh> make_mesh(int order = 1) {
     try {
         gmsh::clear();
@@ -47,7 +55,7 @@ std::vector<DView2> constant_state(const std::shared_ptr<DGMesh>& mesh, double d
 TEST(SSTAdmissibilityTest, InspectsAllQuadraturePointsAndReportsMinima) {
     auto mesh = make_mesh(2);
     const auto state = constant_state(mesh);
-    const auto report = SSTAdmissibility::inspect(state, mesh->get_dg_space());
+    const auto report = SSTAdmissibility::inspect(state, mesh->get_dg_space(), rho_omega_options());
 
     EXPECT_TRUE(report.admissible);
     EXPECT_EQ(report.first_invalid_element, -1);
@@ -64,16 +72,17 @@ TEST(SSTAdmissibilityTest, DetectsInvalidReconstructedQuadratureState) {
     const int n_basis = mesh->get_dg_space()->get_basis()->get_n_basis();
     ASSERT_GT(n_basis, 1);
 
-    // The modal coefficients themselves contain no negative rho*k entry at coefficient 0, but the
-    // higher mode creates a negative reconstructed value at at least one volume quadrature point.
-    state[0](1, SSTStateLayout::DENSITY_K) = -0.10;
-    const auto report = inspect(state, mesh->get_dg_space());
+    // The modal coefficients themselves contain no negative rho*omega entry at coefficient 0, but
+    // the higher mode creates a negative reconstructed value at at least one volume quadrature
+    // point. (D7: a negative k is no longer inadmissible, so omega carries this check.)
+    state[0](1, SSTStateLayout::DENSITY_OMEGA) = -5.0;
+    const auto report = inspect(state, mesh->get_dg_space(), rho_omega_options());
 
     EXPECT_FALSE(report.admissible);
     EXPECT_EQ(report.first_invalid_element, 0);
     EXPECT_GE(report.first_invalid_quadrature_point, 0);
-    EXPECT_EQ(report.first_failure, SSTAdmissibilityFailure::TURBULENT_KINETIC_ENERGY);
-    EXPECT_LT(report.min_turbulent_kinetic_energy, 0.0);
+    EXPECT_EQ(report.first_failure, SSTAdmissibilityFailure::SPECIFIC_DISSIPATION_RATE);
+    EXPECT_LT(report.min_specific_dissipation_rate, 0.0);
 }
 
 TEST(SSTAdmissibilityTest, RejectsNonFiniteStateInReleaseSafePath) {
@@ -81,7 +90,7 @@ TEST(SSTAdmissibilityTest, RejectsNonFiniteStateInReleaseSafePath) {
     auto state = constant_state(mesh);
     state[0](0, SSTStateLayout::DENSITY_OMEGA) = std::numeric_limits<double>::quiet_NaN();
 
-    const auto report = SSTAdmissibility::inspect(state, mesh->get_dg_space());
+    const auto report = SSTAdmissibility::inspect(state, mesh->get_dg_space(), rho_omega_options());
     EXPECT_FALSE(report.admissible);
     EXPECT_EQ(report.first_failure, SSTAdmissibilityFailure::NONFINITE_STATE);
 }
@@ -90,9 +99,10 @@ TEST(SSTAdmissibilityTest, ComputesAConservativeStepFraction) {
     auto mesh = make_mesh();
     auto state = constant_state(mesh);
     auto delta = constant_state(mesh, 0.04, 2.0);
-    delta[0](0, SSTStateLayout::DENSITY_K) = -0.08;
+    delta[0](0, SSTStateLayout::DENSITY_OMEGA) = -4.0;
 
-    const double alpha = SSTAdmissibility::max_admissible_step(state, delta, mesh->get_dg_space());
+    const double alpha = SSTAdmissibility::max_admissible_step(state, delta, mesh->get_dg_space(),
+                                                               rho_omega_options());
     EXPECT_GT(alpha, 0.0);
     EXPECT_LT(alpha, 1.0);
 
@@ -100,9 +110,9 @@ TEST(SSTAdmissibilityTest, ComputesAConservativeStepFraction) {
     for (int variable = 0; variable < SSTStateLayout::N_VARIABLES; ++variable) {
         trial[0](0, variable) += alpha * delta[0](0, variable);
     }
-    const auto report = SSTAdmissibility::inspect(trial, mesh->get_dg_space());
+    const auto report = SSTAdmissibility::inspect(trial, mesh->get_dg_space(), rho_omega_options());
     EXPECT_TRUE(report.admissible);
-    EXPECT_GE(report.min_turbulent_kinetic_energy, 0.5 * 0.04);
+    EXPECT_GE(report.min_specific_dissipation_rate, 0.5 * 2.0 * (1.0 - 1.0e-12));
 }
 
 TEST(SSTAdmissibilityTest, ValidatesOptionsAndCoefficientDimensions) {
@@ -140,9 +150,10 @@ std::pair<double, double> volume_and_face_minimum(const std::shared_ptr<DGSpace>
 
 }  // namespace
 
-// K4: the coupled residual evaluates k/omega at face quadrature traces and throws on a
-// non-positive trace, so admissibility must include those traces. The linear mode below is
-// positive at every volume quadrature point but negative at the face x = -1.
+// K4: the coupled residual evaluates omega at face quadrature traces and throws on a
+// non-positive trace (D7: k only has to be finite, so omega carries the check), so admissibility
+// must include those traces. The linear mode below is positive at every volume quadrature point but
+// negative at the face x = -1.
 TEST(SSTAdmissibilityTest, RejectsStateThatIsAdmissibleInVolumeButNegativeAtAFaceTrace) {
     auto mesh = make_mesh(1);
     const auto space = mesh->get_dg_space();
@@ -151,30 +162,81 @@ TEST(SSTAdmissibilityTest, RejectsStateThatIsAdmissibleInVolumeButNegativeAtAFac
     ASSERT_LT(face_min, volume_min);
     ASSERT_LT(volume_min, 0.0);
 
-    const double mean_k = 0.04;
-    const double slope = 2.0 * mean_k / (std::abs(volume_min) + std::abs(face_min));
-    auto state = constant_state(mesh, mean_k);
-    state[0](kLinearMode, SSTStateLayout::DENSITY_K) = slope;
-    ASSERT_GT(mean_k + slope * volume_min, 0.0);
-    ASSERT_LT(mean_k + slope * face_min, 0.0);
+    const double mean_omega = 2.0;
+    const double slope = 2.0 * mean_omega / (std::abs(volume_min) + std::abs(face_min));
+    auto state = constant_state(mesh, 0.04, mean_omega);
+    state[0](kLinearMode, SSTStateLayout::DENSITY_OMEGA) = slope;
+    ASSERT_GT(mean_omega + slope * volume_min, 0.0);
+    ASSERT_LT(mean_omega + slope * face_min, 0.0);
 
-    const auto report = SSTAdmissibility::inspect(state, space);
+    const auto report = SSTAdmissibility::inspect(state, space, rho_omega_options());
     EXPECT_FALSE(report.admissible);
-    EXPECT_EQ(report.first_failure, SSTAdmissibilityFailure::TURBULENT_KINETIC_ENERGY);
+    EXPECT_EQ(report.first_failure, SSTAdmissibilityFailure::SPECIFIC_DISSIPATION_RATE);
     // K4TMP EXPECT_GE(report.first_invalid_face, 0);
-    EXPECT_LT(report.min_turbulent_kinetic_energy, 0.0);
+    EXPECT_LT(report.min_specific_dissipation_rate, 0.0);
 
     // Limiter: from an admissible constant state, the full step to that state must be cut back.
-    const auto base = constant_state(mesh, mean_k);
+    const auto base = constant_state(mesh, 0.04, mean_omega);
     auto delta = constant_state(mesh, 0.0, 0.0);
     for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
         delta[0](0, v) = 0.0;
     }
-    delta[0](kLinearMode, SSTStateLayout::DENSITY_K) = slope;
-    const double alpha = SSTAdmissibility::max_admissible_step(base, delta, space);
+    delta[0](kLinearMode, SSTStateLayout::DENSITY_OMEGA) = slope;
+    const double alpha =
+        SSTAdmissibility::max_admissible_step(base, delta, space, rho_omega_options());
     EXPECT_LT(alpha, 1.0);
     EXPECT_GT(alpha, 0.0);
-    auto limited = constant_state(mesh, mean_k);
-    limited[0](kLinearMode, SSTStateLayout::DENSITY_K) = alpha * slope;
-    EXPECT_TRUE(SSTAdmissibility::inspect(limited, space).admissible);
+    auto limited = constant_state(mesh, 0.04, mean_omega);
+    limited[0](kLinearMode, SSTStateLayout::DENSITY_OMEGA) = alpha * slope;
+    EXPECT_TRUE(SSTAdmissibility::inspect(limited, space, rho_omega_options()).admissible);
+}
+
+// D7 (Bassi): a slightly negative k (volume point and face trace) is admissible, its minimum is
+// still reported, and a step that drives k negative is not cut back on k. Only rho, p (and omega
+// on the rho*omega path) keep their floors and fraction-to-boundary margins (spec L7).
+TEST(SSTAdmissibilityTest, D7AcceptsNegativeKAndDoesNotLimitTheStepOnK) {
+    auto mesh = make_mesh(2);
+    const auto space = mesh->get_dg_space();
+    const auto negative = constant_state(mesh, -1.0e-6, 2.0);
+    const auto report = SSTAdmissibility::inspect(negative, space, rho_omega_options());
+    EXPECT_TRUE(report.admissible);
+    EXPECT_EQ(report.first_failure, SSTAdmissibilityFailure::NONE);
+    EXPECT_NEAR(report.min_turbulent_kinetic_energy, -1.0e-6, 1e-18);
+
+    const auto base = constant_state(mesh, 0.04, 2.0);
+    auto delta = constant_state(mesh, 0.0, 0.0);
+    for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+        delta[0](0, v) = 0.0;
+    }
+    delta[0](0, SSTStateLayout::DENSITY_K) = -0.08;  // k: 0.04 -> -0.04
+    EXPECT_DOUBLE_EQ(SSTAdmissibility::max_admissible_step(base, delta, space, rho_omega_options()),
+                     1.0);
+}
+
+// W4 (spec L7): log path -- no omega floor or margin (a step that lowers log_omega by any amount
+// is accepted), a non-finite or overflowing log_omega is LOG_OMEGA, minima report omega and
+// log_omega.
+TEST(SSTAdmissibilityTest, LogOmegaPathHasNoOmegaFloorAndRejectsOverflow) {
+    auto mesh = make_mesh(2);
+    const auto space = mesh->get_dg_space();
+    SSTAdmissibilityOptions options;
+    options.omega_variable = SSTOmegaVariable::RHO_LOG_OMEGA;
+    options.omega_ref = 1.0;
+    const auto base = constant_state(mesh, 0.04, std::log(2.0));
+    const auto report = SSTAdmissibility::inspect(base, space, options);
+    EXPECT_TRUE(report.admissible);
+    EXPECT_NEAR(report.min_specific_dissipation_rate, 2.0, 1e-13);
+    EXPECT_NEAR(report.min_log_omega, std::log(2.0), 1e-14);
+
+    auto delta = constant_state(mesh, 0.0, 0.0);
+    for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+        delta[0](0, v) = 0.0;
+    }
+    delta[0](0, SSTStateLayout::DENSITY_LOG_OMEGA) = -30.0;  // omega: 2 -> 2e-13
+    EXPECT_DOUBLE_EQ(SSTAdmissibility::max_admissible_step(base, delta, space, options), 1.0);
+
+    const auto huge = constant_state(mesh, 0.04, 800.0);
+    const auto rejected = SSTAdmissibility::inspect(huge, space, options);
+    EXPECT_FALSE(rejected.admissible);
+    EXPECT_EQ(rejected.first_failure, SSTAdmissibilityFailure::LOG_OMEGA);
 }

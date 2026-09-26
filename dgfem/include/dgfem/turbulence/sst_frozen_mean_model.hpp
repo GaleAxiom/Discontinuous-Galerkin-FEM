@@ -8,6 +8,7 @@
 #include "dgfem/kokkos_math.hpp"
 
 #include <cstdint>
+#include <optional>
 
 #include <atomic>
 #include <memory>
@@ -47,6 +48,47 @@ struct SSTFrozenMeanState {
     double velocity_divergence = 0.0;
     Vec2 grad_turbulent_kinetic_energy{0.0, 0.0};
     Vec2 grad_specific_dissipation_rate{0.0, 0.0};
+};
+
+/**
+ * Realizability limiter of the log-omega closure (spec L4, decision O3/O4): the closure uses
+ * omega_r = max(omega, 3 lambda_max(S*)) so that the model Reynolds stress
+ * 2/3 rho k_bar delta_ij - 2 mu_t S*_ij stays positive semi-definite. The bound is DERIVED from
+ * Bassi et al.'s stated criterion (non-negative normal stresses, Schwarz inequality), not checked
+ * against the paper's formula. Default ON; every activation is counted. Only
+ * SSTFrozenMeanModel::evaluate_log_omega applies it (the rho*omega path is exact TMR SST).
+ */
+enum class SSTRealizabilityLimiter { ON, OFF };
+
+/**
+ * Inputs of the log-omega closure (W4, spec L3): log_omega = ln(omega/omega_ref), its broken
+ * gradient, and the 2D strain components S_xx = du/dx, S_yy = dv/dy, S_xy = (du/dy + dv/dx)/2
+ * (the realizability bound needs lambda_max(S*), not only sqrt(S_ij S_ij)).
+ */
+struct SSTLogOmegaState {
+    double density = 0.0;
+    double turbulent_kinetic_energy = 0.0;
+    double log_omega = 0.0;
+    double omega_ref = 1.0;
+    double molecular_viscosity = 0.0;
+    double wall_distance = 0.0;
+    double strain_xx = 0.0;
+    double strain_yy = 0.0;
+    double strain_xy = 0.0;
+    double vorticity = 0.0;
+    Vec2 grad_turbulent_kinetic_energy{0.0, 0.0};
+    Vec2 grad_log_omega{0.0, 0.0};
+};
+
+/** Sources of the rho*log_omega equation (residual units of rho log_omega per time, spec L3). */
+struct SSTLogOmegaSources {
+    double production = 0.0;       ///< gamma rho P/(mu_t omega_r), unlimited P, k cancelled
+    double destruction = 0.0;      ///< beta rho omega_r
+    double cross_diffusion = 0.0;  ///< 2 (1-F1) rho sigma_w2 grad k . grad log_omega / omega_r
+    double gradient = 0.0;         ///< Gamma_omega |grad log_omega|^2 (broken gradient, O1)
+    [[nodiscard]] double total() const noexcept {
+        return production - destruction + cross_diffusion + gradient;
+    }
 };
 
 /** Blended SST coefficients and derived transport coefficients. */
@@ -93,11 +135,30 @@ struct SSTFrozenMeanEvaluation {
     bool production_limited = false;
 };
 
+/**
+ * Complete log-omega evaluation. `closure` holds the shared SST closure evaluated at omega_r
+ * (coefficients, mu_t, F1/F2, k sources, and the rho*omega-unit omega sources used by the T2
+ * identity omega_r (P - D + C) = P_omega - D_omega + D_omegak).
+ */
+struct SSTLogOmegaEvaluation {
+    SSTFrozenMeanEvaluation closure;
+    SSTLogOmegaSources sources;
+    double omega = 0.0;    ///< omega_ref e^{log_omega} (unclipped, informational)
+    double omega_r = 0.0;  ///< omega used by the closure
+    double log_omega_r = 0.0;
+    /// ln(3 lambda_max/omega_ref), -infinity when lambda_max <= 0.
+    double log_omega_r0 = 0.0;
+    double lambda_max = 0.0;  ///< largest eigenvalue of S* = S - div(u)/3 I (3x3, 2D mean flow)
+    bool realizability_clipped = false;
+};
+
 /** Snapshot of how often the closure's regularizations were active. */
 struct SSTModelActivationCounts {
     std::int64_t evaluations = 0;
     std::int64_t k_clipped = 0;
     std::int64_t production_limited = 0;
+    /// Log-omega realizability limiter activations (omega < 3 lambda_max, spec L4).
+    std::int64_t omega_realizability_clipped = 0;
 };
 
 /** Thread-safe activation counters shared by all copies of one SSTFrozenMeanModel. */
@@ -105,6 +166,7 @@ struct SSTModelActivationCounters {
     std::atomic<std::int64_t> evaluations{0};
     std::atomic<std::int64_t> k_clipped{0};
     std::atomic<std::int64_t> production_limited{0};
+    std::atomic<std::int64_t> omega_realizability_clipped{0};
 };
 
 /**
@@ -118,22 +180,55 @@ struct SSTModelActivationCounters {
 class SSTFrozenMeanModel {
 public:
     SSTFrozenMeanModel() = default;
-    explicit SSTFrozenMeanModel(SSTProductionForm production_form)
-        : production_form_(production_form) {}
+    explicit SSTFrozenMeanModel(SSTProductionForm production_form,
+                                SSTRealizabilityLimiter realizability = SSTRealizabilityLimiter::ON)
+        : production_form_(production_form), realizability_(realizability) {}
 
     /** Evaluations / k clips / limiter activations since construction or the last reset. */
     [[nodiscard]] SSTModelActivationCounts activation_counts() const noexcept {
         return {counters_->evaluations.load(std::memory_order_relaxed),
                 counters_->k_clipped.load(std::memory_order_relaxed),
-                counters_->production_limited.load(std::memory_order_relaxed)};
+                counters_->production_limited.load(std::memory_order_relaxed),
+                counters_->omega_realizability_clipped.load(std::memory_order_relaxed)};
     }
     void reset_activation_counts() const noexcept {
         counters_->evaluations.store(0, std::memory_order_relaxed);
         counters_->k_clipped.store(0, std::memory_order_relaxed);
         counters_->production_limited.store(0, std::memory_order_relaxed);
+        counters_->omega_realizability_clipped.store(0, std::memory_order_relaxed);
     }
 
+    /** rho*omega closure (TMR SST, exact). */
     [[nodiscard]] SSTFrozenMeanEvaluation evaluate(const SSTFrozenMeanState& state) const;
+
+    /**
+     * Log-omega closure (W4, spec L3/L4): omega_r = omega_ref e^{max(log_omega, log_omega_r0)}
+     * (realizability ON) replaces omega in mu_t, F1/F2 and every source; returns the
+     * rho*log_omega sources including Gamma_omega |grad log_omega|^2. Shares the blending, mu_t
+     * and source code with evaluate(), so with the limiter inactive the closure is identical.
+     */
+    [[nodiscard]] SSTLogOmegaEvaluation evaluate_log_omega(const SSTLogOmegaState& state) const;
+
+    [[nodiscard]] SSTRealizabilityLimiter realizability() const noexcept { return realizability_; }
+    void set_realizability(SSTRealizabilityLimiter realizability) noexcept {
+        realizability_ = realizability;
+    }
+
+    /**
+     * TEST HOOK (spec L12 O8): force F1 to a fixed value in both closures (e.g. F1 = 1 for the
+     * beta1 near-wall exact solution with k = 0, where the literal model gives F1 = 0). Not a
+     * model option; std::nullopt (default) restores the model's F1.
+     */
+    void set_blending_override_for_testing(std::optional<double> F1) noexcept {
+        blending_override_ = F1;
+    }
+    [[nodiscard]] std::optional<double> blending_override_for_testing() const noexcept {
+        return blending_override_;
+    }
+
+    /** Largest eigenvalue of S* = S - div/3 I for a 2D mean flow (3x3, S_zz = 0), spec L4. */
+    [[nodiscard]] static double strain_lambda_max(double strain_xx, double strain_yy,
+                                                  double strain_xy) noexcept;
 
     [[nodiscard]] SSTProductionForm production_form() const noexcept { return production_form_; }
     [[nodiscard]] const char* variant_name() const noexcept {
@@ -155,8 +250,8 @@ public:
     [[nodiscard]] static constexpr double sqrt_beta_star() noexcept { return 0.3; }
     /**
      * TMR SST (Menter 1994): gamma_{1,2} = beta_{1,2}/beta* - sigma_omega_{1,2}
-     * kappa^2/sqrt(beta*), computed from the other constants (gamma_1 ~ 0.553167, gamma_2 ~
-     * 0.440349), not the rounded 5/9 and 0.44 of the SST-2003 coefficient set.
+     * kappa^2/sqrt(beta*), computed from the other constants (gamma_1 ~ 0.5531667, gamma_2 ~
+     * 0.4403547), not the rounded 5/9 and 0.44 of the SST-2003 coefficient set.
      */
     [[nodiscard]] static constexpr double gamma_inner() noexcept {
         return beta_inner() / beta_star() -
@@ -170,8 +265,16 @@ public:
 
 private:
     static void validate(const SSTFrozenMeanState& state);
+    static void validate(const SSTLogOmegaState& state);
+    /** Shared closure at a given (positive) omega: everything except the cross diffusion. */
+    [[nodiscard]] SSTFrozenMeanEvaluation evaluate_closure(double rho, double k_input, double omega,
+                                                           double mu, double d, double strain_rate,
+                                                           double vorticity, double divergence,
+                                                           double cd_kw_raw) const;
 
     SSTProductionForm production_form_ = SSTProductionForm::STRESS;
+    SSTRealizabilityLimiter realizability_ = SSTRealizabilityLimiter::ON;
+    std::optional<double> blending_override_;
     std::shared_ptr<SSTModelActivationCounters> counters_ =
         std::make_shared<SSTModelActivationCounters>();
 };

@@ -36,6 +36,8 @@ std::vector<DView2> DGResidualAssembler::assemble(const std::vector<DView2>& sta
         }
     }
 
+    op_->prepare_residual(state, *mesh_);
+
     std::vector<DView2> residual(mesh_->get_n_elements());
     for (DView2& element : residual) {
         element = DView2("dg_residual", n_basis, n_vars);
@@ -60,10 +62,9 @@ std::vector<DView2> DGResidualAssembler::assemble(const std::vector<DView2>& sta
 
     for (const auto& [elem_id, face_id] : mesh_->get_boundary_faces()) {
         axpy(residual[elem_id], 1.0,
-             op_->boundary_face_residual(elem_id, face_id, state[elem_id],
-                                         mesh_->get_element_face_data(elem_id, face_id),
-                                         mesh_->get_boundary_condition_euler(elem_id, face_id),
-                                         mesh_->get_dg_space()));
+             op_->boundary_face_residual(
+                 elem_id, face_id, state[elem_id], mesh_->get_element_face_data(elem_id, face_id),
+                 mesh_->get_boundary_condition_euler(elem_id, face_id), mesh_->get_dg_space()));
     }
     return residual;
 }

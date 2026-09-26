@@ -24,6 +24,10 @@ config:
     prandtl: 0.72
     turbulent_prandtl: 0.9
     penalty_prefactor: 5.0
+    # Transported omega variable (W4): rho_log_omega (default since W4, column 5 =
+    # rho ln(omega/omega_ref)) or rho_omega (the pre-W4 path, kept for comparison).
+    omega_variable: rho_log_omega
+    omega_ref: 1.0
   blending:
     # Constant wall distance d steers F1 (grad k = grad omega = 0, so C_Dkw = 1e-20 and
     # arg1 = max(sqrt(k)/(beta* omega d), 500 nu/(d^2 omega)), which only grows as omega decays):

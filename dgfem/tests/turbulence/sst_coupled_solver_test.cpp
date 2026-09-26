@@ -17,6 +17,9 @@
 
 using namespace dgfem;
 
+// W4: these tests exercise the retained rho*omega path (their states store rho*omega), so the
+// operator pins SSTOmegaVariable::RHO_OMEGA (the default is now the log path).
+
 namespace {
 
 std::shared_ptr<DGMesh> make_mesh() {
@@ -58,7 +61,8 @@ std::shared_ptr<SSTCoupledResidualOperator> make_operator() {
     };
     return std::make_shared<SSTCoupledResidualOperator>(
         1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return 0.1; },
-        std::move(turbulence_boundaries));
+        std::move(turbulence_boundaries), 1.0,
+        SSTCoupledResidualOperator::kDefaultWallDistanceFloor, SSTOmegaVariable::RHO_OMEGA);
 }
 
 }  // namespace
@@ -95,7 +99,8 @@ TEST(SSTCoupledSolverTest, ComputesAPhysicalStepFractionForANegativeTurbulenceUp
     auto solver = SSTCoupledSolver(mesh, make_operator());
     const auto state = constant_state(mesh);
     auto delta = constant_state(mesh);
-    delta[0](0, SSTStateLayout::DENSITY_K) = -0.08;
+    // D7: a negative k is admissible, so the physical step fraction is exercised on omega.
+    delta[0](0, SSTStateLayout::DENSITY_OMEGA) = -8.0;
 
     const double alpha = solver.max_admissible_step(state, delta);
     EXPECT_GT(alpha, 0.0);

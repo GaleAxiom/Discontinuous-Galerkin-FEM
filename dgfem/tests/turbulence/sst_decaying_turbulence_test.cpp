@@ -39,8 +39,11 @@ void reset_gmsh() {
     gmsh::option::setNumber("General.Terminal", 0);
 }
 
-SSTDecayingTurbulenceParameters parameters(double wall_distance, double expected_F1) {
+SSTDecayingTurbulenceParameters
+parameters(double wall_distance, double expected_F1,
+           SSTOmegaVariable variable = SSTOmegaVariable::RHO_OMEGA) {
     SSTDecayingTurbulenceParameters prm;
+    prm.omega_variable = variable;
     prm.dx = 0.5;
     prm.order = 1;
     prm.k0 = 0.01;  // mu_t = 1e-4: keeps dt = 0.02 inside the explicit stability limit
@@ -59,9 +62,11 @@ double max_mean_state_deviation(const std::vector<SSTDecaySample>& samples) {
     return worst;
 }
 
-void expect_decay_matches(double wall_distance, double expected_F1) {
+void expect_decay_matches(double wall_distance, double expected_F1,
+                          SSTOmegaVariable variable = SSTOmegaVariable::RHO_OMEGA) {
     reset_gmsh();
-    const SSTDecayingTurbulenceCase decay(parameters(wall_distance, expected_F1));
+    const SSTDecayingTurbulenceCase decay(parameters(wall_distance, expected_F1, variable));
+    decay.solver().reset_step_control_stats();
     // dt = 0.02: beta omega0 dt <= 0.17. Measured SSPRK3 relative errors at this dt: final
     // ~2e-4 (k) / ~9e-5 (omega), run-wide peak ~4e-4 (the 64x-scaled dt = 0.005 example peak).
     // 1e-3 leaves ~2.5x margin while still rejecting a wrong coefficient (beta1 vs beta2 alone
@@ -84,8 +89,12 @@ void expect_decay_matches(double wall_distance, double expected_F1) {
         EXPECT_LT(s.omega_max_deviation, kUniformTolerance * s.omega_mean) << "t = " << s.t;
     }
     EXPECT_LT(max_mean_state_deviation(samples), kUniformTolerance);
-    std::printf("[decay d=%g] SSPRK3 final rel err k %.3e omega %.3e; point-implicit follows\n",
-                wall_distance, samples.back().k_rel_error, samples.back().omega_rel_error);
+    // O4: the realizability limiter must stay inactive in this verification case (S = 0).
+    EXPECT_EQ(decay.solver().step_control_stats().omega_realizability_clipped, 0);
+    EXPECT_GT(decay.solver().step_control_stats().closure_evaluations, 0);
+    std::printf("[decay d=%g %s] SSPRK3 final rel err k %.3e omega %.3e; point-implicit follows\n",
+                wall_distance, sst_omega_variable_name(variable), samples.back().k_rel_error,
+                samples.back().omega_rel_error);
     // The decay is strong, so the check is not trivially satisfied by a frozen state.
     EXPECT_LT(samples.back().k_mean, 0.1 * samples.front().k_mean);
 
@@ -113,9 +122,11 @@ TEST(SSTDecayingTurbulenceTest, OuterBlendingMatchesAnalyticDecay) {
     expect_decay_matches(1.0e3, 0.0);
 }
 
-TEST(SSTDecayingTurbulenceTest, SSPRK3IsThirdOrderInTime) {
+namespace {
+
+void expect_third_order(SSTOmegaVariable variable) {
     reset_gmsh();
-    const SSTDecayingTurbulenceCase decay(parameters(1.0e3, 0.0));
+    const SSTDecayingTurbulenceCase decay(parameters(1.0e3, 0.0, variable));
     std::vector<double> k_errors;
     std::vector<double> omega_errors;
     for (int n : {50, 100, 200}) {
@@ -126,5 +137,30 @@ TEST(SSTDecayingTurbulenceTest, SSPRK3IsThirdOrderInTime) {
     for (size_t i = 1; i < k_errors.size(); ++i) {
         EXPECT_GT(std::log2(k_errors[i - 1] / k_errors[i]), 2.7);
         EXPECT_GT(std::log2(omega_errors[i - 1] / omega_errors[i]), 2.7);
+        std::printf("[decay order %s] k %.3f omega %.3f (errors %.3e -> %.3e)\n",
+                    sst_omega_variable_name(variable), std::log2(k_errors[i - 1] / k_errors[i]),
+                    std::log2(omega_errors[i - 1] / omega_errors[i]), omega_errors[i - 1],
+                    omega_errors[i]);
     }
+}
+
+}  // namespace
+
+TEST(SSTDecayingTurbulenceTest, SSPRK3IsThirdOrderInTime) {
+    expect_third_order(SSTOmegaVariable::RHO_OMEGA);
+}
+
+// T1 (spec L9): the same decay on the rho*log_omega path, d log_omega/dt = -beta omega_ref
+// e^{log_omega}, with omega decoded as omega_ref e^{log_omega}; both blendings, SSPRK3 and the
+// point-implicit path (L8 diagonal), realizability counter 0.
+TEST(SSTDecayingTurbulenceTest, LogOmegaInnerBlendingMatchesAnalyticDecay) {
+    expect_decay_matches(1.0e-3, 1.0, SSTOmegaVariable::RHO_LOG_OMEGA);
+}
+
+TEST(SSTDecayingTurbulenceTest, LogOmegaOuterBlendingMatchesAnalyticDecay) {
+    expect_decay_matches(1.0e3, 0.0, SSTOmegaVariable::RHO_LOG_OMEGA);
+}
+
+TEST(SSTDecayingTurbulenceTest, LogOmegaSSPRK3IsThirdOrderInTime) {
+    expect_third_order(SSTOmegaVariable::RHO_LOG_OMEGA);
 }

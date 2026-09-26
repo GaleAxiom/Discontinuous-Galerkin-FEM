@@ -16,7 +16,9 @@
  * Outputs (out_dir, default from the config):
  *   sst_decay_{inner,outer}_{ssprk3,point_implicit}.csv  time histories
  *   sst_decay_convergence.csv                            final-time errors and observed orders
- *   sst_decay_inner_ssprk3_{initial,final}.vtk           U6 fields of one run
+ *   sst_decay_inner_ssprk3_{initial,final}.vtk           U6 fields + omega, log(omega/omega_ref)
+ * turbulence.omega_variable (rho_omega | rho_log_omega, default rho_log_omega) and
+ * turbulence.omega_ref select the transported omega variable (W4, T1).
  * Plot with: python3 examples/turbulence/plot_sst_decay.py <out_dir>
  */
 
@@ -26,6 +28,7 @@
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
 #include <dgfem/diagnostics/sst_decaying_turbulence.hpp>
+#include <dgfem/diagnostics/sst_log_omega_verification.hpp>
 #include <dgfem/turbulence/sst_frozen_mean_model.hpp>
 #include <dgfem/turbulence/sst_state_layout.hpp>
 #include <dgfem/utils/vtk_writer.hpp>
@@ -62,7 +65,7 @@ void write_history(const std::string& path, const std::vector<SSTDecaySample>& s
     out << "t,k_num,k_exact,omega_num,omega_exact,k_rel_error,omega_rel_error,"
            "k_max_dev,omega_max_dev,rho_max_dev,u_max_dev,v_max_dev,p_max_dev,"
            "rho_mean_drift,u_mean_drift,v_mean_drift,p_mean_drift,F1_min,F1_max,beta_min,"
-           "beta_max,production_k_max\n";
+           "beta_max,production_k_max,log_omega_num,log_omega_exact\n";
     out.precision(17);
     for (const auto& s : samples) {
         out << s.t << ',' << s.k_mean << ',' << s.k_exact << ',' << s.omega_mean << ','
@@ -71,26 +74,16 @@ void write_history(const std::string& path, const std::vector<SSTDecaySample>& s
             << ',' << s.u_max_deviation << ',' << s.v_max_deviation << ',' << s.p_max_deviation
             << ',' << s.rho_mean_drift << ',' << s.u_mean_drift << ',' << s.v_mean_drift << ','
             << s.p_mean_drift << ',' << s.F1_min << ',' << s.F1_max << ',' << s.beta_min << ','
-            << s.beta_max << ',' << s.production_k_max << '\n';
+            << s.beta_max << ',' << s.production_k_max << ',' << s.log_omega_mean << ','
+            << s.log_omega_exact << '\n';
     }
 }
 
 void write_vtk(const SSTDecayingTurbulenceCase& decay, const SSTCoupledSolver::State& state,
                const std::string& filename, int resolution_factor) {
-    const auto mesh = decay.mesh();
-    const int n_basis = mesh->get_dg_space()->get_basis()->get_n_basis();
-    constexpr int n_vars = SSTStateLayout::N_VARIABLES;
-    DView2 flat("sst_decay_flat", mesh->get_n_elements(), n_basis * n_vars);
-    for (int e = 0; e < mesh->get_n_elements(); ++e) {
-        for (int i = 0; i < n_basis; ++i) {
-            for (int v = 0; v < n_vars; ++v) {
-                flat(e, i * n_vars + v) = state[e](i, v);
-            }
-        }
-    }
-    VTKWriter::write_flat_matrix_solution(
-        mesh, flat, {"rho", "rho_u", "rho_v", "rho_E_mean", "rho_k", "rho_omega"}, filename,
-        resolution_factor);
+    // Six conserved fields plus omega and ln(omega/omega_ref), decoded for the omega variable.
+    sst_write_vtk_with_omega(decay.mesh(), state, decay.parameters().omega_variable,
+                             decay.parameters().omega_ref, filename, resolution_factor);
 }
 
 /** Run-wide extrema of the per-sample diagnostics. */
@@ -154,6 +147,15 @@ int main(int argc, char** argv) {
         base.prandtl = cfg.require<double>("turbulence", "prandtl");
         base.turbulent_prandtl = cfg.require<double>("turbulence", "turbulent_prandtl");
         base.penalty_prefactor = cfg.require<double>("turbulence", "penalty_prefactor");
+        const std::string omega_variable =
+            cfg.get<std::string>("turbulence", "omega_variable", "rho_log_omega");
+        if (omega_variable != "rho_omega" && omega_variable != "rho_log_omega") {
+            throw std::invalid_argument("turbulence.omega_variable must be rho_omega or "
+                                        "rho_log_omega");
+        }
+        base.omega_variable = omega_variable == "rho_log_omega" ? SSTOmegaVariable::RHO_LOG_OMEGA
+                                                                : SSTOmegaVariable::RHO_OMEGA;
+        base.omega_ref = cfg.get<double>("turbulence", "omega_ref", 1.0);
         const double t_final = cfg.require<double>("time", "t_final");
         const int config_n_steps = cfg.require<int>("time", "n_steps");
         const bool use_stable_dt = cfg.get<bool>("time", "use_stable_dt", false);
@@ -209,8 +211,12 @@ int main(int argc, char** argv) {
                         model.variant_name(), SSTFrozenMeanModel::gamma_inner(),
                         SSTFrozenMeanModel::gamma_outer(),
                         SSTFrozenMeanModel::production_limiter_factor());
+            std::printf("omega variable: %s, omega_ref = %g\n",
+                        sst_omega_variable_name(prm.omega_variable), prm.omega_ref);
             std::ofstream(out_dir + "/sst_decay_model.txt")
-                << "variant " << model.variant_name() << '\n';
+                << "variant " << model.variant_name() << '\n'
+                << "omega_variable " << sst_omega_variable_name(prm.omega_variable) << '\n'
+                << "omega_ref " << prm.omega_ref << '\n';
             std::printf("\n--- variant %s: d = %g, analytic beta = %.6f (expected F1 = %g), "
                         "%d elements ---\n",
                         variant.name.c_str(), variant.wall_distance, decay.analytic_beta(),
@@ -245,12 +251,14 @@ int main(int argc, char** argv) {
                             r.max_omega_dev, r.max_mean_dev, r.max_mean_drift, r.max_production);
                 const auto& stats = decay.solver().step_control_stats();
                 std::printf("    step control: %d steps, step fraction limited %d/%d (min %.3g); "
-                            "closure evaluations %lld, k clipped %lld, production limited %lld\n",
+                            "closure evaluations %lld, k clipped %lld, production limited %lld, "
+                            "omega realizability clipped %lld\n",
                             stats.steps, stats.step_fraction_limited,
                             stats.step_fraction_evaluations, stats.min_step_fraction,
                             static_cast<long long>(stats.closure_evaluations),
                             static_cast<long long>(stats.k_clipped),
-                            static_cast<long long>(stats.production_limited));
+                            static_cast<long long>(stats.production_limited),
+                            static_cast<long long>(stats.omega_realizability_clipped));
                 if (r.max_mean_dev > 1.0e-8 || r.max_k_dev > 1.0e-8 * base.k0) {
                     std::printf("    WARNING: the uniform state was not preserved -- round-off "
                                 "perturbations grew, dt is above the explicit stability limit "

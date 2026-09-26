@@ -9,6 +9,24 @@
 
 namespace dgfem {
 
+/**
+ * Meaning of column 5 of the coupled SST state (W4, spec L1/L10): rho*omega, or
+ * rho*log_omega with log_omega = ln(omega/omega_ref) (decision D4, Bassi et al.).
+ */
+enum class SSTOmegaVariable { RHO_OMEGA, RHO_LOG_OMEGA };
+
+/**
+ * Default column-5 variable of the coupled SST path (SSTCoupledResidualOperator,
+ * SSTAdmissibilityOptions and the verification cases): the log path since W4 (T2/T3 passed,
+ * spec L10). The rho*omega path is kept for comparison until the user approves its removal.
+ */
+inline constexpr SSTOmegaVariable kDefaultSSTOmegaVariable = SSTOmegaVariable::RHO_LOG_OMEGA;
+
+/** Name reported in outputs: "rho*omega" or "rho*ln(omega/omega_ref)". */
+[[nodiscard]] constexpr const char* sst_omega_variable_name(SSTOmegaVariable variable) noexcept {
+    return variable == SSTOmegaVariable::RHO_LOG_OMEGA ? "rho*ln(omega/omega_ref)" : "rho*omega";
+}
+
 struct SSTConservativeState {
     double density = 0.0;
     double momentum_x = 0.0;
@@ -34,6 +52,8 @@ public:
         MEAN_TOTAL_ENERGY = 3,
         DENSITY_K = 4,
         DENSITY_OMEGA = 5,
+        /// Same column as DENSITY_OMEGA; its meaning is set by SSTOmegaVariable.
+        DENSITY_LOG_OMEGA = 5,
         N_VARIABLES = 6,
     };
 
@@ -41,17 +61,42 @@ public:
     [[nodiscard]] static DynVec pack(const SSTConservativeState& conserved);
 
     [[nodiscard]] static double turbulent_kinetic_energy(const SSTConservativeState& state);
+    /** Column 5 divided by rho: omega on the rho*omega path. */
     [[nodiscard]] static double specific_dissipation_rate(const SSTConservativeState& state);
+    /** Column 5 divided by rho: log_omega on the rho*log_omega path. */
+    [[nodiscard]] static double log_specific_dissipation_rate(const SSTConservativeState& state);
+    /** Physical omega for either variable (omega_ref e^{log_omega} on the log path). */
+    [[nodiscard]] static double specific_dissipation_rate(const SSTConservativeState& state,
+                                                          SSTOmegaVariable variable,
+                                                          double omega_ref);
     [[nodiscard]] static double pressure(const SSTConservativeState& state, double gamma = 1.4);
 
+    /** Largest admissible log_omega, ln(DBL_MAX/omega_ref) - 10 (spec L7): e^{log_omega} and
+     *  beta rho omega_r cannot overflow. */
+    [[nodiscard]] static double log_omega_max(double omega_ref) noexcept;
+
+    /** rho*omega path: finite state, rho > floor, p > floor, rho*omega > 0 (rho k only finite,
+     *  D7). */
     [[nodiscard]] static bool is_admissible(const SSTConservativeState& state, double gamma = 1.4,
                                             double positive_floor = 1.0e-14) noexcept;
     static void validate(const SSTConservativeState& state, double gamma = 1.4,
                          double positive_floor = 1.0e-14);
+    /** Spec L7 for either variable: on the log path log_omega only has to be finite and at most
+     *  log_omega_max(omega_ref). */
+    [[nodiscard]] static bool is_admissible(const SSTConservativeState& state,
+                                            SSTOmegaVariable variable, double omega_ref,
+                                            double gamma = 1.4,
+                                            double positive_floor = 1.0e-14) noexcept;
+    static void validate(const SSTConservativeState& state, SSTOmegaVariable variable,
+                         double omega_ref, double gamma = 1.4, double positive_floor = 1.0e-14);
 
     [[nodiscard]] static SSTConservativeState from_mean_state(const Vec4& mean_conserved,
                                                               double turbulent_kinetic_energy,
                                                               double specific_dissipation_rate);
+    /** Stores rho ln(omega/omega_ref) in column 5 on the log path. */
+    [[nodiscard]] static SSTConservativeState
+    from_mean_state(const Vec4& mean_conserved, double turbulent_kinetic_energy,
+                    double specific_dissipation_rate, SSTOmegaVariable variable, double omega_ref);
 };
 
 }  // namespace dgfem

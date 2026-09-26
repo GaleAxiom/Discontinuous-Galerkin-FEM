@@ -5,6 +5,7 @@
 
 #include "dgfem/turbulence/sst_boundary.hpp"
 
+#include "dgfem/turbulence/sst_frozen_mean_model.hpp"
 #include "dgfem/weak_forms/numeric_floors.hpp"
 
 #include <stdexcept>
@@ -96,6 +97,22 @@ double SSTTurbulenceBoundaryData::evaluate_omega_inflow(const Vec2& x) const {
     }
     throw std::invalid_argument(
         "SST inflow face with Neumann/Robin omega data requires omega_advective_inflow");
+}
+
+double sst_wall_omega(double nu, double delta_d1) {
+    if (!is_finite_strict(nu) || nu <= 0.0 || !is_finite_strict(delta_d1) || delta_d1 <= 0.0) {
+        throw std::invalid_argument("sst_wall_omega requires finite positive nu and Delta_d1");
+    }
+    return 10.0 * 6.0 * nu / (SSTFrozenMeanModel::beta_inner() * delta_d1 * delta_d1);
+}
+
+double sst_wall_first_distance(double nu, double u_tau, double delta_d1_plus) {
+    if (!is_finite_strict(nu) || nu <= 0.0 || !is_finite_strict(u_tau) || u_tau <= 0.0 ||
+        !is_finite_strict(delta_d1_plus) || delta_d1_plus <= 0.0) {
+        throw std::invalid_argument(
+            "sst_wall_first_distance requires finite positive nu, u_tau and Delta_d1+");
+    }
+    return delta_d1_plus * nu / u_tau;
 }
 
 }  // namespace dgfem

@@ -223,7 +223,9 @@ public:
                   data.omega_value = [omega0](const Vec2&) { return omega0; };
                   return data;
               },
-              1.0) {}
+              // rho*omega state (six() below stores omega0 rho), mean-flow rows only.
+              1.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor,
+              SSTOmegaVariable::RHO_OMEGA) {}
 
     [[nodiscard]] std::string get_type() const override { return "NSManufacturedFrozenSST"; }
     [[nodiscard]] bool has_viscous_terms() const noexcept override { return false; }
