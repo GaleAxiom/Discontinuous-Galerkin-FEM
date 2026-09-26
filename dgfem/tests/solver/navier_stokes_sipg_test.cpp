@@ -289,3 +289,14 @@ TEST(NavierStokesSIPGTest, AdiabaticWallManufacturedSolutionConverges) {
     EXPECT_GT(rate_p1, 1.8);
     EXPECT_GT(rate_p3, 3.4);
 }
+
+// Heat-conduction MMS (fluid at rest, all four sides FAR_FIELD per the family's definition).
+// The harness used to attach the adiabatic no-slip wall of the wall families to the bottom side
+// of every non-Box family, imposing dT/dy = 0 on a field whose exact dT/dy(x, 0) is nonzero:
+// the density error then plateaued at ~7.2e-3 for every h and p (observed rate ~ 0).
+TEST(NavierStokesSIPGTest, HeatConductionManufacturedSolutionConverges) {
+    const double rate_p1 = observed_rate(NSManufacturedFamily::HeatConduction, 1, 4, 8);
+    const double rate_p2 = observed_rate(NSManufacturedFamily::HeatConduction, 2, 4, 6);
+    EXPECT_GT(rate_p1, 1.7);
+    EXPECT_GT(rate_p2, 2.5);
+}

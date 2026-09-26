@@ -305,7 +305,11 @@ NSManufacturedResult run_ns_manufactured_solution(const NSManufacturedOptions& o
     for (const auto& [name, _] : mesh->get_boundary_tags()) {
         mesh->set_boundary_condition_euler(name, far_field);
     }
-    if (opts.family != NSManufacturedFamily::Box) {
+    // Only the wall families have a wall; Box and HeatConduction are FAR_FIELD on all sides
+    // (HeatConduction's exact dT/dy(x, 0) is nonzero, so an adiabatic wall there is
+    // inconsistent with the manufactured field).
+    if (opts.family == NSManufacturedFamily::IsothermalWall ||
+        opts.family == NSManufacturedFamily::AdiabaticWall) {
         auto wall = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
                                                              DynVec{1.0, 0.0, 0.0, 1.0});
         if (opts.family == NSManufacturedFamily::IsothermalWall) {

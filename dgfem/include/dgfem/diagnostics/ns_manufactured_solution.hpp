@@ -7,7 +7,7 @@
  * square with p = rho R T (R = 1). The forcing S = div F_inv(U) - div F_visc(U, grad U) is
  * evaluated exactly (to rounding) by forward-mode automatic differentiation of the analytic
  * fields, so the discrete steady solution converges to the manufactured one at the rate of the
- * discretisation alone. Three families are provided:
+ * discretisation alone. Four families are provided:
  *
  *   Box              mean flow (Mach ~0.55) with smooth perturbations; all four sides FAR_FIELD
  *                    with the exact state (Dirichlet data).
