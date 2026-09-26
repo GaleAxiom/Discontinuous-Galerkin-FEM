@@ -208,6 +208,17 @@ The frozen-mean boundary API must distinguish transport data from diffusive data
 | outflow | extrapolated | extrapolated | scalar upwind outflow plus natural diffusion |
 | periodic | periodic trace | periodic trace | paired conservative face assembly |
 
+**Free-stream values (decision D3).** `dgfem/turbulence/sst_freestream.hpp`:
+`sst_freestream_from_tmr_guidance(ref, omega_factor=5, k_factor=5e-3)` sets
+\(\omega_\infty=c_\omega U_\infty/L\), \(k_\infty=c_k U_\infty^2/Re_L\) inside the TMR SST page's
+ranges (\(1\le c_\omega\le10\), \(10^{-5}\le c_k\le0.1\); then
+\(\mu_{t\infty}/\mu=c_k/c_\omega\), default \(10^{-3}\)); `sst_freestream_from_values` accepts
+per-case values; `sst_tmr_flat_plate_freestream` gives the flat-plate
+\(k_\infty=9\times10^{-9}a_\infty^2\), \(\omega_\infty=10^{-6}\rho_\infty a_\infty^2/\mu_\infty\)
+(\(\mu_t/\mu=0.009\)). Every result carries flags saying whether \(\omega_\infty\), \(k_\infty\) and
+\(\mu_{t\infty}/\mu\) lie inside the page's guidance (the flat-plate \(\omega_\infty\) and
+\(k_\infty\) do not, at M = 0.2, Re = 5e6).
+
 The exact finite wall value used for \(\omega\), and the treatment of the singular
 limit at \(k=0\), remain explicit inputs to the wall-boundary implementation. They
 must not be inferred from a generic scalar Dirichlet callback.
