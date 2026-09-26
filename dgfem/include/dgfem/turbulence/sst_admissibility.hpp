@@ -37,6 +37,10 @@ struct SSTAdmissibilityOptions {
     /// only has to be finite and <= SSTStateLayout::log_omega_max(omega_ref) (spec L7).
     SSTOmegaVariable omega_variable = kDefaultSSTOmegaVariable;
     double omega_ref = 1.0;
+    /// Optional Newton trust-region bound on one log-omega update. Infinity disables it, which
+    /// preserves the explicit SSPRK3 path. W5 uses log(10), limiting each accepted update to one
+    /// decade in physical omega.
+    double log_omega_step_limit = std::numeric_limits<double>::infinity();
 };
 
 enum class SSTAdmissibilityFailure {

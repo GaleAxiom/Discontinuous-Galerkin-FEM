@@ -12,6 +12,7 @@
 #include "dgfem/reconstruction/weno_reconstruction.hpp"
 #include "dgfem/reference/mapping.hpp"
 #include "dgfem/solver/dg_solver.hpp"
+#include "dgfem/solver/element_adjacency.hpp"
 
 #include <algorithm>
 #include <sstream>
@@ -182,22 +183,7 @@ void CompressibleDGSolverBase::build_neighbor_connectivity() const {
 }
 
 std::vector<std::vector<int>> CompressibleDGSolverBase::build_element_adjacency_list() const {
-    if (neighbor_connectivity_.empty()) {
-        build_neighbor_connectivity();
-    }
-    std::vector<std::vector<int>> adjacency(neighbor_connectivity_.size());
-    for (size_t e = 0; e < neighbor_connectivity_.size(); ++e) {
-        std::vector<int>& out = adjacency[e];
-        for (const ElementNeighbor& n : neighbor_connectivity_[e]) {
-            if (n.neighbor_id < 0 || n.neighbor_id == static_cast<int>(e)) {
-                continue;
-            }
-            if (std::find(out.begin(), out.end(), n.neighbor_id) == out.end()) {
-                out.push_back(n.neighbor_id);
-            }
-        }
-    }
-    return adjacency;
+    return build_face_adjacency(*mesh_);
 }
 
 std::vector<DView2>

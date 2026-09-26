@@ -21,6 +21,8 @@ namespace dgfem {
 struct SSTStepControlStats {
     /// advance()/advance_point_implicit() calls.
     int steps = 0;
+    /// Newton pseudo-steps rejected and retried with a halved local timestep.
+    int rejected_steps = 0;
     /// Calls of the step-fraction (max_physical_step) callback, how many returned alpha < 1,
     /// and the smallest alpha returned (1 if none was limited).
     int step_fraction_evaluations = 0;

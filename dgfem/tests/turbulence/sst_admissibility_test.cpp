@@ -240,3 +240,30 @@ TEST(SSTAdmissibilityTest, LogOmegaPathHasNoOmegaFloorAndRejectsOverflow) {
     EXPECT_FALSE(rejected.admissible);
     EXPECT_EQ(rejected.first_failure, SSTAdmissibilityFailure::LOG_OMEGA);
 }
+
+TEST(SSTAdmissibilityTest, NewtonLogOmegaTrustRegionLimitsOneDecade) {
+    auto mesh = make_mesh();
+    const auto space = mesh->get_dg_space();
+    SSTAdmissibilityOptions options;
+    options.omega_variable = SSTOmegaVariable::RHO_LOG_OMEGA;
+    options.omega_ref = 1.0;
+    options.log_omega_step_limit = std::log(10.0);
+
+    const auto base = constant_state(mesh, 0.04, std::log(2.0));
+    auto delta = constant_state(mesh, 0.0, 0.0);
+    for (int variable = 0; variable < SSTStateLayout::N_VARIABLES; ++variable) {
+        delta[0](0, variable) = 0.0;
+    }
+    delta[0](0, SSTStateLayout::DENSITY_LOG_OMEGA) = 10.0;
+
+    const double alpha = SSTAdmissibility::max_admissible_step(base, delta, space, options);
+    EXPECT_GT(alpha, 0.2);
+    EXPECT_LT(alpha, 0.25);
+
+    auto limited = base;
+    limited[0](0, SSTStateLayout::DENSITY_LOG_OMEGA) += alpha * 10.0;
+    EXPECT_TRUE(SSTAdmissibility::inspect(limited, space, options).admissible);
+
+    options.log_omega_step_limit = std::numeric_limits<double>::infinity();
+    EXPECT_DOUBLE_EQ(SSTAdmissibility::max_admissible_step(base, delta, space, options), 1.0);
+}
