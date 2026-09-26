@@ -245,6 +245,16 @@ penalty removed. The laminar four-state penalty is unchanged.
 quadrature points; the factor 2 is the spatial dimension (the laminar 1D-form estimate
 under-predicted the measured 2D viscous limit by about 2).
 
+## Step-control statistics
+
+`SSTFrozenMeanSolver::step_control_stats()` (and `SSTCoupledSolver::step_control_stats()`)
+return an `SSTStepControlStats` accumulated since the last `reset_step_control_stats()`:
+steps taken; step-fraction callback calls, how many returned \(\alpha<1\), and the smallest
+\(\alpha\); closure evaluations, D7 clips (\(k<0\)) and k-production limiter activations.
+The frozen-mean step fraction keeps \(\omega>10^{-12}\) with a 0.5 fraction-to-boundary margin
+at every volume quadrature point **and every face-quadrature trace**; \(k\) only has to be
+finite (D7).
+
 ## Verification gates
 
 Before coupling to the mean flow, the model evaluator must pass:
