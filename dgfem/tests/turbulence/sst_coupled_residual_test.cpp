@@ -638,3 +638,208 @@ TEST(SSTCoupledResidualTest, IsothermalWallTurbulentEnergyPenaltyTargetsWallTemp
         EXPECT_NEAR(turbulent(0, SSTStateLayout::MEAN_TOTAL_ENERGY), expected, 1e-10 * expected);
     }
 }
+
+namespace {
+
+/** Four-state conserved part of a six-state coefficient view. */
+DView2 first_four_columns(const DView2& six) {
+    DView2 four("four", six.extent(0), 4);
+    for (int i = 0; i < static_cast<int>(six.extent(0)); ++i) {
+        for (int v = 0; v < 4; ++v) {
+            four(i, v) = six(i, v);
+        }
+    }
+    return four;
+}
+
+DView2 add_views(const DView2& a, const DView2& b) {
+    DView2 sum("sum", a.extent(0), a.extent(1));
+    for (int i = 0; i < static_cast<int>(a.extent(0)); ++i) {
+        for (int v = 0; v < static_cast<int>(a.extent(1)); ++v) {
+            sum(i, v) = a(i, v) + b(i, v);
+        }
+    }
+    return sum;
+}
+
+/** max |sst(:, 0..3) - laminar| and max |laminar| over the entries. */
+void accumulate_difference(const DView2& sst, const DView2& laminar, double& max_difference,
+                           double& max_entry) {
+    for (int i = 0; i < static_cast<int>(laminar.extent(0)); ++i) {
+        for (int v = 0; v < 4; ++v) {
+            max_difference = std::max(max_difference, std::abs(sst(i, v) - laminar(i, v)));
+            max_entry = std::max(max_entry, std::abs(laminar(i, v)));
+        }
+    }
+}
+
+}  // namespace
+
+// W3b / Hartmann--Houston (JCP 2008): the turbulent mean-flow interior penalty must be the
+// flux-Jacobian-weighted sigma0 (p+1)^2/h {G_t(U)} [U] (x) n . n, like the laminar one. A jump
+// purely along the entropy/density direction (U_R = (1 + eps) U_L: same velocity and
+// temperature on both sides) is in the null space of G_t, carries no turbulent stress or heat
+// flux, and must not be penalised. The former per-equation diagonal scalar penalty
+// (4/3 mu_t/rho on [rho u], kappa_t (gamma-1)/rho on [rho E]) acted on it whenever u != 0.
+TEST(SSTCoupledResidualTest, TurbulentFaceTermsIgnoreEntropyDirectionJump) {
+    auto mesh = make_unit_square_quad_mesh(2, 0.0);
+    mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 2), 6);
+    const auto space = mesh->get_dg_space();
+    const int n_basis = space->get_basis()->get_n_basis();
+    const Vec4 mean_L = primitive_to_conserved(Vec4{1.0, 0.4, -0.2, 0.8});
+    const double k = 1.0;
+    const double omega = 10.0;  // mu_t = 0.1 >> mu
+    const double scale = 1.05;
+    DView2 c_L("cL", n_basis, 6);
+    DView2 c_R("cR", n_basis, 6);
+    for (int v = 0; v < 4; ++v) {
+        c_L(0, v) = mean_L[v];
+        c_R(0, v) = scale * mean_L[v];
+    }
+    c_L(0, SSTStateLayout::DENSITY_K) = mean_L[0] * k;
+    c_L(0, SSTStateLayout::DENSITY_OMEGA) = mean_L[0] * omega;
+    c_R(0, SSTStateLayout::DENSITY_K) = scale * mean_L[0] * k;
+    c_R(0, SSTStateLayout::DENSITY_OMEGA) = scale * mean_L[0] * omega;
+    const auto& face = mesh->get_interior_faces().front();
+    const auto& fd_L = mesh->get_element_face_data(face.elem_L, face.face_L);
+    const auto& fd_R = mesh->get_element_face_data(face.elem_R, face.face_R);
+    auto turbulent_part = [&](const DView2& left, const DView2& right) {
+        const auto full = make_scaled_operator(1.0)->interior_face_residual(
+            face.elem_L, face.elem_R, left, right, fd_L, fd_R, space, face.permutation);
+        const auto laminar = make_scaled_operator(0.0)->interior_face_residual(
+            face.elem_L, face.elem_R, left, right, fd_L, fd_R, space, face.permutation);
+        double largest = 0.0;
+        for (int i = 0; i < n_basis; ++i) {
+            for (int v = 1; v < 4; ++v) {
+                largest = std::max(
+                    {largest, std::abs(std::get<0>(full)(i, v) - std::get<0>(laminar)(i, v)),
+                     std::abs(std::get<1>(full)(i, v) - std::get<1>(laminar)(i, v))});
+            }
+        }
+        return largest;
+    };
+    EXPECT_LT(turbulent_part(c_L, c_R), 1.0e-12)
+        << "the turbulent face terms act on an entropy-direction jump";
+
+    // A velocity jump is penalised by the turbulent terms.
+    const Vec4 mean_R2 = primitive_to_conserved(Vec4{1.0, 0.5, -0.2, 0.8});
+    DView2 c_R2("cR2", n_basis, 6);
+    Kokkos::deep_copy(c_R2, c_L);
+    for (int v = 0; v < 4; ++v) {
+        c_R2(0, v) = mean_R2[v];
+    }
+    EXPECT_GT(turbulent_part(c_L, c_R2), 1.0e-3);
+}
+
+// W3b / Gate 5 "multi-element zero/frozen mu_t limit": with a frozen, spatially uniform eddy
+// viscosity (rho k = mu_t0 omega0 and omega = omega0 everywhere, so mu_t = rho a1 k/(a1 omega) =
+// mu_t0 exactly, F2 ~ 0 through a large wall distance) and turbulent_flux_scale = 1, the SST
+// mean-flow residual (Euler + laminar mu + turbulent mu_t) must equal the laminar
+// Navier--Stokes residual with mu_eff = mu + mu_t0 and the matching conductivity
+// kappa_eff = kappa + kappa_t, i.e. Pr_eff = mu_eff / (mu/Pr + mu_t0/Pr_t). Checked term by
+// term (volume, interior faces, boundary faces) on a distorted 3 x 3 mesh at p = 2 with the
+// box manufactured state, far-field sides, an isothermal no-slip wall (bottom) and a moving
+// adiabatic no-slip wall (top). Every SIPG ingredient -- consistency flux, adjoint term and
+// penalty -- is linear in (mu, kappa), so the equality is exact to rounding only if the
+// turbulent penalty has the same G-weighted form as the laminar one.
+TEST(SSTCoupledResidualTest, FrozenUniformEddyViscosityMatchesLaminarWithEffectiveViscosity) {
+    const double gamma = 1.4;
+    const double mu = 0.01;
+    const double prandtl = 0.72;
+    const double turbulent_prandtl = 0.9;
+    const double sigma0 = 5.0;
+    const double mu_t0 = 0.2;
+    const double omega0 = 50.0;
+    const double mu_eff = mu + mu_t0;
+    const double prandtl_eff = mu_eff / (mu / prandtl + mu_t0 / turbulent_prandtl);
+
+    auto mesh = make_unit_square_quad_mesh(3, 0.15);
+    mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 2), 6);
+    const auto space = mesh->get_dg_space();
+    auto solution =
+        std::make_shared<NSManufacturedSolution>(NSManufacturedFamily::Box, gamma, mu, prandtl);
+    auto far_field = std::make_shared<BoundaryConditionEuler>(
+        BCTypeEuler::FAR_FIELD, [solution](const Vec2& x) -> DynVec {
+            const Vec4 w = solution->primitive(x);
+            return DynVec{w[0], w[1], w[2], w[3]};
+        });
+    for (const auto& [name, unused] : mesh->get_boundary_tags()) {
+        (void)unused;
+        mesh->set_boundary_condition_euler(name, far_field);
+    }
+    auto isothermal = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
+                                                               DynVec{1.0, 0.0, 0.0, 1.0});
+    isothermal->set_isothermal_wall_temperature(0.8);
+    mesh->set_boundary_condition_euler("Bottom", isothermal);
+    auto moving_adiabatic = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
+                                                                     DynVec{1.0, 0.3, 0.0, 1.0});
+    mesh->set_boundary_condition_euler("Top", moving_adiabatic);
+
+    const auto state = project_six(mesh, [&](const Vec2& x) {
+        const Vec4 U = solution->conserved(x);
+        return std::array<double, 6>{U[0], U[1], U[2], U[3], mu_t0 * omega0, omega0 * U[0]};
+    });
+    SSTBoundaryProvider provider = [&](int, int) {
+        SSTTurbulenceBoundaryData data;
+        data.k_value = [](const Vec2&) { return 0.1; };
+        data.omega_value = [omega0](const Vec2&) { return omega0; };
+        return data;
+    };
+    const SSTCoupledResidualOperator sst(
+        gamma, mu, prandtl, turbulent_prandtl, sigma0, [](const Vec2&) { return 1.0e3; }, provider,
+        1.0);
+    const NavierStokesWeakFormulation laminar(gamma, mu_eff, prandtl_eff, sigma0);
+
+    double volume_difference = 0.0, volume_entry = 0.0;
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        const auto& elem = mesh->get_element_data(e);
+        const DView2 four = first_four_columns(state[e]);
+        const DView2 expected = add_views(laminar.volume_residual(e, four, elem, space),
+                                          laminar.viscous_volume_residual(e, four, elem, space));
+        accumulate_difference(sst.volume_residual(e, state[e], elem, space), expected,
+                              volume_difference, volume_entry);
+    }
+    double face_difference = 0.0, face_entry = 0.0;
+    for (const auto& face : mesh->get_interior_faces()) {
+        const auto& fd_L = mesh->get_element_face_data(face.elem_L, face.face_L);
+        const auto& fd_R = mesh->get_element_face_data(face.elem_R, face.face_R);
+        const DView2 four_L = first_four_columns(state[face.elem_L]);
+        const DView2 four_R = first_four_columns(state[face.elem_R]);
+        const auto inviscid = laminar.interior_face_residual(
+            face.elem_L, face.elem_R, four_L, four_R, fd_L, fd_R, space, face.permutation);
+        const DView2 inv_L = first_four_columns(std::get<0>(inviscid));
+        const DView2 inv_R = first_four_columns(std::get<1>(inviscid));
+        const auto viscous = laminar.viscous_interior_face_residual(
+            face.elem_L, face.elem_R, four_L, four_R, fd_L, fd_R, space, face.permutation);
+        const DView2 expected_L = add_views(inv_L, std::get<0>(viscous));
+        const DView2 expected_R = add_views(inv_R, std::get<1>(viscous));
+        const auto coupled =
+            sst.interior_face_residual(face.elem_L, face.elem_R, state[face.elem_L],
+                                       state[face.elem_R], fd_L, fd_R, space, face.permutation);
+        accumulate_difference(std::get<0>(coupled), expected_L, face_difference, face_entry);
+        accumulate_difference(std::get<1>(coupled), expected_R, face_difference, face_entry);
+    }
+    double boundary_difference = 0.0, boundary_entry = 0.0;
+    int wall_faces = 0;
+    for (const auto& face : mesh->get_boundary_face_data()) {
+        wall_faces += (face.bc_tag == "Bottom" || face.bc_tag == "Top") ? 1 : 0;
+        const auto& fd = mesh->get_element_face_data(face.elem_L, face.face_L);
+        const DView2 four = first_four_columns(state[face.elem_L]);
+        const DView2 inviscid = first_four_columns(
+            laminar.boundary_face_residual(face.elem_L, four, fd, face.bc_euler, space));
+        const DView2 expected =
+            add_views(inviscid, laminar.viscous_boundary_face_residual(face.elem_L, four, fd,
+                                                                       face.bc_euler, space));
+        accumulate_difference(sst.boundary_face_residual(face.elem_L, face.face_L,
+                                                         state[face.elem_L], fd, face.bc_euler,
+                                                         space),
+                              expected, boundary_difference, boundary_entry);
+    }
+    ASSERT_EQ(wall_faces, 6);
+    ASSERT_GT(volume_entry, 1.0e-3);
+    ASSERT_GT(face_entry, 1.0e-3);
+    ASSERT_GT(boundary_entry, 1.0e-3);
+    EXPECT_LT(volume_difference / volume_entry, 1.0e-12) << "volume terms";
+    EXPECT_LT(face_difference / face_entry, 1.0e-12) << "interior-face terms";
+    EXPECT_LT(boundary_difference / boundary_entry, 1.0e-12) << "boundary-face terms";
+}
