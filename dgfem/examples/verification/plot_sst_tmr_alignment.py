@@ -54,14 +54,21 @@ def main():
     styles = {"before": "k-", "after SST": "C0--", "after SST-Vm": "C3:"}
     fig, axes = plt.subplots(3, 4, figsize=(17, 11))
     for ax, (key, title) in zip(axes.flat[:8], panels):
+        window = (0.0, 1.0) if key in ("F1", "mu_t_over_mu") else (0.3, 0.7)
+        lo, hi = np.inf, -np.inf
         for label, data in runs:
             xs = np.unique(data["x"])
             xi = xs[np.argmin(np.abs(xs - x_station))]
             mask = np.isclose(data["x"], xi)
-            ax.plot(data["y"][mask], data[key][mask], styles[label], lw=1.6, label=label)
+            y, f = data["y"][mask], data[key][mask]
+            ax.plot(y, f, styles[label], lw=1.6, label=label)
+            inside = (y >= window[0]) & (y <= window[1])
+            lo, hi = min(lo, f[inside].min()), max(hi, f[inside].max())
+        pad = 0.05 * (hi - lo if hi > lo else 1.0)
+        ax.set_ylim(lo - pad, hi + pad)
+        ax.set_xlim(*window)
         ax.set_title(f"{title} at x={x_station:g}")
         ax.set_xlabel("y")
-        ax.set_xlim(0.3, 0.7) if key not in ("F1", "mu_t_over_mu") else ax.set_xlim(0.0, 1.0)
         ax.grid(alpha=0.3)
     axes.flat[7].axhline(10.0, color="0.5", lw=0.8)
     axes.flat[7].axhline(20.0, color="0.5", lw=0.8)

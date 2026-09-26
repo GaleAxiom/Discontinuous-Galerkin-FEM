@@ -4,7 +4,7 @@
  * the TMR SST (Menter 1994) alignment: gamma, the production limiter and the production form.
  *
  * Usage:
- *   sst_tmr_alignment <out_dir> [variant]
+ *   sst_tmr_alignment <out_dir> [SST|SST-Vm]   (default SST)
  *
  * The closure is evaluated on a rectilinear (x, y) grid over [0,1]^2 with a wall at y = 0
  * (d = y) and a prescribed mean field:
@@ -90,8 +90,15 @@ int main(int argc, char** argv) {
         const std::string stem =
             out_dir + "/sst_tmr_alignment" + (variant.empty() ? "" : "_" + variant);
 
-        SSTFrozenMeanModel model;
-        const std::string model_name = "default";
+        SSTProductionForm form = SSTProductionForm::STRESS;
+        if (variant == "SST-Vm") {
+            form = SSTProductionForm::VORTICITY;
+        } else if (!variant.empty() && variant != "SST") {
+            std::cerr << "unknown variant '" << variant << "' (use SST or SST-Vm)\n";
+            return 2;
+        }
+        const SSTFrozenMeanModel model(form);
+        const std::string model_name = model.variant_name();
 
         std::vector<double> xs(kNx);
         std::vector<double> ys(kNy);
@@ -122,12 +129,13 @@ int main(int argc, char** argv) {
                 s.strain_rate =
                     std::sqrt(0.5 * in.divergence * in.divergence + 0.5 * in.shear * in.shear);
                 s.vorticity = std::abs(in.shear);
+                s.velocity_divergence = in.divergence;
                 s.grad_turbulent_kinetic_energy = in.grad_k;
                 s.grad_specific_dissipation_rate = in.grad_omega;
                 const auto e = model.evaluate(s);
                 const int n = j * kNx + i;
                 const double bk = SSTFrozenMeanModel::beta_star() * kRho * in.k * in.omega;
-                const bool active = e.production_k_raw > e.sources.production_k;
+                const bool active = e.production_limited;
                 limited += active ? 1 : 0;
                 const std::array<double, 19> values = {e.coefficients.F1,
                                                        e.coefficients.F2,
@@ -192,9 +200,19 @@ int main(int argc, char** argv) {
                 csv << '\n';
             }
         }
-        std::printf("model=%s gamma_inner=%.10f gamma_outer=%.10f limited_points=%d/%d\n",
+        const auto counts = model.activation_counts();
+        std::printf("model=%s gamma_inner=%.10f gamma_outer=%.10f limiter=%g*beta* "
+                    "limited_points=%d/%d (counter %lld) k_clipped=%lld\n",
                     model_name.c_str(), SSTFrozenMeanModel::gamma_inner(),
-                    SSTFrozenMeanModel::gamma_outer(), limited, kNx * kNy);
+                    SSTFrozenMeanModel::gamma_outer(),
+                    SSTFrozenMeanModel::production_limiter_factor(), limited, kNx * kNy,
+                    static_cast<long long>(counts.production_limited),
+                    static_cast<long long>(counts.k_clipped));
+        std::ofstream meta(stem + ".txt");
+        meta << "variant " << model_name << "\ngamma_inner " << SSTFrozenMeanModel::gamma_inner()
+             << "\ngamma_outer " << SSTFrozenMeanModel::gamma_outer() << "\nlimiter_factor "
+             << SSTFrozenMeanModel::production_limiter_factor() << "\nlimited_points " << limited
+             << " of " << kNx * kNy << '\n';
         std::printf("wrote %s.{vtk,csv}\n", stem.c_str());
     } catch (const std::exception& error) {
         std::cerr << "sst_tmr_alignment failed: " << error.what() << '\n';
