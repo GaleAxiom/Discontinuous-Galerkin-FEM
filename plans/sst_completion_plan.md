@@ -6,7 +6,7 @@ tmbwg.github.io/turbmodels/ (sst.html and flatplate_sst.html). Changes from rev.
 **[rev2]**.
 
 ## Progress tracker (single source of truth; update on every merge, agent result or decision)
-Last updated: 2026-09-26 17:30, `SA` @ `0f6201a` (515/515 tests pass). Not pushed: `origin/SA` is behind by about 40 commits.
+Last updated: 2026-09-26 17:40, `SA` @ `b6a7863` (515/515 tests pass). Not pushed: `origin/SA` is behind by about 40 commits.
 
 | Item | Status | Branch / worktree | Commits | Evidence (output/verification/…) | Waiting on |
 |---|---|---|---|---|---|
@@ -16,9 +16,9 @@ Last updated: 2026-09-26 17:30, `SA` @ `0f6201a` (515/515 tests pass). Not pushe
 | W3a TMR SST alignment (γ, limiter, P, SST/SST-Vm, D2, D3, D7 clip) | ✅ merged (peer session) | w3a/tmr-alignment | 3cd9f2d | sst_tmr_alignment/ | — |
 | W6-B exact 1D channel reference, C++ closure cross-check, D6 default | ✅ merged | w6b/channel-1d-reference | 0f6201a | sst_channel_1d/ | — |
 | **Wave 2** SIPG adjoint term (laminar and SST), S3, isothermal wall, NS MMS | 🟡 being diagnosed | wave2/sipg (dgfem-wt-A-transient) | 0c86e9e..b929a00 | ns_sipg_mms/{before,after,diagnosis} | Agent: heat_conduction plateau (MMS harness bug, fixed in b929a00) and box rates ≈p (is SIPG effective? SIPG/IIPG/NIPG at μ=1). Then the user's visual check. |
-| **W4 step 1** log-ω spec (documentation only) | 🟢 written, **waiting on user review** | w4/logomega-spec (dgfem-wt-C-sst) | 6ff3520 | spec chapter "Log-omega formulation (W4)", L1–L11 | User answers O1 (broken vs lifted gradient for Γ\|∇ω̃\|²), O3 (the realizability bound is derived, not checked against Bassi's paper), O4 (realizability switch default), O5–O8, R1 (scalar flux not consistent with mass flux), R3 |
+| W4 step 1 log-ω spec | ✅ merged; the user accepted all recommendations (spec §L12) | w4/logomega-spec | 6ff3520, b6a7863 | spec chapter "Log-omega formulation (W4)" | — |
 | W3b h⊥ check; laminar boundary-penalty check (turbulent side done in 48f819a) | ⏳ blocked | — | — | — | Wave 2 merge |
-| W4 steps 2–5: log-ω code, equivalence, near-wall test | ⏳ blocked | — | — | — | Wave 2 merge and user approval of the W4 spec |
+| W4 steps 2–5: log-ω code, R1 flux consistency, D7 admissibility, realizability (default ON, with counter), D6 wall helper, equivalence and near-wall tests | ⏳ blocked | — | — | — | Wave 2 merge (the spec is approved) |
 | W5 implicit solver for 6 variables (rescoped) | ⏳ blocked | — | — | — | W4 |
 | W6-A DG channel Re_τ 180/550 | ⏳ blocked | — | — | — | W5 |
 | W7 MMS gates 3 and 5 (trimmed) | ⏳ blocked | — | — | — | W4 (runs in parallel with W5/W6) |
@@ -30,6 +30,7 @@ Last updated: 2026-09-26 17:30, `SA` @ `0f6201a` (515/515 tests pass). Not pushe
 - D1–D5 approved.
 - D7 = Bassi (decided).
 - D6 = fixed Δd₁⁺ = 0.1 (decided; 5d22f09).
+- W4 spec open questions O1, O3–O8, R1 and R3: the user accepted all recommendations on 2026-09-26 (spec §L12).
 
 **Housekeeping:**
 - Tag `backup/w3a-duplicate-run` holds the discarded duplicate W3a commits, which reverted D7.
