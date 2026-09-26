@@ -1,0 +1,126 @@
+/**
+ * @file ns_manufactured_solution.hpp
+ * @brief Steady manufactured-solution (MMS) convergence case for the laminar four-state
+ * compressible Navier--Stokes discretisation.
+ *
+ * The exact solution is a smooth, non-polynomial primitive field (rho, u, v, T) on the unit
+ * square with p = rho R T (R = 1). The forcing S = div F_inv(U) - div F_visc(U, grad U) is
+ * evaluated exactly (to rounding) by forward-mode automatic differentiation of the analytic
+ * fields, so the discrete steady solution converges to the manufactured one at the rate of the
+ * discretisation alone. Three families are provided:
+ *
+ *   Box              mean flow (Mach ~0.55) with smooth perturbations; all four sides FAR_FIELD
+ *                    with the exact state (Dirichlet data).
+ *   HeatConduction   fluid at rest with uniform density and a smooth temperature field (the
+ *                    energy equation is pure heat conduction); all sides FAR_FIELD.
+ *   IsothermalWall   bottom side (y = 0) a no-slip isothermal wall at T_wall; u = v = 0 and
+ *                    T = T_wall on y = 0; other sides FAR_FIELD.
+ *   AdiabaticWall    bottom side a no-slip adiabatic wall; u = v = 0 and dT/dy = 0 on y = 0;
+ *                    other sides FAR_FIELD.
+ *
+ * The steady discrete problem is solved with the pseudo-transient Newton path
+ * (ImplicitEulerNewtonTimeIntegrator inside solve_to_steady_state, very large CFL), starting
+ * from the L2 projection of the exact solution.
+ */
+
+#pragma once
+
+#include "dgfem/kokkos_math.hpp"
+#include "dgfem/weak_forms/navier_stokes_weak_formulation.hpp"
+
+#include <array>
+#include <memory>
+#include <string>
+
+namespace dgfem {
+
+class DGMesh;
+
+enum class NSManufacturedFamily { Box, HeatConduction, IsothermalWall, AdiabaticWall };
+
+[[nodiscard]] std::string to_string(NSManufacturedFamily family);
+
+/** Analytic manufactured solution and its exact forcing. */
+class NSManufacturedSolution {
+public:
+    NSManufacturedSolution(NSManufacturedFamily family, double gamma, double mu, double prandtl);
+
+    /** Primitive state {rho, u, v, p}. */
+    [[nodiscard]] Vec4 primitive(const Vec2& x) const;
+    /** Conserved state {rho, rho u, rho v, rho E}. */
+    [[nodiscard]] Vec4 conserved(const Vec2& x) const;
+    /** Forcing S(x) with dU/dt + div F_inv = div F_visc + S satisfied by the exact solution. */
+    [[nodiscard]] Vec4 source(const Vec2& x) const;
+    /** Temperature T = p / rho on the wall y = 0 (IsothermalWall family). */
+    [[nodiscard]] double wall_temperature() const noexcept;
+
+    [[nodiscard]] NSManufacturedFamily family() const noexcept { return family_; }
+    [[nodiscard]] double gamma() const noexcept { return gamma_; }
+    [[nodiscard]] double mu() const noexcept { return mu_; }
+    [[nodiscard]] double prandtl() const noexcept { return prandtl_; }
+
+private:
+    NSManufacturedFamily family_;
+    double gamma_;
+    double mu_;
+    double prandtl_;
+};
+
+/** NavierStokesWeakFormulation plus the manufactured forcing in the volume residual. */
+class NSManufacturedWeakFormulation : public NavierStokesWeakFormulation {
+public:
+    NSManufacturedWeakFormulation(std::shared_ptr<const NSManufacturedSolution> solution,
+                                  double penalty_prefactor);
+
+    [[nodiscard]] std::string get_type() const override { return "NSManufactured"; }
+
+    [[nodiscard]] DView2 volume_residual(int elem_id, const DView2& u_coeffs_elem,
+                                         const ElementData& elem_data,
+                                         std::shared_ptr<DGSpace> dg_space) const override;
+
+private:
+    std::shared_ptr<const NSManufacturedSolution> solution_;
+};
+
+/**
+ * Structured n x n quad mesh of the unit square with boundary tags Bottom/Right/Top/Left.
+ * distortion > 0 moves interior vertices by distortion * h * sin(2 pi x) sin(2 pi y) in both
+ * directions (boundary vertices stay on the boundary), giving a smoothly non-affine mesh.
+ */
+[[nodiscard]] std::shared_ptr<DGMesh> make_unit_square_quad_mesh(int n, double distortion = 0.0);
+
+struct NSManufacturedOptions {
+    NSManufacturedFamily family = NSManufacturedFamily::Box;
+    int cells_per_side = 4;
+    int order = 1;
+    double distortion = 0.0;
+    double gamma = 1.4;
+    double mu = 0.01;
+    double prandtl = 0.72;
+    double penalty_prefactor = 5.0;
+    int max_pseudo_steps = 4;
+    /// Steady solve stops once the raw residual L2 norm drops below
+    /// max(residual_tol_abs, residual_tol_rel x residual of the projected exact solution).
+    double residual_tol_rel = 1.0e-7;
+    double residual_tol_abs = 1.0e-13;
+    double target_cfl = 1.0e8;
+};
+
+struct NSManufacturedResult {
+    double h = 0.0;   ///< 1 / cells_per_side
+    int n_dofs = 0;   ///< n_elements * n_basis * 4
+    Vec4 l2_error{};  ///< per conserved variable, ||U_h - U_exact||_L2(Omega)
+    double l2_error_total = 0.0;
+    bool converged = false;  ///< steady residual below the tolerance (see options)
+    int pseudo_steps = 0;
+    double initial_residual = 0.0;  ///< residual of the projected exact solution
+    double final_residual = 0.0;
+    std::string failure;  ///< non-empty if the Newton path threw (errors are then NaN)
+    std::shared_ptr<DGMesh> mesh;
+    DView2 state;  ///< flat final state, n_elem x (n_basis * 4)
+};
+
+/** Runs one steady MMS solve and measures the L2 error of every conserved variable. */
+[[nodiscard]] NSManufacturedResult run_ns_manufactured_solution(const NSManufacturedOptions& opts);
+
+}  // namespace dgfem

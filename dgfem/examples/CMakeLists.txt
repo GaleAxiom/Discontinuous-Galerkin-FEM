@@ -55,6 +55,7 @@ dgfem_add_example(sst_verification verification/sst_verification.cpp)
 #   sst_stability_study out.csv [k0=.. dx=.. order=.. steps=.. flux_scale=..]
 dgfem_add_example(sst_stability_study verification/sst_stability_study.cpp)
 dgfem_add_example(transient_verification verification/transient_verification.cpp)
+dgfem_add_example(ns_sipg_mms verification/ns_sipg_mms.cpp)
 
 # --- turbulence/ (SST verification examples; small, seconds-long runs) ---
 
