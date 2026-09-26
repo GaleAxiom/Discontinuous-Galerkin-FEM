@@ -236,4 +236,13 @@ private:
 [[nodiscard]] Vec4 primitive_to_conserved(const Vec4& primitive, double gamma = 1.4);
 [[nodiscard]] Vec4 conserved_to_primitive(const Vec4& conserved, double gamma = 1.4);
 
+/// Static pressure of a conserved state: p = (gamma-1) * (E - 0.5*(rho_u^2 + rho_v^2)/rho).
+/// The kinetic-energy density 0.5*rho*|u|^2 is written directly in conserved variables, so there
+/// is exactly one factor of 1/rho -- the single shared formula for every call site that needs p
+/// from (rho, rho_u, rho_v, E) without building a full primitive vector.
+[[nodiscard]] inline double pressure_from_conserved(double rho, double rho_u, double rho_v,
+                                                    double E, double gamma) {
+    return (gamma - 1.0) * (E - 0.5 * (rho_u * rho_u + rho_v * rho_v) / rho);
+}
+
 }  // namespace dgfem

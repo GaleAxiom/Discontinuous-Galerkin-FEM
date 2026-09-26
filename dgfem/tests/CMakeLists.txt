@@ -41,6 +41,7 @@ add_executable(dgfem_tests
     solver/sod_shock_tube_test.cpp
     solver/smooth_advection_limiter_test.cpp
     solver/solve_to_steady_state_test.cpp
+    solver/compressible_transient_regression_test.cpp
     diagnostics/channel_flow_diagnostics_test.cpp
     time_integration/local_stability_rate_test.cpp
     time_integration/point_implicit_time_integrator_test.cpp

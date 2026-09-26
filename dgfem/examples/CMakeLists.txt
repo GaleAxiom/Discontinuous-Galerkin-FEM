@@ -44,3 +44,6 @@ dgfem_add_example(pipe_gt1_laminar_example steady/laminar_ns/pipe_gt1_laminar_ex
 
 # Archived examples (examples/archive/unsteady/euler: taylor_green_test,
 # von_karman_vortices_example, sod_shock_tube_example) are intentionally not built.
+
+# --- verification/ (before/after VTK + error-norm driver for the transient Euler path) ---
+dgfem_add_example(transient_verification verification/transient_verification.cpp)
