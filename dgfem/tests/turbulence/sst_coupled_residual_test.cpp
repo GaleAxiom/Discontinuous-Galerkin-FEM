@@ -1,6 +1,7 @@
 #include <cmath>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
+#include <dgfem/diagnostics/ns_manufactured_solution.hpp>
 #include <dgfem/solver/dg_residual_assembler.hpp>
 #include <dgfem/turbulence/sst_coupled_residual.hpp>
 #include <dgfem/turbulence/sst_state_layout.hpp>
@@ -8,6 +9,8 @@
 #include <dgfem/weak_forms/navier_stokes_weak_formulation.hpp>
 
 #include <algorithm>
+#include <array>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -49,8 +52,8 @@ DView2 constant_state(const std::shared_ptr<DGMesh>& mesh, double rho = 1.0, dou
 }
 
 void set_far_field_boundaries(const std::shared_ptr<DGMesh>& mesh) {
-    const auto bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD,
-                                                             Vec4{1.0, 0.0, 0.0, 1.2});
+    const auto bc =
+        std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, Vec4{1.0, 0.0, 0.0, 1.2});
     for (const auto& [name, unused] : mesh->get_boundary_tags()) {
         (void)unused;
         mesh->set_boundary_condition_euler(name, bc);
@@ -349,4 +352,237 @@ TEST(SSTCoupledResidualTest, WallFaceWithZeroDistanceEvaluatesWithTheDocumentedF
     EXPECT_THROW(static_cast<void>(negative->volume_residual(0, state, mesh->get_element_data(0),
                                                              mesh->get_dg_space())),
                  std::invalid_argument);
+}
+
+namespace {
+
+std::shared_ptr<SSTCoupledResidualOperator> make_scaled_operator(double flux_scale) {
+    return std::make_shared<SSTCoupledResidualOperator>(
+        1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return 0.1; },
+        matching_turbulence_boundary(), flux_scale);
+}
+
+/** Six-state L2 projection of f(x) = {mean conserved (4), rho k, rho omega}. */
+std::vector<DView2> project_six(const std::shared_ptr<DGMesh>& mesh,
+                                const std::function<std::array<double, 6>(const Vec2&)>& f) {
+    auto space = mesh->get_dg_space();
+    const int n_basis = space->get_basis()->get_n_basis();
+    const DView1& weights = space->get_volume_quad()->weights;
+    const DView2& phi = space->get_volume_basis_values();
+    std::vector<DView2> coeffs(mesh->get_n_elements());
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        const auto& elem = mesh->get_element_data(e);
+        std::vector<double> M(n_basis * n_basis, 0.0);
+        std::vector<double> b(n_basis * 6, 0.0);
+        for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+            const double w = weights[q] * std::abs(elem.J_det_vol(q, 0));
+            const auto U = f(row2(elem.quad_points_vol, q));
+            for (int i = 0; i < n_basis; ++i) {
+                for (int j = 0; j < n_basis; ++j) {
+                    M[i * n_basis + j] += w * phi(q, i) * phi(q, j);
+                }
+                for (int v = 0; v < 6; ++v) {
+                    b[i * 6 + v] += w * phi(q, i) * U[v];
+                }
+            }
+        }
+        for (int c = 0; c < n_basis; ++c) {
+            for (int r = c + 1; r < n_basis; ++r) {
+                const double factor = M[r * n_basis + c] / M[c * n_basis + c];
+                for (int k = c; k < n_basis; ++k) {
+                    M[r * n_basis + k] -= factor * M[c * n_basis + k];
+                }
+                for (int v = 0; v < 6; ++v) {
+                    b[r * 6 + v] -= factor * b[c * 6 + v];
+                }
+            }
+        }
+        coeffs[e] = DView2("c", n_basis, 6);
+        for (int r = n_basis - 1; r >= 0; --r) {
+            for (int v = 0; v < 6; ++v) {
+                double sum = b[r * 6 + v];
+                for (int k = r + 1; k < n_basis; ++k) {
+                    sum -= M[r * n_basis + k] * coeffs[e](k, v);
+                }
+                coeffs[e](r, v) = sum / M[r * n_basis + r];
+            }
+        }
+    }
+    return coeffs;
+}
+
+std::shared_ptr<DGMesh> make_bottom_wall_mesh(const std::shared_ptr<BoundaryConditionEuler>& wall) {
+    auto mesh = make_unit_square_quad_mesh(2, 0.0);
+    mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 2), 6);
+    auto far_field =
+        std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, Vec4{1.0, 0.3, 0.0, 1.0});
+    for (const auto& [name, unused] : mesh->get_boundary_tags()) {
+        (void)unused;
+        mesh->set_boundary_condition_euler(name, far_field);
+    }
+    mesh->set_boundary_condition_euler("Bottom", wall);
+    return mesh;
+}
+
+/** Turbulent part (flux scale 1 minus flux scale 0) of the boundary residual on one face. */
+DView2 turbulent_boundary_part(const std::shared_ptr<DGMesh>& mesh,
+                               const DGMesh::FaceConnectivity& face, const DView2& state) {
+    const auto& fd = mesh->get_element_face_data(face.elem_L, face.face_L);
+    const DView2 full = make_scaled_operator(1.0)->boundary_face_residual(
+        face.elem_L, face.face_L, state, fd, face.bc_euler, mesh->get_dg_space());
+    const DView2 laminar = make_scaled_operator(0.0)->boundary_face_residual(
+        face.elem_L, face.face_L, state, fd, face.bc_euler, mesh->get_dg_space());
+    DView2 difference("turbulent_part", full.extent(0), full.extent(1));
+    for (int i = 0; i < static_cast<int>(full.extent(0)); ++i) {
+        for (int v = 0; v < static_cast<int>(full.extent(1)); ++v) {
+            difference(i, v) = full(i, v) - laminar(i, v);
+        }
+    }
+    return difference;
+}
+
+}  // namespace
+
+// SIPG for the turbulent mean-flow fluxes (Wave 2). At a fluid at rest with uniform k, omega
+// (mu_t = rho k / omega, unaffected by small momentum perturbations since a1 omega > Omega F2),
+// the linearised turbulent stress + heat flux operator on momentum and energy is a
+// constant-coefficient Lame + conduction operator (G_kl^T = G_lk), so its SIPG bilinear form is
+// symmetric. It is isolated as J(flux scale 1) - J(flux scale 0): the k/omega rows and the
+// laminar and inviscid parts are identical in both. Without the adjoint term (IIPG) it is not.
+TEST(SSTCoupledResidualTest, TurbulentMeanFlowOperatorIsSymmetricAtRest) {
+    auto mesh = make_unit_square_quad_mesh(3, 0.15);
+    mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 2), 6);
+    set_far_field_boundaries(mesh);
+    const double k = 1.0;
+    const double omega = 10.0;  // mu_t = 0.1 >> mu = 1e-3
+    const Vec4 mean = mean_state();
+    const auto base = project_six(mesh, [&](const Vec2&) {
+        return std::array<double, 6>{mean[0], mean[1], mean[2], mean[3], k, omega};
+    });
+    DGResidualAssembler with_turbulence(mesh, make_scaled_operator(1.0));
+    DGResidualAssembler without_turbulence(mesh, make_scaled_operator(0.0));
+    const int n_elem = mesh->get_n_elements();
+    const int n_basis = mesh->get_dg_space()->get_basis()->get_n_basis();
+    struct Dof {
+        int e, i, v;
+    };
+    std::vector<Dof> dofs;
+    for (int e = 0; e < n_elem; ++e) {
+        for (int i = 0; i < n_basis; ++i) {
+            for (int v = 1; v < 4; ++v) {
+                dofs.push_back({e, i, v});
+            }
+        }
+    }
+    const int n = static_cast<int>(dofs.size());
+    std::vector<double> J(static_cast<size_t>(n) * n, 0.0);
+    const double eps = 1.0e-5;
+    auto turbulent_residual = [&](const std::vector<DView2>& state) {
+        auto full = with_turbulence.assemble(state);
+        const auto laminar = without_turbulence.assemble(state);
+        for (int e = 0; e < n_elem; ++e) {
+            for (int i = 0; i < n_basis; ++i) {
+                for (int v = 0; v < 6; ++v) {
+                    full[e](i, v) -= laminar[e](i, v);
+                }
+            }
+        }
+        return full;
+    };
+    for (int col = 0; col < n; ++col) {
+        std::vector<DView2> plus(n_elem), minus(n_elem);
+        for (int e = 0; e < n_elem; ++e) {
+            plus[e] = DView2("p", n_basis, 6);
+            minus[e] = DView2("m", n_basis, 6);
+            Kokkos::deep_copy(plus[e], base[e]);
+            Kokkos::deep_copy(minus[e], base[e]);
+        }
+        plus[dofs[col].e](dofs[col].i, dofs[col].v) += eps;
+        minus[dofs[col].e](dofs[col].i, dofs[col].v) -= eps;
+        const auto Rp = turbulent_residual(plus);
+        const auto Rm = turbulent_residual(minus);
+        for (int row = 0; row < n; ++row) {
+            const Dof& d = dofs[row];
+            J[static_cast<size_t>(row) * n + col] =
+                (Rp[d.e](d.i, d.v) - Rm[d.e](d.i, d.v)) / (2.0 * eps);
+        }
+    }
+    double max_entry = 0.0;
+    double max_asymmetry = 0.0;
+    for (int r = 0; r < n; ++r) {
+        for (int c = 0; c < n; ++c) {
+            max_entry = std::max(max_entry, std::abs(J[static_cast<size_t>(r) * n + c]));
+            max_asymmetry = std::max(max_asymmetry, std::abs(J[static_cast<size_t>(r) * n + c] -
+                                                             J[static_cast<size_t>(c) * n + r]));
+        }
+    }
+    ASSERT_GT(max_entry, 0.0);
+    EXPECT_LT(max_asymmetry / max_entry, 1.0e-6)
+        << "max |J - J^T| / max |J| = " << max_asymmetry / max_entry;
+}
+
+// S3 for the turbulent fluxes: a stationary adiabatic no-slip wall carries no turbulent energy
+// flux (u_wall . tau_t = 0, q_t . n = 0), even with mu_t > 0, a nonzero discrete wall velocity
+// and a wall-normal temperature gradient in the interior trace.
+TEST(SSTCoupledResidualTest, AdiabaticWallCarriesNoTurbulentEnergyFlux) {
+    auto wall = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
+                                                         Vec4{1.0, 0.0, 0.0, 1.0});
+    auto mesh = make_bottom_wall_mesh(wall);
+    const auto state = project_six(mesh, [](const Vec2& x) {
+        const double rho = 1.0 + 0.1 * x[0];
+        const double T = 1.0 + 0.5 * x[1] + 0.2 * x[0];
+        const Vec4 U = primitive_to_conserved(Vec4{rho, 0.3 + 0.2 * x[1], 0.1 * x[0], rho * T});
+        return std::array<double, 6>{U[0], U[1], U[2], U[3], rho * 1.0, rho * 10.0};
+    });
+    int wall_faces = 0;
+    for (const auto& face : mesh->get_boundary_face_data()) {
+        if (face.bc_tag != "Bottom") {
+            continue;
+        }
+        ++wall_faces;
+        const DView2 turbulent = turbulent_boundary_part(mesh, face, state[face.elem_L]);
+        double momentum = 0.0;
+        for (int i = 0; i < static_cast<int>(turbulent.extent(0)); ++i) {
+            EXPECT_NEAR(turbulent(i, SSTStateLayout::MEAN_TOTAL_ENERGY), 0.0, 1.0e-14);
+            momentum = std::max(momentum, std::abs(turbulent(i, SSTStateLayout::MOMENTUM_X)));
+        }
+        EXPECT_GT(momentum, 1.0e-3) << "the turbulent wall shear must be active";
+    }
+    EXPECT_EQ(wall_faces, 2);
+}
+
+// Isothermal no-slip wall on the SST path: the turbulent energy penalty targets the wall
+// temperature (energy rho c_v T_wall at the wall velocity). For a uniform interior at rest
+// every consistency and adjoint contribution vanishes on the constant test mode (grad phi_0 =
+// 0, grad U = 0), leaving sigma0 (p+1)^2 s_E / h (E_wall - E_L) |face| with the energy penalty
+// scale s_E = gamma mu_t / (Pr_t rho).
+TEST(SSTCoupledResidualTest, IsothermalWallTurbulentEnergyPenaltyTargetsWallTemperature) {
+    const double T_wall = 2.0;
+    auto wall = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
+                                                         Vec4{1.0, 0.0, 0.0, 1.0});
+    wall->set_isothermal_wall_temperature(T_wall);
+    auto mesh = make_bottom_wall_mesh(wall);
+    const double rho = 1.0, p = 1.2, k = 1.0, omega = 10.0;
+    const Vec4 mean = mean_state(rho, p);
+    const auto state = project_six(mesh, [&](const Vec2&) {
+        return std::array<double, 6>{mean[0], mean[1], mean[2], mean[3], rho * k, rho * omega};
+    });
+    const double mu_t = rho * k / omega;
+    const double gamma = 1.4;
+    const double s_E = gamma * mu_t / (0.9 * rho);
+    const double E_wall = rho * T_wall / (gamma - 1.0);
+    const int order = 2;
+    for (const auto& face : mesh->get_boundary_face_data()) {
+        if (face.bc_tag != "Bottom") {
+            continue;
+        }
+        const auto& fd = mesh->get_element_face_data(face.elem_L, face.face_L);
+        const DView2 turbulent = turbulent_boundary_part(mesh, face, state[face.elem_L]);
+        const double h = fd.h_perp(0, 0);
+        const double length = fd.length(0, 0);
+        const double expected =
+            5.0 * (order + 1) * (order + 1) * s_E / h * (E_wall - mean[3]) * length;
+        ASSERT_GT(expected, 0.0);
+        EXPECT_NEAR(turbulent(0, SSTStateLayout::MEAN_TOTAL_ENERGY), expected, 1e-10 * expected);
+    }
 }

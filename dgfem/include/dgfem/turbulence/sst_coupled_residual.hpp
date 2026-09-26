@@ -19,11 +19,13 @@ namespace dgfem {
 /**
  * @brief U6 residual operator that keeps the existing four-state path independent.
  *
- * This first coupled operator assembles the existing laminar mean-flow residual for variables
- * 0--3 and conservative rho*k/rho*omega advection, variable-coefficient SIPG diffusion, and SST
- * sources for variables 4--5. Turbulent momentum stress and heat flux are intentionally not part
- * of this first transport gate; they are added only after this path passes its conservation and
- * zero-state tests.
+ * This coupled operator assembles the laminar mean-flow residual (NavierStokesWeakFormulation)
+ * for variables 0--3 plus the turbulent stress and heat flux, and conservative rho*k/rho*omega
+ * advection, variable-coefficient SIPG diffusion, and SST sources for variables 4--5. The
+ * turbulent mean-flow fluxes use the same SIPG form as the laminar ones (consistency average,
+ * Hartmann--Houston adjoint term via dgfem/weak_forms/sipg_adjoint.hpp, per-equation penalty),
+ * with mu_t frozen at each trace, and the laminar boundary state
+ * (NavierStokesWeakFormulation::viscous_boundary_state) on boundary faces.
  */
 class SSTCoupledResidualOperator final : public DGResidualOperator {
 public:
@@ -123,6 +125,12 @@ private:
                                            const Vec2& x) const;
     [[nodiscard]] double floored_wall_distance(const Vec2& x) const;
     [[nodiscard]] TurbulentFlux turbulent_flux(const PointData& point) const;
+    /** Turbulent stress/heat flux with mu_t frozen at `point` and the given mean-flow velocity
+     *  and gradients (linear in the gradients; used for wall-state fluxes and G_t(U)(J x n)). */
+    [[nodiscard]] TurbulentFlux turbulent_flux(const PointData& point, const Vec2& velocity,
+                                               const Vec2& grad_u, const Vec2& grad_v,
+                                               const Vec2& grad_temperature,
+                                               bool include_heat_flux) const;
     [[nodiscard]] DView2 extract_mean(const DView2& state) const;
     [[nodiscard]] DynVec mean_ghost(const DynVec& state, const Vec2& normal, const Vec2& x,
                                     const std::shared_ptr<BoundaryConditionEuler>& bc) const;
