@@ -6,7 +6,7 @@ tmbwg.github.io/turbmodels/ (sst.html and flatplate_sst.html). Changes from rev.
 **[rev2]**.
 
 ## Progress tracker (single source of truth; update on every merge, agent result or decision)
-Last updated: 2026-09-26 18:05, `SA` @ `b6a7863` (515/515 tests pass). Not pushed: `origin/SA` is behind by about 40 commits.
+Last updated: 2026-09-26 18:40, `SA` @ `73ec887` (515/515 tests pass). Not pushed: `origin/SA` is behind by about 40 commits.
 
 | Item | Status | Branch / worktree | Commits | Evidence (output/verification/…) | Waiting on |
 |---|---|---|---|---|---|
@@ -15,9 +15,9 @@ Last updated: 2026-09-26 18:05, `SA` @ `b6a7863` (515/515 tests pass). Not pushe
 | SST penalty scaling and stable-dt estimate | ✅ merged | fix/sst-penalty-stability | 96bd41c | sst_stability/dt_crit.png | — |
 | W3a TMR SST alignment (γ, limiter, P, SST/SST-Vm, D2, D3, D7 clip) | ✅ merged (peer session) | w3a/tmr-alignment | 3cd9f2d | sst_tmr_alignment/ | — |
 | W6-B exact 1D channel reference, C++ closure cross-check, D6 default | ✅ merged | w6b/channel-1d-reference | 0f6201a | sst_channel_1d/ | — |
-| **Wave 2** SIPG adjoint term (laminar and SST), S3, isothermal wall, NS MMS, G-weighted penalty | 🟢 done, **waiting on the user's visual check** | wave2/sipg (dgfem-wt-A-transient) | 0c86e9e..27d0f50 (504/504 tests) | ns_sipg_mms/diagnosis/{convergence,theta_and_penalty}.png | Root causes: the heat_conduction harness BC (b929a00); the scalar conserved-jump penalty → G-weighted (8fd2ddb); the Newton accept tolerance (360063a). Velocity rates now ≈p+1 at all p. SIPG is optimal at even p while IIPG/NIPG degrade, as theory predicts. Before merging: regenerate sst_decay and dt_crit (the laminar penalty change affects the SST mean flow), and check the G-weighted penalty against Hartmann–Houston 2008 (it was written from memory). After merging: re-run couette/shear/pipe (≈20 s each). |
+| Wave 2 SIPG (Hartmann–Houston 2008: adjoint term, G-weighted penalty), S3, isothermal wall, NS MMS | ✅ merged 73ec887 (526/526 tests) | wave2/sipg | 0c86e9e..27d0f50 | ns_sipg_mms/diagnosis/*.png; sst_stability/dt_crit_wave2.png; examples_run_wave2/ | Laminar form checked against HH08 full text: matches. Examples after the merge: couette/shear unchanged (≤4e-8); pipe profile error 0.69%→0.76%, wall shear 1.6e-4→1.8e-4 (still PASS, still 'NOT converged' due to the absolute tolerance). SST decay unchanged. dt_crit in the acoustic regime is down 8–25% (the artificial density diffusion is gone), and max_stable_dt can now be up to 12% optimistic there, so keep cfl ≤ 0.8. |
 | W4 step 1 log-ω spec | ✅ merged; the user accepted all recommendations (spec §L12) | w4/logomega-spec | 6ff3520, b6a7863 | spec chapter "Log-omega formulation (W4)" | — |
-| W3b h⊥ check; laminar boundary-penalty check (turbulent side done in 48f819a) | ⏳ blocked | — | — | — | Wave 2 merge |
+| **W3b** SST turbulent penalty → G_t-weighted {G_t}[[U]] (HH08; found by the paper check), laminar FAR_FIELD consistency flux at U_b, moving adiabatic wall, frozen-μt SST≡laminar equivalence test (Gate 5), aspect-ratio ≥100 h⊥ check, regenerate MMS/dt_crit/decay | 🟡 running | w3b/penalty-consistency (dgfem-wt-A-transient) | — | ns_sipg_mms/w3b/, sst_stability/dt_crit_w3b.png, sst_decaying_turbulence/after_w3b/ | Agent |
 | W4 steps 2–5: log-ω code, R1 flux consistency, D7 admissibility, realizability (default ON, with counter), D6 wall helper, equivalence and near-wall tests | ⏳ blocked | — | — | — | Wave 2 merge (the spec is approved) |
 | W5 implicit solver for 6 variables (rescoped) | ⏳ blocked | — | — | — | W4 |
 | W6-A DG channel Re_τ 180/550 | ⏳ blocked | — | — | — | W5 |
