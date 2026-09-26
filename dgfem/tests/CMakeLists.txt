@@ -52,6 +52,7 @@ add_executable(dgfem_tests
     time_integration/implicit_euler_newton_base_failure_test.cpp
     time_integration/time_stepping_test.cpp
     diagnostics/convergence_analysis_test.cpp
+    diagnostics/wall_distance_test.cpp
     boundary/boundary_conditions_test.cpp
     utils/kokkos_math_test.cpp
     utils/mesh_creation_test.cpp
@@ -67,6 +68,7 @@ add_executable(dgfem_tests
     turbulence/sst_frozen_mean_solver_test.cpp
     turbulence/sst_coupled_residual_test.cpp
     turbulence/sst_coupled_solver_test.cpp
+    turbulence/sst_boundary_test.cpp
 )
 
 # Link against Google Test and our library

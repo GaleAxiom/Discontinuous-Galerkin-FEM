@@ -46,6 +46,9 @@ enum class SSTAdmissibilityFailure {
 struct SSTAdmissibilityReport {
     bool admissible = false;
     int first_invalid_element = -1;
+    /// Local face of the first invalid point, or -1 when it is a volume quadrature point.
+    int first_invalid_face = -1;
+    /// Index within the volume quadrature rule (face == -1) or within that face's rule.
     int first_invalid_quadrature_point = -1;
     SSTAdmissibilityFailure first_failure = SSTAdmissibilityFailure::NONE;
 
@@ -60,8 +63,10 @@ struct SSTAdmissibilityReport {
  * @brief Quadrature-level admissibility and positivity checks for conservative SST coefficients.
  *
  * Each element view must have shape (n_basis, 6), with columns ordered according to
- * SSTStateLayout. The helper reconstructs every volume quadrature point before checking density,
- * pressure, k, and omega; checking modal coefficients alone is insufficient for a DG polynomial.
+ * SSTStateLayout. The helper reconstructs every volume quadrature point and every face-quadrature
+ * trace of every local face before checking density, pressure, k, and omega: the coupled residual
+ * evaluates the closure at both, and checking modal coefficients alone is insufficient for a DG
+ * polynomial.
  */
 class SSTAdmissibility {
 public:
