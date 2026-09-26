@@ -169,6 +169,31 @@ The exact finite wall value used for \(\omega\), and the treatment of the singul
 limit at \(k=0\), remain explicit inputs to the wall-boundary implementation. They
 must not be inferred from a generic scalar Dirichlet callback.
 
+## Interior penalty scaling
+
+The coupled residual adds the turbulent mean-flow fluxes (stress \(\tau_t\) and heat
+flux \(q_t=-\kappa_t\nabla T\), \(\kappa_t=\mu_t c_p/Pr_t=\gamma\mu_t/((\gamma-1)Pr_t)\),
+\(T=p/\rho\) with \(R=1\)) with an interior penalty
+\(\sigma_0(p+1)^2 s_v/h\,[U_v]\) on the conserved jump of each equation \(v\). The
+scale \(s_v\) is the diffusivity of the equation's turbulent flux with respect to the
+conserved variable it penalises, evaluated at frozen \(\rho\) (and \(\rho\boldsymbol u\)
+for energy):
+
+| variable | turbulent flux | \(s_v\) |
+|---|---|---|
+| \(\rho\) | none | 0 |
+| \(\rho\boldsymbol u\) | \(\tau_t\cdot n\), \(\boldsymbol u=(\rho\boldsymbol u)/\rho\); normal eigenvalue \(\tfrac43\mu_t\) | \(\tfrac43\mu_t/\rho\) |
+| \(\rho E\) | \(\kappa_t\nabla T\), \(\partial T/\partial(\rho E)=(\gamma-1)/\rho\) | \(\kappa_t(\gamma-1)/\rho=\gamma\mu_t/(Pr_t\rho)\) |
+| \(\rho k,\ \rho\omega\) | \(\Gamma_{k,\omega}\nabla(k,\omega)\) | \(\Gamma_{k,\omega}\) on the jump of \(k,\omega\) (i.e. \(\Gamma/\rho\) on \([\rho k],[\rho\omega]\)) |
+
+The first implementation used the single scale \(\max(\mu_t,\kappa_t)=\kappa_t\) on the
+momentum and energy jumps, i.e. \(1/(\gamma-1)=2.5\times\) the energy scale and
+\(\approx2.9\times\) the momentum scale. Measured with
+`examples/verification/sst_stability_study` (decaying-turbulence state, SSPRK3), that
+over-penalisation alone set the explicit limit in the eddy-viscosity-dominated regime:
+\(dt_{crit}\approx0.2\) of the viscous estimate, and \(\approx1\) with the turbulent
+penalty removed. The laminar four-state penalty is unchanged.
+
 ## Verification gates
 
 Before coupling to the mean flow, the model evaluator must pass:

@@ -84,7 +84,11 @@ struct SSTCoupledResidualOperator::PointData {
 struct SSTCoupledResidualOperator::TurbulentFlux {
     DynVec F = DynVec(4);
     DynVec G = DynVec(4);
-    double penalty_scale = 0.0;
+    double penalty_scale_momentum = 0.0;
+    double penalty_scale_energy = 0.0;
+    [[nodiscard]] double penalty_scale(int variable) const {
+        return variable == 3 ? penalty_scale_energy : penalty_scale_momentum;
+    }
 };
 
 SSTCoupledResidualOperator::SSTCoupledResidualOperator(
@@ -211,7 +215,24 @@ SSTCoupledResidualOperator::turbulent_flux(const PointData& point) const {
     flux.G[1] = tau_xy;
     flux.G[2] = tau_yy;
     flux.G[3] = point.velocity[0] * tau_xy + point.velocity[1] * tau_yy - heat_flux[1];
-    flux.penalty_scale = std::max(mu_t, conductivity);
+    // Interior-penalty scales, one per penalised conserved variable, each equal to the
+    // diffusivity of that equation's turbulent flux with respect to the variable it penalises
+    // (so the penalty matches the flux it stabilises and coercivity is kept with the unchanged
+    // prefactor sigma0 (p+1)^2/h):
+    //  * density: no turbulent flux -> no penalty (variable 0 is never touched here);
+    //  * momentum: tau_t = mu_t (grad u + grad u^T - 2/3 div u I) with u = (rho u)/rho, so at
+    //    frozen rho d tau_t . n / d[rho u] has eigenvalues mu_t/rho (tangential) and
+    //    4/3 mu_t/rho (normal) -> scale 4/3 mu_t/rho;
+    //  * energy: q_t = -kappa_t grad T with T = p/rho (R = 1) and
+    //    p = (gamma-1)(rho E - |rho u|^2/(2 rho)), so at frozen rho, rho u,
+    //    dT/d(rho E) = (gamma-1)/rho and kappa_t grad T = kappa_t (gamma-1)/rho grad(rho E)
+    //    = gamma mu_t/(Pr_t rho) grad(rho E) -> scale kappa_t (gamma-1)/rho.
+    // The former common scale max(mu_t, kappa_t) = kappa_t = gamma mu_t/(Pr_t (gamma-1)) was
+    // 1/(gamma-1) = 2.5x the energy scale and ~2.9x the momentum scale; it set the explicit
+    // limit (dt_crit ~ 0.2 x the viscous estimate, see examples/verification/
+    // sst_stability_study and plans/sst_model_specification.md "Interior penalty scaling").
+    flux.penalty_scale_momentum = 4.0 / 3.0 * mu_t / point.density;
+    flux.penalty_scale_energy = conductivity * (gamma_ - 1.0) / point.density;
     return flux;
 }
 
@@ -401,9 +422,12 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
              point_R.evaluation.coefficients.diffusion_omega * dot(point_R.grad_omega, normal));
         const DynVec turbulent_flux_average = 0.5 * ((turbulent_L.F + turbulent_R.F) * normal[0] +
                                                      (turbulent_L.G + turbulent_R.G) * normal[1]);
-        const double turbulent_penalty =
-            penalty_prefactor_ * (p + 1) * (p + 1) *
-            std::max(turbulent_L.penalty_scale / h_L, turbulent_R.penalty_scale / h_R);
+        DynVec turbulent_penalty(4);
+        for (int v = 1; v < 4; ++v) {
+            turbulent_penalty[v] =
+                penalty_prefactor_ * (p + 1) * (p + 1) *
+                std::max(turbulent_L.penalty_scale(v) / h_L, turbulent_R.penalty_scale(v) / h_R);
+        }
 
         for (int i = 0; i < n_basis; ++i) {
             const double v_L = phi_L(q, i);
@@ -422,10 +446,10 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
             for (int v = 1; v < 4; ++v) {
                 residual_L(i, v) +=
                     weight * v_L *
-                    (turbulent_flux_average[v] + turbulent_penalty * (U_R[v] - U_L[v]));
+                    (turbulent_flux_average[v] + turbulent_penalty[v] * (U_R[v] - U_L[v]));
                 residual_R(i, v) -=
                     weight * v_R *
-                    (turbulent_flux_average[v] + turbulent_penalty * (U_R[v] - U_L[v]));
+                    (turbulent_flux_average[v] + turbulent_penalty[v] * (U_R[v] - U_L[v]));
             }
 
             residual_L(i, SSTStateLayout::DENSITY_K) -= weight * v_L * flux_k;
@@ -506,8 +530,11 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
             penalty_prefactor_ * (p + 1) * (p + 1) * point.evaluation.coefficients.diffusion_k / h;
         const double penalty_omega = penalty_prefactor_ * (p + 1) * (p + 1) *
                                      point.evaluation.coefficients.diffusion_omega / h;
-        const double turbulent_penalty =
-            penalty_prefactor_ * (p + 1) * (p + 1) * turbulent.penalty_scale / h;
+        DynVec turbulent_penalty(4);
+        for (int v = 1; v < 4; ++v) {
+            turbulent_penalty[v] =
+                penalty_prefactor_ * (p + 1) * (p + 1) * turbulent.penalty_scale(v) / h;
+        }
         const double weight = weights[q] * face_length * 0.5;
         // Dirichlet value, or Neumann/Robin flux datum g (zero allowed).
         const double k_value = turbulence_boundary.evaluate_k_diffusion_data(x);
@@ -523,9 +550,9 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
             for (int variable = 1; variable < 4; ++variable) {
                 const double physical_flux =
                     turbulent.F[variable] * normal[0] + turbulent.G[variable] * normal[1];
-                residual(i, variable) +=
-                    weight * v *
-                    (physical_flux + turbulent_penalty * (mean_R[variable] - U_L[variable]));
+                residual(i, variable) += weight * v *
+                                         (physical_flux + turbulent_penalty[variable] *
+                                                              (mean_R[variable] - U_L[variable]));
             }
             residual(i, SSTStateLayout::DENSITY_K) -= weight * v * flux_k;
             residual(i, SSTStateLayout::DENSITY_OMEGA) -= weight * v * flux_omega;
