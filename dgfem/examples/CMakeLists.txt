@@ -48,3 +48,4 @@ dgfem_add_example(pipe_gt1_laminar_example steady/laminar_ns/pipe_gt1_laminar_ex
 # --- verification/ (before/after drivers for solver-correctness fixes; write VTK to argv[1]) ---
 
 dgfem_add_example(s1_advection_inflow verification/s1_advection_inflow.cpp)
+dgfem_add_example(s2_periodic_advection verification/s2_periodic_advection.cpp)

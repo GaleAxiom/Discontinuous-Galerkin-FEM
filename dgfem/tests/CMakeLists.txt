@@ -21,6 +21,7 @@ add_executable(dgfem_tests
     core/mesh_test.cpp
     core/space_test.cpp
     core/solution_test.cpp
+    core/periodic_mesh_test.cpp
     solver/assembler_test.cpp
     solver/weak_form_test.cpp
     solver/dg_solver_test.cpp
