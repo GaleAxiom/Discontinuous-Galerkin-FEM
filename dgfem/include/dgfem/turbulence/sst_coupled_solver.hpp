@@ -6,6 +6,7 @@
 #pragma once
 
 #include "dgfem/solver/dg_residual_assembler.hpp"
+#include "dgfem/time_integration/implicit_euler_newton_time_integrator.hpp"
 #include "dgfem/time_integration/time_integrator_base.hpp"
 #include "dgfem/turbulence/sst_admissibility.hpp"
 #include "dgfem/turbulence/sst_coupled_residual.hpp"
@@ -35,6 +36,15 @@ public:
     [[nodiscard]] State advance(const State& state, const std::vector<double>& dt) const;
     [[nodiscard]] State advance_point_implicit(const State& state,
                                                const std::vector<double>& dt) const;
+    /**
+     * One backward-Euler Newton pseudo-step for the coupled six-variable state. A failed Newton
+     * solve is rejected and retried with every element timestep halved, up to a bounded retry
+     * count. The log-omega path also applies the W5 one-decade trust region during admissibility
+     * checks; explicit and point-implicit paths retain their existing bounds.
+     */
+    [[nodiscard]] State
+    advance_implicit(const State& state, const std::vector<double>& dt,
+                     ImplicitEulerNewtonConfig config = ImplicitEulerNewtonConfig{}) const;
     [[nodiscard]] double max_admissible_step(const State& state, const State& delta) const;
 
     /**
@@ -69,11 +79,13 @@ private:
     void validate_state(const State& state, const char* name) const;
     void validate_timesteps(const State& state, const std::vector<double>& dt) const;
     [[nodiscard]] std::vector<DynVec> source_jacobian_diag(const State& state) const;
+    [[nodiscard]] double max_newton_admissible_step(const State& state, const State& delta) const;
 
     std::shared_ptr<DGMesh> mesh_;
     std::shared_ptr<SSTCoupledResidualOperator> residual_operator_;
     DGResidualAssembler assembler_;
     std::vector<DView2> mass_inverse_blocks_;
+    std::vector<std::vector<int>> element_adjacency_;
     mutable SSTStepControlStats stats_;
 };
 

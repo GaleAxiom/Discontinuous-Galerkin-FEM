@@ -42,6 +42,10 @@ void validate_options(const SSTAdmissibilityOptions& options) {
     if (!is_finite_strict(options.omega_ref) || options.omega_ref <= 0.0) {
         throw std::invalid_argument("SST admissibility omega_ref must be finite and positive");
     }
+    if (std::isnan(options.log_omega_step_limit) || options.log_omega_step_limit <= 0.0) {
+        throw std::invalid_argument(
+            "SST log-omega step limit must be positive or positive infinity");
+    }
     if (!is_finite_strict(options.fraction_to_boundary) || options.fraction_to_boundary < 0.0 ||
         options.fraction_to_boundary >= 1.0) {
         throw std::invalid_argument(
@@ -247,8 +251,14 @@ bool trial_is_feasible(const std::vector<DView2>& state, const std::vector<DView
                 const bool omega_margin = options.omega_variable == SSTOmegaVariable::RHO_OMEGA &&
                                           candidate_metrics.specific_dissipation_rate <
                                               fraction * base_metrics.specific_dissipation_rate;
+                const bool log_omega_trust_region =
+                    options.omega_variable == SSTOmegaVariable::RHO_LOG_OMEGA &&
+                    std::isfinite(options.log_omega_step_limit) &&
+                    std::abs(candidate_metrics.log_omega - base_metrics.log_omega) >
+                        options.log_omega_step_limit;
                 if (candidate_metrics.density < fraction * base_metrics.density ||
-                    candidate_metrics.pressure < fraction * base_metrics.pressure || omega_margin) {
+                    candidate_metrics.pressure < fraction * base_metrics.pressure || omega_margin ||
+                    log_omega_trust_region) {
                     return false;
                 }
             }

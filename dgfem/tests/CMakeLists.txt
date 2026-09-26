@@ -50,6 +50,7 @@ add_executable(dgfem_tests
     time_integration/local_stability_rate_test.cpp
     time_integration/point_implicit_time_integrator_test.cpp
     time_integration/implicit_euler_newton_time_integrator_test.cpp
+    time_integration/colored_fd_jacobian_test.cpp
     time_integration/implicit_euler_jfnk_time_integrator_test.cpp
     time_integration/implicit_euler_newton_base_failure_test.cpp
     time_integration/time_stepping_test.cpp

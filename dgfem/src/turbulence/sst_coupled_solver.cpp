@@ -7,8 +7,11 @@
 
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
+#include "dgfem/solver/element_adjacency.hpp"
 #include "dgfem/time_integration/point_implicit_time_integrator.hpp"
 #include "dgfem/turbulence/sst_state_layout.hpp"
+
+#include <cmath>
 
 #include <algorithm>
 #include <limits>
@@ -26,6 +29,7 @@ SSTCoupledSolver::SSTCoupledSolver(std::shared_ptr<DGMesh> mesh,
     if (!mesh_ || !mesh_->get_dg_space() || !residual_operator_) {
         throw std::invalid_argument("SST coupled solver requires a mesh and residual operator");
     }
+    element_adjacency_ = build_face_adjacency(*mesh_);
 }
 
 void SSTCoupledSolver::validate_state(const State& state, const char* name) const {
@@ -87,6 +91,19 @@ double SSTCoupledSolver::max_admissible_step(const State& state, const State& de
     const auto report = SSTAdmissibility::inspect(state, mesh_->get_dg_space(), options);
     if (!report.admissible) {
         throw std::invalid_argument("SST coupled base state is not admissible");
+    }
+    return SSTAdmissibility::max_admissible_step(state, delta, mesh_->get_dg_space(), options);
+}
+
+double SSTCoupledSolver::max_newton_admissible_step(const State& state, const State& delta) const {
+    validate_state(state, "state");
+    validate_state(delta, "delta");
+    SSTAdmissibilityOptions options;
+    options.gamma = residual_operator_->gamma();
+    options.omega_variable = residual_operator_->omega_variable();
+    options.omega_ref = residual_operator_->omega_ref();
+    if (options.omega_variable == SSTOmegaVariable::RHO_LOG_OMEGA) {
+        options.log_omega_step_limit = std::log(10.0);
     }
     return SSTAdmissibility::max_admissible_step(state, delta, mesh_->get_dg_space(), options);
 }
@@ -165,6 +182,56 @@ SSTCoupledSolver::advance_point_implicit(const State& state, const std::vector<d
     ++stats_.steps;
     stats_.set_closure_counts(residual_operator_->model().activation_counts());
     return next;
+}
+
+SSTCoupledSolver::State SSTCoupledSolver::advance_implicit(const State& state,
+                                                           const std::vector<double>& dt,
+                                                           ImplicitEulerNewtonConfig config) const {
+    validate_state(state, "state");
+    validate_timesteps(state, dt);
+
+    ResidualContext context;
+    context.rhs_func = [this](const State& current) { return compute_rhs(current); };
+    context.rhs_at_u_n = compute_rhs(state);
+    context.max_physical_step = [this](const State& current, const State& delta) {
+        return max_newton_admissible_step(current, delta);
+    };
+    context.element_adjacency = element_adjacency_;
+
+    constexpr int kMaxStepRetries = 10;
+    std::vector<double> dt_try = dt;
+    ImplicitEulerNewtonTimeIntegrator integrator(std::move(config));
+    for (int attempt = 0; attempt <= kMaxStepRetries; ++attempt) {
+        State next;
+        std::optional<StepDiagnostics> diagnostics;
+        try {
+            next = integrator.step(state, dt_try, context);
+            diagnostics = integrator.last_step_diagnostics();
+        } catch (const std::runtime_error&) {
+            if (attempt == kMaxStepRetries) {
+                throw;
+            }
+            ++stats_.rejected_steps;
+            for (double& value : dt_try) {
+                value *= 0.5;
+            }
+            continue;
+        }
+        if (!diagnostics || diagnostics->converged) {
+            ++stats_.steps;
+            stats_.set_closure_counts(residual_operator_->model().activation_counts());
+            return next;
+        }
+        ++stats_.rejected_steps;
+        if (attempt == kMaxStepRetries) {
+            throw std::runtime_error(
+                "SST coupled implicit step did not converge after bounded retries");
+        }
+        for (double& value : dt_try) {
+            value *= 0.5;
+        }
+    }
+    throw std::runtime_error("SST coupled implicit step retry loop failed");
 }
 
 void SSTCoupledSolver::reset_step_control_stats() const {

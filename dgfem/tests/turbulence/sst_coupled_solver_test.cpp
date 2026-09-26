@@ -93,6 +93,21 @@ TEST(SSTCoupledSolverTest, SSPRKAndPointImplicitAdvancePreserveAdmissibility) {
     EXPECT_TRUE(SSTAdmissibility::inspect(point_implicit_step, mesh->get_dg_space()).admissible);
 }
 
+TEST(SSTCoupledSolverTest, NewtonAdvancePreservesAdmissibilityAndRecordsStep) {
+    auto mesh = make_mesh();
+    set_boundaries(mesh);
+    auto solver = SSTCoupledSolver(mesh, make_operator());
+    const auto state = constant_state(mesh);
+    solver.reset_step_control_stats();
+
+    ImplicitEulerNewtonConfig config;
+    config.max_newton_iters = 12;
+    const auto next = solver.advance_implicit(state, std::vector<double>{1.0e-5}, config);
+
+    EXPECT_TRUE(SSTAdmissibility::inspect(next, mesh->get_dg_space()).admissible);
+    EXPECT_EQ(solver.step_control_stats().steps, 1);
+}
+
 TEST(SSTCoupledSolverTest, ComputesAPhysicalStepFractionForANegativeTurbulenceUpdate) {
     auto mesh = make_mesh();
     set_boundaries(mesh);
