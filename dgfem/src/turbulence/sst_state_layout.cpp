@@ -55,8 +55,8 @@ bool SSTStateLayout::is_admissible(const SSTConservativeState& state, double gam
             return false;
         }
     }
-    if (state.density <= positive_floor || state.density_turbulent_kinetic_energy <= 0.0 ||
-        state.density_specific_dissipation_rate <= 0.0) {
+    // D7 (Bassi, spec L7): rho k only has to be finite -- the closure uses k_bar = max(k, 0).
+    if (state.density <= positive_floor || state.density_specific_dissipation_rate <= 0.0) {
         return false;
     }
     const double p = pressure(state, gamma);
@@ -67,7 +67,7 @@ void SSTStateLayout::validate(const SSTConservativeState& state, double gamma,
                               double positive_floor) {
     if (!is_admissible(state, gamma, positive_floor)) {
         throw std::invalid_argument(
-            "SST state must have finite positive density, pressure, rho*k, and rho*omega");
+            "SST state must be finite with positive density, pressure and rho*omega");
     }
 }
 

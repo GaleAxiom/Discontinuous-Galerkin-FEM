@@ -95,7 +95,8 @@ TEST(SSTCoupledSolverTest, ComputesAPhysicalStepFractionForANegativeTurbulenceUp
     auto solver = SSTCoupledSolver(mesh, make_operator());
     const auto state = constant_state(mesh);
     auto delta = constant_state(mesh);
-    delta[0](0, SSTStateLayout::DENSITY_K) = -0.08;
+    // D7: a negative k is admissible, so the physical step fraction is exercised on omega.
+    delta[0](0, SSTStateLayout::DENSITY_OMEGA) = -8.0;
 
     const double alpha = solver.max_admissible_step(state, delta);
     EXPECT_GT(alpha, 0.0);

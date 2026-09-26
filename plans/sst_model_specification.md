@@ -82,9 +82,10 @@ evaluated with \(k\) cancelled,
 \(\gamma\rho\Omega^2\) (SST-Vm). Every clip and every limiter activation is counted
 (`SSTFrozenMeanModel::activation_counts()`, reported in the solver step-control stats).
 
-Implementation status: the frozen-mean evaluator, transport and solver follow D7. The
-six-state coupled path (`SSTStateLayout::validate`, `SSTAdmissibility`) still rejects
-\(\rho k\le0\); W4 extends D7 there.
+Implementation status: the frozen-mean evaluator, transport and solver follow D7. Since W4 the
+six-state coupled path does too: `SSTStateLayout::is_admissible`/`validate` and `SSTAdmissibility`
+require only a finite \(\rho k\) (no floor, no fraction-to-boundary on \(k\)); \(\rho\) and \(p\) keep
+theirs (spec L7).
 
 ## Strong form
 

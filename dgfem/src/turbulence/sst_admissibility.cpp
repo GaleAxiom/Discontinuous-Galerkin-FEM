@@ -133,10 +133,8 @@ PointMetrics evaluate_point(const SSTConservativeState& state,
         metrics.failure = SSTAdmissibilityFailure::PRESSURE;
         return metrics;
     }
-    if (metrics.turbulent_kinetic_energy <= options.turbulent_kinetic_energy_floor) {
-        metrics.failure = SSTAdmissibilityFailure::TURBULENT_KINETIC_ENERGY;
-        return metrics;
-    }
+    // D7 (Bassi, spec L7): k only has to be finite (checked above); its sign is handled inside
+    // the closure by k_bar = max(k, 0), so there is no k floor.
     if (metrics.specific_dissipation_rate <= options.specific_dissipation_rate_floor) {
         metrics.failure = SSTAdmissibilityFailure::SPECIFIC_DISSIPATION_RATE;
         return metrics;
@@ -220,10 +218,9 @@ bool trial_is_feasible(const std::vector<DView2>& state, const std::vector<DView
                 }
 
                 const double fraction = options.fraction_to_boundary;
+                // No fraction-to-boundary on k (D7): k may change sign.
                 if (candidate_metrics.density < fraction * base_metrics.density ||
                     candidate_metrics.pressure < fraction * base_metrics.pressure ||
-                    candidate_metrics.turbulent_kinetic_energy <
-                        fraction * base_metrics.turbulent_kinetic_energy ||
                     candidate_metrics.specific_dissipation_rate <
                         fraction * base_metrics.specific_dissipation_rate) {
                     return false;

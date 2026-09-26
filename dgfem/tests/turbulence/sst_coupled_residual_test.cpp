@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -254,6 +255,49 @@ TEST(SSTCoupledResidualTest, RejectsAnInadmissibleReconstructedState) {
     EXPECT_THROW(static_cast<void>(op->volume_residual(0, state, mesh->get_element_data(0),
                                                        mesh->get_dg_space())),
                  std::invalid_argument);
+}
+
+// D7 (Bassi, spec L5/L7): a slightly negative reconstructed k is not rejected by the coupled
+// residual. The closure uses k_bar = max(k, 0) (counted), and the volume, interior-face and
+// boundary-face residuals are finite.
+TEST(SSTCoupledResidualTest, D7SlightlyNegativeKGivesAFiniteResidual) {
+    auto mesh = make_mesh(0.5);
+    set_far_field_boundaries(mesh);
+    auto op = make_operator();
+    op->model().reset_activation_counts();
+    DView2 state = constant_state(mesh, 1.0, -1.0e-6, 2.0);
+    state(2, SSTStateLayout::MOMENTUM_X) = 0.05;  // some shear, so production terms are exercised
+    const auto space = mesh->get_dg_space();
+    const auto expect_finite = [](const DView2& residual) {
+        for (int i = 0; i < static_cast<int>(residual.extent(0)); ++i) {
+            for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+                EXPECT_TRUE(std::isfinite(residual(i, v))) << i << ' ' << v;
+            }
+        }
+    };
+    DView2 volume;
+    ASSERT_NO_THROW(volume = op->volume_residual(0, state, mesh->get_element_data(0), space));
+    expect_finite(volume);
+    const auto& face = mesh->get_interior_faces().front();
+    std::tuple<DView2, DView2> interior;
+    ASSERT_NO_THROW(
+        interior = op->interior_face_residual(face.elem_L, face.elem_R, state, state,
+                                              mesh->get_element_face_data(face.elem_L, face.face_L),
+                                              mesh->get_element_face_data(face.elem_R, face.face_R),
+                                              space, face.permutation));
+    expect_finite(std::get<0>(interior));
+    expect_finite(std::get<1>(interior));
+    const auto [elem_id, face_id] = mesh->get_boundary_faces().front();
+    DView2 boundary;
+    ASSERT_NO_THROW(boundary = op->boundary_face_residual(
+                        elem_id, face_id, state, mesh->get_element_face_data(elem_id, face_id),
+                        mesh->get_boundary_condition_euler(elem_id, face_id), space));
+    expect_finite(boundary);
+    EXPECT_GT(op->model().activation_counts().k_clipped, 0);
+    const DynVec diag = op->source_jacobian_diag(0, state, mesh->get_element_data(0), space);
+    for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+        EXPECT_TRUE(std::isfinite(diag[v]));
+    }
 }
 
 // K1: the point-implicit diagonal represents ONLY the pointwise destruction derivatives

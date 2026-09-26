@@ -21,6 +21,8 @@ struct SSTAdmissibilityOptions {
     double gamma = 1.4;
     double density_floor = 1.0e-12;
     double pressure_floor = 1.0e-12;
+    /// Unused since D7 (Bassi, spec L7): k only has to be finite. Kept (validated positive) for
+    /// source compatibility of callers that set it.
     double turbulent_kinetic_energy_floor = 1.0e-12;
     double specific_dissipation_rate_floor = 1.0e-12;
 
@@ -37,7 +39,7 @@ enum class SSTAdmissibilityFailure {
     NONFINITE_STATE,
     DENSITY,
     PRESSURE,
-    TURBULENT_KINETIC_ENERGY,
+    TURBULENT_KINETIC_ENERGY,  ///< non-finite k only (D7: a negative k is admissible)
     SPECIFIC_DISSIPATION_RATE,
     STATE_LAYOUT,
 };
@@ -64,7 +66,8 @@ struct SSTAdmissibilityReport {
  *
  * Each element view must have shape (n_basis, 6), with columns ordered according to
  * SSTStateLayout. The helper reconstructs every volume quadrature point and every face-quadrature
- * trace of every local face before checking density, pressure, k, and omega: the coupled residual
+ * trace of every local face before checking density, pressure, k (finite only, decision D7) and
+ * omega: the coupled residual
  * evaluates the closure at both, and checking modal coefficients alone is insufficient for a DG
  * polynomial.
  */

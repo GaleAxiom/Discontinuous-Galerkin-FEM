@@ -34,7 +34,8 @@ TEST(SSTStateLayoutTest, ConvertsTurbulenceVariablesAndPressureWithoutChangingMe
 TEST(SSTStateLayoutTest, RejectsWrongWidthAndNonAdmissibleStates) {
     EXPECT_THROW(SSTStateLayout::unpack(DynVec(4)), std::invalid_argument);
 
-    SSTConservativeState state{1.0, 0.0, 0.0, 0.1, 0.0, 1.0};
+    // Zero pressure (rho E = 0 at rest) is rejected.
+    SSTConservativeState state{1.0, 0.0, 0.0, 0.0, 0.1, 1.0};
     EXPECT_FALSE(SSTStateLayout::is_admissible(state));
     EXPECT_THROW(SSTStateLayout::validate(state), std::invalid_argument);
 
@@ -52,4 +53,17 @@ TEST(SSTStateLayoutTest, ExtendsAValidatedMeanStateWithPositiveTurbulenceVariabl
     EXPECT_DOUBLE_EQ(state.density_specific_dissipation_rate, 2.0);
     EXPECT_DOUBLE_EQ(state.mean_total_energy, mean[3]);
     EXPECT_TRUE(SSTStateLayout::is_admissible(state));
+}
+
+// D7 (Bassi): the sign of k is handled inside the closure by k_bar = max(k, 0); the state layout
+// must no longer reject rho k <= 0 (spec L7). Only a non-finite k is rejected.
+TEST(SSTStateLayoutTest, D7AcceptsZeroAndSlightlyNegativeTurbulentKineticEnergy) {
+    for (const double rho_k : {0.0, -1.0e-6}) {
+        const SSTConservativeState state{1.0, 0.2, 0.0, 2.0, rho_k, 1.0};
+        EXPECT_TRUE(SSTStateLayout::is_admissible(state)) << rho_k;
+        EXPECT_NO_THROW(SSTStateLayout::validate(state)) << rho_k;
+    }
+    const SSTConservativeState nan_k{1.0, 0.2, 0.0, 2.0, std::numeric_limits<double>::quiet_NaN(),
+                                     1.0};
+    EXPECT_FALSE(SSTStateLayout::is_admissible(nan_k));
 }
