@@ -112,6 +112,8 @@ int main(int argc, char** argv) {
     const double mu = argc > 5 ? std::stod(argv[5]) : NSManufacturedOptions{}.mu;
     const double sigma0 = argc > 6 ? std::stod(argv[6]) : NSManufacturedOptions{}.penalty_prefactor;
     const int max_order = argc > 7 ? std::stoi(argv[7]) : 3;
+    // p = 3 on n >= 12 costs minutes per solve (colored FD Jacobian), so its sequence stops here.
+    const int max_n_p3 = argc > 8 ? std::stoi(argv[8]) : 8;
     // Mesh sequence 4, 6, 8, 12, 16, 24, ... (ratio 1.5 / 1.33 steps keep the p = 3 cost down).
     std::vector<int> sizes;
     for (int n = 4; n <= max_n; n = (n % 3 == 0) ? n * 4 / 3 : n * 3 / 2) {
@@ -130,7 +132,13 @@ int main(int argc, char** argv) {
     for (int p = 1; p <= max_order; ++p) {
         NSManufacturedResult previous;
         bool have_previous = false;
+        std::vector<int> order_sizes;
         for (int n : sizes) {
+            if (p < 3 || n <= max_n_p3) {
+                order_sizes.push_back(n);
+            }
+        }
+        for (int n : order_sizes) {
             NSManufacturedOptions opts;
             opts.family = family;
             opts.cells_per_side = n;
@@ -173,7 +181,7 @@ int main(int argc, char** argv) {
             if (!r.failure.empty()) {
                 std::cout << "FAILURE " << r.failure << std::endl;
             }
-            if (n == sizes.back() && r.failure.empty()) {
+            if (n == order_sizes.back() && r.failure.empty()) {
                 const std::string base =
                     (out / (stem + "_p" + std::to_string(p) + "_n" + std::to_string(n))).string();
                 VTKWriter::write_euler_solution(r.mesh, r.state, base, 1.4, 2 * p + 1);
