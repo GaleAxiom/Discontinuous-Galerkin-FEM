@@ -77,8 +77,22 @@ public:
     [[nodiscard]] static constexpr double sigma_omega_outer() noexcept { return 0.856; }
     [[nodiscard]] static constexpr double beta_inner() noexcept { return 0.075; }
     [[nodiscard]] static constexpr double beta_outer() noexcept { return 0.0828; }
-    [[nodiscard]] static constexpr double gamma_inner() noexcept { return 5.0 / 9.0; }
-    [[nodiscard]] static constexpr double gamma_outer() noexcept { return 0.44; }
+    [[nodiscard]] static constexpr double kappa() noexcept { return 0.41; }
+    /** sqrt(beta*) = 0.3 exactly for beta* = 0.09 (spelled out so gamma stays constexpr). */
+    [[nodiscard]] static constexpr double sqrt_beta_star() noexcept { return 0.3; }
+    /**
+     * TMR SST (Menter 1994): gamma_{1,2} = beta_{1,2}/beta* - sigma_omega_{1,2}
+     * kappa^2/sqrt(beta*), computed from the other constants (gamma_1 ~ 0.553167, gamma_2 ~
+     * 0.440349), not the rounded 5/9 and 0.44 of the SST-2003 coefficient set.
+     */
+    [[nodiscard]] static constexpr double gamma_inner() noexcept {
+        return beta_inner() / beta_star() -
+               sigma_omega_inner() * kappa() * kappa() / sqrt_beta_star();
+    }
+    [[nodiscard]] static constexpr double gamma_outer() noexcept {
+        return beta_outer() / beta_star() -
+               sigma_omega_outer() * kappa() * kappa() / sqrt_beta_star();
+    }
     [[nodiscard]] static constexpr double sigma_omega2() noexcept { return 0.856; }
 
 private:

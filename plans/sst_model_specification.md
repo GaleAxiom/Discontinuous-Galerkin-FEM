@@ -146,13 +146,22 @@ values must be recorded in diagnostics and tests.
 | \(\sigma_k\) | 0.85 | 1.00 |
 | \(\sigma_\omega\) | 0.50 | 0.856 |
 | \(\beta\) | 0.075 | 0.0828 |
-| \(\gamma\) | 5/9 | 0.44 |
+| \(\gamma\) | 0.5531667 (computed) | 0.4403547 (computed) |
 
 The shared constants are
 
 \[
-\beta^*=0.09,\qquad a_1=0.31.
+\beta^*=0.09,\qquad a_1=0.31,\qquad \kappa=0.41,
 \]
+
+and, as on the TMR SST page (Menter 1994), \(\gamma\) is computed, not rounded:
+
+\[
+\gamma_{1,2}=\frac{\beta_{1,2}}{\beta^*}-\frac{\sigma_{\omega1,2}\kappa^2}{\sqrt{\beta^*}},
+\qquad \gamma_1=0.553166\ldots,\quad \gamma_2=0.440354\ldots
+\]
+
+The rounded values 5/9 and 0.44 belong to the SST-2003 set and are not used.
 
 ## Boundary data contract
 
