@@ -236,7 +236,8 @@ int run_outflow(const std::string& out_dir, int steps, double omega_flux_datum) 
     // wall distance equal to the channel half-height.
     auto op = std::make_shared<SSTCoupledResidualOperator>(
         kGamma, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return 0.5 * kHeight; },
-        std::move(provider));
+        std::move(provider), 1.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor,
+        SSTOmegaVariable::RHO_OMEGA);  // K2 driver: its projected state stores rho*omega
     SSTCoupledSolver solver(mesh, op);
 
     SSTCoupledSolver::State state;

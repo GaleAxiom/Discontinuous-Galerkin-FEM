@@ -17,7 +17,7 @@
  *   sst_decay_{inner,outer}_{ssprk3,point_implicit}.csv  time histories
  *   sst_decay_convergence.csv                            final-time errors and observed orders
  *   sst_decay_inner_ssprk3_{initial,final}.vtk           U6 fields + omega, log(omega/omega_ref)
- * turbulence.omega_variable (rho_omega | rho_log_omega, default rho_omega) and
+ * turbulence.omega_variable (rho_omega | rho_log_omega, default rho_log_omega) and
  * turbulence.omega_ref select the transported omega variable (W4, T1).
  * Plot with: python3 examples/turbulence/plot_sst_decay.py <out_dir>
  */
@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
         base.turbulent_prandtl = cfg.require<double>("turbulence", "turbulent_prandtl");
         base.penalty_prefactor = cfg.require<double>("turbulence", "penalty_prefactor");
         const std::string omega_variable =
-            cfg.get<std::string>("turbulence", "omega_variable", "rho_omega");
+            cfg.get<std::string>("turbulence", "omega_variable", "rho_log_omega");
         if (omega_variable != "rho_omega" && omega_variable != "rho_log_omega") {
             throw std::invalid_argument("turbulence.omega_variable must be rho_omega or "
                                         "rho_log_omega");

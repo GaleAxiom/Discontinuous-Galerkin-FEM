@@ -84,7 +84,8 @@ int main(int argc, char** argv) {
             };
             auto op = std::make_shared<SSTCoupledResidualOperator>(
                 1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return 1.0e3; },
-                std::move(boundaries));
+                std::move(boundaries), 1.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor,
+                SSTOmegaVariable::RHO_OMEGA);  // the R1 before/after comparison is on rho*omega
             SSTCoupledSolver solver(mesh, op);
             const auto state = sst_varying_density_state(*mesh, prm);
             std::vector<SSTSpecificRatePoint> points;

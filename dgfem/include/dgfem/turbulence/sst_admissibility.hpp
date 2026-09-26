@@ -35,7 +35,7 @@ struct SSTAdmissibilityOptions {
 
     /// Meaning of column 5 (W4). On the log path there is no omega floor or margin: log_omega
     /// only has to be finite and <= SSTStateLayout::log_omega_max(omega_ref) (spec L7).
-    SSTOmegaVariable omega_variable = SSTOmegaVariable::RHO_OMEGA;
+    SSTOmegaVariable omega_variable = kDefaultSSTOmegaVariable;
     double omega_ref = 1.0;
 };
 

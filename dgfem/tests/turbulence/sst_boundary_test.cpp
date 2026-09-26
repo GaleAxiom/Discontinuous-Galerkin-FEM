@@ -26,6 +26,9 @@
 
 using namespace dgfem;
 
+// W4: these tests exercise the retained rho*omega path (their states store rho*omega), so the
+// operator pins SSTOmegaVariable::RHO_OMEGA (the default is now the log path).
+
 namespace {
 
 constexpr double kRho = 1.0;
@@ -80,7 +83,8 @@ SSTTurbulenceBoundaryData dirichlet(double k, double omega) {
 
 std::shared_ptr<SSTCoupledResidualOperator> make_operator(SSTBoundaryProvider provider) {
     return std::make_shared<SSTCoupledResidualOperator>(
-        1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return 0.1; }, std::move(provider));
+        1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return 0.1; }, std::move(provider), 1.0,
+        SSTCoupledResidualOperator::kDefaultWallDistanceFloor, SSTOmegaVariable::RHO_OMEGA);
 }
 
 // Boundary face of element 0 whose outward normal is closest to `direction`.

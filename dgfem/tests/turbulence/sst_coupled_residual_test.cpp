@@ -22,6 +22,10 @@
 
 using namespace dgfem;
 
+// W4: the default column-5 variable is rho*log(omega/omega_ref). These tests exercise the retained
+// rho*omega path (their states store rho*omega), so every operator pins RHO_OMEGA; the log path
+// has its own suites (sst_log_omega_test.cpp, sst_log_omega_verification_test.cpp).
+
 namespace {
 
 std::shared_ptr<DGMesh> make_mesh(double cell_size = 1.0) {
@@ -73,7 +77,8 @@ SSTBoundaryProvider matching_turbulence_boundary() {
 std::shared_ptr<SSTCoupledResidualOperator> make_operator() {
     return std::make_shared<SSTCoupledResidualOperator>(
         1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return 0.1; },
-        matching_turbulence_boundary());
+        matching_turbulence_boundary(), 1.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor,
+        SSTOmegaVariable::RHO_OMEGA);
 }
 
 }  // namespace
@@ -143,7 +148,8 @@ TEST(SSTCoupledResidualTest, ZeroTurbulentFluxScaleRecoversTheLaminarMeanResidua
     state(2, SSTStateLayout::MOMENTUM_X) = 0.2;
     auto op = std::make_shared<SSTCoupledResidualOperator>(
         1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return 0.1; },
-        matching_turbulence_boundary(), 0.0);
+        matching_turbulence_boundary(), 0.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor,
+        SSTOmegaVariable::RHO_OMEGA);
     const DView2 coupled =
         op->volume_residual(0, state, mesh->get_element_data(0), mesh->get_dg_space());
 
@@ -206,7 +212,8 @@ TEST(SSTCoupledResidualTest, SourceUsesTheEvaluatorConservativeUnitsWithoutAnExt
     auto mesh = make_mesh();
     auto op = std::make_shared<SSTCoupledResidualOperator>(
         1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return 0.1; },
-        matching_turbulence_boundary());
+        matching_turbulence_boundary(), 1.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor,
+        SSTOmegaVariable::RHO_OMEGA);
     const DView2 state = constant_state(mesh, 2.0);
     const DView2 residual =
         op->volume_residual(0, state, mesh->get_element_data(0), mesh->get_dg_space());
@@ -348,12 +355,14 @@ TEST(SSTCoupledResidualTest, PointImplicitDiagonalMatchesFiniteDifferenceDestruc
 
 // K3: a missing wall-distance field used to silently become d = 1 everywhere.
 TEST(SSTCoupledResidualTest, RequiresAnExplicitWallDistanceField) {
-    EXPECT_THROW(static_cast<void>(SSTCoupledResidualOperator(1.4, 1.0e-3, 0.72, 0.9, 5.0, {},
-                                                              matching_turbulence_boundary())),
-                 std::invalid_argument);
+    EXPECT_THROW(
+        static_cast<void>(SSTCoupledResidualOperator(
+            1.4, 1.0e-3, 0.72, 0.9, 5.0, {}, matching_turbulence_boundary(), 1.0,
+            SSTCoupledResidualOperator::kDefaultWallDistanceFloor, SSTOmegaVariable::RHO_OMEGA)),
+        std::invalid_argument);
     EXPECT_THROW(static_cast<void>(SSTCoupledResidualOperator(
                      1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return 0.1; },
-                     matching_turbulence_boundary(), 1.0, 0.0)),
+                     matching_turbulence_boundary(), 1.0, 0.0, SSTOmegaVariable::RHO_OMEGA)),
                  std::invalid_argument);
 }
 
@@ -364,7 +373,8 @@ TEST(SSTCoupledResidualTest, WallFaceWithZeroDistanceEvaluatesWithTheDocumentedF
     set_far_field_boundaries(mesh);
     auto op = std::make_shared<SSTCoupledResidualOperator>(
         1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2& x) { return x[1]; },
-        matching_turbulence_boundary());
+        matching_turbulence_boundary(), 1.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor,
+        SSTOmegaVariable::RHO_OMEGA);
     EXPECT_DOUBLE_EQ(op->wall_distance_floor(),
                      SSTCoupledResidualOperator::kDefaultWallDistanceFloor);
     EXPECT_EQ(op->wall_distance_floor_activations(), 0);
@@ -392,7 +402,8 @@ TEST(SSTCoupledResidualTest, WallFaceWithZeroDistanceEvaluatesWithTheDocumentedF
 
     auto negative = std::make_shared<SSTCoupledResidualOperator>(
         1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return -1.0; },
-        matching_turbulence_boundary());
+        matching_turbulence_boundary(), 1.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor,
+        SSTOmegaVariable::RHO_OMEGA);
     EXPECT_THROW(static_cast<void>(negative->volume_residual(0, state, mesh->get_element_data(0),
                                                              mesh->get_dg_space())),
                  std::invalid_argument);
@@ -455,7 +466,8 @@ namespace {
 std::shared_ptr<SSTCoupledResidualOperator> make_scaled_operator(double flux_scale) {
     return std::make_shared<SSTCoupledResidualOperator>(
         1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return 0.1; },
-        matching_turbulence_boundary(), flux_scale);
+        matching_turbulence_boundary(), flux_scale,
+        SSTCoupledResidualOperator::kDefaultWallDistanceFloor, SSTOmegaVariable::RHO_OMEGA);
 }
 
 /** Six-state L2 projection of f(x) = {mean conserved (4), rho k, rho omega}. */
@@ -831,7 +843,7 @@ TEST(SSTCoupledResidualTest, FrozenUniformEddyViscosityMatchesLaminarWithEffecti
     };
     const SSTCoupledResidualOperator sst(
         gamma, mu, prandtl, turbulent_prandtl, sigma0, [](const Vec2&) { return 1.0e3; }, provider,
-        1.0);
+        1.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor, SSTOmegaVariable::RHO_OMEGA);
     const NavierStokesWeakFormulation laminar(gamma, mu_eff, prandtl_eff, sigma0);
 
     double volume_difference = 0.0, volume_entry = 0.0;
