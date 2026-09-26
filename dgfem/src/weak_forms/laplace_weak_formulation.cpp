@@ -245,7 +245,9 @@ LaplaceWeakFormulation::compute_source_integral(int elem_id,
         Vec2 x_phys = mapping->map_to_physical(vertices, xi);
 
         double source_val = source_func(x_phys);
-        double w_q_phys = weights[q] * J_det_vals(q, 0);
+        // |J_det|: clockwise-ordered elements have J_det < 0, and the volume term already uses
+        // the absolute value -- the signed value flipped the source on such elements.
+        double w_q_phys = weights[q] * std::abs(J_det_vals(q, 0));
 
         for (int i = 0; i < n_basis; ++i) {
             F_source[i] += w_q_phys * source_val * vol_basis(q, i);
