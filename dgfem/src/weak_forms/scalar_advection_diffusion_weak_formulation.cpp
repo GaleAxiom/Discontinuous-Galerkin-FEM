@@ -319,11 +319,15 @@ ScalarAdvectionDiffusionWeakFormulation::compute_boundary_face_integral_impl(
             }
         }
 
+        // The volume term is -(u beta, grad v), so the boundary flux enters the LHS as
+        // +<beta.n u_hat, v>. Outflow: u_hat = u stays on the LHS. Inflow: u_hat = g is data and
+        // moves to the RHS with the opposite sign, -<beta.n g, v> (a positive contribution,
+        // since beta.n < 0 there).
         if (beta_n >= 0.0) {
             outer_add(L_bc, weight * beta_n, v, v);
         } else {
             for (int i = 0; i < n_basis; ++i) {
-                F_bc[i] += weight * beta_n * advection_value * v[i];
+                F_bc[i] -= weight * beta_n * advection_value * v[i];
             }
         }
     }

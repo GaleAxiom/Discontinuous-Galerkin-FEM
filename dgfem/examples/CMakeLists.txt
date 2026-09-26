@@ -44,3 +44,7 @@ dgfem_add_example(pipe_gt1_laminar_example steady/laminar_ns/pipe_gt1_laminar_ex
 
 # Archived examples (examples/archive/unsteady/euler: taylor_green_test,
 # von_karman_vortices_example, sod_shock_tube_example) are intentionally not built.
+
+# --- verification/ (before/after drivers for solver-correctness fixes; write VTK to argv[1]) ---
+
+dgfem_add_example(s1_advection_inflow verification/s1_advection_inflow.cpp)
