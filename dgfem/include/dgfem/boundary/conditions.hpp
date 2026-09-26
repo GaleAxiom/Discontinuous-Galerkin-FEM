@@ -29,7 +29,7 @@ enum class BCType {
 enum class BCTypeEuler {
     FAR_FIELD,     ///< Far-field BC
     SLIP_WALL,     ///< Slip wall BC
-    NO_SLIP_WALL,  ///< No-slip wall BC (for future use)
+    NO_SLIP_WALL,  ///< No-slip wall: prescribed wall velocity, rho/p extrapolated
     PERIODIC,      ///< Periodic BC
     OUTFLOW        ///< Subsonic outflow: fixed static back-pressure, density and velocity
                    ///< extrapolated (zero-gradient) from the interior.
@@ -75,23 +75,16 @@ private:
 /**
  * @brief Boundary condition for the four-variable Euler/Navier--Stokes state.
  *
- * IMPORTANT -- the stored/evaluated vector's unit convention is NOT uniform across BC types, and
- * is enforced only by convention at each consumer (euler_weak_formulation.cpp's
- * boundary_face_residual, navier_stokes_weak_formulation.cpp's viscous_boundary_face_residual),
- * not by this class. Passing the wrong convention produces a plausible-looking but silently
- * wrong ghost state (this happened twice in one session: a pre-converted vector passed to a
- * NO_SLIP_WALL constructor). The conventions, as actually consumed today:
- *   - FAR_FIELD: indices 0-3 are CONSERVED {rho, rho*u, rho*v, E}.
- *   - NO_SLIP_WALL: indices 0-3 are read as PRIMITIVE {rho, u, v, p} for the primitive<->
- *     conserved conversion, but only u,v (indices 1,2, the wall velocity) actually reach the
- *     physics -- rho and p are ignored and extrapolated from the interior solution instead (a
- *     solid wall doesn't have an externally-prescribed density/pressure).
- *   - SLIP_WALL: the stored value is ignored entirely; the ghost state is built by reflecting
- *     the interior state's normal velocity component.
- *   - OUTFLOW: only index 3 (PRIMITIVE back-pressure) is consumed; indices 0-2 are extrapolated
- *     from the interior instead.
- * When adding a new BC-consuming call site, match one of the existing conventions above -- do
- * not introduce a new one without documenting it here.
+ * Value convention -- UNIFORM across all BC types: indices 0-3 of the stored/evaluated vector
+ * are always the PRIMITIVE state {rho, u, v, p} (never conserved). Each type consumes the
+ * entries it needs (euler_weak_formulation.cpp's boundary_face_residual,
+ * navier_stokes_weak_formulation.cpp's viscous_boundary_face_residual, sst_coupled_residual.cpp):
+ *   - FAR_FIELD: all four entries: the ghost state is primitive_to_conserved({rho, u, v, p}).
+ *   - NO_SLIP_WALL: only u, v (the wall velocity); rho and p are extrapolated from the interior
+ *     (a solid wall has no externally prescribed density/pressure).
+ *   - SLIP_WALL: the value is ignored; the ghost state reflects the interior normal velocity.
+ *   - OUTFLOW: only p (the static back-pressure); rho, u, v are extrapolated from the interior.
+ * Entries beyond index 3 (e.g. turbulence quantities) are consumer-specific.
  */
 class BoundaryConditionEuler {
 public:

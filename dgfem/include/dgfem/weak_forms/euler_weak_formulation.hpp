@@ -8,6 +8,7 @@
 #include "dgfem/boundary/conditions.hpp"
 #include "dgfem/weak_forms/weak_formulation_base.hpp"
 
+#include <stdexcept>
 #include <utility>
 
 namespace dgfem {
@@ -232,8 +233,26 @@ private:
     mutable DView2 scratch_r_face_bc_;
 };
 
+/// Thrown when a flux evaluation meets a non-physical state (rho <= 0, p <= 0 or non-finite)
+/// that would otherwise produce a NaN wave speed. Derives from std::runtime_error, so callers
+/// that treat any runtime_error as divergence keep working; the time-accurate driver catches it
+/// to reject the step and retry with a smaller dt.
+class NonPhysicalStateError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 // Utility functions for Euler equations
 [[nodiscard]] Vec4 primitive_to_conserved(const Vec4& primitive, double gamma = 1.4);
 [[nodiscard]] Vec4 conserved_to_primitive(const Vec4& conserved, double gamma = 1.4);
+
+/// Static pressure of a conserved state: p = (gamma-1) * (E - 0.5*(rho_u^2 + rho_v^2)/rho).
+/// The kinetic-energy density 0.5*rho*|u|^2 is written directly in conserved variables, so there
+/// is exactly one factor of 1/rho -- the single shared formula for every call site that needs p
+/// from (rho, rho_u, rho_v, E) without building a full primitive vector.
+[[nodiscard]] inline double pressure_from_conserved(double rho, double rho_u, double rho_v,
+                                                    double E, double gamma) {
+    return (gamma - 1.0) * (E - 0.5 * (rho_u * rho_u + rho_v * rho_v) / rho);
+}
 
 }  // namespace dgfem

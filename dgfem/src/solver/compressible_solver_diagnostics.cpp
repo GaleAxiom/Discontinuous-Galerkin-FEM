@@ -8,6 +8,7 @@
  */
 #include "dgfem/profiling.hpp"
 #include "dgfem/solver/dg_solver.hpp"
+#include "dgfem/weak_forms/euler_weak_formulation.hpp"
 
 #include <cmath>
 
@@ -86,8 +87,7 @@ double CompressibleDGSolverBase::compute_max_cfl(const StateVector& u_coeffs, do
                     local_invalid = 1;
                     return;
                 }
-                double kinetic = 0.5 * ((rho_u * rho_u + rho_v * rho_v) / (rho * rho));
-                double p = (gamma_ - 1.0) * (E - rho * kinetic);
+                double p = pressure_from_conserved(rho, rho_u, rho_v, E, gamma_);
                 if (p <= 0.0 || !std::isfinite(p)) {
                     local_invalid = 1;
                     return;
@@ -194,23 +194,27 @@ double CompressibleDGSolverBase::compute_max_physical_step(const StateVector& u,
                 const double d_rho_v = D_quad(q, 2);
                 const double d_E = D_quad(q, 3);
 
+                const double p = pressure_from_conserved(rho, rho_u, rho_v, E, gamma_);
+                // The fraction-to-boundary bound is relative to a realizable base state. Where the
+                // base itself is already non-realizable (rho <= 0 or p <= 0, e.g. a near-vacuum
+                // point after reconstruction) no alpha > 0 can satisfy it, and returning alpha=0
+                // would only freeze the update (or, for a time-accurate step, make dt-halving
+                // retries futile): such points do not constrain alpha.
+                if (!(rho > 0.0) || !(p > 0.0) || !std::isfinite(rho) || !std::isfinite(p)) {
+                    continue;
+                }
+
                 const double rho_new = rho + alpha * d_rho;
                 if (!std::isfinite(rho_new) || !(rho_new >= kFractionToBoundary * rho)) {
                     return false;
                 }
 
-                const double kinetic = 0.5 * (rho_u * rho_u + rho_v * rho_v) / rho;
-                const double p = (gamma_ - 1.0) * (E - rho * kinetic);
-                const double rho_u_new = rho_u + alpha * d_rho_u;
-                const double rho_v_new = rho_v + alpha * d_rho_v;
-                const double E_new = E + alpha * d_E;
-                const double kinetic_new =
-                    0.5 * (rho_u_new * rho_u_new + rho_v_new * rho_v_new) / rho_new;
-                const double p_new = (gamma_ - 1.0) * (E_new - rho_new * kinetic_new);
+                const double p_new =
+                    pressure_from_conserved(rho_new, rho_u + alpha * d_rho_u,
+                                            rho_v + alpha * d_rho_v, E + alpha * d_E, gamma_);
                 if (!std::isfinite(p_new) || !(p_new >= kFractionToBoundary * p)) {
                     return false;
                 }
-
             }
         }
         return true;

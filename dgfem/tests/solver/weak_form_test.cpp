@@ -961,7 +961,7 @@ TEST(EulerWeakFormulationTest, FreestreamPreservationHasZeroTotalElementResidual
     Vec4 uniform_conserved = primitive_to_conserved(uniform_primitive, gamma);
 
     auto far_field_bc =
-        std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, uniform_conserved);
+        std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, uniform_primitive);
     for (const auto& [name, _] : mesh->get_boundary_tags()) {
         mesh->set_boundary_condition_euler(name, far_field_bc);
     }

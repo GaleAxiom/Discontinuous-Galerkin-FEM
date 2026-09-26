@@ -26,8 +26,8 @@ using namespace dgfem;
 
 namespace {
 
-void set_all_far_field(const std::shared_ptr<DGMesh>& mesh, const Vec4& conserved_state) {
-    auto bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, conserved_state);
+void set_all_far_field(const std::shared_ptr<DGMesh>& mesh, const Vec4& primitive_state) {
+    auto bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, primitive_state);
     for (const auto& [name, _] : mesh->get_boundary_tags()) {
         mesh->set_boundary_condition_euler(name, bc);
     }
@@ -54,7 +54,7 @@ TEST(SolveToSteadyStateTest, ConvergesToMatchingFarFieldStateWithoutDiverging) {
     const double gamma = 1.4;
     Vec4 uniform_primitive{1.0, 0.5, -0.25, 1.0};
     Vec4 uniform_conserved = primitive_to_conserved(uniform_primitive, gamma);
-    set_all_far_field(mesh, uniform_conserved);
+    set_all_far_field(mesh, uniform_primitive);
 
     EulerDGSolver solver(mesh, gamma);
     auto ic = [uniform_conserved](const Vec2&) -> DynVec {
@@ -108,8 +108,7 @@ TEST(SolveToSteadyStateTest, ResidualCallbackFiresOncePerPseudoStepWithFiniteVal
 
     const double gamma = 1.4;
     Vec4 far_field_primitive{1.0, 0.3, 0.0, 1.0};
-    Vec4 far_field_conserved = primitive_to_conserved(far_field_primitive, gamma);
-    set_all_far_field(mesh, far_field_conserved);
+    set_all_far_field(mesh, far_field_primitive);
 
     EulerDGSolver solver(mesh, gamma);
     // A slightly different, spatially-varying IC (not the far-field state) so the residual is
@@ -153,8 +152,7 @@ TEST(SolveToSteadyStateTest, ThrowsRuntimeErrorOnNonFiniteResidual) {
     mesh->initialize_dg_space(space, 4);
 
     const double gamma = 1.4;
-    Vec4 far_field_conserved{1.0, 0.0, 0.0, 2.5};
-    set_all_far_field(mesh, far_field_conserved);
+    set_all_far_field(mesh, Vec4{1.0, 0.0, 0.0, 1.0});  // primitive; E = 2.5
 
     EulerDGSolver solver(mesh, gamma);
     // Zero density with nonzero momentum drives conserved_to_primitive's rho_inv = 1/0 = Inf.

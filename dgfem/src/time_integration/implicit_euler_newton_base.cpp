@@ -69,6 +69,7 @@ std::vector<DView2> ImplicitEulerNewtonBase::step(const std::vector<DView2>& u_n
                                                              n_basis, n_vars, G, ctx, scratch);
         diag.final_linear_residual = lsr.final_linear_residual;
         diag.krylov_iters += lsr.krylov_iters;
+        diag.linear_solve_converged = diag.linear_solve_converged && lsr.linear_converged;
         const std::vector<double>& delta_flat = lsr.delta_flat;
 
         StateVector delta_state = unflatten(delta_flat, n_elem, n_basis, n_vars);

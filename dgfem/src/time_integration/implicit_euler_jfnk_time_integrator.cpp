@@ -304,20 +304,20 @@ NewtonLinearSolveResult ImplicitEulerJFNKTimeIntegrator::solve_newton_direction(
         params->set("Convergence Tolerance", linear_tol_);
 
         SolverManager solver(problem, params);
+        Belos::ReturnType gmres_status = Belos::Unconverged;
         try {
-            solver.solve();  // ReturnType (Converged/Unconverged) intentionally not checked as a
-                             // hard failure here: an unconverged GMRES still returns its best
-                             // iterate, and the OUTER Armijo line search (ImplicitEulerNewtonBase
-                             // ::step()) is the real safety net -- it will simply reject a bad
-                             // direction and shrink alpha, exactly as it already does for a noisy
-                             // colored-Jacobian column. Surfacing this as a hard throw would turn
-                             // an ordinary "GMRES needed a few extra iterations" into a fatal
-                             // error instead of letting the existing globalization handle it.
+            // An unconverged GMRES is not a hard failure here: it still returns its best
+            // iterate (inexact Newton), and the outer Armijo line search plus the Newton
+            // convergence test in ImplicitEulerNewtonBase::step() decide whether the step is
+            // accepted. The status is propagated (linear_converged -> StepDiagnostics::
+            // linear_solve_converged) so it is visible rather than silently dropped.
+            gmres_status = solver.solve();
         } catch (const std::exception& e) {
             throw std::runtime_error(
                 std::string("ImplicitEulerJFNKTimeIntegrator: GMRES solve failed: ") + e.what());
         }
 
+        result.linear_converged = (gmres_status == Belos::Converged);
         result.krylov_iters = solver.getNumIters();
         result.final_linear_residual = solver.achievedTol();
 

@@ -141,7 +141,9 @@ int run_wall_distance(const std::string& out_dir) {
     for (int e = 0; e < mesh->get_n_elements(); ++e) {
         fields.push_back(project(
             mesh, e,
-            [&](const Vec2& x) { return std::vector<double>{d(x), exact(x), d(x) - exact(x)}; },
+            [&](const Vec2& x) {
+                return std::vector<double>{d(x), exact(x), d(x) - exact(x)};
+            },
             3));
     }
     std::filesystem::create_directories(out_dir);
@@ -206,13 +208,12 @@ int run_outflow(const std::string& out_dir, int steps, double omega_flux_datum) 
     mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 1), 6);
     const auto inflow =
         std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, [](const Vec2& x) {
-            const Vec4 c = primitive_to_conserved(Vec4{kRho, shear_u(x), 0.0, kPressure}, kGamma);
-            return DynVec{c[0], c[1], c[2], c[3]};
+            return DynVec{kRho, shear_u(x), 0.0, kPressure};
         });
-    const auto outflow = std::make_shared<BoundaryConditionEuler>(
-        BCTypeEuler::FAR_FIELD, primitive_to_conserved(Vec4{kRho, 0.5, 0.0, kPressure}, kGamma));
-    const auto slip = std::make_shared<BoundaryConditionEuler>(
-        BCTypeEuler::SLIP_WALL, primitive_to_conserved(Vec4{kRho, 0.5, 0.0, kPressure}, kGamma));
+    const auto outflow = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD,
+                                                                  Vec4{kRho, 0.5, 0.0, kPressure});
+    const auto slip = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::SLIP_WALL,
+                                                               Vec4{kRho, 0.5, 0.0, kPressure});
     mesh->set_boundary_condition_euler("Left", inflow);
     mesh->set_boundary_condition_euler("Right", outflow);
     mesh->set_boundary_condition_euler("Top", slip);

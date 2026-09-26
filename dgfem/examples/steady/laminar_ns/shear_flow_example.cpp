@@ -129,7 +129,7 @@ int main(int argc, char** argv) {
         // Apply shear-consistent far-field boundary conditions on all faces
         auto shear_bc = std::make_shared<dgfem::BoundaryConditionEuler>(
             dgfem::BCTypeEuler::FAR_FIELD,
-            [exact](const dgfem::Vec2& x) { return exact.conserved(x); });
+            [exact](const dgfem::Vec2& x) { return exact.primitive(x); });
         for (const auto& [name, _] : mesh->get_boundary_tags()) {
             mesh->set_boundary_condition_euler(name, shear_bc);
         }

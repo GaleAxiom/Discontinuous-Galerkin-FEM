@@ -44,6 +44,7 @@ add_executable(dgfem_tests
     solver/sod_shock_tube_test.cpp
     solver/smooth_advection_limiter_test.cpp
     solver/solve_to_steady_state_test.cpp
+    solver/compressible_transient_regression_test.cpp
     diagnostics/channel_flow_diagnostics_test.cpp
     time_integration/local_stability_rate_test.cpp
     time_integration/point_implicit_time_integrator_test.cpp
@@ -60,6 +61,7 @@ add_executable(dgfem_tests
     utils/gmsh_vtk_writer_test.cpp
     utils/yaml_config_test.cpp
     weak_forms/numeric_floors_test.cpp
+    weak_forms/euler_boundary_convention_test.cpp
     weak_forms/scalar_advection_diffusion_weak_formulation_test.cpp
     turbulence/sst_frozen_mean_model_test.cpp
     turbulence/sst_state_layout_test.cpp

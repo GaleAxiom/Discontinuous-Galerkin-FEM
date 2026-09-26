@@ -51,6 +51,7 @@
 #include <array>
 #include <iostream>
 #include <memory>
+#include <tuple>
 #include <vector>
 
 #include <gmsh.h>
@@ -100,11 +101,11 @@ void run_sod_solve(LimiterMode mode, Fn&& consume, double kappa = 0.0,
         /*ymin=*/0.0,
         /*ymax=*/0.02);
 
-    Vec4 left_conserved = primitive_to_conserved(Vec4{kRhoL, kUL, 0.0, kPL}, kGamma);
-    Vec4 right_conserved = primitive_to_conserved(Vec4{kRhoR, kUR, 0.0, kPR}, kGamma);
-    auto left_bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, left_conserved);
-    auto right_bc =
-        std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, right_conserved);
+    // FAR_FIELD values are primitive {rho, u, v, p}.
+    auto left_bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD,
+                                                            Vec4{kRhoL, kUL, 0.0, kPL});
+    auto right_bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD,
+                                                             Vec4{kRhoR, kUR, 0.0, kPR});
     auto slip_bc =
         std::make_shared<BoundaryConditionEuler>(BCTypeEuler::SLIP_WALL, Vec4{1.0, 0.0, 0.0, 1.0});
     mesh->set_boundary_condition_euler("Left", left_bc);
@@ -220,7 +221,7 @@ TEST(SodShockTubeTest, IndicatorWenoSurvivesNearVacuumWhereUnlimitedFails) {
     EXPECT_LT(exact.p_star, 0.01);  // confirms this is genuinely a deep near-vacuum case
 
     auto build_and_solve =
-        [&](bool use_indicator_weno) -> std::pair<std::shared_ptr<DGMesh>, DView2> {
+        [&](bool use_indicator_weno) -> std::tuple<std::shared_ptr<DGMesh>, DView2, bool> {
         try {
             gmsh::clear();
             gmsh::finalize();
@@ -228,12 +229,10 @@ TEST(SodShockTubeTest, IndicatorWenoSurvivesNearVacuumWhereUnlimitedFails) {
         gmsh::initialize();
 
         auto mesh = MeshSetup::create_standard_mesh(false, 1, strong_dx, 4, 0.0, 1.0, 0.0, 0.02);
-        Vec4 left_conserved = primitive_to_conserved(Vec4{rho_L, u_L, 0.0, p_L}, kGamma);
-        Vec4 right_conserved = primitive_to_conserved(Vec4{rho_R, u_R, 0.0, p_R}, kGamma);
-        auto left_bc =
-            std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, left_conserved);
-        auto right_bc =
-            std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, right_conserved);
+        auto left_bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD,
+                                                                Vec4{rho_L, u_L, 0.0, p_L});
+        auto right_bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD,
+                                                                 Vec4{rho_R, u_R, 0.0, p_R});
         auto slip_bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::SLIP_WALL,
                                                                 Vec4{1.0, 0.0, 0.0, 1.0});
         mesh->set_boundary_condition_euler("Left", left_bc);
@@ -251,20 +250,26 @@ TEST(SodShockTubeTest, IndicatorWenoSurvivesNearVacuumWhereUnlimitedFails) {
         }
         auto solutions = solver.solve(ic, strong_t_final, 1e-4, 1000);
         DView2 final_sol = solutions.back();
+        const bool diverged = solver.has_diverged();
 
         try {
             gmsh::clear();
             gmsh::finalize();
         } catch (...) {}
-        return {mesh, final_sol};
+        return {mesh, final_sol, diverged};
     };
 
-    auto [mesh_unlimited, unlimited_final] = build_and_solve(/*use_indicator_weno=*/false);
-    EXPECT_FALSE(all_finite(unlimited_final))
+    // Unlimited fails either by producing a non-finite state or -- now that time-accurate steps
+    // are rejected rather than silently shortened -- by exhausting its dt-halving retries on a
+    // step whose residual is no longer finite (reported via has_diverged()).
+    auto [mesh_unlimited, unlimited_final, unlimited_diverged] =
+        build_and_solve(/*use_indicator_weno=*/false);
+    EXPECT_TRUE(unlimited_diverged || !all_finite(unlimited_final))
         << "expected unlimited to blow up on this near-vacuum case -- if it no longer does, "
            "the premise of this test needs revisiting";
 
-    auto [mesh_weno, weno_final] = build_and_solve(/*use_indicator_weno=*/true);
+    auto [mesh_weno, weno_final, weno_diverged] = build_and_solve(/*use_indicator_weno=*/true);
+    ASSERT_FALSE(weno_diverged);
     ASSERT_TRUE(all_finite(weno_final));
     auto [l2_rho, max_rho] =
         compute_riemann_solution_error(mesh_weno, weno_final, exact, kGamma, strong_t_final, 0);

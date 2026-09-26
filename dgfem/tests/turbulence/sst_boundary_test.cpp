@@ -58,8 +58,8 @@ DView2 uniform_state(const std::shared_ptr<DGMesh>& mesh) {
 }
 
 std::shared_ptr<BoundaryConditionEuler> far_field(double u) {
-    return std::make_shared<BoundaryConditionEuler>(
-        BCTypeEuler::FAR_FIELD, primitive_to_conserved(Vec4{kRho, u, 0.0, kPressure}));
+    return std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD,
+                                                    Vec4{kRho, u, 0.0, kPressure});
 }
 
 SSTTurbulenceBoundaryData zero_gradient() {
@@ -218,8 +218,8 @@ TEST(SSTBoundaryTest, InflowFaceUsesTheAdvectiveInflowData) {
 // no k is drained (a ghost k = 0 would remove rho*k*v through the wall).
 TEST(SSTBoundaryTest, ZeroGradientSlipWallHasNoAdvectiveTurbulenceFlux) {
     auto mesh = make_mesh(1.0, 1.0);
-    const auto slip = std::make_shared<BoundaryConditionEuler>(
-        BCTypeEuler::SLIP_WALL, primitive_to_conserved(Vec4{kRho, kU, 0.0, kPressure}));
+    const auto slip = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::SLIP_WALL,
+                                                               Vec4{kRho, kU, 0.0, kPressure});
     const auto [elem_id, face_id] = face_with_normal(mesh, Vec2{0.0, 1.0});
     DView2 state = uniform_state(mesh);
     const Vec4 mean = primitive_to_conserved(Vec4{kRho, kU, 0.1, kPressure});
@@ -240,8 +240,8 @@ TEST(SSTBoundaryTest, ZeroGradientSlipWallHasNoAdvectiveTurbulenceFlux) {
 // SST source in every element and k is neither drained nor injected at any boundary.
 TEST(SSTBoundaryTest, ZeroGradientOutflowPreservesUniformK) {
     auto mesh = make_mesh(0.5, 2.0);
-    const auto slip = std::make_shared<BoundaryConditionEuler>(
-        BCTypeEuler::SLIP_WALL, primitive_to_conserved(Vec4{kRho, kU, 0.0, kPressure}));
+    const auto slip = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::SLIP_WALL,
+                                                               Vec4{kRho, kU, 0.0, kPressure});
     mesh->set_boundary_condition_euler("Left", far_field(kU));
     mesh->set_boundary_condition_euler("Right", far_field(kU));
     mesh->set_boundary_condition_euler("Top", slip);

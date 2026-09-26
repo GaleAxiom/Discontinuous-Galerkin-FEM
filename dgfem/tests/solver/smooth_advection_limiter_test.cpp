@@ -103,9 +103,8 @@ void run_advection_solve(ReconMode mode, Fn&& consume) {
         /*ymin=*/0.0,
         /*ymax=*/0.02);
 
-    Vec4 background_conserved = primitive_to_conserved(Vec4{kRho0, kU0, 0.0, kP0}, kGamma);
-    auto far_field_bc =
-        std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, background_conserved);
+    auto far_field_bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD,
+                                                                 Vec4{kRho0, kU0, 0.0, kP0});
     auto slip_bc =
         std::make_shared<BoundaryConditionEuler>(BCTypeEuler::SLIP_WALL, Vec4{1.0, 0.0, 0.0, 1.0});
     mesh->set_boundary_condition_euler("Left", far_field_bc);

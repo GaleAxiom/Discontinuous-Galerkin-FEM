@@ -218,7 +218,7 @@ TEST_F(NavierStokesBlasiusAccuracyTest, MaintainsCompressibleBlasiusProfile) {
     mesh->initialize_dg_space(space, 4);
 
     auto blasius_bc = std::make_shared<BoundaryConditionEuler>(
-        BCTypeEuler::FAR_FIELD, [exact](const Vec2& x) { return exact.conserved(x); });
+        BCTypeEuler::FAR_FIELD, [exact](const Vec2& x) { return exact.primitive(x); });
 
     for (const auto& [name, _] : mesh->get_boundary_tags()) {
         mesh->set_boundary_condition_euler(name, blasius_bc);

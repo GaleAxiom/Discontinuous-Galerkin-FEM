@@ -91,6 +91,15 @@ struct ResidualContext {
     /// one Jacobian from O(n_dofs) down to O(n_basis*n_vars*n_colors) -- the integrator has no
     /// mesh access of its own, so the solver (which owns get_element_neighbors) populates this.
     std::vector<std::vector<int>> element_adjacency;
+
+    /// Optional: true when the caller integrates in PHYSICAL time (every element must advance by
+    /// exactly the requested dt), false (default) for pseudo-time/steady iterations. An
+    /// integrator that would otherwise silently shorten the step to stay realizable (SSPRK3
+    /// scaling a stage increment by max_physical_step's alpha < 1) must instead, when this is
+    /// true, leave the state unchanged and report the step as not converged via
+    /// last_step_diagnostics(), so the caller can reject it and retry with a smaller dt. In
+    /// steady mode the alpha scaling is kept: pseudo-time accuracy is irrelevant there.
+    bool time_accurate = false;
 };
 
 /// Diagnostics an integrator MAY report about its most recently completed step(), for a caller
@@ -100,6 +109,9 @@ struct ResidualContext {
 /// diagnostics (or any integrator, like SSPRK3TimeIntegrator, that doesn't produce them) is
 /// unaffected.
 struct StepDiagnostics {
+    // True when step()'s returned state is a valid update for the requested dt. False means the
+    // caller must discard the returned state and retry (e.g. with a smaller dt): an unconverged
+    // Newton solve, or (time_accurate only) an SSPRK3 stage that needed alpha < 1.
     bool converged = false;
     int newton_iters = 0;
     double min_line_search_alpha = 1.0;
@@ -109,6 +121,15 @@ struct StepDiagnostics {
     // it has no iterative residual/iteration count to report). Populated by
     // ImplicitEulerJFNKTimeIntegrator's Belos GMRES solve.
     int krylov_iters = 0;
+    // False if any Newton iteration's iterative linear solve (JFNK's GMRES) stopped short of its
+    // tolerance. Informational: an inexact Newton direction is legitimate, so acceptance is
+    // decided by `converged` (the nonlinear residual test), not by this flag.
+    bool linear_solve_converged = true;
+    // SSPRK3 realizability limiter: number of stages whose increment max_physical_step limited
+    // (alpha < 1), and the smallest such alpha (1.0 if none). In time-accurate mode the first
+    // limited stage aborts the step, so admissibility_limited_stages is then at most 1.
+    int admissibility_limited_stages = 0;
+    double min_admissibility_alpha = 1.0;
 };
 
 class TimeIntegrator {
@@ -138,6 +159,16 @@ public:
     [[nodiscard]] std::vector<DView2> step(const std::vector<DView2>& u_n,
                                            const std::vector<double>& dt,
                                            const ResidualContext& ctx) const override;
+
+    // Reports the realizability limiter's activity (admissibility_limited_stages /
+    // min_admissibility_alpha); converged is false only for a time-accurate step rejected
+    // because a stage needed alpha < 1 (see ResidualContext::time_accurate).
+    [[nodiscard]] std::optional<StepDiagnostics> last_step_diagnostics() const override {
+        return last_diag_;
+    }
+
+private:
+    mutable std::optional<StepDiagnostics> last_diag_;
 };
 
 }  // namespace dgfem

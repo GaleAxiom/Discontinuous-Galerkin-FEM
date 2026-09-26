@@ -84,6 +84,9 @@ struct NewtonLinearSolveResult {
     std::vector<double> delta_flat;
     double final_linear_residual = 0.0;
     int krylov_iters = 0;
+    // False if an iterative linear solve stopped before reaching its tolerance (direct solves
+    // always report true).
+    bool linear_converged = true;
 };
 
 class ImplicitEulerNewtonBase : public TimeIntegrator {
