@@ -62,6 +62,8 @@ dgfem_add_example(sst_tmr_alignment verification/sst_tmr_alignment.cpp)
 #   sst_closure_dump tools/tests/data/sst_closure_1d_cpp.csv
 dgfem_add_example(sst_closure_dump verification/sst_closure_dump.cpp)
 dgfem_add_example(ns_sipg_mms verification/ns_sipg_mms.cpp)
+# W4/R1: specific-scalar rates with a varying density (free-stream preservation of k, omega).
+dgfem_add_example(sst_freestream_r1 verification/sst_freestream_r1.cpp)
 
 # --- turbulence/ (SST verification examples; small, seconds-long runs) ---
 

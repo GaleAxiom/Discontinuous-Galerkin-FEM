@@ -414,17 +414,15 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
                            row2(face_data_R.quad_points, q_R));
         const TurbulentFlux turbulent_L = turbulent_flux(point_L);
         const TurbulentFlux turbulent_R = turbulent_flux(point_R);
-        const double un_L = dot(point_L.velocity, normal);
-        const double un_R = dot(point_R.velocity, normal);
-        const double wave_speed = std::max(std::abs(un_L), std::abs(un_R));
-        const double flux_k =
-            0.5 * (U_L[SSTStateLayout::DENSITY_K] * un_L + U_R[SSTStateLayout::DENSITY_K] * un_R) -
-            0.5 * wave_speed * (U_R[SSTStateLayout::DENSITY_K] - U_L[SSTStateLayout::DENSITY_K]);
-        const double flux_omega =
-            0.5 * (U_L[SSTStateLayout::DENSITY_OMEGA] * un_L +
-                   U_R[SSTStateLayout::DENSITY_OMEGA] * un_R) -
-            0.5 * wave_speed *
-                (U_R[SSTStateLayout::DENSITY_OMEGA] - U_L[SSTStateLayout::DENSITY_OMEGA]);
+        // R1 (spec L12): the rho k / rho omega advective fluxes are the discrete continuity
+        // mass flux (the laminar form's Rusanov flux, first component) times the specific scalar
+        // upwinded by the sign of that mass flux, so a uniform k or omega stays uniform exactly
+        // when rho varies (free-stream preservation of the specific scalars).
+        const double mass_flux =
+            laminar_form_.rusanov_flux(first_four(U_L), first_four(U_R), normal)[0];
+        const bool left_upwind = mass_flux >= 0.0;
+        const double flux_k = mass_flux * (left_upwind ? point_L.k : point_R.k);
+        const double flux_omega = mass_flux * (left_upwind ? point_L.omega : point_R.omega);
         const double penalty_k = penalty_prefactor_ * (p + 1) * (p + 1) *
                                  std::max(point_L.evaluation.coefficients.diffusion_k / h_L,
                                           point_R.evaluation.coefficients.diffusion_k / h_R);
@@ -576,7 +574,6 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
             conserved_to_primitive(Vec4{mean_R[0], mean_R[1], mean_R[2], mean_R[3]}, gamma_);
         const double un_L = dot(point.velocity, normal);
         const double un_R = primitive_R[1] * normal[0] + primitive_R[2] * normal[1];
-        const double wave_speed = std::max(std::abs(un_L), std::abs(un_R));
         // Advective ghost: prescribed inflow data where the mean flow enters (beta.n < 0), the
         // interior trace otherwise (extrapolated outflow, spec "Boundary data contract"). The
         // diffusive data below are a separate datum and are never used as an advective ghost.
@@ -587,13 +584,12 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
             0.5 * (un_L + un_R) < -kInflowTolerance * std::max(std::abs(un_L), std::abs(un_R));
         const double k_R = inflow ? turbulence_boundary.evaluate_k_inflow(x) : point.k;
         const double omega_R = inflow ? turbulence_boundary.evaluate_omega_inflow(x) : point.omega;
-        const double q_k = mean_R[0] * k_R;
-        const double q_omega = mean_R[0] * omega_R;
-        const double flux_k = 0.5 * (U_L[SSTStateLayout::DENSITY_K] * un_L + q_k * un_R) -
-                              0.5 * wave_speed * (q_k - U_L[SSTStateLayout::DENSITY_K]);
-        const double flux_omega =
-            0.5 * (U_L[SSTStateLayout::DENSITY_OMEGA] * un_L + q_omega * un_R) -
-            0.5 * wave_speed * (q_omega - U_L[SSTStateLayout::DENSITY_OMEGA]);
+        // R1: continuity mass flux through this boundary face (the laminar form's Rusanov flux
+        // with the same mean ghost) times the upwinded specific scalar (ghost value on inflow).
+        const double mass_flux = laminar_form_.rusanov_flux(first_four(U_L), mean_R, normal)[0];
+        const bool interior_upwind = mass_flux >= 0.0;
+        const double flux_k = mass_flux * (interior_upwind ? point.k : k_R);
+        const double flux_omega = mass_flux * (interior_upwind ? point.omega : omega_R);
         const double penalty_k =
             penalty_prefactor_ * (p + 1) * (p + 1) * point.evaluation.coefficients.diffusion_k / h;
         const double penalty_omega = penalty_prefactor_ * (p + 1) * (p + 1) *

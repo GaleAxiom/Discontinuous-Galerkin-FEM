@@ -26,9 +26,10 @@ namespace dgfem {
  *   DIRICHLET value is reused as the inflow value; a NEUMANN/ROBIN boundary reached by inflow
  *   without inflow data is rejected, because a flux datum is not a state.
  *
- * The coupled residual converts primitive ghost values to conservative rho*k and rho*omega
- * using the mean ghost density. Missing data are rejected; an absent callback must never
- * silently turn a turbulence boundary into zero turbulence.
+ * The coupled residual's advective flux is the continuity mass flux through the face times the
+ * upwinded primitive k/omega (the ghost value where the mass flux enters, R1 in the spec). Missing
+ * data are rejected; an absent callback must never silently turn a turbulence boundary into zero
+ * turbulence.
  */
 struct SSTTurbulenceBoundaryData {
     ScalarDiffusionBoundaryType k_diffusion_type = ScalarDiffusionBoundaryType::DIRICHLET;
