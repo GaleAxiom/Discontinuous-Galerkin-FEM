@@ -42,14 +42,15 @@ struct QuadratureRule {
  */
 class QuadratureFactory {
 public:
-    // Maximum supported Gauss-Legendre points
-    static constexpr int MAX_GL_POINTS = 8;
+    // Maximum supported Gauss-Legendre points. Nodes/weights are computed by Newton iteration
+    // (not tabulated), so this is only a sanity bound, far above anything a DGSpace requests.
+    static constexpr int MAX_GL_POINTS = 64;
     // Maximum supported Dunavant order
     static constexpr int MAX_DUNAVANT_ORDER = 14;
 
     /**
      * @brief Create 1D Gauss-Legendre quadrature rule
-     * @param n_points Number of quadrature points (1-8, see MAX_GL_POINTS)
+     * @param n_points Number of quadrature points (1..MAX_GL_POINTS); exact to degree 2n-1
      * @return Quadrature rule on [-1, 1]
      */
     [[nodiscard]] static std::unique_ptr<QuadratureRule> gauss_legendre_1d(int n_points);
@@ -67,6 +68,22 @@ public:
      * @return Quadrature rule on reference triangle
      */
     [[nodiscard]] static std::unique_ptr<QuadratureRule> dunavant_triangle(int order);
+
+    /**
+     * @brief Collapsed-coordinate (Duffy) tensor Gauss-Legendre rule on the reference triangle
+     * @param order Total polynomial degree to integrate exactly (any order >= 0)
+     *
+     * Maps [0,1]^2 onto the triangle via x = s(1-t), y = t with Jacobian (1-t), using
+     * ceil((order+1)/2) points in s and ceil((order+2)/2) points in t. Not as economical as a
+     * symmetric Dunavant rule, but exact for every order and built from computed GL nodes only.
+     */
+    [[nodiscard]] static std::unique_ptr<QuadratureRule> collapsed_triangle(int order);
+
+    /**
+     * @brief Triangle rule exact to the given total degree: the tabulated Dunavant rule for
+     * order <= MAX_DUNAVANT_ORDER, otherwise collapsed_triangle(order).
+     */
+    [[nodiscard]] static std::unique_ptr<QuadratureRule> triangle_rule(int order);
 
     // Validate inputs
     [[nodiscard]] static constexpr bool is_valid_gl_order(int n) noexcept {

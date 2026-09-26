@@ -8,8 +8,10 @@
 #include <cmath>
 #include <numbers>
 
+#include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace dgfem {
 
@@ -75,165 +77,97 @@ std::unique_ptr<QuadratureRule> QuadratureFactory::dunavant_triangle(int order) 
 }
 
 void QuadratureFactory::compute_gauss_legendre(int n, DView1& points, DView1& weights) {
+    if (n < 1) {
+        std::ostringstream oss;
+        oss << "Gauss-Legendre quadrature needs at least one point, got " << n;
+        throw std::invalid_argument(oss.str());
+    }
     points = DView1("gl_points", n);
     weights = DView1("gl_weights", n);
 
-    // Use compile-time constants where possible
-    constexpr double sqrt_3_inv =
-        1.0 / 1.732050807568877293527446341505872366942805253810380628055;  // 1/sqrt(3)
-    constexpr double sqrt_3_5 =
-        0.774596669241483377035853079956479922166584341058318165320;  // sqrt(3/5)
-    constexpr double w_5_9 = 5.0 / 9.0;
-    constexpr double w_8_9 = 8.0 / 9.0;
-
-    switch (n) {
-    case 1:
-        points[0] = 0.0;
-        weights[0] = 2.0;
-        break;
-
-    case 2:
-        points[0] = -sqrt_3_inv;
-        points[1] = sqrt_3_inv;
-        weights[0] = weights[1] = 1.0;
-        break;
-
-    case 3:
-        points[0] = -sqrt_3_5;
-        points[1] = 0.0;
-        points[2] = sqrt_3_5;
-        weights[0] = weights[2] = w_5_9;
-        weights[1] = w_8_9;
-        break;
-
-    case 4: {
-        constexpr double sqrt_6_5 =
-            1.095445115010332226913939565601604642850062938142840310385;  // sqrt(6/5)
-        const double a = std::sqrt(3.0 / 7.0 - 2.0 / 7.0 * sqrt_6_5);
-        const double b = std::sqrt(3.0 / 7.0 + 2.0 / 7.0 * sqrt_6_5);
-        constexpr double sqrt_30 = 5.477225575051661134569697828008021321125314690714201551925;
-        constexpr double w1 = (18.0 + sqrt_30) / 36.0;
-        constexpr double w2 = (18.0 - sqrt_30) / 36.0;
-
-        points[0] = -b;
-        points[1] = -a;
-        points[2] = a;
-        points[3] = b;
-        weights[0] = w2;
-        weights[1] = w1;
-        weights[2] = w1;
-        weights[3] = w2;
-        break;
+    // Nodes are the roots of the Legendre polynomial P_n, found by Newton iteration from the
+    // Tricomi-type initial guess cos(pi (i + 3/4) / (n + 1/2)); weights are
+    // w_i = 2 / ((1 - x_i^2) P_n'(x_i)^2). Only the non-negative half is computed and mirrored,
+    // so the rule is exactly symmetric (and the middle node of an odd rule is exactly 0).
+    const int half = (n + 1) / 2;
+    // Returns {P_n(x), P_n'(x)} via the three-term recurrence.
+    auto legendre = [n](double x) {
+        double p_prev = 1.0;  // P_0
+        double p = x;         // P_1
+        for (int k = 2; k <= n; ++k) {
+            const double p_next = ((2.0 * k - 1.0) * x * p - (k - 1.0) * p_prev) / k;
+            p_prev = p;
+            p = p_next;
+        }
+        // P_n'(x) = n (x P_n - P_{n-1}) / (x^2 - 1); nodes are strictly inside (-1, 1).
+        const double dp = n * (x * p - p_prev) / (x * x - 1.0);
+        return std::pair<double, double>{p, dp};
+    };
+    for (int i = 0; i < half; ++i) {
+        const bool middle = (n % 2 == 1) && (i == half - 1);
+        double x = middle ? 0.0 : std::cos(std::numbers::pi * (i + 0.75) / (n + 0.5));
+        if (!middle) {
+            for (int iter = 0; iter < 100; ++iter) {
+                const auto [p, dp] = legendre(x);
+                const double dx = p / dp;
+                x -= dx;
+                if (std::abs(dx) <= 4.0 * std::numeric_limits<double>::epsilon()) {
+                    break;
+                }
+            }
+        }
+        const double dp = legendre(x).second;
+        const double w = 2.0 / ((1.0 - x * x) * dp * dp);
+        // The cos() guesses run from the largest root down; store the rule in ascending order.
+        points[n - 1 - i] = x;
+        points[i] = -x;
+        weights[n - 1 - i] = w;
+        weights[i] = w;
     }
+}
 
-    case 5: {
-        // 5-point Gauss-Legendre rule (exact for polynomials up to degree 9)
-        constexpr double a = 0.906179845938663992797626878299581;
-        constexpr double b = 0.538469310105683091036314420700208;
-        constexpr double w1 = 0.236926885056189087514264040719917;
-        constexpr double w2 = 0.478628670499366468041291514835638;
-        constexpr double w3 = 0.568888888888888888888888888888889;
-
-        points[0] = -a;
-        points[1] = -b;
-        points[2] = 0.0;
-        points[3] = b;
-        points[4] = a;
-        weights[0] = w1;
-        weights[1] = w2;
-        weights[2] = w3;
-        weights[3] = w2;
-        weights[4] = w1;
-        break;
-    }
-
-    case 6: {
-        // 6-point Gauss-Legendre rule (exact for polynomials up to degree 11)
-        constexpr double a = 0.932469514203152027812301554493995;
-        constexpr double b = 0.661209386466264513661399595019906;
-        constexpr double c = 0.238619186083196908630501721680711;
-        constexpr double w1 = 0.171324492379170345040296142172733;
-        constexpr double w2 = 0.360761573048138607569833513837717;
-        constexpr double w3 = 0.467913934572691047389870343989551;
-
-        points[0] = -a;
-        points[1] = -b;
-        points[2] = -c;
-        points[3] = c;
-        points[4] = b;
-        points[5] = a;
-        weights[0] = w1;
-        weights[1] = w2;
-        weights[2] = w3;
-        weights[3] = w3;
-        weights[4] = w2;
-        weights[5] = w1;
-        break;
-    }
-
-    case 7: {
-        // 7-point Gauss-Legendre rule (exact for polynomials up to degree 13)
-        constexpr double a = 0.949107912342758524526189684047851;
-        constexpr double b = 0.741531185599394439863864773280788;
-        constexpr double c = 0.405845151377397166906606412076962;
-        constexpr double w1 = 0.129484966168869693270611432679082;
-        constexpr double w2 = 0.279705391489276667901467771423780;
-        constexpr double w3 = 0.381830050505118944950369775488975;
-        constexpr double w4 = 0.417959183673469387755102040816327;
-
-        points[0] = -a;
-        points[1] = -b;
-        points[2] = -c;
-        points[3] = 0.0;
-        points[4] = c;
-        points[5] = b;
-        points[6] = a;
-        weights[0] = w1;
-        weights[1] = w2;
-        weights[2] = w3;
-        weights[3] = w4;
-        weights[4] = w3;
-        weights[5] = w2;
-        weights[6] = w1;
-        break;
-    }
-
-    case 8: {
-        // 8-point Gauss-Legendre rule (exact for polynomials up to degree 15)
-        constexpr double a = 0.960289856497536231683560868569473;
-        constexpr double b = 0.796666477413626739591553936475830;
-        constexpr double c = 0.525532409916328985817739049189246;
-        constexpr double d = 0.183434642495649804939476142360183;
-        constexpr double w1 = 0.101228536290376259152531354309962;
-        constexpr double w2 = 0.222381034453374470544355994426240;
-        constexpr double w3 = 0.313706645877887287337962201986602;
-        constexpr double w4 = 0.362683783378361982965150449277196;
-
-        points[0] = -a;
-        points[1] = -b;
-        points[2] = -c;
-        points[3] = -d;
-        points[4] = d;
-        points[5] = c;
-        points[6] = b;
-        points[7] = a;
-        weights[0] = w1;
-        weights[1] = w2;
-        weights[2] = w3;
-        weights[3] = w4;
-        weights[4] = w4;
-        weights[5] = w3;
-        weights[6] = w2;
-        weights[7] = w1;
-        break;
-    }
-
-    default: {
+std::unique_ptr<QuadratureRule> QuadratureFactory::collapsed_triangle(int order) {
+    if (order < 0) {
         std::ostringstream oss;
-        oss << "Gauss-Legendre quadrature with " << n << " points not implemented";
+        oss << "Invalid triangle quadrature order: " << order;
         throw std::invalid_argument(oss.str());
     }
+    // Duffy map of the unit square (s,t) in [0,1]^2 onto the reference triangle
+    // {(0,0),(1,0),(0,1)}: x = s (1 - t), y = t, dx dy = (1 - t) ds dt. A monomial x^a y^b with
+    // a + b <= order becomes s^a (1-t)^(a+1) t^b: degree <= order in s and <= order + 1 in t, so
+    // Gauss-Legendre with ceil((order+1)/2) and ceil((order+2)/2) points is exact.
+    const int n_s = order / 2 + 1;        // ceil((order + 1) / 2)
+    const int n_t = (order + 1) / 2 + 1;  // ceil((order + 2) / 2)
+    DView1 xs, ws, xt, wt;
+    compute_gauss_legendre(n_s, xs, ws);
+    compute_gauss_legendre(n_t, xt, wt);
+
+    DView2 points("collapsed_triangle_points", n_s * n_t, 2);
+    DView1 weights("collapsed_triangle_weights", n_s * n_t);
+    int idx = 0;
+    for (int j = 0; j < n_t; ++j) {
+        const double t = 0.5 * (xt[j] + 1.0);
+        for (int i = 0; i < n_s; ++i) {
+            const double s = 0.5 * (xs[i] + 1.0);
+            points(idx, 0) = s * (1.0 - t);
+            points(idx, 1) = t;
+            weights[idx] = 0.25 * ws[i] * wt[j] * (1.0 - t);
+            ++idx;
+        }
     }
+    return std::make_unique<QuadratureRule>(std::move(points), std::move(weights));
+}
+
+std::unique_ptr<QuadratureRule> QuadratureFactory::triangle_rule(int order) {
+    if (order < 0) {
+        std::ostringstream oss;
+        oss << "Invalid triangle quadrature order: " << order;
+        throw std::invalid_argument(oss.str());
+    }
+    if (is_valid_dunavant_order(order)) {
+        return dunavant_triangle(order);
+    }
+    return collapsed_triangle(order);
 }
 
 void QuadratureFactory::get_dunavant_rule(int order, DView2& points, DView1& weights) {
@@ -497,9 +431,10 @@ void QuadratureFactory::get_dunavant_rule(int order, DView2& points, DView1& wei
         break;
     }
 
-    case 9:
-    case 10: {
-        // 19-point rule (degree 9)
+    case 9: {
+        // 19-point rule (degree 9). Order 10 is NOT covered by this rule (it used to be mapped
+        // here, so triangles at p=5 -- mass matrix degree 10 -- were under-integrated); it now
+        // falls through to the degree-14 rule below.
         points = DView2("dunavant_points", 19, 2);
         weights = DView1("dunavant_weights", 19);
 
@@ -564,6 +499,7 @@ void QuadratureFactory::get_dunavant_rule(int order, DView2& points, DView1& wei
         break;
     }
 
+    case 10:
     case 11:
     case 12: {
         // 42-point rule (degree 14) from Intrepid2
