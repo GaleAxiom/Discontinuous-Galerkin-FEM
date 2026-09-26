@@ -38,6 +38,9 @@ The future coupled state is
 U_6=(\rho,\rho u,\rho v,\rho E,\rho k,\rho\omega).
 \]
 
+W4 replaces \(\rho\omega\) by \(\rho\tilde\omega\), \(\tilde\omega=\ln(\omega/\omega_{ref})\) (decision D4); see
+"Log-omega formulation (W4)". Until that lands, the current \(\rho\omega\) path described here applies.
+
 **Decision D2 (user-approved).** The stored \(\rho E\) is mean-flow total energy and
 excludes \(\rho k\), so the pressure and temperature are
 
@@ -296,6 +299,433 @@ Before coupling to the mean flow, the model evaluator must pass:
 No coupled SST implementation should be merged until these tests pass and the existing
 four-variable regression suite remains green.
 
+## Log-omega formulation (W4)
+
+**Status: specification only (W4 step 1).** Nothing in this chapter is implemented yet. It
+replaces the \(\rho\omega\) unknown of the six-state coupled path by \(\rho\tilde\omega\) (decision
+D4). The frozen-mean path (`SSTFrozenMeanTransport`, `SSTFrozenMeanSolver`) and the 1D reference
+(`tools/sst_channel_1d.py`, which already iterates on \(\ln\omega\)) are not affected. Items the
+user must decide are marked **[OPEN]**.
+
+### L1. Conservative variable and reference scale
+
+The coupled state becomes
+\[
+U_6=(\rho,\rho u,\rho v,\rho E,\rho k,\rho\tilde\omega),\qquad
+\tilde\omega=\ln(\omega/\omega_{ref}),\qquad \omega=\omega_{ref}\,e^{\tilde\omega}.
+\]
+This is the choice of Bassi, Crivellini, Rebay and Savini (2005), who solve the Wilcox
+\(k\)–\(\omega\) model with \(\tilde\omega=\ln\omega\) as the unknown and report that it removes the
+positivity problem of \(\omega\) and eases the steep near-wall \(\omega\) profile.
+
+Why \(\rho\tilde\omega\) rather than \(\tilde\omega\) alone:
+- \(\partial_t(\rho\tilde\omega)+\nabla\cdot(\rho\boldsymbol u\tilde\omega)\) is a conservation
+  law, so the equation keeps the same advective flux, Lax–Friedrichs form and mass-matrix
+  structure as \(\rho k\) and the mean flow.
+- A non-conservative \(\tilde\omega\) equation would need \(\boldsymbol u\cdot\nabla\tilde\omega\),
+  which has no natural DG upwind flux.
+- \(\omega\) itself is not a conserved quantity either, so nothing physical is lost.
+
+Other options considered:
+- \(\rho\omega\), the current path: \(\omega\) spans about 10 decades between the wall and the far
+  field, it must stay positive, and it has an \(O(y^{-2})\) singular profile.
+- \(\rho/\omega\) or \(\tau=1/\omega\): these are regular at the wall, but the model becomes a
+  different discrete system, and neither is D4.
+
+**Reference scale (decided here).** The logarithm needs a dimensionless argument, so every use of
+\(\omega\) goes through \(\omega=\omega_{ref}e^{\tilde\omega}\).
+- \(\omega_{ref}\) is a constructor parameter of the residual operator. Its default is
+  \(\omega_{ref}=1\) *in the solver's unit system*, i.e. \(U_{ref}/L_{ref}\) for the
+  nondimensional examples (channel: \(u_\tau/\delta\); flat plate: \(a_\infty/L\)).
+- It is recorded in every output header, next to the variant name.
+- It drops out of all gradients and ratios: \(\nabla\tilde\omega=\nabla\omega/\omega\).
+- It does **not** drop out of the stored \(\rho\tilde\omega\). A shift \(\tilde\omega\to\tilde\omega+c\)
+  adds \(c\rho\) to the conserved variable, and the discrete equations are shift-invariant only
+  if the \(\rho\tilde\omega\) advective flux equals \(c\times\) the discrete continuity flux (see
+  risk R1). Choosing \(\omega_{ref}\) at the flow's own scale keeps
+  \(|\tilde\omega|=O(1\text{–}20)\).
+
+### L2. Derivation of the \(\tilde\omega\) equation
+
+Start from the TMR SST \(\omega\) equation of "Strong form", in which \(\Gamma_\omega=\mu+\sigma_\omega\mu_t\):
+\[
+\partial_t(\rho\omega)+\nabla\cdot(\rho\boldsymbol u\omega)=\nabla\cdot(\Gamma_\omega\nabla\omega)
++\gamma\frac{\rho}{\mu_t}P-\beta\rho\omega^2+2(1-F_1)\rho\sigma_{\omega2}\frac{\nabla k\cdot\nabla\omega}{\omega}.
+\]
+Continuity makes the left side equal to \(\rho\,D\omega/Dt\). With \(\omega=\omega_{ref}e^{\tilde\omega}\):
+- \(D\omega/Dt=\omega\,D\tilde\omega/Dt\);
+- \(\nabla\omega=\omega\nabla\tilde\omega\);
+- \(\nabla\cdot(\Gamma_\omega\omega\nabla\tilde\omega)=\omega\nabla\cdot(\Gamma_\omega\nabla\tilde\omega)+\Gamma_\omega\nabla\omega\cdot\nabla\tilde\omega
+  =\omega\big[\nabla\cdot(\Gamma_\omega\nabla\tilde\omega)+\Gamma_\omega|\nabla\tilde\omega|^2\big]\).
+
+Divide by \(\omega>0\), then use continuity again to return to conservative form:
+\[
+\boxed{\partial_t(\rho\tilde\omega)+\nabla\cdot(\rho\boldsymbol u\tilde\omega)
+=\nabla\cdot(\Gamma_\omega\nabla\tilde\omega)+\Gamma_\omega|\nabla\tilde\omega|^2
++\frac{\gamma\rho P}{\mu_t\,\omega}-\beta\rho\,\omega
++2(1-F_1)\rho\sigma_{\omega2}\frac{\nabla k\cdot\nabla\tilde\omega}{\omega}}
+\]
+For the last term, \(\frac1\omega\cdot\frac{\nabla k\cdot\nabla\omega}{\omega}=\frac{\nabla
+k\cdot(\omega\nabla\tilde\omega)}{\omega^2}=e^{-\tilde\omega}\omega_{ref}^{-1}\nabla k\cdot\nabla\tilde\omega\).
+So the \(\tilde\omega\) *equation* keeps one factor \(1/\omega\), which comes from dividing the
+equation by \(\omega\). The *blending quantity* \(C_{D,k\omega}\) (L3) has none, because
+\((1/\omega)\nabla k\cdot\nabla\omega=\nabla k\cdot\nabla\tilde\omega\) exactly. The W4 list in
+`sst_completion_plan.md` is consistent with this: \(e^{-\tilde\omega}\) appears in the source and
+not in \(C_{D,k\omega}\).
+
+The \(k\) equation is unchanged apart from \(\omega\to\omega_r\) (L4) in its sources.
+
+**The \(\Gamma_\omega|\nabla\tilde\omega|^2\) source term.**
+- It is non-negative. It is not a model term: it is the exact image of the \(\omega\)-diffusion
+  under the change of variable.
+- **Gradient used: the broken (element-local) gradient** \(\nabla_h\tilde\omega\), evaluated at the
+  volume quadrature points only, as \(\nabla\tilde\omega=(\nabla_h(\rho\tilde\omega)-\tilde\omega\nabla_h\rho)/\rho\).
+  This is the same gradient the residual already uses for \(S\), \(\Omega\), \(\nabla\cdot\boldsymbol
+  u\), \(C_{D,k\omega}\) and the diffusive fluxes.
+
+Why the broken gradient:
+1. The operator is SIPG and has no lifting operator. A BR2 lifting \(r_f([\tilde\omega])\) for this
+   one term would need per-face local lifting solves, plus new data structures.
+2. For a smooth exact solution the jumps vanish, so the lifted and broken gradients agree. The
+   broken-gradient source is therefore **consistent**: the exact solution satisfies the discrete
+   equations.
+3. The broken gradient keeps the term pointwise \(\ge0\), exactly like the continuous one.
+
+Consequences:
+- The term is not adjoint-consistent in the SIPG sense, since it is a non-divergence
+  quadratic-gradient term. The expected rate is \(p+1\) in \(L^2\) for smooth solutions, but
+  losing one order is possible. The W4 MMS and near-wall tests (L9) must measure it.
+- Under-resolution: where \(\tilde\omega\) jumps strongly across a face (first wall element), the
+  broken gradient sees none of the jump, so the term is under-estimated there.
+- **[OPEN] O1:** if L9 shows sub-optimal rates, switch to the lifted gradient
+  \(\nabla_h\tilde\omega+\sum_f r_f([\tilde\omega])\) (Bassi–Rebay BR2). I could not confirm from
+  the abstract-level sources available here which gradient Bassi et al. (2005) use in the
+  \(k\)–\(\omega\) sources. Check the paper before choosing.
+
+**DG weak form of the diffusion.** The diffusion is the current SIPG form with \(\omega\) replaced by
+\(\tilde\omega\):
+- flux \(\Gamma_\omega\nabla\tilde\omega\);
+- symmetric term and penalty \(\sigma_0(p+1)^2\Gamma_\omega/h_\perp\) on the jump of the *primitive*
+  \(\tilde\omega\);
+- penalty scale \(\Gamma_\omega\), unchanged (table in "Interior penalty scaling", with row
+  \(\rho\omega\to\rho\tilde\omega\)).
+
+### L3. Closure and sources in \(\tilde\omega\)
+
+These use the conventions below: \(\bar k=\max(k,0)\) (D7, L5), \(\omega_r=\omega_{ref}e^{\tilde\omega_r}\)
+(L4) and \(\nu=\mu/\rho\).
+
+The eddy viscosity is
+\[
+\mu_t=\frac{\rho a_1\bar k}{\max(a_1\omega_r,\ \Omega F_2)},\qquad \Gamma_{k}=\mu+\sigma_k\mu_t,\quad\Gamma_\omega=\mu+\sigma_\omega\mu_t.
+\]
+The blending uses these arguments, with \(\omega\to\omega_r\) everywhere:
+\[
+C_{D,k\omega}=\max\big(2\rho\sigma_{\omega2}\,\nabla k\cdot\nabla\tilde\omega,\ 10^{-20}\big),
+\]
+\[
+\arg_1=\min\Big[\max\Big(\frac{\sqrt{\bar k}}{\beta^*\omega_r d},\frac{500\nu}{d^2\omega_r}\Big),\frac{4\rho\sigma_{\omega2}\bar k}{C_{D,k\omega}d^2}\Big],\qquad
+\arg_2=\max\Big(\frac{2\sqrt{\bar k}}{\beta^*\omega_r d},\frac{500\nu}{d^2\omega_r}\Big).
+\]
+Two points about \(C_{D,k\omega}\):
+- The floor \(10^{-20}\) keeps its **original units and value**. \(C_{D,k\omega}\) is the same
+  physical quantity in both formulations (same units, kg m⁻³ s⁻²), so nothing is rescaled by
+  \(\omega_{ref}\).
+- \(\nabla\tilde\omega\) is the gradient of the unclipped field. Where the realizability clip is
+  active, \(\tilde\omega_r\) is locally constant in the clipped variable, but the transported
+  field is \(\tilde\omega\). **[OPEN] O2** (minor): confirm that this unclipped gradient is what
+  is wanted.
+
+The raw production uses \(\Pi=2S_{ij}S_{ij}-\tfrac23(\nabla\cdot\boldsymbol u)^2\) (SST form) or
+\(\Pi=\Omega^2\) (SST-Vm):
+\[
+P=\mu_t\Pi-\tfrac23\rho\bar k\,\nabla\cdot\boldsymbol u\quad(\text{SST}),\qquad P=\mu_t\Omega^2\quad(\text{SST-Vm}).
+\]
+
+Sources of the \(k\) equation (residual units of \(\rho k\)/time):
+\[
+P_k=\min(P,\ 20\beta^*\rho\,\omega_r\bar k),\qquad D_k=\beta^*\rho\,\bar k\,\omega_r .
+\]
+
+Sources of the \(\tilde\omega\) equation (residual units of \(\rho\tilde\omega\)/time). The \(P\) is
+**unlimited**, and \(\rho\bar k/\mu_t=\max(a_1\omega_r,\Omega F_2)/a_1\) is cancelled as in the current
+code, so the \(\bar k\to0^+\) limit stays finite:
+\[
+P_{\tilde\omega}=\frac{\gamma\rho P}{\mu_t\,\omega_r}=\frac{\gamma\rho}{\omega_r}\Big[\Pi-\tfrac23\nabla\cdot\boldsymbol u\,\frac{\max(a_1\omega_r,\Omega F_2)}{a_1}\Big]\ (\text{SST}),
+\qquad P_{\tilde\omega}=\frac{\gamma\rho\,\Omega^2}{\omega_r}\ (\text{SST-Vm}),
+\]
+\[
+D_{\tilde\omega}=\beta\rho\,\omega_r,\qquad
+C_{\tilde\omega}=2(1-F_1)\rho\sigma_{\omega2}\,\frac{\nabla k\cdot\nabla\tilde\omega}{\omega_r},\qquad
+G_{\tilde\omega}=\Gamma_\omega|\nabla\tilde\omega|^2 .
+\]
+Here \(1/\omega_r=e^{-\tilde\omega_r}/\omega_{ref}\). The total source is
+\(S_{\tilde\omega}=P_{\tilde\omega}-D_{\tilde\omega}+C_{\tilde\omega}+G_{\tilde\omega}\). When
+\(\tilde\omega_r=\tilde\omega\), the pointwise identity
+\(\omega\,(P_{\tilde\omega}-D_{\tilde\omega}+C_{\tilde\omega})=P_\omega-D_\omega+D_{\omega k}\) (current
+evaluator) holds exactly. That identity is test T2.
+
+### L4. Realizability bound \(\tilde\omega_{r0}\)
+
+Bassi et al. (2005) state that their realizability limiter makes the model's normal turbulent
+stresses non-negative and the shear stresses satisfy the Schwarz inequality. They implement it as
+a lower bound on \(\tilde\omega\) used inside the closure. **I could not retrieve their exact
+formula**, so the bound below is derived here from that stated requirement and must be
+cross-checked against the paper [OPEN O3].
+
+**Which tensor.** The bound applies to the model's full Reynolds stress
+\[
+R_{ij}=\rho\overline{u_i'u_j'}=\tfrac23\rho\bar k\,\delta_{ij}-2\mu_t S^*_{ij},\qquad S^*_{ij}=S_{ij}-\tfrac13\nabla\cdot\boldsymbol u\,\delta_{ij},
+\]
+which *includes* \(\tfrac23\rho\bar k\). That is the tensor whose trace is \(2\rho\bar k\) and whose
+contraction with \(\partial_ju_i\) gives the SST-mode \(P\), which keeps the \(\tfrac23\rho k\) term
+(D2). D2 drops \(\tfrac23\rho k\delta_{ij}\) only from the mean momentum and energy fluxes. The
+tensor used there, \(-\tau^t_{ij}=-2\mu_tS^*_{ij}\), is trace-free, so it cannot be realizable at
+all. The bound is therefore a statement about the model, not about the flux that D2 retains.
+
+**Derivation (2D mean flow, 3×3 tensor).** Take \(w=0\) and \(\partial_z=0\). Then \(S^*\) has:
+- in-plane eigenvalues \(\lambda_\pm=\tfrac16\nabla\cdot\boldsymbol u\pm\sqrt{\tfrac14(S_{xx}-S_{yy})^2+S_{xy}^2}\);
+- out-of-plane eigenvalue \(\lambda_z=-\tfrac13\nabla\cdot\boldsymbol u\).
+
+Non-negative normal stresses (\(R_{xx},R_{yy},R_{zz}\ge0\)) together with the Schwarz inequality
+\(R_{xy}^2\le R_{xx}R_{yy}\) are exactly the condition that \(R\succeq0\), i.e.
+\(\tfrac23\rho\bar k-2\mu_t\lambda_{max}\ge0\) with \(\lambda_{max}=\max(\lambda_+,\lambda_z)\). The SST
+limiter only lowers \(\mu_t\), since \(\mu_t=\rho a_1\bar k/\max(a_1\omega_r,\Omega F_2)\le\rho\bar
+k/\omega_r\). A sufficient condition, independent of \(F_2\) and \(\bar k\), is therefore
+\[
+\omega_r\ge3\lambda_{max}\quad\Longrightarrow\quad
+\boxed{\tilde\omega_{r0}=\ln\!\big(3\lambda_{max}/\omega_{ref}\big)\ \ (\lambda_{max}>0),\qquad \tilde\omega_{r0}=-\infty\ \ (\lambda_{max}\le0),}
+\]
+\[
+\tilde\omega_r=\max(\tilde\omega,\tilde\omega_{r0}).
+\]
+This is sufficient because \(R\succeq0\) is convex in \(\mu_t\) about the isotropic state.
+- Incompressible case: \(\lambda_{max}=\sqrt{S_{ij}S_{ij}/2}\), so
+  \(\omega_{r0}=\tfrac{3}{\sqrt2}\sqrt{S_{ij}S_{ij}}=\tfrac32 S_{TMR}\).
+- Log layer: \(\omega=u_\tau/(\sqrt{\beta^*}\kappa y)\) and \(\omega_{r0}=\tfrac32\,\partial_yu=\tfrac32u_\tau/(\kappa y)\), so
+  \(\omega/\omega_{r0}=1/(1.5\sqrt{\beta^*})=2.22\) and the bound is inactive there. It is also inactive at the wall (\(\omega\) is large) and in decaying turbulence
+  (\(S=0\)). It can act at boundary-layer edges and in wakes.
+
+**Use.** \(\tilde\omega_r\) replaces \(\tilde\omega\) in \(\mu_t\), in every source (\(P_k\) limiter,
+\(D_k\), \(P_{\tilde\omega}\), \(D_{\tilde\omega}\), \(C_{\tilde\omega}\)) and in \(F_1,F_2\) (L3).
+- The conserved \(\rho\tilde\omega\), its advective flux, its diffusive flux and its SIPG jumps and
+  penalties use the unclipped \(\tilde\omega\). This keeps conservation and consistency.
+- Every activation is counted in a new `omega_realizability_clipped` counter, alongside
+  `k_clipped`.
+- Wherever the clip is active, the model deviates from exact TMR SST (D1). **[OPEN] O4:** add a
+  switch `realizability_limiter {ON (default), OFF}`. It would stay OFF for the
+  equivalence/TMR-comparison runs, and its activation count would be reported.
+- The evaluator needs \(S_{xx},S_{yy},S_{xy}\) (or \(\lambda_{max}\)) and not only
+  \(\sqrt{S_{ij}S_{ij}}\), so the interface changes (L10).
+
+### L5. Negative \(k\) (D7)
+
+This is unchanged from "Negative-k policy". \(\bar k=\max(k,0)\) is used in \(\mu_t\), all sources,
+the limiter and \(F_1,F_2\).
+- It is implemented in `SSTFrozenMeanModel::evaluate` (`sst_frozen_mean_model.cpp:64-65`) and
+  counted in `SSTModelActivationCounters::k_clipped`.
+- The coupled path adopts it in W4, so \(\rho k\le0\) is no longer rejected (L7).
+- \(\nabla k\) in \(C_{D,k\omega}\) and in \(C_{\tilde\omega}\) is the gradient of the unclipped
+  \(k\), as in the current code.
+- With \(\bar k=0\) exactly, \(\arg_1=0\), so \(F_1=0\) (outer coefficients). See risk R3.
+
+### L6. Wall boundary condition (with D6)
+
+On a no-slip wall:
+- \(k\): weak SIPG Dirichlet \(k_w=0\).
+- \(\tilde\omega\): weak SIPG Dirichlet
+  \[
+  \tilde\omega_w=\ln\frac{\omega_w}{\omega_{ref}},\qquad \omega_w=10\cdot\frac{6\nu_w}{\beta_1\Delta d_1^2},\qquad \Delta d_1=0.1\,\nu_w/u_\tau\ (\Delta d_1^+=0.1,\ \text{fixed physical length, never }h\text{-dependent}).
+  \]
+  This gives \(\omega_w^+=8\times10^4\). The SIPG boundary terms of `boundary_face_residual` are
+  used, with \(\omega\to\tilde\omega\): \(v\Gamma_\omega\partial_n\tilde\omega+\Gamma_\omega\partial_n v\,
+  (\tilde\omega-\tilde\omega_w)-\sigma_0(p+1)^2\Gamma_\omega/h_\perp\,v(\tilde\omega-\tilde\omega_w)\),
+  where \(\Gamma_\omega=\mu\) at the wall since \(\mu_t=0\).
+- The data contract in `SSTTurbulenceBoundaryData` stays in **physical** \(\omega\) (callbacks
+  return \(\omega>0\), validated as today). The residual converts with \(\ln(\omega/\omega_{ref})\).
+- Neumann and Robin \(\omega\) data are reinterpreted as \(\tilde\omega\)-flux data,
+  \(\Gamma_\omega\partial_n\tilde\omega=g\). The zero-gradient datum \(g=0\) is identical in both
+  formulations. A non-zero \(\omega\)-flux datum \(g_\omega\) becomes \(g_\omega/\omega\).
+- The advective ghost of the wall is irrelevant, since \(u_n=0\).
+
+**Near-wall profile.**
+- With \(k\to0\) and \(F_1=1\), the exact solution is \(\omega=6\nu/(\beta_1(y+y_0)^2)\). Its value
+  at \(y=0\) fixes \(y_0=\sqrt{6\nu/(\beta_1\omega_w)}=\Delta d_1/\sqrt{10}\approx0.316\,\Delta d_1\)
+  (\(y_0^+=0.0316\)).
+- In log variables \(\tilde\omega=\ln\frac{6\nu}{\beta_1\omega_{ref}}-2\ln(y+y_0)\) and
+  \(\partial_y\tilde\omega=-2/(y+y_0)\). So \(\tilde\omega\) is not singular, but it is steep.
+- Across a first element of height \(h^+=3\), \(\tilde\omega\) drops by \(2\ln((h+y_0)/y_0)\approx9.1\).
+  In \(\omega\) the drop is a factor of about \(9\times10^3\). A \(p=2\) polynomial still
+  under-resolves this \(\log\) profile until \(h\lesssim y_0\).
+- With weak imposition, the discrete wall trace of \(\tilde\omega\) is allowed to sit below
+  \(\tilde\omega_w\). This is the intended behaviour: D6 makes the result insensitive to
+  \(\omega_w\) (the channel reference shows a 0.24 % change in \(c_f\) per decade of \(\omega_w\)).
+  The wall-trace deficit \(\tilde\omega_w-\tilde\omega_h(0)\) is reported as a diagnostic.
+- Check: substituting the profile into the \(\tilde\omega\) equation with \(\mu_t=0\) and
+  \(\boldsymbol u=0\) gives \(\mu(2+4)/(y+y_0)^2=\beta_1\rho\omega\). ✓
+
+**Wall quadrature points.** The geometric \(d=0\) there is raised to
+\(d_{min}=10^{-8}\) (`kDefaultWallDistanceFloor`, counted).
+- \(500\nu/(d^2\omega_r)\) is huge but finite, so \(F_2=1\).
+- If \(\bar k>0\) (and not below about \(C_{D,k\omega}d_{min}^2\)), then \(F_1=1\). If \(\bar k=0\), then \(\arg_1=0\) and \(F_1=0\).
+- Face points need only \(\Gamma_{k,\omega}\). With \(\bar k\approx0\), \(\mu_t\approx0\) and
+  \(\Gamma=\mu\), so the value of \(F_1\) there is immaterial. Sources are evaluated at volume
+  points, where \(d>0\).
+
+### L7. Admissibility after the switch
+
+**`SSTStateLayout::is_admissible` / `validate`** must require only:
+- a finite state;
+- \(\rho>\) floor;
+- \(p>\) floor (mean-flow \(p\), independent of \(\rho k\) by D2);
+- \(\tilde\omega=\rho\tilde\omega/\rho\) finite, and \(\tilde\omega\le\tilde\omega_{max}=\ln(\text{DBL\_MAX}/\omega_{ref})-10\approx699\),
+  so that \(e^{\tilde\omega}\) and \(\beta\rho\omega_r\) cannot overflow.
+
+It must no longer require:
+- \(\rho k>0\), since D7 handles the sign of \(k\), which only has to be finite;
+- \(\rho\omega>0\), which is automatic.
+
+**`SSTAdmissibility`** (volume points and face traces, unchanged coverage):
+- drop the \(k\) and \(\omega\) floors and their fraction-to-boundary tests;
+- keep the fraction-to-boundary on \(\rho\) and \(p\);
+- replace `SPECIFIC_DISSIPATION_RATE` by `LOG_OMEGA` (non-finite or above \(\tilde\omega_{max}\));
+- keep `TURBULENT_KINETIC_ENERGY` only for a non-finite \(k\);
+- keep the report minima: \(\min k\) (now possibly negative, informational) and
+  \(\min\tilde\omega\) / \(\min\omega\).
+
+**[OPEN] O5:** add a trust region \(|\Delta\tilde\omega|\le\ln 10\) per step to
+`max_admissible_step` for the W5 Newton path. Explicit SSPRK3 does not need it.
+
+### L8. Point-implicit Jacobian (`source_jacobian_diag`)
+
+These are the entries of the diagonal, conservative, frozen-coefficient estimate. The mean state,
+\(F_1\), \(\nabla k\) and \(\nabla\tilde\omega\) are frozen, and \(\partial/\partial(\rho\phi)=\rho^{-1}\partial/\partial\phi\)
+at frozen \(\rho\).
+
+For the \(\rho\tilde\omega\) equation:
+\[
+\frac{\partial(-D_{\tilde\omega})}{\partial(\rho\tilde\omega)}=-\beta\,\omega_r\,\mathbb 1[\tilde\omega\ge\tilde\omega_{r0}],
+\]
+which is 0 where the clip is active. This is half the \(\rho\omega\) value \(-2\beta\omega\).
+
+For the \(\rho k\) equation:
+\[
+\frac{\partial(-D_k)}{\partial(\rho k)}=-\beta^*\omega_r\,\mathbb 1[k>0].
+\]
+- The current code uses \(-\beta^*\omega\) unconditionally. Keeping \(-\beta^*\omega_r\) for
+  \(k\le0\) as well is allowed, since it only damps the explicit update. **[OPEN] O6:** choose
+  between the exact derivative and the unconditional damping. The recommendation is to keep the
+  unconditional form, for robustness.
+
+The other terms are left out:
+- \(\partial P_{\tilde\omega}/\partial(\rho\tilde\omega)=-P_{\tilde\omega}/\rho\) (SST-Vm; the SST
+  form is similar) is \(\le0\) where \(P_{\tilde\omega}>0\). It is a legitimate stabilising entry,
+  but it is omitted to keep "destruction only" and first-order point-implicit behaviour.
+  **[OPEN] O7:** include it.
+- \(C_{\tilde\omega}\) is sign-indefinite, and \(G_{\tilde\omega}\) is gradient-dependent. Both are
+  excluded.
+- The \(\rho\omega\)-path `local_stability_rate` source term \(\max(\beta^*\omega,2\beta\omega)\)
+  becomes \(\max(\beta^*\omega_r,\beta\omega_r)\).
+
+**Finite-difference test** (replaces `PointImplicitDiagonalMatchesFiniteDifferenceDestructionDerivative`):
+1. Take a constant state with \(\rho=1\), \(k=0.04\), \(\omega=2\) and \(d=0.1\), so that \(F_1=1\) to
+   \(10^{-14}\), as asserted today.
+2. Perturb \(\rho\tilde\omega\) by \(\pm h\), \(h=10^{-6}\), in the closure, and take the central
+   difference of \(-D_{\tilde\omega}\). The result must match `diag[5]`\(=-\beta_1\omega\) to
+   \(10^{-8}\). Do the same for \(\rho k\) against \(-\beta^*\omega\).
+3. Repeat with a shear state where \(\omega<3\lambda_{max}\) (clip active). There `diag[5]` must be
+   0, and the FD derivative of the clipped \(D_{\tilde\omega}\) must also be 0.
+4. Add a second FD test on the complete volume source \(S_{\tilde\omega}\) of a uniform state (so
+   \(P=C=G=0\)). It must equal \(-\beta\omega\) including the \(F_1(\omega)\) dependence, choosing
+   \(d\) so that \(F_1\) is saturated at 1 or 0.
+
+### L9. Consistency checks the implementation must pass
+
+| # | test | pass criterion |
+|---|---|---|
+| T1 | Decaying homogeneous turbulence, ω̃ path (`sst_decaying_turbulence` case, F1 = 1 and F1 = 0). Exact: \(\tilde\omega(t)=\ln(\omega_0/\omega_{ref})-\ln(1+\beta\omega_0t)\), \(k(t)=k_0(1+\beta\omega_0t)^{-\beta^*/\beta}\). The ODE is \(\rho\,d\tilde\omega/dt=-\beta\rho e^{\tilde\omega}\omega_{ref}\). | SSPRK3 error ≈1e-6 with observed order 3.0 (as for ρω); point-implicit order 1 |
+| T2 | Evaluator identity at random admissible points (realizability OFF). | \(\omega(P_{\tilde\omega}-D_{\tilde\omega}+C_{\tilde\omega})=P_\omega-D_\omega+D_{\omega k}\), and \(\mu_t,F_1,F_2,C_{D,k\omega},P_k,D_k\) identical to the ρω evaluator, rel. 1e-13 |
+| T3 | Equivalence with the ρω path (kept behind the flag). Smooth frozen or coupled case both can run (e.g. MMS mean flow with smooth positive k, ω; no wall), same mesh, p, dt, for a fixed number of steps. | \(\|\omega_{log}-\omega_{\rho\omega}\|\) decreases at \(\ge p+1\) under h-refinement (the continuous problems are identical), and each path converges to the MMS solution at its rate |
+| T4 | Near-wall 1D exact solution. \(\boldsymbol u=0\), \(k\equiv0\) (so \(\mu_t=0\) and **\(F_1=0\), \(\beta=\beta_2\)**, see L5), Dirichlet \(\tilde\omega_w\) at \(y=0\), exact Dirichlet at \(y=Y\). Exact: \(\omega=6\nu/(\beta_2(y+y_0)^2)\) with \(y_0=\sqrt{6\nu/(\beta_2\omega_w)}\). The \(F_1=1\), \(\beta_1\) version (which is what D6's \(\Delta d_1/\sqrt{10}\) refers to) needs \(k=0^+\), or a test hook that forces \(F_1\). **[OPEN] O8.** | steady residual \(\to0\); \(L^2(\tilde\omega)\) rate on a coarse graded mesh, reported for \(h_1>y_0\) and \(h_1<y_0\); \(p+1\) expected only in the latter |
+| T5 | SST blending on log-ω: a 1D profile through a boundary-layer edge / shear layer, with \(k\), \(\omega\), \(d\) given analytically. | \(F_1\) goes monotonically 1 → 0; values equal the ρω evaluator (T2) pointwise; \(C_{D,k\omega}\) floor activation matches |
+| T6 | Zero-μt limit: \(k\equiv0\). | \(\mu_t=0\) exactly; mean residual bit-identical to the laminar four-state residual; the ρω̃ equation reduces to the scalar \(\tilde\omega\) problem with \(\Gamma=\mu\) |
+| T7 | Constant state conservation / free-stream preservation: uniform \(\rho,\boldsymbol u,k,\tilde\omega\) on a periodic and on a far-field mesh. | residual 0 to round-off (as `ConservesInteriorTurbulenceFluxForAConstantState`) |
+| T8 | Realizability: a shear state with \(\omega<3\lambda_{max}\). | counter increments; \(R_{ij}\) eigenvalues \(\ge0\) with \(\omega_r\); conserved state unchanged |
+| T9 | Existing suites: frozen-mean MMS, wall-distance floor, outflow, boundary contract, energy convention (with the index 5 semantics updated). | green |
+
+### L10. Migration plan
+
+**Flag:** `enum class SSTOmegaVariable { RHO_OMEGA, RHO_LOG_OMEGA }`.
+- It is a constructor argument of `SSTCoupledResidualOperator`, stored with \(\omega_{ref}\), and it
+  is reported in the outputs.
+- The default stays `RHO_OMEGA` until T2 and T3 pass. After that the default switches, and the
+  ρω path is deleted in a separate commit once the user approves.
+- The index `SSTStateLayout::DENSITY_OMEGA = 5` is kept, with a new alias
+  `DENSITY_LOG_OMEGA = 5`. The column's meaning is set by the flag.
+
+Files and functions to change:
+- `include/dgfem/turbulence/sst_state_layout.hpp`, `src/turbulence/sst_state_layout.cpp`:
+  - add the `DENSITY_LOG_OMEGA` alias;
+  - add `log_specific_dissipation_rate()`;
+  - add `specific_dissipation_rate(state, variable, omega_ref)`;
+  - make `is_admissible`/`validate` follow L7 for each variable choice;
+  - make `from_mean_state` store \(\rho\ln(\omega/\omega_{ref})\) when requested.
+- `include/dgfem/turbulence/sst_frozen_mean_model.hpp`, `src/turbulence/sst_frozen_mean_model.cpp`:
+  - add `SSTLogOmegaState` (\(\tilde\omega\), \(\nabla\tilde\omega\), \(\omega_{ref}\), strain components
+    \(S_{xx},S_{yy},S_{xy}\));
+  - add `evaluate_log_omega()`, which returns L3's sources (including \(G_{\tilde\omega}\) and
+    \(\tilde\omega_r\));
+  - add the realizability counter and switch;
+  - share `blend`/\(F_{1,2}\)/\(\mu_t\) code with `evaluate` so that T2 compares one implementation;
+  - fix the header comment \(\gamma_2\approx0.440349\) (the computed value is 0.4403547).
+- `src/turbulence/sst_coupled_residual.cpp` (+ `.hpp`):
+  - `PointData` gets `log_omega`/`grad_log_omega`;
+  - `evaluate_point`;
+  - `volume_residual`, which adds \(G_{\tilde\omega}\), uses the flux \(\Gamma_\omega\nabla\tilde\omega\)
+    and advects \(\rho\tilde\omega\);
+  - `interior_face_residual` (LF flux on \(\rho\tilde\omega\), jumps and averages on \(\tilde\omega\));
+  - `boundary_face_residual` (ghost \(\rho_R\ln(\omega_R/\omega_{ref})\), Dirichlet
+    \(\tilde\omega_w\), Neumann reinterpretation);
+  - `source_jacobian_diag` (L8);
+  - `local_stability_rate` (source term);
+  - a D6 helper `sst_wall_omega(nu, delta_d1)`, placed in `sst_boundary.hpp` or `sst_freestream.hpp`.
+- `include/dgfem/turbulence/sst_boundary.hpp`: documentation of the \(\tilde\omega\) interpretation
+  of flux data. The callbacks are unchanged.
+- `include/dgfem/turbulence/sst_admissibility.hpp`, `src/turbulence/sst_admissibility.cpp`:
+  options, the failure enum and `evaluate_point`/`trial_is_feasible` per L7.
+- `include/dgfem/turbulence/sst_step_control_stats.hpp`, `src/turbulence/sst_coupled_solver.cpp`:
+  report the realizability counts. The admissibility options pass the flag.
+- `src/diagnostics/sst_decaying_turbulence.cpp` (+ `.hpp`): `initial_state` and `sample` (decode
+  \(\omega=\omega_{ref}e^{\tilde\omega}\)).
+- Examples: `examples/turbulence/sst_decaying_turbulence.cpp` (VTK writes \(\omega\) and \(\tilde\omega\)),
+  `examples/verification/sst_stability_study.cpp` (the perturbation scale `density*omega0` at l.152),
+  and `examples/verification/sst_verification.cpp`.
+- Tests: `tests/turbulence/sst_state_layout_test.cpp`, `sst_admissibility_test.cpp`,
+  `sst_boundary_test.cpp`, `sst_coupled_residual_test.cpp` (FD Jacobian, wall floor, source-units
+  test), `sst_coupled_solver_test.cpp`, `sst_decaying_turbulence_test.cpp` and
+  `sst_energy_convention_test.cpp`, plus new tests T2, T4, T5 and T8.
+- Unchanged: `sst_frozen_mean_transport.*`, `sst_frozen_mean_solver.*`, `diagnostics/wall_distance.hpp`,
+  `tools/sst_channel_1d.py`, and the time integrators (generic in `n_vars`).
+
+### L11. Risks and open questions
+
+- **R1 [OPEN] Free-stream preservation.** The \(\rho k\)/\(\rho\tilde\omega\) advective flux is a
+  scalar Lax–Friedrichs flux with dissipation \(\max|u_n|\) (`sst_coupled_residual.cpp:400-407`).
+  The continuity flux comes from the laminar form, with a different dissipation. So
+  \(\tilde\omega=\)const with varying \(\rho\) is not preserved exactly, and the error scales with
+  \(|\tilde\omega|\) (see L1). The fix is to build the scalar flux as
+  \(\hat F_\rho\cdot\{\tilde\omega\}_{upwind}\) from the discrete mass flux. Decide whether to do
+  this in W4, or accept it and keep \(\omega_{ref}\) at flow scale.
+- **R2.** The broken-gradient \(G_{\tilde\omega}\) under-resolves the first wall element (O1).
+- **R3 [OPEN].** With \(\bar k=0\) (D7 clip), \(F_1=0\), so outer coefficients (\(\beta_2\),
+  \(\sigma_{\omega2}\), \(\gamma_2\)) are used at near-wall volume points where \(k\) undershoots,
+  where TMR's near-wall limit is \(F_1=1\). The option is to define \(F_1=1\) when
+  \(500\nu/(d^2\omega_r)\) dominates and \(\bar k=0\). That would be a model deviation, so the user
+  decides. The recommendation is to leave it literal and count it.
+- **R4.** The realizability bound is my derivation from Bassi's stated criterion (O3). The
+  \(\tfrac23\rho k\) convention of D2 means it constrains the model tensor, not the momentum flux.
+- O1–O8 are listed inline above.
+
 ## References
 
 - F. R. Menter, “Two-Equation Eddy-Viscosity Turbulence Models for Engineering
@@ -305,4 +735,11 @@ four-variable regression suite remains green.
   [NASA technical report](https://ntrs.nasa.gov/api/citations/19970017828/downloads/19970017828.pdf).
 - NASA, *Solving Two-Equation Turbulence Models With a Perspective on Solving
   Transport Equations*, [NASA/TM-2021-0016636](https://ntrs.nasa.gov/api/citations/20210016636/downloads/NASA-TM-20210016636-final%20updated.pdf).
-
+- F. Bassi, A. Crivellini, S. Rebay, M. Savini, “Discontinuous Galerkin solution of the
+  Reynolds-averaged Navier–Stokes and k–ω turbulence model equations,” Computers & Fluids 34
+  (2005) 507–540, [ScienceDirect](https://www.sciencedirect.com/science/article/abs/pii/S0045793004000374)
+  (ln ω unknown, realizability constraints, k̄ = max(k,0); exact bound formula not verified here,
+  see O3).
+- F. Bassi et al., “A high-order Discontinuous Galerkin solver for the incompressible RANS and k–ω
+  turbulence model equations,” Computers & Fluids (2014) (same ln ω approach, incompressible;
+  bibliographic details not verified here).
