@@ -6,7 +6,7 @@ tmbwg.github.io/turbmodels/ (sst.html and flatplate_sst.html). Changes from rev.
 **[rev2]**.
 
 ## Progress tracker (single source of truth; update on every merge, agent result or decision)
-Last updated: 2026-09-26 20:16, `SA` @ `8b5693e` (W3b merged; 533/533 tests pass). Not pushed: `origin/SA` is behind by 81 commits.
+Last updated: 2026-09-26 20:25, `SA` @ `fc70afe` (W4 merged; 560/560 tests pass). Not pushed: `origin/SA` is behind by 93 commits.
 
 | Item | Status | Branch / worktree | Commits | Evidence (output/verification/…) | Waiting on |
 |---|---|---|---|---|---|
@@ -18,10 +18,10 @@ Last updated: 2026-09-26 20:16, `SA` @ `8b5693e` (W3b merged; 533/533 tests pass
 | Wave 2 SIPG (Hartmann–Houston 2008: adjoint term, G-weighted penalty), S3, isothermal wall, NS MMS | ✅ merged 73ec887 (526/526 tests) | wave2/sipg | 0c86e9e..27d0f50 | ns_sipg_mms/diagnosis/*.png; sst_stability/dt_crit_wave2.png; examples_run_wave2/ | Laminar form checked against HH08 full text: matches. Examples after the merge: couette/shear unchanged (≤4e-8); pipe profile error 0.69%→0.76%, wall shear 1.6e-4→1.8e-4 (still PASS, still 'NOT converged' due to the absolute tolerance). SST decay unchanged. dt_crit in the acoustic regime is down 8–25% (the artificial density diffusion is gone), and max_stable_dt can now be up to 12% optimistic there, so keep cfl ≤ 0.8. |
 | W4 step 1 log-ω spec | ✅ merged; the user accepted all recommendations (spec §L12) | w4/logomega-spec | 6ff3520, b6a7863 | spec chapter "Log-omega formulation (W4)" | — |
 | **W3b** SST turbulent penalty → G_t-weighted {G_t}[[U]] (HH08; found by the paper check), laminar FAR_FIELD consistency flux at U_b, moving adiabatic wall, frozen-μt SST≡laminar equivalence test (Gate 5), aspect-ratio ≥100 h⊥ check, regenerate MMS/dt_crit/decay | ✅ merged 8b5693e (user OK 2026-09-26) | w3b/penalty-consistency (dgfem-wt-A-transient) | ecb04ad, eb6fb7c, bcabb3b | ns_sipg_mms/w3b/, sst_stability/dt_crit_w3b.png, sst_decaying_turbulence/after_w3b/ | The user. Equivalence frozen-μt SST ≡ laminar < 1e-12 (was 9e-2/3e-1); box MMS rates unchanged (p+1: 1.97/2.99/3.94 at μ=1); aspect ratio 118 p=1 rates 1.83–1.89, p=2 only one rate point (2.88) because the FD-Jacobian Newton stalls at p=2 n=8 on graded meshes → W5; dt_crit ratio 1.000 on all 20 cases; decay unchanged. |
-| W4 steps 2–5: log-ω code, R1 flux consistency, D7 admissibility, realizability (default ON, with counter), D6 wall helper, equivalence and near-wall tests | 🟢 done, awaiting the user's OK to merge (560/560 tests; default switched to RHO_LOG_OMEGA in c32ecf4, ρω path kept) | w4/logomega-code (dgfem-wt-A-transient) | 993b68a..67a683d (8 commits) | sst_logomega/{near_wall,equivalence,freestream_R1}/, sst_decaying_turbulence/after_w4/, sst_stability/dt_crit_w4.png | The user. Orchestrator check: near-wall exact solution re-derived (ν ω''=βω², y0 consistent), rates →p+1 (p=2 2.35/2.66/2.83, p=3 3.10/3.53/3.76); T3 full p=2 difference rates with extra N=12,20 runs: 2.91, 2.65, 2.83, 2.94 → asymptotic ≈3 (the 2.72 was a pre-asymptotic dip). O1 resolved to BR2 (broken gradient lost an order). Stable-dt estimate now up to 17% optimistic at low μt → cfl ≤ 0.8 marginal. Deleting the ρω path needs the user. |
-| W5 implicit solver for 6 variables (rescoped) | ⏳ blocked | — | — | — | W4 |
+| W4 steps 2–5: log-ω code, R1 flux consistency, D7 admissibility, realizability (default ON, with counter), D6 wall helper, equivalence and near-wall tests | ✅ merged fc70afe (user OK 2026-09-26; 560/560) | w4/logomega-code (dgfem-wt-A-transient) | 993b68a..67a683d (8 commits) | sst_logomega/{near_wall,equivalence,freestream_R1}/, sst_decaying_turbulence/after_w4/, sst_stability/dt_crit_w4.png | The user. Orchestrator check: near-wall exact solution re-derived (ν ω''=βω², y0 consistent), rates →p+1 (p=2 2.35/2.66/2.83, p=3 3.10/3.53/3.76); T3 full p=2 difference rates with extra N=12,20 runs: 2.91, 2.65, 2.83, 2.94 → asymptotic ≈3 (the 2.72 was a pre-asymptotic dip). O1 resolved to BR2 (broken gradient lost an order). Stable-dt estimate now up to 17% optimistic at low μt → cfl ≤ 0.8 marginal. Deleting the ρω path needs the user. |
+| W5 implicit solver for 6 variables (rescoped) | 🟡 running | w5/implicit-sst (dgfem-wt-A-transient) | — | sst_implicit/, sst_stability/dt_crit_w5.png | Agent. Scope adds: stable-dt calibration (measured/estimate ≥ 1), graded-mesh Newton stall from W3b, pipe normalised tolerance, |Δω̃| trust region (O5) |
 | W6-A DG channel Re_τ 180/550 | ⏳ blocked | — | — | — | W5 |
-| W7 MMS gates 3 and 5 (trimmed) | ⏳ blocked | — | — | — | W4 (runs in parallel with W5/W6) |
+| W7 MMS gates 3 and 5 (trimmed) | 🟡 running (parallel to W5; tests/harness only) | w7/mms-gates (dgfem-wt-B-steady) | — | sst_mms/ | Agent |
 | W8 TMR flat plate, SST-Vm | ⏳ blocked | — | — | — | W5, W6 |
 | Phase 2 non-SST convergence tests (vortex, SSPRK3 order, Sod, advection β≠0, graded Laplace, tautological tests) | ⏸ deprioritised by the user 2026-09-26 | phase2/convergence-tests (empty) | — | — | the user |
 | Cleanup (clang-tidy hook, Dockerfile, CI, stale branches, pipe tolerance, acoustic > 10 min) | ⏸ not started | — | — | — | the user |
@@ -31,6 +31,7 @@ Last updated: 2026-09-26 20:16, `SA` @ `8b5693e` (W3b merged; 533/533 tests pass
 - D7 = Bassi (decided).
 - D6 = fixed Δd₁⁺ = 0.1 (decided; 5d22f09).
 - W4 spec open questions O1, O3–O8, R1 and R3: the user accepted all recommendations on 2026-09-26 (spec §L12).
+- 2026-09-26, W4 follow-ups (user delegated to the orchestrator): (a) accept the BR2 gradient for Γ|∇ω̃|² and the `prepare_residual` pre-pass (evidence: broken gradient lost an order); (b) calibrate `max_stable_dt` to be conservative in W5; (c) keep the ρω path until the W6 DG channel works, then delete it in its own commit.
 
 **Housekeeping:**
 - Tag `backup/w3a-duplicate-run` holds the discarded duplicate W3a commits, which reverted D7.
