@@ -486,8 +486,16 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
         const double un_L = dot(point.velocity, normal);
         const double un_R = primitive_R[1] * normal[0] + primitive_R[2] * normal[1];
         const double wave_speed = std::max(std::abs(un_L), std::abs(un_R));
-        const double k_R = turbulence_boundary.evaluate_k(x);
-        const double omega_R = turbulence_boundary.evaluate_omega(x);
+        // Advective ghost: prescribed inflow data where the mean flow enters (beta.n < 0), the
+        // interior trace otherwise (extrapolated outflow, spec "Boundary data contract"). The
+        // diffusive data below are a separate datum and are never used as an advective ghost.
+        // A slip wall reflects the normal velocity (un_R = -un_L), so its mean normal velocity
+        // vanishes only to rounding; a relative tolerance keeps such faces non-inflow.
+        constexpr double kInflowTolerance = 1.0e-10;
+        const bool inflow =
+            0.5 * (un_L + un_R) < -kInflowTolerance * std::max(std::abs(un_L), std::abs(un_R));
+        const double k_R = inflow ? turbulence_boundary.evaluate_k_inflow(x) : point.k;
+        const double omega_R = inflow ? turbulence_boundary.evaluate_omega_inflow(x) : point.omega;
         const double q_k = mean_R[0] * k_R;
         const double q_omega = mean_R[0] * omega_R;
         const double flux_k = 0.5 * (U_L[SSTStateLayout::DENSITY_K] * un_L + q_k * un_R) -
@@ -502,8 +510,9 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
         const double turbulent_penalty =
             penalty_prefactor_ * (p + 1) * (p + 1) * turbulent.penalty_scale / h;
         const double weight = weights[q] * face_length * 0.5;
-        const double k_value = turbulence_boundary.evaluate_k(x);
-        const double omega_value = turbulence_boundary.evaluate_omega(x);
+        // Dirichlet value, or Neumann/Robin flux datum g (zero allowed).
+        const double k_value = turbulence_boundary.evaluate_k_diffusion_data(x);
+        const double omega_value = turbulence_boundary.evaluate_omega_diffusion_data(x);
 
         for (int i = 0; i < n_basis; ++i) {
             const double v = face_data.phi(q, i);

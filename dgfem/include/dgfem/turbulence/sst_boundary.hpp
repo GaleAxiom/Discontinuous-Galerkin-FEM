@@ -14,9 +14,20 @@ namespace dgfem {
 /**
  * @brief Diffusive and inflow data for k and omega on one coupled SST boundary face.
  *
- * Values are primitive k and omega. The coupled residual combines these data with the mean-flow
- * BoundaryConditionEuler object and converts them to conservative rho*k and rho*omega traces using
- * the selected mean ghost density. Missing data are rejected; an absent callback must never
+ * Two independent data sets, following the spec's boundary data contract:
+ *
+ * - Diffusive (SIPG) data, selected by *_diffusion_type. For DIRICHLET, k_value/omega_value are
+ *   the primitive boundary values (k >= 0, omega > 0). For NEUMANN they are the prescribed
+ *   diffusive flux g = Gamma dphi/dn, and for ROBIN the datum g in g - alpha*phi; flux data only
+ *   need to be finite, so a zero-flux (zero-gradient) boundary is g = 0 for k and for omega.
+ * - Advective inflow data *_advective_inflow (primitive k >= 0, omega > 0), used as the upwind
+ *   ghost only where the mean flow enters the domain (beta.n < 0). Where the mean flow leaves,
+ *   the residual uses the interior trace (extrapolation). If an inflow callback is absent, a
+ *   DIRICHLET value is reused as the inflow value; a NEUMANN/ROBIN boundary reached by inflow
+ *   without inflow data is rejected, because a flux datum is not a state.
+ *
+ * The coupled residual converts primitive ghost values to conservative rho*k and rho*omega
+ * using the mean ghost density. Missing data are rejected; an absent callback must never
  * silently turn a turbulence boundary into zero turbulence.
  */
 struct SSTTurbulenceBoundaryData {
@@ -30,9 +41,17 @@ struct SSTTurbulenceBoundaryData {
     std::function<double(const Vec2&)> omega_advective_inflow;
 
     void validate() const;
+    /** Dirichlet k value (finite, non-negative). */
     [[nodiscard]] double evaluate_k(const Vec2& x) const;
+    /** Dirichlet omega value (finite, positive). */
     [[nodiscard]] double evaluate_omega(const Vec2& x) const;
+    /** Diffusive datum for k: evaluate_k for DIRICHLET, a finite flux datum otherwise. */
+    [[nodiscard]] double evaluate_k_diffusion_data(const Vec2& x) const;
+    /** Diffusive datum for omega: evaluate_omega for DIRICHLET, a finite flux datum otherwise. */
+    [[nodiscard]] double evaluate_omega_diffusion_data(const Vec2& x) const;
+    /** Advective inflow k (finite, non-negative); see the struct comment for the fallback. */
     [[nodiscard]] double evaluate_k_inflow(const Vec2& x) const;
+    /** Advective inflow omega (finite, positive); see the struct comment for the fallback. */
     [[nodiscard]] double evaluate_omega_inflow(const Vec2& x) const;
 };
 

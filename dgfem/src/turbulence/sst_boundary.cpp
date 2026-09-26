@@ -8,6 +8,7 @@
 #include "dgfem/weak_forms/numeric_floors.hpp"
 
 #include <stdexcept>
+#include <string>
 
 namespace dgfem {
 
@@ -22,30 +23,79 @@ void SSTTurbulenceBoundaryData::validate() const {
     }
 }
 
-double SSTTurbulenceBoundaryData::evaluate_k(const Vec2& x) const {
-    validate();
-    const double value = k_value(x);
+namespace {
+
+double require_k(double value, const char* what) {
     if (!is_finite_strict(value) || value < 0.0) {
-        throw std::invalid_argument("SST boundary k must be finite and non-negative");
+        throw std::invalid_argument(std::string("SST boundary ") + what +
+                                    " must be finite and non-negative");
     }
     return value;
+}
+
+double require_omega(double value, const char* what) {
+    if (!is_finite_strict(value) || value <= 0.0) {
+        throw std::invalid_argument(std::string("SST boundary ") + what +
+                                    " must be finite and positive");
+    }
+    return value;
+}
+
+double require_flux(double value, const char* what) {
+    if (!is_finite_strict(value)) {
+        throw std::invalid_argument(std::string("SST boundary ") + what + " must be finite");
+    }
+    return value;
+}
+
+}  // namespace
+
+double SSTTurbulenceBoundaryData::evaluate_k(const Vec2& x) const {
+    validate();
+    return require_k(k_value(x), "k");
 }
 
 double SSTTurbulenceBoundaryData::evaluate_omega(const Vec2& x) const {
     validate();
-    const double value = omega_value(x);
-    if (!is_finite_strict(value) || value <= 0.0) {
-        throw std::invalid_argument("SST boundary omega must be finite and positive");
+    return require_omega(omega_value(x), "omega");
+}
+
+double SSTTurbulenceBoundaryData::evaluate_k_diffusion_data(const Vec2& x) const {
+    if (k_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET) {
+        return evaluate_k(x);
     }
-    return value;
+    validate();
+    return require_flux(k_value(x), "k diffusive flux datum");
+}
+
+double SSTTurbulenceBoundaryData::evaluate_omega_diffusion_data(const Vec2& x) const {
+    if (omega_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET) {
+        return evaluate_omega(x);
+    }
+    validate();
+    return require_flux(omega_value(x), "omega diffusive flux datum");
 }
 
 double SSTTurbulenceBoundaryData::evaluate_k_inflow(const Vec2& x) const {
-    return k_advective_inflow ? k_advective_inflow(x) : evaluate_k(x);
+    if (k_advective_inflow) {
+        return require_k(k_advective_inflow(x), "inflow k");
+    }
+    if (k_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET) {
+        return evaluate_k(x);
+    }
+    throw std::invalid_argument(
+        "SST inflow face with Neumann/Robin k data requires k_advective_inflow");
 }
 
 double SSTTurbulenceBoundaryData::evaluate_omega_inflow(const Vec2& x) const {
-    return omega_advective_inflow ? omega_advective_inflow(x) : evaluate_omega(x);
+    if (omega_advective_inflow) {
+        return require_omega(omega_advective_inflow(x), "inflow omega");
+    }
+    if (omega_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET) {
+        return evaluate_omega(x);
+    }
+    throw std::invalid_argument(
+        "SST inflow face with Neumann/Robin omega data requires omega_advective_inflow");
 }
 
 }  // namespace dgfem
