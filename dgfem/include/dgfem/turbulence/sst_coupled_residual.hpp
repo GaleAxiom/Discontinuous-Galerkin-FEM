@@ -29,8 +29,7 @@ public:
 
     SSTCoupledResidualOperator(double gamma = 1.4, double molecular_viscosity = 1.0e-3,
                                double prandtl = 0.72, double turbulent_prandtl = 0.9,
-                               double penalty_prefactor = 5.0,
-                               WallDistanceField wall_distance = {},
+                               double penalty_prefactor = 5.0, WallDistanceField wall_distance = {},
                                SSTBoundaryProvider boundary_provider = {},
                                double turbulent_flux_scale = 1.0);
 
@@ -40,15 +39,16 @@ public:
                                          const ElementData& elem_data,
                                          std::shared_ptr<DGSpace> dg_space) const override;
 
-    [[nodiscard]] std::tuple<DView2, DView2> interior_face_residual(
-        int elem_L, int elem_R, const DView2& state_L, const DView2& state_R,
-        const FaceData& face_data_L, const FaceData& face_data_R,
-        std::shared_ptr<DGSpace> dg_space, const IView1& permutation = IView1()) const override;
+    [[nodiscard]] std::tuple<DView2, DView2>
+    interior_face_residual(int elem_L, int elem_R, const DView2& state_L, const DView2& state_R,
+                           const FaceData& face_data_L, const FaceData& face_data_R,
+                           std::shared_ptr<DGSpace> dg_space,
+                           const IView1& permutation = IView1()) const override;
 
-    [[nodiscard]] DView2 boundary_face_residual(
-        int elem_id, int face_id, const DView2& state, const FaceData& face_data,
-        std::shared_ptr<BoundaryConditionEuler> mean_boundary,
-        std::shared_ptr<DGSpace> dg_space) const override;
+    [[nodiscard]] DView2
+    boundary_face_residual(int elem_id, int face_id, const DView2& state, const FaceData& face_data,
+                           std::shared_ptr<BoundaryConditionEuler> mean_boundary,
+                           std::shared_ptr<DGSpace> dg_space) const override;
 
     [[nodiscard]] double gamma() const noexcept { return gamma_; }
     [[nodiscard]] double molecular_viscosity() const noexcept { return molecular_viscosity_; }
@@ -71,11 +71,10 @@ private:
     struct TurbulentFlux;
 
     [[nodiscard]] PointData evaluate_point(const DynVec& state, const GradUDyn& gradient,
-                                            const Vec2& x) const;
+                                           const Vec2& x) const;
     [[nodiscard]] TurbulentFlux turbulent_flux(const PointData& point) const;
     [[nodiscard]] DView2 extract_mean(const DView2& state) const;
-    [[nodiscard]] DynVec mean_ghost(const DynVec& state, const Vec2& normal,
-                                    const Vec2& x,
+    [[nodiscard]] DynVec mean_ghost(const DynVec& state, const Vec2& normal, const Vec2& x,
                                     const std::shared_ptr<BoundaryConditionEuler>& bc) const;
     [[nodiscard]] SSTTurbulenceBoundaryData boundary_data(int elem_id, int face_id) const;
 

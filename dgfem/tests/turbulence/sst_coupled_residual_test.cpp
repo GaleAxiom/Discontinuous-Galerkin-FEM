@@ -1,3 +1,4 @@
+#include <cmath>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
 #include <dgfem/solver/dg_residual_assembler.hpp>
@@ -7,7 +8,6 @@
 #include <dgfem/weak_forms/navier_stokes_weak_formulation.hpp>
 
 #include <algorithm>
-#include <cmath>
 #include <memory>
 #include <vector>
 
@@ -22,8 +22,7 @@ std::shared_ptr<DGMesh> make_mesh(double cell_size = 1.0) {
     try {
         gmsh::clear();
         gmsh::finalize();
-    } catch (...) {
-    }
+    } catch (...) {}
     gmsh::initialize();
     auto mesh = MeshCreator::create_rectangular_mesh(cell_size, false, 0.0, 1.0, 0.0, 1.0);
     mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 1), 6);
@@ -34,8 +33,8 @@ Vec4 mean_state(double rho = 1.0, double pressure = 1.2) {
     return primitive_to_conserved(Vec4{rho, 0.0, 0.0, pressure});
 }
 
-DView2 constant_state(const std::shared_ptr<DGMesh>& mesh, double rho = 1.0,
-                      double k = 0.04, double omega = 2.0) {
+DView2 constant_state(const std::shared_ptr<DGMesh>& mesh, double rho = 1.0, double k = 0.04,
+                      double omega = 2.0) {
     const int n_basis = mesh->get_dg_space()->get_basis()->get_n_basis();
     const Vec4 mean = mean_state(rho);
     DView2 state("sst_coupled_constant_state", n_basis, SSTStateLayout::N_VARIABLES);
@@ -66,8 +65,8 @@ SSTBoundaryProvider matching_turbulence_boundary() {
 
 std::shared_ptr<SSTCoupledResidualOperator> make_operator() {
     return std::make_shared<SSTCoupledResidualOperator>(
-        1.4, 1.0e-3, 0.72, 0.9, 5.0,
-        [](const Vec2&) { return 0.1; }, matching_turbulence_boundary());
+        1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return 0.1; },
+        matching_turbulence_boundary());
 }
 
 }  // namespace
@@ -76,8 +75,8 @@ TEST(SSTCoupledResidualTest, KeepsTheMeanResidualOnTheExistingFourStatePath) {
     auto mesh = make_mesh();
     auto state = constant_state(mesh);
     auto op = make_operator();
-    const DView2 coupled = op->volume_residual(0, state, mesh->get_element_data(0),
-                                               mesh->get_dg_space());
+    const DView2 coupled =
+        op->volume_residual(0, state, mesh->get_element_data(0), mesh->get_dg_space());
 
     NavierStokesWeakFormulation mean_form(1.4, 1.0e-3, 0.72, 5.0);
     DView2 mean("mean_state", state.extent(0), 4);
@@ -88,8 +87,8 @@ TEST(SSTCoupledResidualTest, KeepsTheMeanResidualOnTheExistingFourStatePath) {
     }
     const DView2 expected_volume =
         mean_form.volume_residual(0, mean, mesh->get_element_data(0), mesh->get_dg_space());
-    const DView2 expected_viscous = mean_form.viscous_volume_residual(
-        0, mean, mesh->get_element_data(0), mesh->get_dg_space());
+    const DView2 expected_viscous =
+        mean_form.viscous_volume_residual(0, mean, mesh->get_element_data(0), mesh->get_dg_space());
     for (int i = 0; i < static_cast<int>(state.extent(0)); ++i) {
         for (int v = 0; v < 4; ++v) {
             EXPECT_NEAR(coupled(i, v), expected_volume(i, v) + expected_viscous(i, v), 1e-13);
@@ -105,8 +104,8 @@ TEST(SSTCoupledResidualTest, NonuniformMeanFlowActivatesTurbulentStressAndHeatFl
     // leaving density, mean energy, k, and omega positive at every quadrature point.
     state(2, SSTStateLayout::MOMENTUM_X) = 0.2;
     auto op = make_operator();
-    const DView2 coupled = op->volume_residual(0, state, mesh->get_element_data(0),
-                                               mesh->get_dg_space());
+    const DView2 coupled =
+        op->volume_residual(0, state, mesh->get_element_data(0), mesh->get_dg_space());
 
     DView2 mean("mean_state", state.extent(0), 4);
     for (int i = 0; i < static_cast<int>(state.extent(0)); ++i) {
@@ -117,8 +116,8 @@ TEST(SSTCoupledResidualTest, NonuniformMeanFlowActivatesTurbulentStressAndHeatFl
     NavierStokesWeakFormulation mean_form(1.4, 1.0e-3, 0.72, 5.0);
     const DView2 laminar_volume =
         mean_form.volume_residual(0, mean, mesh->get_element_data(0), mesh->get_dg_space());
-    const DView2 laminar_viscous = mean_form.viscous_volume_residual(
-        0, mean, mesh->get_element_data(0), mesh->get_dg_space());
+    const DView2 laminar_viscous =
+        mean_form.viscous_volume_residual(0, mean, mesh->get_element_data(0), mesh->get_dg_space());
 
     double largest_turbulent_difference = 0.0;
     for (int i = 0; i < static_cast<int>(state.extent(0)); ++i) {
@@ -138,8 +137,8 @@ TEST(SSTCoupledResidualTest, ZeroTurbulentFluxScaleRecoversTheLaminarMeanResidua
     auto op = std::make_shared<SSTCoupledResidualOperator>(
         1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return 0.1; },
         matching_turbulence_boundary(), 0.0);
-    const DView2 coupled = op->volume_residual(0, state, mesh->get_element_data(0),
-                                               mesh->get_dg_space());
+    const DView2 coupled =
+        op->volume_residual(0, state, mesh->get_element_data(0), mesh->get_dg_space());
 
     DView2 mean("mean_state", state.extent(0), 4);
     for (int i = 0; i < static_cast<int>(state.extent(0)); ++i) {
@@ -150,8 +149,8 @@ TEST(SSTCoupledResidualTest, ZeroTurbulentFluxScaleRecoversTheLaminarMeanResidua
     NavierStokesWeakFormulation mean_form(1.4, 1.0e-3, 0.72, 5.0);
     const DView2 laminar_volume =
         mean_form.volume_residual(0, mean, mesh->get_element_data(0), mesh->get_dg_space());
-    const DView2 laminar_viscous = mean_form.viscous_volume_residual(
-        0, mean, mesh->get_element_data(0), mesh->get_dg_space());
+    const DView2 laminar_viscous =
+        mean_form.viscous_volume_residual(0, mean, mesh->get_element_data(0), mesh->get_dg_space());
     for (int i = 0; i < static_cast<int>(state.extent(0)); ++i) {
         for (int v = 0; v < 4; ++v) {
             EXPECT_NEAR(coupled(i, v), laminar_volume(i, v) + laminar_viscous(i, v), 1e-13);
@@ -166,10 +165,11 @@ TEST(SSTCoupledResidualTest, ConservesInteriorTurbulenceFluxForAConstantState) {
     const auto& face = mesh->get_interior_faces().front();
     const DView2 state_L = constant_state(mesh);
     const DView2 state_R = constant_state(mesh);
-    const auto residual = op->interior_face_residual(
-        face.elem_L, face.elem_R, state_L, state_R,
-        mesh->get_element_face_data(face.elem_L, face.face_L),
-        mesh->get_element_face_data(face.elem_R, face.face_R), mesh->get_dg_space(), face.permutation);
+    const auto residual =
+        op->interior_face_residual(face.elem_L, face.elem_R, state_L, state_R,
+                                   mesh->get_element_face_data(face.elem_L, face.face_L),
+                                   mesh->get_element_face_data(face.elem_R, face.face_R),
+                                   mesh->get_dg_space(), face.permutation);
 
     EXPECT_NEAR(std::get<0>(residual)(0, SSTStateLayout::DENSITY_K) +
                     std::get<1>(residual)(0, SSTStateLayout::DENSITY_K),
@@ -245,8 +245,7 @@ TEST(SSTCoupledResidualTest, RejectsAnInadmissibleReconstructedState) {
     auto state = constant_state(mesh);
     state(0, SSTStateLayout::DENSITY_OMEGA) = -1.0;
     auto op = make_operator();
-    EXPECT_THROW(
-        static_cast<void>(op->volume_residual(0, state, mesh->get_element_data(0),
-                                              mesh->get_dg_space())),
-        std::invalid_argument);
+    EXPECT_THROW(static_cast<void>(op->volume_residual(0, state, mesh->get_element_data(0),
+                                                       mesh->get_dg_space())),
+                 std::invalid_argument);
 }

@@ -36,7 +36,6 @@ struct SSTTurbulenceBoundaryData {
     [[nodiscard]] double evaluate_omega_inflow(const Vec2& x) const;
 };
 
-using SSTBoundaryProvider =
-    std::function<SSTTurbulenceBoundaryData(int elem_id, int face_id)>;
+using SSTBoundaryProvider = std::function<SSTTurbulenceBoundaryData(int elem_id, int face_id)>;
 
 }  // namespace dgfem
