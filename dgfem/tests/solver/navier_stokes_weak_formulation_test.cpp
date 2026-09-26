@@ -681,8 +681,10 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowBoundaryFaceResidualMatchesAnalyt
     auto mesh = setup.mesh;
     auto space = setup.space;
     const auto& u_coeffs = setup.u_coeffs;
-    auto shear_bc = std::make_shared<BoundaryConditionEuler>(
-        BCTypeEuler::FAR_FIELD, [](const Vec2& x) { return Vec4{1.0, x[1], 0.0, 1.0}; });
+    auto shear_bc =
+        std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, [](const Vec2& x) {
+            return Vec4{1.0, x[1], 0.0, 1.0};
+        });
     set_all_boundaries(mesh, shear_bc);
     mesh->build_precomputed_faces();
     set_all_boundaries(mesh, shear_bc);
@@ -752,10 +754,19 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowBoundaryFaceResidualMatchesAnalyt
             Vec4 penalty = sigma * (U_bc - U_L_q);
             // Same overall sign fix as the interior-face version above.
             Vec4 Fn = (Fv_L * normal[0] + Gv_L * normal[1]) + penalty;
+            // SIPG adjoint term: + G^T(U_bc) grad(phi_i) : ((U_L - U_bc) (x) n), i.e. the
+            // viscous flux of the gradient-shaped jump (U_L - U_bc) (x) n at the boundary state,
+            // dotted with the test gradient. (P1 cannot represent the quadratic energy exactly,
+            // so the far-field energy jump is nonzero here.)
+            const Vec4 jump = U_L_q - U_bc;
+            GradU4 jump_n{jump[0] * normal, jump[1] * normal, jump[2] * normal, jump[3] * normal};
+            auto [FJ, GJ] = flux(U_bc, jump_n);
 
             for (int i = 0; i < n_face_basis; ++i) {
+                const Vec2 grad_phi_i = row2(grad_phi, q * n_basis + i);
                 for (int v = 0; v < 4; ++v) {
                     expected(i, v) += w_q * phi(q, i) * Fn[v];
+                    expected(i, v) += w_q * (grad_phi_i[0] * FJ[v] + grad_phi_i[1] * GJ[v]);
                 }
             }
         }
@@ -837,7 +848,8 @@ TEST(NavierStokesWeakFormulationTest,
      NoSlipWallIsothermalTemperatureDrivesEnergyPenaltyToHandDerivedTarget) {
     // Opt-in isothermal wall: the energy row should target rho_bc*R*T_wall (wall velocity is
     // pinned to 0 by the no-slip BC, so the kinetic term vanishes) instead of a zeroed penalty --
-    // confirms the mechanism actually engages and matches the hand-derived formula exactly.
+    // confirms the mechanism actually engages and matches the hand-derived formula exactly
+    // (penalty plus the SIPG adjoint heat-conduction term).
     const double gamma = 1.4;
     const double mu = 1.0e-3, prandtl = 0.72, sigma0 = 5.0;
     const double rho0 = 1.0, u0 = 0.5, p0 = 1.0;
@@ -875,12 +887,21 @@ TEST(NavierStokesWeakFormulationTest,
 
         const DView2& weights = face_data.weights;
         const DView2& phi = face_data.phi;
+        const Vec2 normal = to_vec2(face_data.normal);
+        // SIPG adjoint term, energy row: at the wall state (u = 0) the energy flux of the jump
+        // (U_L - U_bc) (x) n is pure heat conduction, kappa grad T(jump) . n with
+        // grad T = (gamma - 1) (U3_L - E_target) n / rho (density does not jump at the wall).
+        const double kappa = mu * gamma / (prandtl * (gamma - 1.0));
+        const double adjoint_coefficient =
+            kappa * (gamma - 1.0) * (U3_interior - E_target) / (rho_bc * gas_constant);
         int n_quad = static_cast<int>(weights.extent(0));
         for (int i = 0; i < n_basis; ++i) {
             double expected = 0.0;
             for (int q = 0; q < n_quad; ++q) {
                 double w_q = weights(q, 0) * face_length * 0.5;
                 expected += w_q * phi(q, i) * expected_penalty3;
+                const Vec2 grad_phi_i = row2(face_data.dphi_dx_face, q * n_basis + i);
+                expected += w_q * adjoint_coefficient * dot(grad_phi_i, normal);
             }
             EXPECT_NEAR(residual(i, 3), expected, 1e-10);
         }
