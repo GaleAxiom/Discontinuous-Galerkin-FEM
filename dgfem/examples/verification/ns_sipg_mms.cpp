@@ -5,7 +5,11 @@
  *
  * Usage: ns_sipg_mms <output_dir> [family=box|heat_conduction|isothermal_wall|adiabatic_wall]
  * [distortion=0] [max_n=16] [mu=0.01] [sigma0=5] [max_order=3] [max_n_p3=8] [theta=1]
- * [min_order=1] [residual_tol_rel=1e-7]. Mesh sequence n = 4, 6, 8, 12, 16,
+ * [min_order=1] [residual_tol_rel=1e-7] [y_stretch=0] [mu_t=0] [min_n=4] [y_cells_factor=1].
+ * y_stretch = beta grades the mesh toward y = 0 (bottom-row aspect ratio up to (e^beta - 1)/beta);
+ * mu_t > 0 evaluates the viscous terms with the SST coupled residual at that frozen uniform eddy
+ * viscosity (see NSManufacturedOptions::frozen_turbulent_viscosity). Mesh sequence n = 4, 6, 8, 12,
+ * 16,
  * ... up to max_n. Writes <output_dir>/<family>_errors.csv (one row per (p, n), with observed L2
  * rates) and, for the finest mesh of each p, <family>_p<p>_n<n>.vtk (primitive solution) and
  * <family>_p<p>_n<n>_error.vtk (U_h - Pi_h U_exact per conserved variable).
@@ -103,7 +107,7 @@ int main(int argc, char** argv) {
         std::cerr << "usage: " << argv[0]
                   << " <output_dir> [box|heat_conduction|isothermal_wall|adiabatic_wall] "
                      "[distortion] [max_n] [mu] [sigma0] [max_order] [max_n_p3] [theta] "
-                     "[min_order] [residual_tol_rel]"
+                     "[min_order] [residual_tol_rel] [y_stretch] [mu_t] [min_n] [y_cells_factor]"
                   << std::endl;
         return 2;
     }
@@ -121,18 +125,27 @@ int main(int argc, char** argv) {
     const int min_order = argc > 10 ? std::stoi(argv[10]) : 1;
     const double residual_tol_rel =
         argc > 11 ? std::stod(argv[11]) : NSManufacturedOptions{}.residual_tol_rel;
+    const double y_stretch = argc > 12 ? std::stod(argv[12]) : 0.0;
+    const double mu_t = argc > 13 ? std::stod(argv[13]) : 0.0;
+    const int min_n = argc > 14 ? std::stoi(argv[14]) : 4;
+    const int y_cells_factor = argc > 15 ? std::stoi(argv[15]) : 1;
     // Mesh sequence 4, 6, 8, 12, 16, 24, ... (ratio 1.5 / 1.33 steps keep the p = 3 cost down).
     std::vector<int> sizes;
     for (int n = 4; n <= max_n; n = (n % 3 == 0) ? n * 4 / 3 : n * 3 / 2) {
-        sizes.push_back(n);
+        if (n >= min_n) {
+            sizes.push_back(n);
+        }
     }
     std::filesystem::create_directories(out);
-    const std::string stem = to_string(family) + (distortion > 0.0 ? "_distorted" : "");
+    const std::string stem = to_string(family) + (distortion > 0.0 ? "_distorted" : "") +
+                             (y_stretch > 0.0 ? "_stretched" : "") +
+                             (mu_t > 0.0 ? "_frozen_sst" : "");
 
     std::ofstream csv(out / (stem + "_errors.csv"));
     csv << "family,distortion,p,n,h,n_dofs,converged,pseudo_steps,initial_residual,final_residual,"
            "err_rho,err_rhou,err_rhov,err_rhoE,err_total,rate_rho,rate_rhou,rate_rhov,rate_rhoE,"
-           "rate_total,seconds,err_velocity,err_T,rate_velocity,rate_T\n";
+           "rate_total,seconds,err_velocity,err_T,rate_velocity,rate_T,max_aspect_ratio,y_stretch,"
+           "mu_t\n";
     csv << std::scientific << std::setprecision(8);
     std::cout << std::scientific << std::setprecision(4);
 
@@ -155,6 +168,9 @@ int main(int argc, char** argv) {
             opts.penalty_prefactor = sigma0;
             opts.symmetry = theta;
             opts.residual_tol_rel = residual_tol_rel;
+            opts.y_stretch = y_stretch;
+            opts.y_cells_factor = y_cells_factor;
+            opts.frozen_turbulent_viscosity = mu_t;
             const auto t0 = std::chrono::steady_clock::now();
             const NSManufacturedResult r = run_ns_manufactured_solution(opts);
             const double seconds =
@@ -188,15 +204,16 @@ int main(int argc, char** argv) {
                          std::log(previous.h / r.h);
             }
             csv << "," << seconds << "," << r.l2_error_velocity << "," << r.l2_error_temperature
-                << "," << rate_velocity << "," << rate_T << "\n";
+                << "," << rate_velocity << "," << rate_T << "," << r.max_aspect_ratio << ","
+                << y_stretch << "," << mu_t << "\n";
             csv.flush();
             std::cout << "RESULT family=" << to_string(family) << " p=" << p << " n=" << n
                       << " converged=" << r.converged << " steps=" << r.pseudo_steps
                       << " res=" << r.final_residual << " err_total=" << r.l2_error_total
                       << " err_rhoE=" << r.l2_error[3] << " rate_total=" << rate[4]
                       << " rate_rhoE=" << rate[3] << " err_vel=" << r.l2_error_velocity
-                      << " err_T=" << r.l2_error_temperature << " t=" << seconds << "s"
-                      << std::endl;
+                      << " err_T=" << r.l2_error_temperature << " rate_vel=" << rate_velocity
+                      << " AR=" << r.max_aspect_ratio << " t=" << seconds << "s" << std::endl;
 
             if (!r.failure.empty()) {
                 std::cout << "FAILURE " << r.failure << std::endl;

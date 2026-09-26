@@ -93,8 +93,9 @@ public:
                                           std::shared_ptr<DGSpace> dg_space) const override;
 
     /**
-     * @brief Boundary state U_b used by the viscous boundary terms (consistency flux, adjoint
-     * term and penalty), after Hartmann & Houston's u_Gamma(u^+):
+     * @brief Boundary state U_b used by the viscous boundary terms (consistency flux
+     * F_v(U_b, grad U_h), adjoint term and penalty, on every boundary type), after Hartmann &
+     * Houston's u_Gamma(u^+):
      *  - NO_SLIP_WALL: interior density, wall velocity; total energy from the interior pressure
      *    (adiabatic) or rho c_v T_wall + wall kinetic energy (isothermal). The density row is
      *    never penalised, and at an adiabatic wall the heat flux is excluded (heat_flux=false).

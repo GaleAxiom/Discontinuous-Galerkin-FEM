@@ -396,7 +396,6 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
             }
         }
 
-        auto [Fv_L, Gv_L] = compute_viscous_fluxes(elem_id, U_L_q, grad_UL);
         // Use the same shape-robust h_perp length scale as the interior-face version.
         const double sigma = compute_penalty_parameter(order, penalty_length_scale(face_data));
         const ViscousBoundaryState boundary =
@@ -405,26 +404,23 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
 
         // Same Hartmann--Houston penalty as the interior faces, with G at the boundary state
         // (and without the heat flux at an adiabatic wall): C_IP (p+1)^2/h G(U_b)(U_b - U_L)
-        // (x) n . n. The continuity row is identically zero (density has no viscous flux).
+        // (x) n . n. The continuity row is identically zero (density has no viscous flux). At an
+        // adiabatic wall the full vector is kept (W3b): without the heat flux its energy row is
+        // the work u_wall . (momentum penalty), zero on a stationary wall; zeroing it broke the
+        // symmetry with the adjoint term's energy row on a moving wall.
         const GradUDyn jump_n = jump_gradient(U_L_q - U_bc, normal);
         const auto [GJ_x, GJ_y] = compute_viscous_fluxes(elem_id, U_bc, jump_n, boundary.heat_flux);
-        DynVec penalty = (-sigma / mu_) * (GJ_x * normal[0] + GJ_y * normal[1]);
-        if (!boundary.heat_flux) {
-            // Adiabatic wall: zero heat flux is a Neumann condition, not a Dirichlet-fixed
-            // energy/temperature value -- no energy penalty.
-            penalty[3] = 0.0;
-        }
-        if (boundary.no_slip_wall) {
-            // S3: the wall flux is evaluated at the wall state (Hartmann & Houston's
-            // F_v(u_Gamma(u+), grad u+)): the energy flux uses the wall velocity, not the
-            // interior trace velocity, and an adiabatic wall carries no heat flux at all. With
-            // the interior trace (u_h . tau - q_h . n) an adiabatic wall leaked energy whenever
-            // the discrete wall velocity or normal temperature gradient was nonzero.
-            auto [Fv_wall, Gv_wall] =
-                compute_viscous_fluxes(elem_id, U_bc, grad_UL, boundary.heat_flux);
-            Fv_L = std::move(Fv_wall);
-            Gv_L = std::move(Gv_wall);
-        }
+        const DynVec penalty = (-sigma / mu_) * (GJ_x * normal[0] + GJ_y * normal[1]);
+        // Consistency flux at the boundary state on every boundary (Hartmann & Houston's
+        // F_v(u_Gamma(u+), grad u+)), the transpose partner of the adjoint term below:
+        //  * no-slip wall (S3): the energy flux uses the wall velocity, not the interior trace
+        //    velocity, and an adiabatic wall carries no heat flux at all (with the interior trace
+        //    an adiabatic wall leaked energy whenever the discrete wall velocity or normal
+        //    temperature gradient was nonzero);
+        //  * far field (W3b): the prescribed state (it used the interior trace);
+        //  * slip wall, outflow: U_b is the interior trace, so nothing changes.
+        const auto [Fv_L, Gv_L] =
+            compute_viscous_fluxes(elem_id, U_bc, grad_UL, boundary.heat_flux);
         // Same overall sign convention fix as the interior-face version above: dU/dt =
         // +div(F_visc) needs "R += Fn" (not "-="), with the penalty added (not subtracted) into
         // the common flux so the net effect is still a damping "+sigma*(U_bc-U_L)" pulling U_L

@@ -12,6 +12,8 @@
 #include "dgfem/reference/mapping.hpp"
 #include "dgfem/solver/dg_solver.hpp"
 #include "dgfem/time_integration/implicit_euler_newton_time_integrator.hpp"
+#include "dgfem/turbulence/sst_coupled_residual.hpp"
+#include "dgfem/turbulence/sst_state_layout.hpp"
 
 #include <cmath>
 
@@ -183,6 +185,105 @@ std::array<T, 8> total_flux(NSManufacturedFamily family, double gamma, double mu
     return H;
 }
 
+/** Adds the manufactured forcing int phi_i S dK to R (four columns). */
+void add_manufactured_source(DView2& R, const NSManufacturedSolution& solution,
+                             const ElementData& elem_data, const std::shared_ptr<DGSpace>& space) {
+    const int n_basis = space->get_basis()->get_n_basis();
+    const DView1& weights = space->get_volume_quad()->weights;
+    const DView2& phi = space->get_volume_basis_values();
+    for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+        const Vec4 S = solution.source(row2(elem_data.quad_points_vol, q));
+        const double w = weights[q] * std::abs(elem_data.J_det_vol(q, 0));
+        for (int i = 0; i < n_basis; ++i) {
+            for (int v = 0; v < 4; ++v) {
+                R(i, v) += w * phi(q, i) * S[v];
+            }
+        }
+    }
+}
+
+/**
+ * Four-state mean-flow form whose whole residual (inviscid + laminar + turbulent viscous) is the
+ * SST coupled residual's mean-flow rows at a frozen uniform eddy viscosity (see
+ * NSManufacturedOptions::frozen_turbulent_viscosity), plus the manufactured forcing.
+ */
+class FrozenEddyViscositySSTForm : public NSManufacturedWeakFormulation {
+public:
+    FrozenEddyViscositySSTForm(std::shared_ptr<const NSManufacturedSolution> effective_solution,
+                               double penalty_prefactor, double gamma, double mu, double prandtl,
+                               double turbulent_prandtl, double mu_t0, double omega0)
+        : NSManufacturedWeakFormulation(effective_solution, penalty_prefactor),
+          solution_(std::move(effective_solution)), mu_t0_(mu_t0), omega0_(omega0),
+          sst_(
+              gamma, mu, prandtl, turbulent_prandtl, penalty_prefactor,
+              [](const Vec2&) { return 1.0e3; },
+              [omega0, mu_t0](int, int) {
+                  SSTTurbulenceBoundaryData data;
+                  data.k_value = [mu_t0, omega0](const Vec2&) { return mu_t0 * omega0; };
+                  data.omega_value = [omega0](const Vec2&) { return omega0; };
+                  return data;
+              },
+              1.0) {}
+
+    [[nodiscard]] std::string get_type() const override { return "NSManufacturedFrozenSST"; }
+    [[nodiscard]] bool has_viscous_terms() const noexcept override { return false; }
+
+    [[nodiscard]] DView2 volume_residual(int elem_id, const DView2& u, const ElementData& elem_data,
+                                         std::shared_ptr<DGSpace> dg_space) const override {
+        DView2 R = mean_rows(sst_.volume_residual(elem_id, six(u), elem_data, dg_space));
+        add_manufactured_source(R, *solution_, elem_data, dg_space);
+        return R;
+    }
+
+    [[nodiscard]] std::tuple<DView2, DView2>
+    interior_face_residual(int elem_L, int elem_R, const DView2& u_L, const DView2& u_R,
+                           const FaceData& face_data_L, const FaceData& face_data_R,
+                           std::shared_ptr<DGSpace> dg_space,
+                           const IView1& permutation) const override {
+        const auto [R_L, R_R] = sst_.interior_face_residual(
+            elem_L, elem_R, six(u_L), six(u_R), face_data_L, face_data_R, dg_space, permutation);
+        return {mean_rows(R_L), mean_rows(R_R)};
+    }
+
+    [[nodiscard]] DView2 boundary_face_residual(int elem_id, const DView2& u,
+                                                const FaceData& face_data,
+                                                std::shared_ptr<BoundaryConditionEuler> bc,
+                                                std::shared_ptr<DGSpace> dg_space) const override {
+        // face_id only selects the (constant) turbulence boundary data.
+        return mean_rows(sst_.boundary_face_residual(elem_id, 0, six(u), face_data, bc, dg_space));
+    }
+
+private:
+    /** rho k = mu_t0 omega0 (mode 0 of the quad Legendre basis is the constant 1), rho omega =
+     *  omega0 rho: mu_t = rho k / omega = mu_t0 for every mean state. */
+    [[nodiscard]] DView2 six(const DView2& u) const {
+        const int n_basis = static_cast<int>(u.extent(0));
+        DView2 state("frozen_sst_state", n_basis, SSTStateLayout::N_VARIABLES);
+        for (int i = 0; i < n_basis; ++i) {
+            for (int v = 0; v < 4; ++v) {
+                state(i, v) = u(i, v);
+            }
+            state(i, SSTStateLayout::DENSITY_OMEGA) = omega0_ * u(i, 0);
+        }
+        state(0, SSTStateLayout::DENSITY_K) = mu_t0_ * omega0_;
+        return state;
+    }
+    [[nodiscard]] static DView2 mean_rows(const DView2& R6) {
+        DView2 R("frozen_sst_mean_residual", R6.extent(0), 4);
+        for (int i = 0; i < static_cast<int>(R6.extent(0)); ++i) {
+            for (int v = 0; v < 4; ++v) {
+                R(i, v) = R6(i, v);
+            }
+        }
+        return R;
+    }
+
+    std::shared_ptr<const NSManufacturedSolution> solution_;
+    double mu_t0_;
+    double omega0_;
+    SSTCoupledResidualOperator sst_;
+};
+
 }  // namespace
 
 std::string to_string(NSManufacturedFamily family) {
@@ -253,47 +354,65 @@ DView2 NSManufacturedWeakFormulation::volume_residual(int elem_id, const DView2&
     return R;
 }
 
-std::shared_ptr<DGMesh> make_unit_square_quad_mesh(int n, double distortion) {
-    if (n < 1) {
-        throw std::invalid_argument("make_unit_square_quad_mesh: n must be positive");
+std::shared_ptr<DGMesh> make_unit_square_quad_mesh(int n, double distortion, double y_stretch,
+                                                   int y_cells_factor) {
+    if (n < 1 || y_cells_factor < 1) {
+        throw std::invalid_argument(
+            "make_unit_square_quad_mesh: n and y_cells_factor must be positive");
     }
-    DView2 vertices("vertices", (n + 1) * (n + 1), 2);
-    auto vid = [n](int i, int j) { return j * (n + 1) + i; };
-    const double h = 1.0 / n;
-    for (int j = 0; j <= n; ++j) {
-        for (int i = 0; i <= n; ++i) {
-            const double x = i * h;
-            const double y = j * h;
+    const int nx = n;
+    const int ny = n * y_cells_factor;
+    DView2 vertices("vertices", (nx + 1) * (ny + 1), 2);
+    auto vid = [nx](int i, int j) { return j * (nx + 1) + i; };
+    for (int j = 0; j <= ny; ++j) {
+        for (int i = 0; i <= nx; ++i) {
+            const double x = static_cast<double>(i) / nx;
+            const double y = static_cast<double>(j) / ny;
             const double shift =
-                distortion * h * std::sin(2.0 * M_PI * x) * std::sin(2.0 * M_PI * y);
-            set_row2(vertices, vid(i, j), Vec2{x + shift, y + shift});
+                distortion / n * std::sin(2.0 * M_PI * x) * std::sin(2.0 * M_PI * y);
+            double y_mapped = y + shift;
+            if (y_stretch > 0.0) {
+                y_mapped = std::expm1(y_stretch * y_mapped) / std::expm1(y_stretch);
+            }
+            set_row2(vertices, vid(i, j), Vec2{x + shift, y_mapped});
         }
     }
-    IView2 elements("elements", n * n, 4);
-    for (int j = 0; j < n; ++j) {
-        for (int i = 0; i < n; ++i) {
+    IView2 elements("elements", nx * ny, 4);
+    for (int j = 0; j < ny; ++j) {
+        for (int i = 0; i < nx; ++i) {
             const int ids[4] = {vid(i, j), vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1)};
             for (int k = 0; k < 4; ++k) {
-                elements(j * n + i, k) = ids[k];
+                elements(j * nx + i, k) = ids[k];
             }
         }
     }
     std::map<std::string, int> tags = {{"Bottom", 1}, {"Right", 2}, {"Top", 3}, {"Left", 4}};
     std::map<int, std::vector<std::pair<int, int>>> edges;
-    for (int i = 0; i < n; ++i) {
+    for (int i = 0; i < nx; ++i) {
         edges[1].push_back({vid(i, 0), vid(i + 1, 0)});
-        edges[2].push_back({vid(n, i), vid(n, i + 1)});
-        edges[3].push_back({vid(i, n), vid(i + 1, n)});
-        edges[4].push_back({vid(0, i), vid(0, i + 1)});
+        edges[3].push_back({vid(i, ny), vid(i + 1, ny)});
     }
-    IView1 element_tags("element_tags", n * n);
+    for (int j = 0; j < ny; ++j) {
+        edges[2].push_back({vid(nx, j), vid(nx, j + 1)});
+        edges[4].push_back({vid(0, j), vid(0, j + 1)});
+    }
+    IView1 element_tags("element_tags", nx * ny);
     return std::make_shared<DGMesh>(vertices, elements, element_tags, tags, edges);
 }
 
 NSManufacturedResult run_ns_manufactured_solution(const NSManufacturedOptions& opts) {
+    const double mu_t0 = opts.frozen_turbulent_viscosity;
+    const bool frozen_sst = mu_t0 > 0.0;
+    // With a frozen eddy viscosity the exact solution solves the mean flow with mu + mu_t0 and
+    // the conductivity kappa + kappa_t.
+    const double mu_eff = opts.mu + mu_t0;
+    const double prandtl_eff =
+        frozen_sst ? mu_eff / (opts.mu / opts.prandtl + mu_t0 / opts.turbulent_prandtl)
+                   : opts.prandtl;
     auto solution =
-        std::make_shared<NSManufacturedSolution>(opts.family, opts.gamma, opts.mu, opts.prandtl);
-    auto mesh = make_unit_square_quad_mesh(opts.cells_per_side, opts.distortion);
+        std::make_shared<NSManufacturedSolution>(opts.family, opts.gamma, mu_eff, prandtl_eff);
+    auto mesh = make_unit_square_quad_mesh(opts.cells_per_side, opts.distortion, opts.y_stretch,
+                                           opts.y_cells_factor);
     auto space = std::make_shared<DGSpace>("quad", opts.order);
     mesh->initialize_dg_space(space, 4);
 
@@ -318,8 +437,18 @@ NSManufacturedResult run_ns_manufactured_solution(const NSManufacturedOptions& o
         mesh->set_boundary_condition_euler("Bottom", wall);
     }
 
-    auto weak_form =
-        std::make_shared<NSManufacturedWeakFormulation>(solution, opts.penalty_prefactor);
+    std::shared_ptr<NSManufacturedWeakFormulation> weak_form;
+    if (frozen_sst) {
+        if (opts.symmetry != 1.0) {
+            throw std::invalid_argument("frozen-mu_t SST manufactured solution supports SIPG only");
+        }
+        weak_form = std::make_shared<FrozenEddyViscositySSTForm>(
+            solution, opts.penalty_prefactor, opts.gamma, opts.mu, opts.prandtl,
+            opts.turbulent_prandtl, mu_t0, opts.frozen_omega);
+    } else {
+        weak_form =
+            std::make_shared<NSManufacturedWeakFormulation>(solution, opts.penalty_prefactor);
+    }
     weak_form->set_symmetry_parameter(opts.symmetry);
     NavierStokesDGSolver solver(mesh, weak_form);
     solver.set_verbose(false);
@@ -336,6 +465,18 @@ NSManufacturedResult run_ns_manufactured_solution(const NSManufacturedOptions& o
 
     NSManufacturedResult result;
     result.h = 1.0 / opts.cells_per_side;
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        const DView2 vertices = mesh->get_element_vertices(e);
+        const int n_vertices = static_cast<int>(vertices.extent(0));
+        double shortest = std::numeric_limits<double>::infinity();
+        double longest = 0.0;
+        for (int k = 0; k < n_vertices; ++k) {
+            const double length = norm(row2(vertices, (k + 1) % n_vertices) - row2(vertices, k));
+            shortest = std::min(shortest, length);
+            longest = std::max(longest, length);
+        }
+        result.max_aspect_ratio = std::max(result.max_aspect_ratio, longest / shortest);
+    }
     result.mesh = mesh;
     solver.set_residual_callback([&result](int step, double norm, const std::vector<double>&) {
         if (step == 0) {

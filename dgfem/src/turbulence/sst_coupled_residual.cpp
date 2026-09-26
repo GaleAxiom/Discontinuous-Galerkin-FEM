@@ -116,11 +116,6 @@ struct SSTCoupledResidualOperator::PointData {
 struct SSTCoupledResidualOperator::TurbulentFlux {
     DynVec F = DynVec(4);
     DynVec G = DynVec(4);
-    double penalty_scale_momentum = 0.0;
-    double penalty_scale_energy = 0.0;
-    [[nodiscard]] double penalty_scale(int variable) const {
-        return variable == 3 ? penalty_scale_energy : penalty_scale_momentum;
-    }
 };
 
 SSTCoupledResidualOperator::SSTCoupledResidualOperator(
@@ -235,9 +230,9 @@ SSTCoupledResidualOperator::turbulent_flux(const PointData& point) const {
 SSTCoupledResidualOperator::TurbulentFlux SSTCoupledResidualOperator::turbulent_flux(
     const PointData& point, const Vec2& velocity, const Vec2& grad_u, const Vec2& grad_v,
     const Vec2& grad_temperature, bool include_heat_flux) const {
-    // mu_t (and the penalty scales below) are frozen at the evaluation point; the stress and
-    // heat flux are linear in (grad_u, grad_v, grad_T), so with the gradients of a jump J (x) n
-    // this returns G_t(U)(J (x) n) for the SIPG adjoint term.
+    // mu_t is frozen at the evaluation point; the stress and heat flux are linear in
+    // (grad_u, grad_v, grad_T), so with the gradients of a jump J (x) n this returns
+    // G_t(U)(J (x) n) for the SIPG adjoint and penalty terms.
     const double mu_t = turbulent_flux_scale_ * point.evaluation.coefficients.turbulent_viscosity;
     const double lambda_t = -2.0 * mu_t / 3.0;
     const double divergence = grad_u[0] + grad_v[1];
@@ -255,24 +250,6 @@ SSTCoupledResidualOperator::TurbulentFlux SSTCoupledResidualOperator::turbulent_
     flux.G[1] = tau_xy;
     flux.G[2] = tau_yy;
     flux.G[3] = velocity[0] * tau_xy + velocity[1] * tau_yy - heat_flux[1];
-    // Interior-penalty scales, one per penalised conserved variable, each equal to the
-    // diffusivity of that equation's turbulent flux with respect to the variable it penalises
-    // (so the penalty matches the flux it stabilises and coercivity is kept with the unchanged
-    // prefactor sigma0 (p+1)^2/h):
-    //  * density: no turbulent flux -> no penalty (variable 0 is never touched here);
-    //  * momentum: tau_t = mu_t (grad u + grad u^T - 2/3 div u I) with u = (rho u)/rho, so at
-    //    frozen rho d tau_t . n / d[rho u] has eigenvalues mu_t/rho (tangential) and
-    //    4/3 mu_t/rho (normal) -> scale 4/3 mu_t/rho;
-    //  * energy: q_t = -kappa_t grad T with T = p/rho (R = 1) and
-    //    p = (gamma-1)(rho E - |rho u|^2/(2 rho)), so at frozen rho, rho u,
-    //    dT/d(rho E) = (gamma-1)/rho and kappa_t grad T = kappa_t (gamma-1)/rho grad(rho E)
-    //    = gamma mu_t/(Pr_t rho) grad(rho E) -> scale kappa_t (gamma-1)/rho.
-    // The former common scale max(mu_t, kappa_t) = kappa_t = gamma mu_t/(Pr_t (gamma-1)) was
-    // 1/(gamma-1) = 2.5x the energy scale and ~2.9x the momentum scale; it set the explicit
-    // limit (dt_crit ~ 0.2 x the viscous estimate, see examples/verification/
-    // sst_stability_study and plans/sst_model_specification.md "Interior penalty scaling").
-    flux.penalty_scale_momentum = 4.0 / 3.0 * mu_t / point.density;
-    flux.penalty_scale_energy = conductivity * (gamma_ - 1.0) / point.density;
     return flux;
 }
 
@@ -416,6 +393,10 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
     const double face_length = scalar_of(face_data_L.length);
     const double h_L = std::max(scalar_of(face_data_L.h_perp), kMeshSizeFloor);
     const double h_R = std::max(scalar_of(face_data_R.h_perp), kMeshSizeFloor);
+    // Mean-flow penalty length: the laminar form's min(h_perp,L, h_perp,R).
+    const double h_mean =
+        std::max(NavierStokesWeakFormulation::penalty_length_scale(face_data_L, face_data_R),
+                 kMeshSizeFloor);
     const DView1& weights = dg_space->get_face_quad()->weights;
     const DView2& phi_L = face_data_L.phi;
     const DView2& phi_R = face_data_R.phi;
@@ -463,12 +444,28 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
              point_R.evaluation.coefficients.diffusion_omega * dot(point_R.grad_omega, normal));
         const DynVec turbulent_flux_average = 0.5 * ((turbulent_L.F + turbulent_R.F) * normal[0] +
                                                      (turbulent_L.G + turbulent_R.G) * normal[1]);
-        DynVec turbulent_penalty(4);
-        for (int v = 1; v < 4; ++v) {
-            turbulent_penalty[v] =
-                penalty_prefactor_ * (p + 1) * (p + 1) *
-                std::max(turbulent_L.penalty_scale(v) / h_L, turbulent_R.penalty_scale(v) / h_R);
-        }
+        // G_t(U_s)(J (x) n) with J = U_L - U_R (mean flow), mu_t frozen at each side's trace:
+        // shared by the Hartmann--Houston penalty and the SIPG adjoint term below.
+        const GradUDyn jump_n = jump_gradient(first_four(U_L) - first_four(U_R), normal);
+        const MeanGradients jump_L = mean_gradients(U_L, jump_n, gamma_);
+        const MeanGradients jump_R = mean_gradients(U_R, jump_n, gamma_);
+        const TurbulentFlux GJ_L =
+            turbulent_flux(point_L, point_L.velocity, jump_L.grad_u, jump_L.grad_v,
+                           jump_L.grad_temperature, /*include_heat_flux=*/true);
+        const TurbulentFlux GJ_R =
+            turbulent_flux(point_R, point_R.velocity, jump_R.grad_u, jump_R.grad_v,
+                           jump_R.grad_temperature, /*include_heat_flux=*/true);
+        // Hartmann--Houston interior penalty of the turbulent stress and heat flux, the same
+        // form as the laminar one (navier_stokes_weak_formulation.cpp):
+        //   - sigma0 (p+1)^2 / h_perp * 1/2 (G_t(U_L) + G_t(U_R)) [U] (x) n . n.
+        // Each equation is penalised with its own turbulent diffusivity (mu_t/rho, 4/3 mu_t/rho
+        // for the tangential/normal momentum, gamma mu_t/(Pr_t rho) for energy at rest), and
+        // nothing acts on continuity or on the entropy/density direction U -> (1+eps) U, which
+        // carries no turbulent flux (W3b: replaces a per-equation diagonal scalar penalty that
+        // did, and that was not the transpose partner of the G_t-weighted adjoint term).
+        const double penalty_factor = penalty_prefactor_ * (p + 1) * (p + 1) / h_mean;
+        const DynVec turbulent_penalty = (-0.5 * penalty_factor) * ((GJ_L.F + GJ_R.F) * normal[0] +
+                                                                    (GJ_L.G + GJ_R.G) * normal[1]);
 
         for (int i = 0; i < n_basis; ++i) {
             const double v_L = phi_L(q, i);
@@ -486,11 +483,9 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
 
             for (int v = 1; v < 4; ++v) {
                 residual_L(i, v) +=
-                    weight * v_L *
-                    (turbulent_flux_average[v] + turbulent_penalty[v] * (U_R[v] - U_L[v]));
+                    weight * v_L * (turbulent_flux_average[v] + turbulent_penalty[v]);
                 residual_R(i, v) -=
-                    weight * v_R *
-                    (turbulent_flux_average[v] + turbulent_penalty[v] * (U_R[v] - U_L[v]));
+                    weight * v_R * (turbulent_flux_average[v] + turbulent_penalty[v]);
             }
 
             residual_L(i, SSTStateLayout::DENSITY_K) -= weight * v_L * flux_k;
@@ -513,18 +508,9 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
         }
 
         // SIPG adjoint-consistency term of the turbulent stress and heat flux (same form as the
-        // laminar one, sipg_adjoint.hpp): G_t(U_s)(J (x) n) with J = U_L - U_R (mean flow), mu_t
-        // frozen at each side's trace, averaged over the two sides.
+        // laminar one, sipg_adjoint.hpp), with the same G_t(U_s)(J (x) n) as the penalty,
+        // averaged over the two sides.
         if (theta != 0.0) {
-            const GradUDyn jump_n = jump_gradient(first_four(U_L) - first_four(U_R), normal);
-            const MeanGradients jump_L = mean_gradients(U_L, jump_n, gamma_);
-            const MeanGradients jump_R = mean_gradients(U_R, jump_n, gamma_);
-            const TurbulentFlux GJ_L =
-                turbulent_flux(point_L, point_L.velocity, jump_L.grad_u, jump_L.grad_v,
-                               jump_L.grad_temperature, /*include_heat_flux=*/true);
-            const TurbulentFlux GJ_R =
-                turbulent_flux(point_R, point_R.velocity, jump_R.grad_u, jump_R.grad_v,
-                               jump_R.grad_temperature, /*include_heat_flux=*/true);
             add_adjoint_consistency_term(residual_L, face_data_L.dphi_dx_face, q, n_basis,
                                          0.5 * theta * weight, GJ_L.F, GJ_L.G, 1, 4);
             add_adjoint_consistency_term(residual_R, face_data_R.dphi_dx_face, q_R, n_basis,
@@ -556,6 +542,8 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
     const Vec2 normal = to_vec2(face_data.normal);
     const double face_length = scalar_of(face_data.length);
     const double h = std::max(scalar_of(face_data.h_perp), kMeshSizeFloor);
+    const double h_mean =
+        std::max(NavierStokesWeakFormulation::penalty_length_scale(face_data), kMeshSizeFloor);
     const int p = dg_space->get_order();
     const double theta = laminar_form_.get_symmetry_parameter();
     const DView1& weights = dg_space->get_face_quad()->weights;
@@ -568,23 +556,21 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
         // (wall velocity and interior density at a no-slip wall, T_wall at an isothermal one,
         // the prescribed state at a far field, the interior trace at slip walls and outflows),
         // with mu_t frozen at the interior trace:
-        //  * consistency flux: at a no-slip wall F_t(U_b, grad U_h) -- wall velocity and, at an
-        //    adiabatic wall, no turbulent heat flux (S3); the interior flux elsewhere;
-        //  * penalty toward U_b (no energy penalty at an adiabatic wall);
+        //  * consistency flux F_t(U_b, grad U_h) on every boundary -- wall velocity and, at an
+        //    adiabatic wall, no turbulent heat flux (S3); the prescribed state at a far field
+        //    (W3b); the interior trace (U_b = U_h) at slip walls and outflows;
+        //  * Hartmann--Houston penalty -sigma0 (p+1)^2/h_perp G_t(U_b)(U_L - U_b) (x) n . n
+        //    (without the turbulent heat flux at an adiabatic wall; its energy row is then the
+        //    work of the momentum penalty at the wall velocity, zero on a stationary wall);
         //  * SIPG adjoint term G_t(U_b)^T grad v : (U_L - U_b) (x) n.
         // This matches NavierStokesWeakFormulation::viscous_boundary_face_residual term by term.
         const NavierStokesWeakFormulation::ViscousBoundaryState boundary =
             laminar_form_.viscous_boundary_state(first_four(U_L), x, mean_boundary);
         const DynVec& U_b = boundary.state;
-        TurbulentFlux turbulent = turbulent_flux(point);
-        if (boundary.no_slip_wall) {
-            const MeanGradients wall = mean_gradients(U_b, gradient_L, gamma_);
-            const TurbulentFlux wall_flux =
-                turbulent_flux(point, wall.velocity, wall.grad_u, wall.grad_v,
-                               wall.grad_temperature, boundary.heat_flux);
-            turbulent.F = wall_flux.F;
-            turbulent.G = wall_flux.G;
-        }
+        const MeanGradients boundary_gradients = mean_gradients(U_b, gradient_L, gamma_);
+        const TurbulentFlux turbulent = turbulent_flux(
+            point, boundary_gradients.velocity, boundary_gradients.grad_u,
+            boundary_gradients.grad_v, boundary_gradients.grad_temperature, boundary.heat_flux);
         const DynVec mean_R = mean_ghost(U_L, normal, x, mean_boundary);
         const Vec4 primitive_R =
             conserved_to_primitive(Vec4{mean_R[0], mean_R[1], mean_R[2], mean_R[3]}, gamma_);
@@ -612,20 +598,14 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
             penalty_prefactor_ * (p + 1) * (p + 1) * point.evaluation.coefficients.diffusion_k / h;
         const double penalty_omega = penalty_prefactor_ * (p + 1) * (p + 1) *
                                      point.evaluation.coefficients.diffusion_omega / h;
-        DynVec turbulent_penalty(4);
-        for (int v = 1; v < 4; ++v) {
-            turbulent_penalty[v] =
-                penalty_prefactor_ * (p + 1) * (p + 1) * turbulent.penalty_scale(v) / h;
-        }
-        if (!boundary.heat_flux) {
-            turbulent_penalty[3] = 0.0;
-        }
+        const GradUDyn jump_n = jump_gradient(first_four(U_L) - U_b, normal);
+        const MeanGradients jump = mean_gradients(U_b, jump_n, gamma_);
+        const TurbulentFlux GJ = turbulent_flux(point, jump.velocity, jump.grad_u, jump.grad_v,
+                                                jump.grad_temperature, boundary.heat_flux);
+        const DynVec turbulent_penalty = (-penalty_prefactor_ * (p + 1) * (p + 1) / h_mean) *
+                                         (GJ.F * normal[0] + GJ.G * normal[1]);
         const double weight = weights[q] * face_length * 0.5;
         if (theta != 0.0) {
-            const GradUDyn jump_n = jump_gradient(first_four(U_L) - U_b, normal);
-            const MeanGradients jump = mean_gradients(U_b, jump_n, gamma_);
-            const TurbulentFlux GJ = turbulent_flux(point, jump.velocity, jump.grad_u, jump.grad_v,
-                                                    jump.grad_temperature, boundary.heat_flux);
             add_adjoint_consistency_term(residual, face_data.dphi_dx_face, q, n_basis,
                                          theta * weight, GJ.F, GJ.G, 1, 4);
         }
@@ -643,9 +623,7 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
             for (int variable = 1; variable < 4; ++variable) {
                 const double physical_flux =
                     turbulent.F[variable] * normal[0] + turbulent.G[variable] * normal[1];
-                residual(i, variable) +=
-                    weight * v *
-                    (physical_flux + turbulent_penalty[variable] * (U_b[variable] - U_L[variable]));
+                residual(i, variable) += weight * v * (physical_flux + turbulent_penalty[variable]);
             }
             residual(i, SSTStateLayout::DENSITY_K) -= weight * v * flux_k;
             residual(i, SSTStateLayout::DENSITY_OMEGA) -= weight * v * flux_omega;

@@ -245,26 +245,56 @@ must not be inferred from a generic scalar Dirichlet callback.
 
 The coupled residual adds the turbulent mean-flow fluxes (stress \(\tau_t\) and heat
 flux \(q_t=-\kappa_t\nabla T\), \(\kappa_t=\mu_t c_p/Pr_t=\gamma\mu_t/((\gamma-1)Pr_t)\),
-\(T=p/\rho\) with \(R=1\)) with an interior penalty
-\(\sigma_0(p+1)^2 s_v/h\,[U_v]\) on the conserved jump of each equation \(v\). The
-scale \(s_v\) is the diffusivity of the equation's turbulent flux with respect to the
-conserved variable it penalises, evaluated at frozen \(\rho\) (and \(\rho\boldsymbol u\)
-for energy):
+\(T=p/\rho\) with \(R=1\)) with the same symmetric interior penalty (SIPG) discretisation as the
+laminar viscous flux, after Hartmann & Houston (J. Comput. Phys. 227, 2008). Write the
+turbulent flux as \(F_t(U,\nabla U)=G_t(U)\nabla U\) with \(\mu_t\) frozen at the trace. On an
+interior face, with \([U]=(U_L-U_R)\otimes n_L\) on the mean-flow variables:
 
-| variable | turbulent flux | \(s_v\) |
-|---|---|---|
-| \(\rho\) | none | 0 |
-| \(\rho\boldsymbol u\) | \(\tau_t\cdot n\), \(\boldsymbol u=(\rho\boldsymbol u)/\rho\); normal eigenvalue \(\tfrac43\mu_t\) | \(\tfrac43\mu_t/\rho\) |
-| \(\rho E\) | \(\kappa_t\nabla T\), \(\partial T/\partial(\rho E)=(\gamma-1)/\rho\) | \(\kappa_t(\gamma-1)/\rho=\gamma\mu_t/(Pr_t\rho)\) |
-| \(\rho k,\ \rho\omega\) | \(\Gamma_{k,\omega}\nabla(k,\omega)\) | \(\Gamma_{k,\omega}\) on the jump of \(k,\omega\) (i.e. \(\Gamma/\rho\) on \([\rho k],[\rho\omega]\)) |
+- consistency: \(\{F_t(U,\nabla U)\}\cdot n\);
+- adjoint term: \(-\theta\langle\{G_t^T(U)\nabla v\}:[U]\rangle\), \(G_t\) at each side's own trace;
+- penalty: \(\sigma_0(p+1)^2/h_\perp\;\tfrac12\big(G_t(U_L)+G_t(U_R)\big)[U]\cdot n\),
+  with \(h_\perp=\min(h_{\perp,L},h_{\perp,R})\) (the laminar form's length).
 
-The first implementation used the single scale \(\max(\mu_t,\kappa_t)=\kappa_t\) on the
-momentum and energy jumps, i.e. \(1/(\gamma-1)=2.5\times\) the energy scale and
-\(\approx2.9\times\) the momentum scale. Measured with
-`examples/verification/sst_stability_study` (decaying-turbulence state, SSPRK3), that
-over-penalisation alone set the explicit limit in the eddy-viscosity-dominated regime:
-\(dt_{crit}\approx0.2\) of the viscous estimate, and \(\approx1\) with the turbulent
-penalty removed. The laminar four-state penalty is unchanged.
+The penalty is weighted by the flux Jacobian itself, so each equation is penalised with its own
+turbulent diffusivity (at rest: \(\mu_t/\rho\) tangential and \(\tfrac43\mu_t/\rho\) normal momentum,
+\(\kappa_t(\gamma-1)/\rho=\gamma\mu_t/(Pr_t\rho)\) energy), the continuity equation is not penalised,
+and a jump along the entropy/density direction \(U\to(1+\epsilon)U\) (same velocity and
+temperature on both sides), which lies in the null space of \(G_t\), is not penalised either
+(HH08 §5.1 / Remark 4.2: a scalar penalty on all conserved jumps loses an order at even p).
+Because every ingredient is linear in \((\mu_t,\kappa_t)\), with a frozen uniform \(\mu_t\) the SST
+mean-flow residual equals the laminar residual with \(\mu_{eff}=\mu+\mu_t\) and
+\(Pr_{eff}=\mu_{eff}/(\mu/Pr+\mu_t/Pr_t)\) term by term
+(`SSTCoupledResidualTest.FrozenUniformEddyViscosityMatchesLaminarWithEffectiveViscosity`).
+
+On a boundary face with the laminar boundary state \(U_b\) (`viscous_boundary_state`: wall
+velocity and interior density at a no-slip wall, \(T_w\) at an isothermal one, the prescribed
+state at a far field, the interior trace at slip walls and outflows) the terms are
+\(F_t(U_b,\nabla U_h)\cdot n\), \(-\theta\,G_t^T(U_b)\nabla v:(U_h-U_b)\otimes n\) and
+\(\sigma_0(p+1)^2/h_\perp\,G_t(U_b)(U_h-U_b)\otimes n\cdot n\); at an adiabatic wall \(G_t\) and
+\(F_t\) exclude the turbulent heat flux.
+
+Anisotropy (W3b h\(_\perp\) check): on a wall-graded mesh with bottom-row aspect ratio 100-112
+(\(n\times4n\) cells, \(y\mapsto(e^{5y}-1)/(e^5-1)\)) the box MMS (\(\mu_{eff}=0.21\)) keeps the
+velocity rates of the aspect-ratio-1 mesh (p = 1: 1.83-1.89 vs 1.91-1.95; p = 2: 2.88 vs 2.74 on
+n = 4 to 6), laminar and frozen-\(\mu_t\) SST giving the same errors
+(`ns_manufactured_solution.hpp` options `y_stretch`, `y_cells_factor`,
+`frozen_turbulent_viscosity`). The FD-Jacobian steady Newton stalls near a relative residual of
+1e-7 on these meshes and fails at p = 2, n = 8 (an implicit-solver issue for W5, not a
+coercivity one: raising \(\sigma_0\) to 20 did not help).
+
+The \(k,\omega\) equations keep a scalar SIPG penalty
+\(\sigma_0(p+1)^2\max(\Gamma_{k,\omega}/h_{\perp,L},\Gamma_{k,\omega}/h_{\perp,R})\) on the jumps of
+\(k,\omega\).
+
+History: the first implementation used the single scale \(\max(\mu_t,\kappa_t)=\kappa_t\) on the
+momentum and energy jumps (\(1/(\gamma-1)=2.5\times\) the energy diffusivity,
+\(\approx2.9\times\) the momentum one); measured with `examples/verification/sst_stability_study`
+(decaying-turbulence state, SSPRK3) that over-penalisation alone set the explicit limit
+(\(dt_{crit}\approx0.2\) of the viscous estimate). It was replaced by a per-equation diagonal
+scalar (\(\tfrac43\mu_t/\rho\) on \([\rho\boldsymbol u]\), \(\kappa_t(\gamma-1)/\rho\) on \([\rho E]\), max
+over the two sides), which still acted on the density/entropy direction whenever
+\(\boldsymbol u\neq0\) and was not the transpose partner of the \(G_t\)-weighted adjoint term; W3b
+replaced it by the \(G_t\)-weighted form above. The laminar four-state penalty is unchanged.
 
 `SSTCoupledSolver::max_stable_dt(state, cfl)` returns \(\mathrm{cfl}/\max_e r_e\) with
 \(r_e=(2p+1)(|\boldsymbol u|+c)/h+2\max(\sigma_0,1)(p+1)^4\nu_{max}/h^2
