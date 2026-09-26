@@ -8,6 +8,7 @@
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
 #include "dgfem/turbulence/sst_state_layout.hpp"
+#include "dgfem/weak_forms/body_force_source.hpp"
 #include "dgfem/weak_forms/numeric_floors.hpp"
 #include "dgfem/weak_forms/sipg_adjoint.hpp"
 
@@ -132,12 +133,12 @@ SSTCoupledResidualOperator::SSTCoupledResidualOperator(
     double gamma, double molecular_viscosity, double prandtl, double turbulent_prandtl,
     double penalty_prefactor, WallDistanceField wall_distance,
     SSTBoundaryProvider boundary_provider, double turbulent_flux_scale, double wall_distance_floor,
-    SSTOmegaVariable omega_variable, double omega_ref)
+    SSTOmegaVariable omega_variable, double omega_ref, double body_force_x)
     : gamma_(gamma), molecular_viscosity_(molecular_viscosity), prandtl_(prandtl),
       turbulent_prandtl_(turbulent_prandtl), penalty_prefactor_(penalty_prefactor),
       turbulent_flux_scale_(turbulent_flux_scale), wall_distance_(std::move(wall_distance)),
       boundary_provider_(std::move(boundary_provider)), wall_distance_floor_(wall_distance_floor),
-      omega_variable_(omega_variable), omega_ref_(omega_ref),
+      omega_variable_(omega_variable), omega_ref_(omega_ref), body_force_x_(body_force_x),
       laminar_form_(gamma, molecular_viscosity, prandtl, penalty_prefactor) {
     require_positive(gamma_ - 1.0, "gamma-1");
     require_positive(molecular_viscosity_, "molecular viscosity");
@@ -156,6 +157,9 @@ SSTCoupledResidualOperator::SSTCoupledResidualOperator(
         throw std::invalid_argument("SST wall-distance floor must be finite and positive");
     }
     require_positive(omega_ref_, "omega_ref");
+    if (!is_finite_strict(body_force_x_)) {
+        throw std::invalid_argument("SST body force must be finite");
+    }
 }
 
 double SSTCoupledResidualOperator::transported_omega(double omega) const {
@@ -530,6 +534,9 @@ DView2 SSTCoupledResidualOperator::volume_residual(int elem_id, const DView2& st
     add_first_four(residual, laminar_form_.volume_residual(elem_id, mean, elem_data, dg_space));
     add_first_four(residual,
                    laminar_form_.viscous_volume_residual(elem_id, mean, elem_data, dg_space));
+    if (body_force_x_ != 0.0) {
+        add_constant_body_force_source(residual, state, dg_space, elem_data, body_force_x_);
+    }
 
     const DView1& weights = dg_space->get_volume_quad()->weights;
     const DView2& phi = dg_space->get_volume_basis_values();

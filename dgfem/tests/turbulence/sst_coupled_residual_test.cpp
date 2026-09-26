@@ -74,11 +74,11 @@ SSTBoundaryProvider matching_turbulence_boundary() {
     };
 }
 
-std::shared_ptr<SSTCoupledResidualOperator> make_operator() {
+std::shared_ptr<SSTCoupledResidualOperator> make_operator(double body_force_x = 0.0) {
     return std::make_shared<SSTCoupledResidualOperator>(
         1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return 0.1; },
         matching_turbulence_boundary(), 1.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor,
-        SSTOmegaVariable::RHO_OMEGA);
+        SSTOmegaVariable::RHO_OMEGA, 1.0, body_force_x);
 }
 
 }  // namespace
@@ -105,6 +105,47 @@ TEST(SSTCoupledResidualTest, KeepsTheMeanResidualOnTheExistingFourStatePath) {
         for (int v = 0; v < 4; ++v) {
             EXPECT_NEAR(coupled(i, v), expected_volume(i, v) + expected_viscous(i, v), 1e-13);
         }
+    }
+}
+
+TEST(SSTCoupledResidualTest, BodyForceAddsMomentumAndItsWorkToTheMeanEquationsOnly) {
+    auto mesh = make_mesh();
+    auto state = constant_state(mesh);
+    const double rho = state(0, SSTStateLayout::DENSITY);
+    const double velocity_x = 0.3;
+    const double pressure = 1.2;
+    state(0, SSTStateLayout::MOMENTUM_X) = rho * velocity_x;
+    state(0, SSTStateLayout::MEAN_TOTAL_ENERGY) =
+        pressure / (1.4 - 1.0) + 0.5 * rho * velocity_x * velocity_x;
+
+    constexpr double force_x = 2.5;
+    const auto without_force =
+        make_operator()->volume_residual(0, state, mesh->get_element_data(0), mesh->get_dg_space());
+    const auto with_force = make_operator(force_x)->volume_residual(
+        0, state, mesh->get_element_data(0), mesh->get_dg_space());
+    const auto& weights = mesh->get_dg_space()->get_volume_quad()->weights;
+    const auto& phi = mesh->get_dg_space()->get_volume_basis_values();
+    const auto& element = mesh->get_element_data(0);
+    for (int i = 0; i < static_cast<int>(state.extent(0)); ++i) {
+        double mass_i = 0.0;
+        for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+            mass_i += weights[q] * std::abs(element.J_det_vol(q, 0)) * phi(q, i);
+        }
+        EXPECT_NEAR(with_force(i, SSTStateLayout::MOMENTUM_X) -
+                        without_force(i, SSTStateLayout::MOMENTUM_X),
+                    force_x * mass_i, 1e-12);
+        EXPECT_NEAR(with_force(i, SSTStateLayout::MEAN_TOTAL_ENERGY) -
+                        without_force(i, SSTStateLayout::MEAN_TOTAL_ENERGY),
+                    force_x * velocity_x * mass_i, 1e-12);
+        EXPECT_NEAR(with_force(i, SSTStateLayout::DENSITY) -
+                        without_force(i, SSTStateLayout::DENSITY),
+                    0.0, 1e-12);
+        EXPECT_NEAR(with_force(i, SSTStateLayout::DENSITY_K) -
+                        without_force(i, SSTStateLayout::DENSITY_K),
+                    0.0, 1e-12);
+        EXPECT_NEAR(with_force(i, SSTStateLayout::DENSITY_OMEGA) -
+                        without_force(i, SSTStateLayout::DENSITY_OMEGA),
+                    0.0, 1e-12);
     }
 }
 
