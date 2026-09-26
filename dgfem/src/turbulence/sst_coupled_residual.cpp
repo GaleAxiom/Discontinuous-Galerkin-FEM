@@ -554,8 +554,11 @@ DynVec SSTCoupledResidualOperator::source_jacobian_diag(int /*elem_id*/, const D
         const PointData point =
             evaluate_point(interpolate(state, phi, q), gradient(state, elem_data.dphi_dx_vol, q),
                            row2(elem_data.quad_points_vol, q));
+        // Only the pointwise destruction derivatives with frozen blending are represented:
+        // d(-beta* rho k omega)/d(rho k) = -beta* omega (the k equation uses the unblended
+        // beta*), and d(-beta rho omega^2)/d(rho omega) = -2 beta omega with the blended beta.
         jacobian[SSTStateLayout::DENSITY_K] = std::min(
-            jacobian[SSTStateLayout::DENSITY_K], -point.evaluation.coefficients.beta * point.omega);
+            jacobian[SSTStateLayout::DENSITY_K], -SSTFrozenMeanModel::beta_star() * point.omega);
         jacobian[SSTStateLayout::DENSITY_OMEGA] =
             std::min(jacobian[SSTStateLayout::DENSITY_OMEGA],
                      -2.0 * point.evaluation.coefficients.beta * point.omega);

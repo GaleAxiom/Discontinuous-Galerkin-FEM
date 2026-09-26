@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include <gmsh.h>
@@ -248,4 +249,50 @@ TEST(SSTCoupledResidualTest, RejectsAnInadmissibleReconstructedState) {
     EXPECT_THROW(static_cast<void>(op->volume_residual(0, state, mesh->get_element_data(0),
                                                        mesh->get_dg_space())),
                  std::invalid_argument);
+}
+
+// K1: the point-implicit diagonal represents ONLY the pointwise destruction derivatives
+//   d(-beta* rho k omega)/d(rho k)   = -beta* omega        (rho, rho*omega held fixed)
+//   d(-beta rho omega^2)/d(rho omega) = -2 beta omega      (rho, rho*k and F1 held fixed)
+// with the SST blending coefficients frozen; production and cross-diffusion stay explicit.
+// The state is chosen with F1 saturated at 1 (500 nu/(d^2 omega) = 25 -> tanh(25^4) = 1) so that a
+// finite difference through the full evaluator also freezes the blended beta, and beta_inner
+// (0.075) differs from beta* (0.09), so using the blended beta for k is detectable.
+TEST(SSTCoupledResidualTest, PointImplicitDiagonalMatchesFiniteDifferenceDestructionDerivative) {
+    auto mesh = make_mesh();
+    const double rho = 1.0;
+    const double k = 0.04;
+    const double omega = 2.0;
+    const double d = 0.1;
+    const DView2 state = constant_state(mesh, rho, k, omega);
+    auto op = make_operator();
+    const DynVec diag =
+        op->source_jacobian_diag(0, state, mesh->get_element_data(0), mesh->get_dg_space());
+
+    const auto destruction = [&](double rho_k, double rho_omega) {
+        SSTFrozenMeanState s;
+        s.density = rho;
+        s.turbulent_kinetic_energy = rho_k / rho;
+        s.specific_dissipation_rate = rho_omega / rho;
+        s.molecular_viscosity = 1.0e-3;
+        s.wall_distance = d;
+        const auto evaluation = SSTFrozenMeanModel{}.evaluate(s);
+        EXPECT_NEAR(evaluation.coefficients.F1, 1.0, 1e-14);
+        return std::pair<double, double>{evaluation.sources.destruction_k,
+                                         evaluation.sources.destruction_omega};
+    };
+    const double h = 1.0e-6;
+    const double fd_k = -(destruction(rho * k + h, rho * omega).first -
+                          destruction(rho * k - h, rho * omega).first) /
+                        (2.0 * h);
+    const double fd_omega = -(destruction(rho * k, rho * omega + h).second -
+                              destruction(rho * k, rho * omega - h).second) /
+                            (2.0 * h);
+
+    EXPECT_NEAR(fd_k, -SSTFrozenMeanModel::beta_star() * omega, 1e-8);
+    EXPECT_NEAR(diag[SSTStateLayout::DENSITY_K], fd_k, 1e-8);
+    EXPECT_NEAR(diag[SSTStateLayout::DENSITY_OMEGA], fd_omega, 1e-8);
+    for (int v = 0; v < 4; ++v) {
+        EXPECT_EQ(diag[v], 0.0);
+    }
 }
