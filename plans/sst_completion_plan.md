@@ -40,7 +40,7 @@ that turned out wrong are corrected below, and the changes are marked **[rev2]**
 | D4 | **Log-ω:** ρω̃ with ω̃ = ln ω, following Bassi et al. **[rev2]** Include Bassi's robustness pieces (see W4). Bassi used Wilcox k-ω, so the SST blending on top of log-ω is our own extension and gets its own test. |
 | D5 | No DNS runs. The channel is checked against an exact 1D reference of the *same* model, and against published Lee & Moser DNS data used as data only. |
 | D6 **[rev2]** | **Mesh-independent wall ω.** Define Δd₁ once, **proposal: Δd₁ = h⊥,wall/(p+1)**, or use a fixed physical ω_wall. The DG code and the 1D reference must use the same definition. Test: multiplying ω_wall by 10 changes cf by less than 0.5%. |
-| D7 **[rev2] OPEN — user to confirm** | **Negative-k policy.** Bassi's approach: use k̄ = max(k,0) in μt and in all sources, never reject the state, and report how often clipping happens. The current approach rejects states with k ≤ 0 through admissibility. **Recommendation: Bassi's approach** (clip only inside the closure, keep the conserved ρk untouched so conservation holds, count every activation). |
+| D7 **[rev2] DECIDED 2026-09-26: Bassi** | **Negative-k policy.** Bassi's approach: use k̄ = max(k,0) in μt and in all sources, never reject the state, and report how often clipping happens. The current approach rejects states with k ≤ 0 through admissibility. **Recommendation: Bassi's approach** (clip only inside the closure, keep the conserved ρk untouched so conservation holds, count every activation). |
 
 ## Waves
 The rules are the same as in Wave 1:
