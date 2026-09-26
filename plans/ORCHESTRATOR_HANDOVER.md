@@ -15,7 +15,7 @@ k-ω SST RANS model to a validated state:
 ## 2. Repo, branches and worktrees
 - Repo: `~/Documents/Uni/Discontinuous-Galerkin-FEM`. The CMake root is `dgfem/`.
 - Build: `build/` (Release, Makefiles, with Trilinos from `~/trilinos-install`). `ctest --test-dir build -j6`.
-- **Active branch `SA`** @ `7281199`. It is 24 commits ahead of `origin/SA` and **not pushed**. Pushing needs the user's explicit OK every time; they approved it once, earlier.
+- **Active branch `SA`** @ `96bd41c` or later. It is about 30 commits ahead of `origin/SA` and **not pushed**. Pushing needs the user's explicit OK every time; they approved it once, earlier.
   - The branch name is historical: Spalart-Allmaras was deleted in `952da26`, and `SA` now carries the SST work.
   - `main` has not moved since 2025-10. CI only triggers on `main`, and the CI Docker image lacks Trilinos, so CI is effectively dead.
 - Worktrees, each with its own `build/` (Ninja + ccache):
@@ -74,7 +74,11 @@ k-ω SST RANS model to a validated state:
 The full suite passed 491/491 on `SA` @ `7281199`.
 
 ## 5. In flight when this was written
-1. **Penalty and stability agent** (worktree `dgfem-wt-C-sst`, branch `fix/sst-penalty-stability`). It had committed `f21e057`, a dt_crit bisection harness, and `bd5c441`, per-equation turbulent penalty scales.
+0. **UPDATE:** the penalty/stability work is **merged** (`96bd41c`; 493/493 tests).
+   - dt_crit improved up to 2.54× at high μt.
+   - `max_stable_dt` is within 10% of the measured limit; use cfl ≤ 0.8.
+   - Next up: Wave 2 (worktree `dgfem-wt-A-transient`, branch `wave2/sipg`) and W3a (worktree `dgfem-wt-B-steady`, branch `w3a/tmr-alignment`), in parallel.
+1. **Penalty and stability agent (historical)** (worktree `dgfem-wt-C-sst`, branch `fix/sst-penalty-stability`). It had committed `f21e057`, a dt_crit bisection harness, and `bd5c441`, per-equation turbulent penalty scales.
    - **The finding it addresses:** in the decaying-turbulence case with k0=1 (μt=10μ), SSPRK3 goes unstable at dt=0.0025, about 10× below the laminar viscous-rate estimate.
    - **Suspected cause:** `sst_coupled_residual.cpp:214`, `penalty_scale = max(mu_t, kappa_t)`. κt ≈ 3.9 μt is applied to *every* equation, including momentum, and to ρE jumps rather than T.
    - **Also:** `SSTCoupledSolver` has no stable-dt estimate at all.
