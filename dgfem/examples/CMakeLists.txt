@@ -73,3 +73,5 @@ dgfem_add_example(sst_logomega_verification verification/sst_logomega_verificati
 # F1 -> 1 and F1 -> 0, SSPRK3 and point-implicit SSPRK3, temporal convergence. Usage:
 #   sst_decaying_turbulence [config.yaml] [out_dir]; plot with turbulence/plot_sst_decay.py.
 dgfem_add_example(sst_decaying_turbulence turbulence/sst_decaying_turbulence.cpp)
+# W6: body-forced periodic compressible SST channel, initialized from the 1D reference.
+dgfem_add_example(sst_channel turbulence/sst_channel.cpp)

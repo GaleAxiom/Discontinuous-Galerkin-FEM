@@ -71,7 +71,7 @@ public:
                                double turbulent_flux_scale = 1.0,
                                double wall_distance_floor = kDefaultWallDistanceFloor,
                                SSTOmegaVariable omega_variable = kDefaultSSTOmegaVariable,
-                               double omega_ref = 1.0);
+                               double omega_ref = 1.0, double body_force_x = 0.0);
 
     [[nodiscard]] int get_n_vars() const noexcept override { return 6; }
 
@@ -120,6 +120,8 @@ public:
     /** Meaning of column 5 and the log reference omega_ref (reported in every output). */
     [[nodiscard]] SSTOmegaVariable omega_variable() const noexcept { return omega_variable_; }
     [[nodiscard]] double omega_ref() const noexcept { return omega_ref_; }
+    /** Constant streamwise body force per unit volume; its work term is f_x u in energy. */
+    [[nodiscard]] double body_force_x() const noexcept { return body_force_x_; }
     /** Column-5 value of a physical omega: omega, or ln(omega/omega_ref). */
     [[nodiscard]] double transported_omega(double omega) const;
     /** Number of closure evaluations (volume and face points) at which the floor was applied. */
@@ -200,6 +202,7 @@ private:
     double wall_distance_floor_;
     SSTOmegaVariable omega_variable_;
     double omega_ref_;
+    double body_force_x_;
     std::shared_ptr<std::atomic<long>> wall_distance_floor_activations_ =
         std::make_shared<std::atomic<long>>(0);
     NavierStokesWeakFormulation laminar_form_;
