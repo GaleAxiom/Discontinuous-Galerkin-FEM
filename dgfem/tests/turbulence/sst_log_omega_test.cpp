@@ -301,6 +301,7 @@ TEST(SSTLogOmegaTest, T8RealizabilityLimiterKeepsTheModelStressPositive) {
     state(2, SSTStateLayout::MOMENTUM_X) = 0.2;
     DView2 copy("copy", state.extent(0), state.extent(1));
     Kokkos::deep_copy(copy, state);
+    op->prepare_residual({state}, *mesh);  // BR2 lifted gradient of Gamma |grad lw|^2 (O1)
     static_cast<void>(
         op->volume_residual(0, state, mesh->get_element_data(0), mesh->get_dg_space()));
     EXPECT_GT(op->model().activation_counts().omega_realizability_clipped, 0);
@@ -359,6 +360,7 @@ TEST(SSTLogOmegaTest, T6ZeroEddyViscosityMeanResidualIsBitIdenticalToLaminar) {
         six.push_back(state);
         four.push_back(mean);
     }
+    op->prepare_residual(six, *mesh);  // BR2 lifted gradient of Gamma |grad lw|^2 (O1)
     const auto expect_equal_mean = [](const DView2& sst, const DView2& a, const DView2& b) {
         for (int i = 0; i < static_cast<int>(sst.extent(0)); ++i) {
             for (int v = 0; v < 4; ++v) {
@@ -496,4 +498,40 @@ TEST(SSTLogOmegaTest, PointImplicitDiagonalMatchesFiniteDifferenceOfTheLogOmegaS
     EXPECT_EQ(op->source_jacobian_diag(0, negative, mesh->get_element_data(0),
                                        mesh->get_dg_space())[SSTStateLayout::DENSITY_K],
               0.0);
+}
+
+// O1/BR2 plumbing: the lifted gradient needs neighbour traces, so volume_residual on the log path
+// requires prepare_residual with the same state (DGResidualAssembler calls it) and throws
+// otherwise; for a field without trace jumps the lifting vanishes and the BR2 residual equals the
+// broken-gradient one.
+TEST(SSTLogOmegaTest, BR2LiftedGradientRequiresPrepareAndVanishesWithoutJumps) {
+    auto mesh = make_mesh(0.5, 2);
+    mesh->set_periodic_boundaries("Left", "Right");
+    mesh->set_periodic_boundaries("Bottom", "Top");
+    auto lifted = make_log_operator(0.1);
+    auto broken = make_log_operator(0.1);
+    broken->set_log_omega_gradient_source(SSTLogOmegaGradientSource::BROKEN);
+    ASSERT_EQ(lifted->log_omega_gradient_source(), SSTLogOmegaGradientSource::BR2_LIFTED);
+    std::vector<DView2> state;
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        state.push_back(constant_log_state(mesh, 1.0, 0.04, 2.0));
+    }
+    const auto space = mesh->get_dg_space();
+    EXPECT_THROW(
+        static_cast<void>(lifted->volume_residual(0, state[0], mesh->get_element_data(0), space)),
+        std::logic_error);
+    lifted->prepare_residual(state, *mesh);
+    const DView2 a = lifted->volume_residual(0, state[0], mesh->get_element_data(0), space);
+    const DView2 b = broken->volume_residual(0, state[0], mesh->get_element_data(0), space);
+    for (int i = 0; i < static_cast<int>(a.extent(0)); ++i) {
+        for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+            EXPECT_NEAR(a(i, v), b(i, v), 1e-14);
+        }
+    }
+    DView2 changed("changed", state[0].extent(0), state[0].extent(1));
+    Kokkos::deep_copy(changed, state[0]);
+    changed(1, SSTStateLayout::DENSITY_LOG_OMEGA) = 0.1;
+    EXPECT_THROW(
+        static_cast<void>(lifted->volume_residual(0, changed, mesh->get_element_data(0), space)),
+        std::logic_error);
 }

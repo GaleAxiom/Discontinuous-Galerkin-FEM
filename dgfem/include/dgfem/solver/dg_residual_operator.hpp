@@ -9,10 +9,12 @@
 
 #include <memory>
 #include <tuple>
+#include <vector>
 
 namespace dgfem {
 
 class BoundaryConditionEuler;
+class DGMesh;
 class DGSpace;
 
 /**
@@ -29,19 +31,28 @@ public:
 
     [[nodiscard]] virtual int get_n_vars() const noexcept = 0;
 
-    [[nodiscard]] virtual DView2 volume_residual(
-        int elem_id, const DView2& state, const ElementData& elem_data,
-        std::shared_ptr<DGSpace> dg_space) const = 0;
+    /**
+     * Optional pre-pass over the whole state, called by DGResidualAssembler::assemble before any
+     * element or face residual (for terms that need neighbour traces inside a volume integral,
+     * e.g. BR2-lifted gradients). The default does nothing.
+     */
+    virtual void prepare_residual(const std::vector<DView2>& /*state*/,
+                                  const DGMesh& /*mesh*/) const {}
 
-    [[nodiscard]] virtual std::tuple<DView2, DView2> interior_face_residual(
-        int elem_L, int elem_R, const DView2& state_L, const DView2& state_R,
-        const FaceData& face_data_L, const FaceData& face_data_R,
-        std::shared_ptr<DGSpace> dg_space, const IView1& permutation = IView1()) const = 0;
+    [[nodiscard]] virtual DView2 volume_residual(int elem_id, const DView2& state,
+                                                 const ElementData& elem_data,
+                                                 std::shared_ptr<DGSpace> dg_space) const = 0;
 
-    [[nodiscard]] virtual DView2 boundary_face_residual(
-        int elem_id, int face_id, const DView2& state, const FaceData& face_data,
-        std::shared_ptr<BoundaryConditionEuler> mean_boundary,
-        std::shared_ptr<DGSpace> dg_space) const = 0;
+    [[nodiscard]] virtual std::tuple<DView2, DView2>
+    interior_face_residual(int elem_L, int elem_R, const DView2& state_L, const DView2& state_R,
+                           const FaceData& face_data_L, const FaceData& face_data_R,
+                           std::shared_ptr<DGSpace> dg_space,
+                           const IView1& permutation = IView1()) const = 0;
+
+    [[nodiscard]] virtual DView2
+    boundary_face_residual(int elem_id, int face_id, const DView2& state, const FaceData& face_data,
+                           std::shared_ptr<BoundaryConditionEuler> mean_boundary,
+                           std::shared_ptr<DGSpace> dg_space) const = 0;
 };
 
 }  // namespace dgfem

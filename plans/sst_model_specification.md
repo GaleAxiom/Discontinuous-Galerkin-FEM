@@ -332,7 +332,11 @@ four-variable regression suite remains green.
 
 ## Log-omega formulation (W4)
 
-**Status: specification only (W4 step 1).** Nothing in this chapter is implemented yet. It
+**Status: implemented in W4 steps 2–5** (branch `w4/logomega-code`): `SSTOmegaVariable`, the
+log path of `SSTCoupledResidualOperator`, `SSTFrozenMeanModel::evaluate_log_omega`, tests T1–T8
+(`sst_log_omega_test.cpp`, `sst_log_omega_verification_test.cpp`, `sst_scalar_flux_consistency_test.cpp`,
+`sst_decaying_turbulence_test.cpp`). Implementation notes are marked **[W4]**; deviations forced by the
+implementation are marked **[W4 deviation]**. The chapter below is the approved specification. It
 replaces the \(\rho\omega\) unknown of the six-state coupled path by \(\rho\tilde\omega\) (decision
 D4). The frozen-mean path (`SSTFrozenMeanTransport`, `SSTFrozenMeanSolver`) and the 1D reference
 (`tools/sst_channel_1d.py`, which already iterates on \(\ln\omega\)) are not affected. Items the
@@ -428,7 +432,20 @@ Consequences:
   losing one order is possible. The W4 MMS and near-wall tests (L9) must measure it.
 - Under-resolution: where \(\tilde\omega\) jumps strongly across a face (first wall element), the
   broken gradient sees none of the jump, so the term is under-estimated there.
-- **[OPEN] O1:** if L9 shows sub-optimal rates, switch to the lifted gradient
+- **[W4] O1 resolved by measurement: BR2.** With the broken gradient the T4 near-wall test lost an
+  order at p = 2 (L2(ω̃) rates 2.17, 2.15, 2.01 on N = 16, 32, 64; p = 1 and p = 3 were near p+1,
+  the ρω path gave 2.84), as expected of an adjoint-inconsistent first-order term
+  (the linearisation of \(\Gamma|\nabla\tilde\omega|^2\) is \(2\Gamma\nabla\tilde\omega\cdot\nabla\delta\)). With the globally lifted gradient
+  \(\nabla_h\tilde\omega+\sum_f r_f\), \(\int_K r_f\cdot\tau=-\int_f(\tilde\omega_K-\hat{\tilde\omega})\tau\cdot n_K\),
+  \(\hat{\tilde\omega}\) the trace average on interior faces and the Dirichlet datum on Dirichlet boundary
+  faces (no lifting on flux faces), the rates are 2.35, 2.66, 2.83 (p = 1, 3 unchanged). BR2 is the
+  default (`SSTLogOmegaGradientSource::BR2_LIFTED`); it is used **only** in
+  \(G_{\tilde\omega}\), every other term keeps the broken gradient. Because a volume integral now needs
+  neighbour traces, **[W4 deviation]** (a file outside the L10 list, forced by BR2)
+  `DGResidualOperator` gained a `prepare_residual(state, mesh)` pre-pass (called by
+  `DGResidualAssembler::assemble`; the operator throws if `volume_residual` is called for a state
+  that was not prepared). Test `O1BrokenGradientLosesAnOrderAtP2AndBR2RecoversIt`.
+- (Original text) **[OPEN] O1:** if L9 shows sub-optimal rates, switch to the lifted gradient
   \(\nabla_h\tilde\omega+\sum_f r_f([\tilde\omega])\) (Bassi–Rebay BR2). I could not confirm from
   the abstract-level sources available here which gradient Bassi et al. (2005) use in the
   \(k\)–\(\omega\) sources. Check the paper before choosing.
@@ -658,7 +675,10 @@ The other terms are left out:
 - The \(\rho\omega\)-path `local_stability_rate` source term \(\max(\beta^*\omega,2\beta\omega)\)
   becomes \(\max(\beta^*\omega_r,\beta\omega_r)\).
 
-**Finite-difference test** (replaces `PointImplicitDiagonalMatchesFiniteDifferenceDestructionDerivative`):
+**[W4]** Per O6/O7 the log path uses the exact derivatives, including \(\mathbb 1[k>0]\) in the
+\(\rho k\) row (a zero entry for \(k\le0\)); the ρω path keeps its unconditional \(-\beta^*\omega\).
+
+**Finite-difference test** (on the log path it is `PointImplicitDiagonalMatchesFiniteDifferenceOfTheLogOmegaSources`; the ρω test is kept):
 1. Take a constant state with \(\rho=1\), \(k=0.04\), \(\omega=2\) and \(d=0.1\), so that \(F_1=1\) to
    \(10^{-14}\), as asserted today.
 2. Perturb \(\rho\tilde\omega\) by \(\pm h\), \(h=10^{-6}\), in the closure, and take the central
@@ -678,7 +698,7 @@ The other terms are left out:
 | T2 | Evaluator identity at random admissible points (realizability OFF). | \(\omega(P_{\tilde\omega}-D_{\tilde\omega}+C_{\tilde\omega})=P_\omega-D_\omega+D_{\omega k}\), and \(\mu_t,F_1,F_2,C_{D,k\omega},P_k,D_k\) identical to the ρω evaluator, rel. 1e-13 |
 | T3 | Equivalence with the ρω path (kept behind the flag). Smooth frozen or coupled case both can run (e.g. MMS mean flow with smooth positive k, ω; no wall), same mesh, p, dt, for a fixed number of steps. | \(\|\omega_{log}-\omega_{\rho\omega}\|\) decreases at \(\ge p+1\) under h-refinement (the continuous problems are identical), and each path converges to the MMS solution at its rate |
 | T4 | Near-wall 1D exact solution. \(\boldsymbol u=0\), \(k\equiv0\) (so \(\mu_t=0\) and **\(F_1=0\), \(\beta=\beta_2\)**, see L5), Dirichlet \(\tilde\omega_w\) at \(y=0\), exact Dirichlet at \(y=Y\). Exact: \(\omega=6\nu/(\beta_2(y+y_0)^2)\) with \(y_0=\sqrt{6\nu/(\beta_2\omega_w)}\). The \(F_1=1\), \(\beta_1\) version (which is what D6's \(\Delta d_1/\sqrt{10}\) refers to) needs \(k=0^+\), or a test hook that forces \(F_1\). **[OPEN] O8.** | steady residual \(\to0\); \(L^2(\tilde\omega)\) rate on a coarse graded mesh, reported for \(h_1>y_0\) and \(h_1<y_0\); \(p+1\) expected only in the latter |
-| T5 | SST blending on log-ω: a 1D profile through a boundary-layer edge / shear layer, with \(k\), \(\omega\), \(d\) given analytically. | \(F_1\) goes monotonically 1 → 0; values equal the ρω evaluator (T2) pointwise; \(C_{D,k\omega}\) floor activation matches |
+| T5 | SST blending on log-ω: a 1D profile through a boundary-layer edge / shear layer, with \(k\), \(\omega\), \(d\) given analytically. | \(F_1\) goes monotonically 1 → 0; values equal the ρω evaluator (T2) pointwise; \(C_{D,k\omega}\) floor activation matches. **[W4]** Implemented on a shear layer where \(k\) and \(\omega\) both fall (so the \(C_{D,k\omega}\) branch of arg₁ is active in the layer); there \(F_1\) is monotone to 1e-6: below \(F_1\approx10^{-5}\) the \(C_{D,k\omega}\) branch wiggles by 5e-7, which is model behaviour, identical in both evaluators. |
 | T6 | Zero-μt limit: \(k\equiv0\). | \(\mu_t=0\) exactly; mean residual bit-identical to the laminar four-state residual; the ρω̃ equation reduces to the scalar \(\tilde\omega\) problem with \(\Gamma=\mu\) |
 | T7 | Constant state conservation / free-stream preservation: uniform \(\rho,\boldsymbol u,k,\tilde\omega\) on a periodic and on a far-field mesh. | residual 0 to round-off (as `ConservesInteriorTurbulenceFluxForAConstantState`) |
 | T8 | Realizability: a shear state with \(\omega<3\lambda_{max}\). | counter increments; \(R_{ij}\) eigenvalues \(\ge0\) with \(\omega_r\); conserved state unchanged |

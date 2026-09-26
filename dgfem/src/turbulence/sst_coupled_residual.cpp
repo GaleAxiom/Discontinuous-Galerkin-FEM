@@ -5,6 +5,7 @@
 
 #include "dgfem/turbulence/sst_coupled_residual.hpp"
 
+#include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
 #include "dgfem/turbulence/sst_state_layout.hpp"
 #include "dgfem/weak_forms/numeric_floors.hpp"
@@ -185,7 +186,7 @@ double SSTCoupledResidualOperator::floored_wall_distance(const Vec2& x) const {
 
 SSTCoupledResidualOperator::PointData
 SSTCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn& gradient,
-                                           const Vec2& x) const {
+                                           const Vec2& x, const Vec2* lifted_grad_phi5) const {
     if (state.size() != kSSTVariables || gradient.size() != kSSTVariables) {
         throw std::invalid_argument(
             "SST coupled point data requires a six-state and six gradients");
@@ -241,6 +242,15 @@ SSTCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn& 
         result.omega_r = log_evaluation.omega_r;
         result.realizability_clipped = log_evaluation.realizability_clipped;
         result.source_phi5 = log_evaluation.sources.total();
+        if (lifted_grad_phi5 != nullptr) {
+            // O1 (BR2): Gamma_omega |grad lw|^2 with the lifted gradient; the other terms keep
+            // the broken gradient (spec L2/L3).
+            const auto& sources = log_evaluation.sources;
+            result.source_phi5 = sources.production - sources.destruction +
+                                 sources.cross_diffusion +
+                                 result.evaluation.coefficients.diffusion_omega *
+                                     dot(*lifted_grad_phi5, *lifted_grad_phi5);
+        }
         return result;
     }
 
@@ -370,6 +380,145 @@ SSTTurbulenceBoundaryData SSTCoupledResidualOperator::boundary_data(int elem_id,
     return data;
 }
 
+bool SSTCoupledResidualOperator::uses_lifted_gradient() const noexcept {
+    return omega_variable_ == SSTOmegaVariable::RHO_LOG_OMEGA &&
+           gradient_source_ == SSTLogOmegaGradientSource::BR2_LIFTED;
+}
+
+void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& state,
+                                                  const DGMesh& mesh) const {
+    if (!uses_lifted_gradient()) {
+        lift_.clear();
+        return;
+    }
+    const auto space = mesh.get_dg_space();
+    const int n_elem = mesh.get_n_elements();
+    const int n_basis = space->get_basis()->get_n_basis();
+    if (static_cast<int>(state.size()) != n_elem) {
+        throw std::invalid_argument("SST prepare_residual: state element count mismatch");
+    }
+    // Element mass inverses (the mesh is fixed; rebuilt when the element count changes).
+    if (static_cast<int>(mass_inverse_.size()) != n_elem) {
+        mass_inverse_.assign(n_elem, DView2());
+        const DView1& weights = space->get_volume_quad()->weights;
+        const DView2& phi = space->get_volume_basis_values();
+        for (int e = 0; e < n_elem; ++e) {
+            const auto& elem = mesh.get_element_data(e);
+            std::vector<double> a(static_cast<size_t>(n_basis * n_basis), 0.0);
+            for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+                const double w = weights[q] * std::abs(elem.J_det_vol(q, 0));
+                for (int i = 0; i < n_basis; ++i) {
+                    for (int j = 0; j < n_basis; ++j) {
+                        a[i * n_basis + j] += w * phi(q, i) * phi(q, j);
+                    }
+                }
+            }
+            // Gauss-Jordan inverse of the SPD element mass matrix.
+            std::vector<double> inv(static_cast<size_t>(n_basis * n_basis), 0.0);
+            for (int i = 0; i < n_basis; ++i) {
+                inv[i * n_basis + i] = 1.0;
+            }
+            for (int c = 0; c < n_basis; ++c) {
+                const double pivot = a[c * n_basis + c];
+                for (int k = 0; k < n_basis; ++k) {
+                    a[c * n_basis + k] /= pivot;
+                    inv[c * n_basis + k] /= pivot;
+                }
+                for (int r = 0; r < n_basis; ++r) {
+                    if (r == c) {
+                        continue;
+                    }
+                    const double factor = a[r * n_basis + c];
+                    for (int k = 0; k < n_basis; ++k) {
+                        a[r * n_basis + k] -= factor * a[c * n_basis + k];
+                        inv[r * n_basis + k] -= factor * inv[c * n_basis + k];
+                    }
+                }
+            }
+            DView2 m("sst_lift_mass_inverse", n_basis, n_basis);
+            for (int i = 0; i < n_basis; ++i) {
+                for (int j = 0; j < n_basis; ++j) {
+                    m(i, j) = inv[i * n_basis + j];
+                }
+            }
+            mass_inverse_[e] = m;
+        }
+    }
+
+    // Right-hand sides b_i^d = -sum_f int_f (lw_K - lw_hat) phi_i n_K,d with lw_hat the SIPG
+    // trace average on interior faces and the Dirichlet datum on Dirichlet boundary faces.
+    std::vector<DView2> rhs(n_elem);
+    for (int e = 0; e < n_elem; ++e) {
+        rhs[e] = DView2("sst_lift_rhs", n_basis, 2);
+        Kokkos::deep_copy(rhs[e], 0.0);
+    }
+    const DView1& face_weights = space->get_face_quad()->weights;
+    const auto log_omega_at = [](const DView2& coefficients, const DView2& phi, int q) {
+        const int nb = static_cast<int>(coefficients.extent(0));
+        double rho = 0.0;
+        double rho_lw = 0.0;
+        for (int i = 0; i < nb; ++i) {
+            rho += phi(q, i) * coefficients(i, SSTStateLayout::DENSITY);
+            rho_lw += phi(q, i) * coefficients(i, SSTStateLayout::DENSITY_LOG_OMEGA);
+        }
+        return rho_lw / rho;
+    };
+    const auto add_face = [&](int elem, const FaceData& fd, int q, double jump_to_hat,
+                              double weight) {
+        const Vec2 normal = to_vec2(fd.normal);
+        for (int i = 0; i < n_basis; ++i) {
+            const double value = -weight * jump_to_hat * fd.phi(q, i);
+            rhs[elem](i, 0) += value * normal[0];
+            rhs[elem](i, 1) += value * normal[1];
+        }
+    };
+    for (const auto& face : mesh.get_interior_faces()) {
+        const FaceData& fL = mesh.get_element_face_data(face.elem_L, face.face_L);
+        const FaceData& fR = mesh.get_element_face_data(face.elem_R, face.face_R);
+        const double length = scalar_of(fL.length);
+        for (int q = 0; q < static_cast<int>(face_weights.extent(0)); ++q) {
+            const int q_R = face.permutation.extent(0) > 0 ? face.permutation(q) : q;
+            const double lw_L = log_omega_at(state[face.elem_L], fL.phi, q);
+            const double lw_R = log_omega_at(state[face.elem_R], fR.phi, q_R);
+            const double weight = face_weights[q] * length * 0.5;
+            add_face(face.elem_L, fL, q, 0.5 * (lw_L - lw_R), weight);
+            add_face(face.elem_R, fR, q_R, 0.5 * (lw_R - lw_L), weight);
+        }
+    }
+    for (const auto& [elem_id, face_id] : mesh.get_boundary_faces()) {
+        const SSTTurbulenceBoundaryData data = boundary_data(elem_id, face_id);
+        if (data.omega_diffusion_type != ScalarDiffusionBoundaryType::DIRICHLET) {
+            continue;  // flux data: the trace is the interior one, no lifting
+        }
+        const FaceData& fd = mesh.get_element_face_data(elem_id, face_id);
+        const double length = scalar_of(fd.length);
+        for (int q = 0; q < static_cast<int>(face_weights.extent(0)); ++q) {
+            const Vec2 x = row2(fd.quad_points, q);
+            const double lw = log_omega_at(state[elem_id], fd.phi, q);
+            const double lw_b = transported_omega(data.evaluate_omega(x));
+            add_face(elem_id, fd, q, lw - lw_b, face_weights[q] * length * 0.5);
+        }
+    }
+    lift_.assign(n_elem, LiftCache{});
+    for (int e = 0; e < n_elem; ++e) {
+        LiftCache cache;
+        cache.lift = DView2("sst_lift", n_basis, 2);
+        cache.snapshot = DView2("sst_lift_snapshot", n_basis, 2);
+        for (int i = 0; i < n_basis; ++i) {
+            for (int d = 0; d < 2; ++d) {
+                double value = 0.0;
+                for (int j = 0; j < n_basis; ++j) {
+                    value += mass_inverse_[e](i, j) * rhs[e](j, d);
+                }
+                cache.lift(i, d) = value;
+            }
+            cache.snapshot(i, 0) = state[e](i, SSTStateLayout::DENSITY);
+            cache.snapshot(i, 1) = state[e](i, SSTStateLayout::DENSITY_LOG_OMEGA);
+        }
+        lift_[e] = cache;
+    }
+}
+
 DView2 SSTCoupledResidualOperator::volume_residual(int elem_id, const DView2& state,
                                                    const ElementData& elem_data,
                                                    std::shared_ptr<DGSpace> dg_space) const {
@@ -384,11 +533,41 @@ DView2 SSTCoupledResidualOperator::volume_residual(int elem_id, const DView2& st
 
     const DView1& weights = dg_space->get_volume_quad()->weights;
     const DView2& phi = dg_space->get_volume_basis_values();
+    const bool lifted = uses_lifted_gradient();
+    const DView2* lift = nullptr;
+    if (lifted) {
+        if (elem_id < 0 || elem_id >= static_cast<int>(lift_.size()) ||
+            lift_[elem_id].lift.extent(0) != static_cast<size_t>(n_basis)) {
+            throw std::logic_error(
+                "SST log-omega BR2 gradient: call prepare_residual(state, mesh) before "
+                "volume_residual (DGResidualAssembler::assemble does)");
+        }
+        const DView2& snapshot = lift_[elem_id].snapshot;
+        for (int i = 0; i < n_basis; ++i) {
+            if (snapshot(i, 0) != state(i, SSTStateLayout::DENSITY) ||
+                snapshot(i, 1) != state(i, SSTStateLayout::DENSITY_LOG_OMEGA)) {
+                throw std::logic_error(
+                    "SST log-omega BR2 gradient: prepare_residual was called with another state");
+            }
+        }
+        lift = &lift_[elem_id].lift;
+    }
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
         const Vec2 x = row2(elem_data.quad_points_vol, q);
         const DynVec state_q = interpolate(state, phi, q);
         const GradUDyn gradient_q = gradient(state, elem_data.dphi_dx_vol, q);
-        const PointData point = evaluate_point(state_q, gradient_q, x);
+        Vec2 lifted_grad{0.0, 0.0};
+        if (lift != nullptr) {
+            const double rho_q = state_q[SSTStateLayout::DENSITY];
+            lifted_grad = (1.0 / rho_q) * (gradient_q[SSTStateLayout::DENSITY_LOG_OMEGA] -
+                                           (state_q[SSTStateLayout::DENSITY_LOG_OMEGA] / rho_q) *
+                                               gradient_q[SSTStateLayout::DENSITY]);
+            for (int i = 0; i < n_basis; ++i) {
+                lifted_grad += phi(q, i) * Vec2{(*lift)(i, 0), (*lift)(i, 1)};
+            }
+        }
+        const PointData point =
+            evaluate_point(state_q, gradient_q, x, lift != nullptr ? &lifted_grad : nullptr);
         const TurbulentFlux turbulent = turbulent_flux(point);
         const double weight = weights[q] * std::abs(elem_data.J_det_vol(q, 0));
         for (int i = 0; i < n_basis; ++i) {

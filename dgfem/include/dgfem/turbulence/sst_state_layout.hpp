@@ -15,6 +15,12 @@ namespace dgfem {
  */
 enum class SSTOmegaVariable { RHO_OMEGA, RHO_LOG_OMEGA };
 
+/**
+ * Default column-5 variable of the coupled SST path (SSTCoupledResidualOperator and the
+ * verification cases). RHO_OMEGA until the W4 checks T2/T3 pass (spec L10).
+ */
+inline constexpr SSTOmegaVariable kDefaultSSTOmegaVariable = SSTOmegaVariable::RHO_OMEGA;
+
 /** Name reported in outputs: "rho*omega" or "rho*ln(omega/omega_ref)". */
 [[nodiscard]] constexpr const char* sst_omega_variable_name(SSTOmegaVariable variable) noexcept {
     return variable == SSTOmegaVariable::RHO_LOG_OMEGA ? "rho*ln(omega/omega_ref)" : "rho*omega";

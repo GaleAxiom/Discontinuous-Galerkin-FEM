@@ -18,6 +18,14 @@
 namespace dgfem {
 
 /**
+ * Gradient used in the log-omega source Gamma_omega |grad log_omega|^2 (spec L2, decision O1):
+ * the broken element gradient, or the BR2 globally lifted gradient grad_h lw + sum_f r_f([lw])
+ * with r_f from the SIPG trace average (Dirichlet data on boundary faces, none on flux faces).
+ * The lifted form needs neighbour traces, so it is computed in prepare_residual().
+ */
+enum class SSTLogOmegaGradientSource { BROKEN, BR2_LIFTED };
+
+/**
  * @brief U6 residual operator that keeps the existing four-state path independent.
  *
  * This coupled operator assembles the laminar mean-flow residual (NavierStokesWeakFormulation)
@@ -62,10 +70,26 @@ public:
                                SSTBoundaryProvider boundary_provider = {},
                                double turbulent_flux_scale = 1.0,
                                double wall_distance_floor = kDefaultWallDistanceFloor,
-                               SSTOmegaVariable omega_variable = SSTOmegaVariable::RHO_OMEGA,
+                               SSTOmegaVariable omega_variable = kDefaultSSTOmegaVariable,
                                double omega_ref = 1.0);
 
     [[nodiscard]] int get_n_vars() const noexcept override { return 6; }
+
+    /**
+     * Log path with BR2_LIFTED: computes the per-element lifting of the log_omega trace jumps for
+     * the Gamma_omega |grad log_omega|^2 source (DGResidualAssembler calls this before every
+     * assembly). volume_residual then requires a prepared, matching state and throws otherwise.
+     * No-op on the rho*omega path and for BROKEN.
+     */
+    void prepare_residual(const std::vector<DView2>& state, const DGMesh& mesh) const override;
+
+    [[nodiscard]] SSTLogOmegaGradientSource log_omega_gradient_source() const noexcept {
+        return gradient_source_;
+    }
+    void set_log_omega_gradient_source(SSTLogOmegaGradientSource source) {
+        gradient_source_ = source;
+        lift_.clear();
+    }
 
     /** Closure used for mu_t and the sources (W3a: SST or SST-Vm production form, D1). */
     [[nodiscard]] const SSTFrozenMeanModel& model() const noexcept { return model_; }
@@ -144,8 +168,12 @@ private:
     struct PointData;
     struct TurbulentFlux;
 
+    /** lifted_grad_phi5 (log path only): gradient used in Gamma_omega |grad lw|^2 instead of the
+     *  broken one (BR2_LIFTED, volume points). */
     [[nodiscard]] PointData evaluate_point(const DynVec& state, const GradUDyn& gradient,
-                                           const Vec2& x) const;
+                                           const Vec2& x,
+                                           const Vec2* lifted_grad_phi5 = nullptr) const;
+    [[nodiscard]] bool uses_lifted_gradient() const noexcept;
     [[nodiscard]] double floored_wall_distance(const Vec2& x) const;
     [[nodiscard]] TurbulentFlux turbulent_flux(const PointData& point) const;
     /** Turbulent stress/heat flux with mu_t frozen at `point` and the given mean-flow velocity
@@ -176,6 +204,15 @@ private:
         std::make_shared<std::atomic<long>>(0);
     NavierStokesWeakFormulation laminar_form_;
     SSTFrozenMeanModel model_;
+    SSTLogOmegaGradientSource gradient_source_ = SSTLogOmegaGradientSource::BR2_LIFTED;
+    /// prepare_residual cache: per element the lifting coefficients (n_basis x 2) and the
+    /// (rho, rho lw) coefficients they were computed from (n_basis x 2), and mass inverses.
+    struct LiftCache {
+        DView2 lift;
+        DView2 snapshot;
+    };
+    mutable std::vector<LiftCache> lift_;
+    mutable std::vector<DView2> mass_inverse_;
 };
 
 }  // namespace dgfem
