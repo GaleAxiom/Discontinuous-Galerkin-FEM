@@ -1,5 +1,10 @@
 # Baseline SST model specification
 
+**Model variant: TMR "SST" (Menter 1994), exact.** Production form: `SST` (default,
+\(P=\tau_{ij}\partial u_i/\partial x_j\)) or `SST-Vm` (\(P=\mu_t\Omega^2\)), selected by
+`SSTProductionForm` (decision D1); the variant name is `SSTFrozenMeanModel::variant_name()` and
+every SST output file reports it. Reference: NASA TMR, https://tmbwg.github.io/turbmodels/sst.html.
+
 This document closes the model-definition gate for the first frozen-mean SST
 prototype. It deliberately fixes one model variant before any `k`/`omega` source
 implementation is added. The existing four-variable Euler/Navier--Stokes path is
@@ -18,9 +23,12 @@ conservative transport form, with these exclusions:
 - source terms evaluated explicitly at first, with point-implicit treatment deferred
   to the robustness gate.
 
-The selected baseline follows the NASA Turbulence Modeling Resource presentation of
-the Menter SST model and the 2003 SST coefficient set. The original 1994 variant and
-later corrections are comparison models, not implicit defaults.
+The selected baseline is the NASA Turbulence Modeling Resource "SST" model, i.e. the
+original Menter (1994) formulation: computed \(\gamma_{1,2}\), vorticity \(\Omega\) in the
+eddy-viscosity limiter, and the \(20\beta^*\) production limiter in the k equation only. The
+SST-2003 coefficient set (rounded \(\gamma\), \(10\beta^*\) limiter also applied to
+\(\omega\), strain in \(\mu_t\)) and later corrections are comparison models, not defaults.
+The `SST-Vm` production form (below) is the variant used by the TMR flat-plate reference data.
 
 ## State and energy convention
 
@@ -85,15 +93,22 @@ applied **in the k equation only**. The \(\omega\) production \(P_\omega=\gamma\
 uses the **unlimited** \(P\). (The SST-2003 form, \(10\beta^*\) with the limited \(P\) also
 fed into \(\omega\), is a different variant and is not used.)
 
-where the frozen-mean evaluator supplies the selected stress-production convention.
-For the initial incompressible verification cases,
+The raw production \(P\) depends on the production form (decision D1):
 
-\[
-P_k^{\rm raw}=2\mu_t S_{ij}S_{ij}.
-\]
+| form | name | \(P\) |
+|---|---|---|
+| `SSTProductionForm::STRESS` (default) | SST | \(\tau_{ij}\partial u_i/\partial x_j = 2\mu_t S_{ij}S_{ij}-\tfrac23\mu_t(\nabla\cdot\boldsymbol u)^2-\tfrac23\rho k\,\nabla\cdot\boldsymbol u\) |
+| `SSTProductionForm::VORTICITY` | SST-Vm | \(\mu_t\Omega^2\) |
 
-The compressible stress/pressure-dilatation extension is explicitly out of scope for
-the first frozen-mean gate.
+with \(\tau_{ij}=\mu_t(2S_{ij}-\tfrac23\nabla\cdot\boldsymbol u\,\delta_{ij})-\tfrac23\rho k\delta_{ij}\).
+The SST form keeps both \(\tfrac23\) terms (so the model is "SST", not "SSTm"); decision D2
+drops \(-\tfrac23\rho k\delta_{ij}\) only from the mean momentum and energy equations. In pure
+2D shear (\(S_{ij}S_{ij}=\Omega^2/2\), \(\nabla\cdot\boldsymbol u=0\)) the two forms coincide.
+
+Evaluator inputs: `strain_rate` is \(\sqrt{S_{ij}S_{ij}}\) (TMR's \(S=\sqrt{2S_{ij}S_{ij}}\) is
+\(\sqrt2\) times it), `vorticity` is \(\Omega=\sqrt{2W_{ij}W_{ij}}=|\partial_x v-\partial_y u|\), and
+`velocity_divergence` is \(\nabla\cdot\boldsymbol u\). The coupled residual builds all three
+from the broken (element-local) primitive velocity gradient.
 
 ## Blending and eddy viscosity
 

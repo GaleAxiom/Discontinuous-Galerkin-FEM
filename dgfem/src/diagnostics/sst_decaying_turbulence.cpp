@@ -198,6 +198,7 @@ SSTDecaySample SSTDecayingTurbulenceCase::sample(const SSTCoupledSolver::State& 
                 std::max(0.0, grad_u[0] * grad_u[0] + grad_v[1] * grad_v[1] +
                                   0.5 * (grad_u[1] + grad_v[0]) * (grad_u[1] + grad_v[0])));
             model_state.vorticity = std::abs(grad_v[0] - grad_u[1]);
+            model_state.velocity_divergence = grad_u[0] + grad_v[1];
             model_state.grad_turbulent_kinetic_energy = grad_k;
             model_state.grad_specific_dissipation_rate = grad_omega;
             point.evaluation = model.evaluate(model_state);

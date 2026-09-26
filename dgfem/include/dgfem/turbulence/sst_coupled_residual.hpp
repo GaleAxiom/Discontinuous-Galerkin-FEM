@@ -54,6 +54,10 @@ public:
 
     [[nodiscard]] int get_n_vars() const noexcept override { return 6; }
 
+    /** Closure used for mu_t and the sources (W3a: SST or SST-Vm production form, D1). */
+    [[nodiscard]] const SSTFrozenMeanModel& model() const noexcept { return model_; }
+    void set_model(const SSTFrozenMeanModel& model) { model_ = model; }
+
     [[nodiscard]] DView2 volume_residual(int elem_id, const DView2& state,
                                          const ElementData& elem_data,
                                          std::shared_ptr<DGSpace> dg_space) const override;

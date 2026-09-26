@@ -36,9 +36,9 @@ void copy_column(DView1& destination, const DView2& source, int column_index) {
 SSTFrozenMeanSolver::SSTFrozenMeanSolver(std::shared_ptr<DGMesh> mesh,
                                          SSTFrozenMeanTransport::MeanField mean_field,
                                          BoundaryProvider boundary_provider,
-                                         double penalty_prefactor)
-    : mesh_(std::move(mesh)), transport_(penalty_prefactor), mean_field_(std::move(mean_field)),
-      boundary_provider_(std::move(boundary_provider)) {
+                                         double penalty_prefactor, SSTFrozenMeanModel model)
+    : mesh_(std::move(mesh)), transport_(penalty_prefactor, model),
+      mean_field_(std::move(mean_field)), boundary_provider_(std::move(boundary_provider)) {
     if (!mesh_ || !mesh_->get_dg_space() || !mean_field_) {
         throw std::invalid_argument("SST frozen-mean solver requires a mesh and mean field");
     }
@@ -171,9 +171,10 @@ std::vector<DynVec> SSTFrozenMeanSolver::source_jacobian_diag(const State& state
             model_state.wall_distance = fields.wall_distance;
             model_state.strain_rate = fields.strain_rate;
             model_state.vorticity = fields.vorticity;
+            model_state.velocity_divergence = fields.velocity_divergence;
             model_state.grad_turbulent_kinetic_energy = grad_k;
             model_state.grad_specific_dissipation_rate = grad_omega;
-            const auto evaluation = SSTFrozenMeanModel{}.evaluate(model_state);
+            const auto evaluation = transport_.model().evaluate(model_state);
             // Only pointwise destruction is represented here. Production and cross-diffusion are
             // left explicit because their Jacobians are state/gradient coupled rather than
             // diagonal. Taking the strongest local rate gives a conservative element estimate.

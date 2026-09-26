@@ -15,8 +15,8 @@
 
 namespace dgfem {
 
-SSTFrozenMeanTransport::SSTFrozenMeanTransport(double penalty_prefactor)
-    : penalty_prefactor_(penalty_prefactor) {
+SSTFrozenMeanTransport::SSTFrozenMeanTransport(double penalty_prefactor, SSTFrozenMeanModel model)
+    : model_(model), penalty_prefactor_(penalty_prefactor) {
     if (!is_finite_strict(penalty_prefactor_) || penalty_prefactor_ <= 0.0) {
         throw std::invalid_argument("SST SIPG penalty prefactor must be positive");
     }
@@ -67,6 +67,7 @@ SSTFrozenMeanVolumeResidual SSTFrozenMeanTransport::compute_volume_residual(
         model_state.wall_distance = fields.wall_distance;
         model_state.strain_rate = fields.strain_rate;
         model_state.vorticity = fields.vorticity;
+        model_state.velocity_divergence = fields.velocity_divergence;
         model_state.grad_turbulent_kinetic_energy = grad_k;
         model_state.grad_specific_dissipation_rate = grad_omega;
         const SSTFrozenMeanEvaluation evaluation = model_.evaluate(model_state);
@@ -189,6 +190,7 @@ SSTFrozenMeanFaceResidual SSTFrozenMeanTransport::compute_interior_face_residual
         state_L.wall_distance = fields_L.wall_distance;
         state_L.strain_rate = fields_L.strain_rate;
         state_L.vorticity = fields_L.vorticity;
+        state_L.velocity_divergence = fields_L.velocity_divergence;
         state_L.grad_turbulent_kinetic_energy = grad_k_L;
         state_L.grad_specific_dissipation_rate = grad_omega_L;
         SSTFrozenMeanState state_R = state_L;
@@ -199,6 +201,7 @@ SSTFrozenMeanFaceResidual SSTFrozenMeanTransport::compute_interior_face_residual
         state_R.wall_distance = fields_R.wall_distance;
         state_R.strain_rate = fields_R.strain_rate;
         state_R.vorticity = fields_R.vorticity;
+        state_R.velocity_divergence = fields_R.velocity_divergence;
         state_R.grad_turbulent_kinetic_energy = grad_k_R;
         state_R.grad_specific_dissipation_rate = grad_omega_R;
         const auto evaluation_L = model_.evaluate(state_L);
@@ -278,8 +281,7 @@ SSTFrozenMeanBoundaryResidual SSTFrozenMeanTransport::compute_boundary_face_resi
         throw std::invalid_argument("SST boundary coefficient vectors do not match the DG basis");
     }
     if (!is_finite_strict(boundary_data.k_robin_alpha) ||
-        !is_finite_strict(boundary_data.omega_robin_alpha) ||
-        boundary_data.k_robin_alpha < 0.0 ||
+        !is_finite_strict(boundary_data.omega_robin_alpha) || boundary_data.k_robin_alpha < 0.0 ||
         boundary_data.omega_robin_alpha < 0.0) {
         throw std::invalid_argument("SST Robin coefficients must be finite and non-negative");
     }
@@ -322,6 +324,7 @@ SSTFrozenMeanBoundaryResidual SSTFrozenMeanTransport::compute_boundary_face_resi
         state.wall_distance = fields.wall_distance;
         state.strain_rate = fields.strain_rate;
         state.vorticity = fields.vorticity;
+        state.velocity_divergence = fields.velocity_divergence;
         state.grad_turbulent_kinetic_energy = grad_k;
         state.grad_specific_dissipation_rate = grad_omega;
         const auto evaluation = model_.evaluate(state);

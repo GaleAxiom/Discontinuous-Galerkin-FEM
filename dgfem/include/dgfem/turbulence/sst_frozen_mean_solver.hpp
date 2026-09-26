@@ -28,7 +28,8 @@ public:
     using BoundaryProvider = std::function<SSTFrozenMeanBoundaryData(int elem_id, int face_id)>;
 
     SSTFrozenMeanSolver(std::shared_ptr<DGMesh> mesh, SSTFrozenMeanTransport::MeanField mean_field,
-                        BoundaryProvider boundary_provider = {}, double penalty_prefactor = 10.0);
+                        BoundaryProvider boundary_provider = {}, double penalty_prefactor = 10.0,
+                        SSTFrozenMeanModel model = SSTFrozenMeanModel{});
 
     [[nodiscard]] State compute_rhs(const State& state) const;
 

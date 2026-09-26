@@ -180,6 +180,7 @@ SSTCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn& 
     model_state.wall_distance = wall_distance;
     model_state.strain_rate = strain_rate;
     model_state.vorticity = vorticity;
+    model_state.velocity_divergence = grad_u[0] + grad_v[1];  // W3a: exact SST production
     model_state.grad_turbulent_kinetic_energy = grad_k;
     model_state.grad_specific_dissipation_rate = grad_omega;
 

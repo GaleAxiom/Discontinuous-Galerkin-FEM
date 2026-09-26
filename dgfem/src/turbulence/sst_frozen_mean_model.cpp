@@ -41,6 +41,9 @@ void SSTFrozenMeanModel::validate(const SSTFrozenMeanState& state) {
     require_positive_finite(state.wall_distance, "wall distance");
     require_nonnegative_finite(state.strain_rate, "strain rate");
     require_nonnegative_finite(state.vorticity, "vorticity");
+    if (!is_finite_strict(state.velocity_divergence)) {
+        throw std::invalid_argument("SST velocity divergence must be finite");
+    }
     for (double component :
          {state.grad_turbulent_kinetic_energy[0], state.grad_turbulent_kinetic_energy[1],
           state.grad_specific_dissipation_rate[0], state.grad_specific_dissipation_rate[1]}) {
@@ -88,8 +91,17 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate(const SSTFrozenMeanState& s
     evaluation.coefficients.diffusion_omega =
         mu + evaluation.coefficients.sigma_omega * evaluation.coefficients.turbulent_viscosity;
 
-    evaluation.production_k_raw =
-        2.0 * evaluation.coefficients.turbulent_viscosity * state.strain_rate * state.strain_rate;
+    const double mu_t = evaluation.coefficients.turbulent_viscosity;
+    if (production_form_ == SSTProductionForm::VORTICITY) {
+        // SST-Vm: P = mu_t Omega^2.
+        evaluation.production_k_raw = mu_t * state.vorticity * state.vorticity;
+    } else {
+        // SST: P = tau_ij du_i/dx_j = 2 mu_t S_ij S_ij - 2/3 mu_t div^2 - 2/3 rho k div
+        // (decision D2 drops -2/3 rho k delta_ij from the mean momentum/energy only, not here).
+        const double div = state.velocity_divergence;
+        evaluation.production_k_raw = 2.0 * mu_t * state.strain_rate * state.strain_rate -
+                                      2.0 / 3.0 * mu_t * div * div - 2.0 / 3.0 * rho * k * div;
+    }
     // TMR SST (Menter 1994): the production limiter min(P, 20 beta* rho omega k) acts in the
     // k equation only; the omega equation uses (gamma/nu_t) P with the UNLIMITED P. (The
     // SST-2003 form, 10 beta* and the limited P in omega, is a different model variant.)

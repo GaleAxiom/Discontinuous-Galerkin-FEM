@@ -166,3 +166,65 @@ TEST(SSTFrozenMeanModelTest, OmegaProductionUsesUnlimitedProduction) {
             << "ratio " << ratio;
     }
 }
+
+// D1: exact TMR SST production P = tau_ij du_i/dx_j with
+// tau_ij = mu_t (2 S_ij - 2/3 div u delta_ij) - 2/3 rho k delta_ij, i.e.
+// P = 2 mu_t S_ij S_ij - 2/3 mu_t (div u)^2 - 2/3 rho k div u  (strain_rate = sqrt(S_ij S_ij)).
+TEST(SSTFrozenMeanModelTest, SstProductionIncludesDilatationTerms) {
+    const SSTFrozenMeanModel model;
+    EXPECT_EQ(model.production_form(), SSTProductionForm::STRESS);
+    EXPECT_STREQ(model.variant_name(), "SST");
+    for (double divergence : {-0.7, 0.0, 0.7}) {
+        auto state = reference_state();
+        state.velocity_divergence = divergence;
+        const auto evaluation = model.evaluate(state);
+        const double mu_t = evaluation.coefficients.turbulent_viscosity;
+        const double S = state.strain_rate;
+        const double expected =
+            2.0 * mu_t * S * S - 2.0 / 3.0 * mu_t * divergence * divergence -
+            2.0 / 3.0 * state.density * state.turbulent_kinetic_energy * divergence;
+        EXPECT_NEAR(evaluation.production_k_raw, expected, 1e-14) << "div u = " << divergence;
+        EXPECT_NEAR(evaluation.sources.production_omega,
+                    evaluation.coefficients.gamma * state.density / mu_t * expected,
+                    1e-12 * std::abs(evaluation.sources.production_omega))
+            << "div u = " << divergence;
+    }
+}
+
+// D1: SST-Vm (the TMR flat-plate reference variant) uses P = mu_t Omega^2 and ignores the strain
+// and dilatation; the limiter still caps it in the k equation only.
+TEST(SSTFrozenMeanModelTest, SstVmUsesVorticityProduction) {
+    const SSTFrozenMeanModel model(SSTProductionForm::VORTICITY);
+    EXPECT_EQ(model.production_form(), SSTProductionForm::VORTICITY);
+    EXPECT_STREQ(model.variant_name(), "SST-Vm");
+    auto state = reference_state();
+    state.velocity_divergence = 0.7;
+    const auto evaluation = model.evaluate(state);
+    const double mu_t = evaluation.coefficients.turbulent_viscosity;
+    const double Omega = state.vorticity;
+    EXPECT_NEAR(evaluation.production_k_raw, mu_t * Omega * Omega, 1e-14);
+    EXPECT_NEAR(evaluation.sources.production_omega,
+                evaluation.coefficients.gamma * state.density * Omega * Omega, 1e-12);
+
+    state.vorticity = 1.0e3;
+    const auto limited = model.evaluate(state);
+    const double cap = 20.0 * SSTFrozenMeanModel::beta_star() * state.density *
+                       state.turbulent_kinetic_energy * state.specific_dissipation_rate;
+    EXPECT_GT(limited.production_k_raw, cap);
+    EXPECT_NEAR(limited.sources.production_k, cap, 1e-14);
+    EXPECT_NEAR(limited.sources.production_omega,
+                limited.coefficients.gamma * state.density * 1.0e6, 1e-6);
+}
+
+// In pure 2D shear (S_ij S_ij = Omega^2/2, div u = 0) both production forms coincide.
+TEST(SSTFrozenMeanModelTest, ProductionFormsAgreeInPureShear) {
+    auto state = reference_state();
+    state.vorticity = 3.0;
+    state.strain_rate = 3.0 / std::sqrt(2.0);
+    const auto sst = SSTFrozenMeanModel(SSTProductionForm::STRESS).evaluate(state);
+    const auto vm = SSTFrozenMeanModel(SSTProductionForm::VORTICITY).evaluate(state);
+    EXPECT_NEAR(sst.production_k_raw, vm.production_k_raw, 1e-14);
+    EXPECT_NEAR(sst.sources.source_omega(), vm.sources.source_omega(), 1e-12);
+    EXPECT_STREQ(sst_variant_name(SSTProductionForm::STRESS), "SST");
+    EXPECT_STREQ(sst_variant_name(SSTProductionForm::VORTICITY), "SST-Vm");
+}
