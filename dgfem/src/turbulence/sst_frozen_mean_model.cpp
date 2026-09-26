@@ -90,12 +90,15 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate(const SSTFrozenMeanState& s
 
     evaluation.production_k_raw =
         2.0 * evaluation.coefficients.turbulent_viscosity * state.strain_rate * state.strain_rate;
-    evaluation.sources.production_k =
-        std::min(evaluation.production_k_raw, 10.0 * beta_star() * rho * k * omega);
+    // TMR SST (Menter 1994): the production limiter min(P, 20 beta* rho omega k) acts in the
+    // k equation only; the omega equation uses (gamma/nu_t) P with the UNLIMITED P. (The
+    // SST-2003 form, 10 beta* and the limited P in omega, is a different model variant.)
+    evaluation.sources.production_k = std::min(
+        evaluation.production_k_raw, production_limiter_factor() * beta_star() * rho * k * omega);
     evaluation.sources.destruction_k = beta_star() * rho * k * omega;
     evaluation.sources.production_omega = evaluation.coefficients.gamma * rho /
                                           evaluation.coefficients.turbulent_viscosity *
-                                          evaluation.sources.production_k;
+                                          evaluation.production_k_raw;
     evaluation.sources.destruction_omega = evaluation.coefficients.beta * rho * omega * omega;
     evaluation.cross_diffusion_coefficient =
         2.0 * (1.0 - evaluation.coefficients.F1) * rho * sigma_omega2() / omega;

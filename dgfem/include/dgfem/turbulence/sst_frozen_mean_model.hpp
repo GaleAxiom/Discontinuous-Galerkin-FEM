@@ -78,6 +78,8 @@ public:
     [[nodiscard]] static constexpr double beta_inner() noexcept { return 0.075; }
     [[nodiscard]] static constexpr double beta_outer() noexcept { return 0.0828; }
     [[nodiscard]] static constexpr double kappa() noexcept { return 0.41; }
+    /** TMR SST k-production limiter P_k = min(P, 20 beta* rho omega k) (k equation only). */
+    [[nodiscard]] static constexpr double production_limiter_factor() noexcept { return 20.0; }
     /** sqrt(beta*) = 0.3 exactly for beta* = 0.09 (spelled out so gamma stays constexpr). */
     [[nodiscard]] static constexpr double sqrt_beta_star() noexcept { return 0.3; }
     /**

@@ -69,17 +69,21 @@ with
 \]
 
 \[
-P_\omega=\gamma\frac{\rho}{\mu_t}P_k,
+P_\omega=\gamma\frac{\rho}{\mu_t}P,
 \qquad
 D_{\omega k}=2(1-F_1)\rho\sigma_{\omega2}
 \frac{\nabla k\cdot\nabla\omega}{\omega}.
 \]
 
-The first source implementation uses the bounded production
+The k equation uses the TMR SST (Menter 1994) bounded production
 
 \[
-P_k=\min\left(P_k^{\rm raw},10\beta^*\rho k\omega\right),
+P_k=\min\left(P,\ 20\beta^*\rho\omega k\right),
 \]
+
+applied **in the k equation only**. The \(\omega\) production \(P_\omega=\gamma\rho P/\mu_t\)
+uses the **unlimited** \(P\). (The SST-2003 form, \(10\beta^*\) with the limited \(P\) also
+fed into \(\omega\), is a different variant and is not used.)
 
 where the frozen-mean evaluator supplies the selected stress-production convention.
 For the initial incompressible verification cases,

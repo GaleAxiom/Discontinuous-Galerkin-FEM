@@ -42,7 +42,7 @@ TEST(SSTFrozenMeanModelTest, ProductionLimiterBoundsKProduction) {
     auto state = reference_state();
     state.strain_rate = 1.0e6;
     const auto evaluation = SSTFrozenMeanModel{}.evaluate(state);
-    const double cap = 10.0 * SSTFrozenMeanModel::beta_star() * state.density *
+    const double cap = 20.0 * SSTFrozenMeanModel::beta_star() * state.density *
                        state.turbulent_kinetic_energy * state.specific_dissipation_rate;
     EXPECT_NEAR(evaluation.sources.production_k, cap, 1e-14);
     EXPECT_GT(evaluation.production_k_raw, evaluation.sources.production_k);
@@ -116,4 +116,53 @@ TEST(SSTFrozenMeanModelTest, BlendedGammaUsesComputedInnerAndOuterValues) {
     evaluation = SSTFrozenMeanModel{}.evaluate(state);
     ASSERT_NEAR(evaluation.coefficients.F1, 0.0, 1e-12);
     EXPECT_NEAR(evaluation.coefficients.gamma, 0.4403546667, 1e-9);
+}
+
+namespace {
+// Strain rate (sqrt(S_ij S_ij)) that makes the raw production P = 2 mu_t S_ij S_ij equal to
+// ratio * beta* rho k omega for the given state (mu_t does not depend on the strain rate).
+double strain_for_production_ratio(SSTFrozenMeanState state, double ratio) {
+    state.strain_rate = 1.0;
+    const double mu_t = SSTFrozenMeanModel{}.evaluate(state).coefficients.turbulent_viscosity;
+    const double target = ratio * SSTFrozenMeanModel::beta_star() * state.density *
+                          state.turbulent_kinetic_energy * state.specific_dissipation_rate;
+    return std::sqrt(target / (2.0 * mu_t));
+}
+}  // namespace
+
+// TMR SST: P_k = min(P, 20 beta* rho omega k). A production 15x the destruction is below the
+// TMR cap (it was clipped by the SST-2003 factor 10).
+TEST(SSTFrozenMeanModelTest, ProductionBelowTwentyBetaStarIsNotLimited) {
+    auto state = reference_state();
+    state.strain_rate = strain_for_production_ratio(state, 15.0);
+    const auto evaluation = SSTFrozenMeanModel{}.evaluate(state);
+    const double destruction = SSTFrozenMeanModel::beta_star() * state.density *
+                               state.turbulent_kinetic_energy * state.specific_dissipation_rate;
+    ASSERT_NEAR(evaluation.production_k_raw / destruction, 15.0, 1e-10);
+    EXPECT_DOUBLE_EQ(evaluation.sources.production_k, evaluation.production_k_raw);
+}
+
+TEST(SSTFrozenMeanModelTest, ProductionAboveTwentyBetaStarIsCappedInKEquation) {
+    auto state = reference_state();
+    state.strain_rate = strain_for_production_ratio(state, 25.0);
+    const auto evaluation = SSTFrozenMeanModel{}.evaluate(state);
+    const double destruction = SSTFrozenMeanModel::beta_star() * state.density *
+                               state.turbulent_kinetic_energy * state.specific_dissipation_rate;
+    EXPECT_NEAR(evaluation.sources.production_k, 20.0 * destruction, 1e-14);
+    EXPECT_NEAR(evaluation.production_k_raw, 25.0 * destruction, 1e-12);
+}
+
+// TMR SST: the omega production is (gamma/nu_t) P with the UNLIMITED P, also when the k
+// production is capped.
+TEST(SSTFrozenMeanModelTest, OmegaProductionUsesUnlimitedProduction) {
+    for (double ratio : {5.0, 15.0, 25.0, 1.0e4}) {
+        auto state = reference_state();
+        state.strain_rate = strain_for_production_ratio(state, ratio);
+        const auto evaluation = SSTFrozenMeanModel{}.evaluate(state);
+        const auto& c = evaluation.coefficients;
+        const double expected =
+            c.gamma * state.density / c.turbulent_viscosity * evaluation.production_k_raw;
+        EXPECT_NEAR(evaluation.sources.production_omega, expected, 1e-12 * std::abs(expected))
+            << "ratio " << ratio;
+    }
 }
