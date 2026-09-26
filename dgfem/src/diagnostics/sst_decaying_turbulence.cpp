@@ -107,7 +107,8 @@ SSTDecayingTurbulenceCase::SSTDecayingTurbulenceCase(
     const double d = prm.wall_distance;
     operator_ = std::make_shared<SSTCoupledResidualOperator>(
         prm.gamma, prm.molecular_viscosity, prm.prandtl, prm.turbulent_prandtl,
-        prm.penalty_prefactor, [d](const Vec2&) { return d; }, std::move(no_boundaries));
+        prm.penalty_prefactor, [d](const Vec2&) { return d; }, std::move(no_boundaries),
+        prm.turbulent_flux_scale);
     solver_ = std::make_unique<SSTCoupledSolver>(mesh_, operator_);
 }
 
