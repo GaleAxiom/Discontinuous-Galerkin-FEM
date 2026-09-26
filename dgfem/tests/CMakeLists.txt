@@ -73,6 +73,7 @@ add_executable(dgfem_tests
     turbulence/sst_boundary_test.cpp
     turbulence/sst_decaying_turbulence_test.cpp
     turbulence/sst_freestream_test.cpp
+    turbulence/sst_energy_convention_test.cpp
 )
 
 # Link against Google Test and our library

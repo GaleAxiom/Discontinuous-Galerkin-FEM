@@ -38,10 +38,25 @@ The future coupled state is
 U_6=(\rho,\rho u,\rho v,\rho E,\rho k,\rho\omega).
 \]
 
-The stored \(\rho E\) is mean-flow total energy and excludes \(\rho k\). The first
-coupling therefore preserves the current four-variable energy convention; adding
-turbulent kinetic energy to \(\rho E\) would require a separate conservative energy
-exchange design.
+**Decision D2 (user-approved).** The stored \(\rho E\) is mean-flow total energy and
+excludes \(\rho k\), so the pressure and temperature are
+
+\[
+p=(\gamma-1)\Big(\rho E-\frac{|\rho\boldsymbol u|^2}{2\rho}\Big),\qquad T=\frac{p}{\rho R},\quad R=1,
+\]
+
+independent of \(\rho k\). The isotropic part \(-\tfrac23\rho k\delta_{ij}\) of the Reynolds
+stress is dropped **from the mean momentum and energy equations only** (TMR explicitly allows
+this); the turbulent stress there is \(\tau^t_{ij}=\mu_t(2S_{ij}-\tfrac23\nabla\cdot\boldsymbol u\,
+\delta_{ij})\). The k-production \(P\) keeps both \(\tfrac23\) terms in SST mode (see
+"Strong form"), so the model remains "SST", not "SSTm". No energy exchange term between
+\(\rho E\) and \(\rho k\) is added.
+
+`tests/turbulence/sst_energy_convention_test.cpp` pins that \(p\) and \(T\) are computed
+identically, and independently of \(\rho k\), by `SSTStateLayout::pressure` (the coupled
+residual's turbulent heat flux, \(T=p/\rho\)), the inviscid flux helpers, the laminar
+Navier--Stokes viscous flux (\(R=1\)), the boundary ghost-state conversions, and
+`VTKWriter::write_euler_solution` applied to the mean part of \(U_6\).
 
 The closure requires
 
