@@ -16,8 +16,9 @@ namespace dgfem {
 enum class SSTOmegaVariable { RHO_OMEGA, RHO_LOG_OMEGA };
 
 /**
- * Default column-5 variable of the coupled SST path (SSTCoupledResidualOperator and the
- * verification cases). RHO_OMEGA until the W4 checks T2/T3 pass (spec L10).
+ * Default column-5 variable of the coupled SST path (SSTCoupledResidualOperator,
+ * SSTAdmissibilityOptions and the verification cases): the log path since W4 (T2/T3 passed,
+ * spec L10). The rho*omega path is kept for comparison until the user approves its removal.
  */
 inline constexpr SSTOmegaVariable kDefaultSSTOmegaVariable = SSTOmegaVariable::RHO_LOG_OMEGA;
 

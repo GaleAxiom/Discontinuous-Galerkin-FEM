@@ -3,7 +3,8 @@
 
 Usage: plot_sst_logomega.py <out_root>   (out_root = output/verification/sst_logomega)
 
-near_wall/near_wall_profiles.png     omega and log(omega) vs y, numerical (p = 2) vs exact
+near_wall/near_wall_profiles.png     omega and log(omega) vs y, numerical (p = 2, N = 2 with
+                                      h1 > y0 and N = 16 with h1 < y0) vs exact
                                       6 nu/(beta (y + y0)^2), both O8 variants
 near_wall/near_wall_convergence.png  L2(log omega) error vs first-element height h1, p = 1..3,
                                       log path (BR2), log path (broken gradient), rho*omega path
@@ -51,7 +52,7 @@ def near_wall(root):
     # Profiles: p = 2 at a coarse (h1 > y0) and a fine (h1 < y0) mesh.
     fig, axes = plt.subplots(2, 2, figsize=(12, 9))
     for col, (variant, title) in enumerate(VARIANTS):
-        for n, color in ((4, ORANGE), (16, BLUE)):
+        for n, color, z in ((16, BLUE, 2), (2, ORANGE, 3)):
             path = os.path.join(d, f"profile_{variant}_log_p2_n{n}.csv")
             if not os.path.exists(path):
                 continue
@@ -59,10 +60,10 @@ def near_wall(root):
             y = [float(r["y"]) for r in prof]
             axes[0][col].plot(y, [float(r["log_omega"]) for r in prof], ls="none", marker="o",
                               ms=8, color=color, markeredgecolor="white", markeredgewidth=1.0,
-                              label=f"log path p=2 N={n}")
+                              zorder=z, label=f"log path p=2 N={n}")
             axes[1][col].plot(y, [float(r["omega"]) for r in prof], ls="none", marker="o", ms=8,
                               color=color, markeredgecolor="white", markeredgewidth=1.0,
-                              label=f"log path p=2 N={n}")
+                              zorder=z, label=f"log path p=2 N={n}")
         prof = load(os.path.join(d, f"profile_{variant}_log_p2_n64.csv"))
         y = [float(r["y"]) for r in prof]
         axes[0][col].plot(y, [float(r["log_omega_exact"]) for r in prof], color=GREY, lw=2,
