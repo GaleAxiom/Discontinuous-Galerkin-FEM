@@ -161,7 +161,7 @@ TEST(SSTCoupledSolverTest, StableStepMatchesTheAdvectiveViscousAndSourceRateForm
     const auto rates = solver.local_stability_rates(state);
     ASSERT_EQ(rates.size(), 1U);
     EXPECT_NEAR(rates[0], expected_rate, 1.0e-12 * expected_rate);
-    EXPECT_NEAR(solver.max_stable_dt(state), 1.0 / expected_rate, 1.0e-12 / expected_rate);
+    EXPECT_NEAR(solver.max_stable_dt(state), 0.8 / expected_rate, 1.0e-12 / expected_rate);
     EXPECT_NEAR(solver.max_stable_dt(state, 0.5), 0.5 / expected_rate, 1.0e-12 / expected_rate);
     EXPECT_EQ(solver.local_max_stable_dt(state, 0.5).size(), 1U);
     EXPECT_THROW((void)solver.max_stable_dt(state, 0.0), std::invalid_argument);

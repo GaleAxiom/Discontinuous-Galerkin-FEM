@@ -22,7 +22,9 @@
  *             (NavierStokesWeakFormulation's form, extended with the turbulent coefficients)
  *   source    max(beta* omega, 2 beta omega)  (log path: max(beta* omega, beta omega))
  *   estimate  1 / (acoustic + viscous + source)
- * and, when the solver provides it, SSTCoupledSolver::max_stable_dt(state, 1).
+ * and, when the solver provides it, SSTCoupledSolver::max_stable_dt(state), whose default
+ * cfl = 0.8 is the calibrated conservative estimate (the raw cfl = 1 estimate is also reported
+ * by passing it explicitly where needed).
  *
  * Usage: sst_stability_study out.csv [key=value ...]
  *   k0=1e-8,0.01,0.1,1,10  dx=0.25,0.125  order=1,2  steps=200  flux_scale=1

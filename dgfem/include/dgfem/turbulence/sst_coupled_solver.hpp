@@ -53,14 +53,14 @@ public:
      * vertex-to-vertex distance of the element.
      */
     [[nodiscard]] std::vector<double> local_stability_rates(const State& state) const;
-    /** Per-element stable steps cfl / rate_e (for local time stepping). */
+    /** Per-element stable steps cfl / rate_e (for local time stepping); default cfl is 0.8. */
     [[nodiscard]] std::vector<double> local_max_stable_dt(const State& state,
-                                                          double cfl = 1.0) const;
+                                                          double cfl = 0.8) const;
     /**
-     * Global stable SSPRK3 step cfl / max_e rate_e. cfl = 1 is the nominal limit of the
-     * estimate; see sst_stability_study (examples/verification) for the measured safety margin.
+     * Global stable SSPRK3 step cfl / max_e rate_e. The default cfl = 0.8 is a conservative
+     * calibration for the measured safety margin; pass cfl = 1 explicitly for the raw estimate.
      */
-    [[nodiscard]] double max_stable_dt(const State& state, double cfl = 1.0) const;
+    [[nodiscard]] double max_stable_dt(const State& state, double cfl = 0.8) const;
 
     /**
      * Steps, step-fraction (admissibility alpha < 1) activations, and the closure's evaluation /
