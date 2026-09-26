@@ -3,7 +3,9 @@
 Written 2026-09-26 by the previous orchestrator session, for the next one. You play the same
 role: you coordinate subagents, review their results, merge, and report to the user. The user
 checks physics visually in ParaView or by looking at plots. Read this whole file first, then
-`plans/sst_completion_plan.md`.
+`plans/sst_completion_plan.md`. **Its "Progress tracker" table is the single source of truth** for status, branches, commits, evidence and blockers. Sections 4–5 below are history; update the tracker, not this file, on every merge, agent result or user decision.
+
+**Never run two orchestrator sessions at once.** On 2026-09-26 a paused session resumed and re-launched agents on top of a peer session's work. Before acting, check `git log`, the reflogs and the tracker for work done elsewhere.
 
 ## 1. Goal
 Make every solver in this C++20/Trilinos high-order DG code **demonstrably correct**, with a test
