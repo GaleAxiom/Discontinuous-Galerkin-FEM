@@ -1,0 +1,52 @@
+config:
+  output:
+    # Overridden by argv[2]. CSV, VTK and (via plot_sst_decay.py) the PNG land here.
+    dir: /Users/florentdistree/Documents/Uni/Discontinuous-Galerkin-FEM/output/verification/sst_decaying_turbulence
+  mesh:
+    # Fully periodic [0,1]^2; dx = 0.25 -> 4x4 quads. The solution is spatially uniform, so the
+    # mesh only has to exercise the volume/face assembly, not resolve anything.
+    use_triangles: false
+    order: 2
+    dx: 0.25
+  mean_flow:
+    gamma: 1.4
+    rho: 1.0
+    # Nonzero uniform velocity: advection/Rusanov face terms must cancel exactly (Galilean check).
+    u: 0.3
+    v: 0.1
+    p: 0.7142857142857143
+  turbulence:
+    # k is linear in the ODE, so k0 only sets mu_t = rho k/omega (1e-4 = 0.1 mu here), which in
+    # turn sets the explicit stability limit (see time.n_steps).
+    k0: 0.01
+    omega0: 100.0
+    molecular_viscosity: 1.0e-3
+    prandtl: 0.72
+    turbulent_prandtl: 0.9
+    penalty_prefactor: 5.0
+  blending:
+    # Constant wall distance d steers F1 (grad k = grad omega = 0, so C_Dkw = 1e-20 and
+    # arg1 = max(sqrt(k)/(beta* omega d), 500 nu/(d^2 omega)), which only grows as omega decays):
+    #  inner d = 1e-3: arg1(t=0) = max(11, 5e3) = 5e3 and grows -> F1 = 1 exactly (beta1 = 0.075)
+    #  outer d = 1e3:  arg1 <= arg1(t_final) ~ 0.0298/(0.09*10.78*1e3) ~ 3.1e-5
+    #                  -> F1 = tanh(arg1^4) <= ~1e-18 (beta2 = 0.0828)
+    wall_distance_inner: 1.0e-3
+    wall_distance_outer: 1.0e+3
+  time:
+    # beta* omega0 t_final = 9 (strong decay: k drops 11-13x, omega 8.5-9.3x).
+    t_final: 1.0
+    # Base run: dt = t_final/n_steps = 0.005 (beta omega0 dt <= 0.042). The step is set by the
+    # EXPLICIT STABILITY of the discrete operator, not by the ODE: the uniform state is an exact
+    # steady solution of every spatial term, but round-off perturbations of it are amplified when
+    # dt exceeds the SSPRK3 limit of the (molecular + turbulent) SIPG/viscous terms. Measured on
+    # this 4x4 P2 mesh:
+    #   k0 = 0.01 (mu_t = 1e-4): dt = 0.02 blows up, dt = 0.01 stays uniform  -> dt = 0.005 here
+    #   k0 = 1    (mu_t = 1e-2): dt >= 0.0025 blows up (deviations grow ~1e3x per step at
+    #                            dt = 0.02), dt = 0.001 stays uniform to 1e-11
+    # The example warns if the uniform state is not preserved.
+    # Convergence study: n_steps * {1, 2, 4, 8}.
+    n_steps: 200
+    sample_every: 1
+    refinement_levels: 4
+  vtk:
+    resolution_factor: 2

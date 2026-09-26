@@ -52,3 +52,10 @@ dgfem_add_example(s2_periodic_advection verification/s2_periodic_advection.cpp)
 dgfem_add_example(s4_laplace_clockwise verification/s4_laplace_clockwise.cpp)
 dgfem_add_example(sst_verification verification/sst_verification.cpp)
 dgfem_add_example(transient_verification verification/transient_verification.cpp)
+
+# --- turbulence/ (SST verification examples; small, seconds-long runs) ---
+
+# Decaying homogeneous turbulence: uniform periodic state, analytic k(t)/omega(t) decay for
+# F1 -> 1 and F1 -> 0, SSPRK3 and point-implicit SSPRK3, temporal convergence. Usage:
+#   sst_decaying_turbulence [config.yaml] [out_dir]; plot with turbulence/plot_sst_decay.py.
+dgfem_add_example(sst_decaying_turbulence turbulence/sst_decaying_turbulence.cpp)
