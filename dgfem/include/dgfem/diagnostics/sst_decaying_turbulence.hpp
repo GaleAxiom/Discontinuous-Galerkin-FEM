@@ -16,6 +16,10 @@
  * constant wall distance d: small d saturates F1 -> 1 (beta1), large d gives F1 -> 0 (beta2).
  * The analytic solution assumes a constant, saturated beta; the case reports the F1 range so a
  * run can confirm that assumption instead of silently relying on it.
+ *
+ * On the log-omega path (W4, T1) column 5 is rho ln(omega/omega_ref) and the ODE is
+ * d log_omega/dt = -beta omega_ref e^{log_omega}, with the same exact omega(t); samples decode
+ * omega = omega_ref e^{log_omega} at every quadrature point.
  */
 
 #pragma once
@@ -59,6 +63,9 @@ struct SSTDecayingTurbulenceParameters {
     double dx = 0.25;
     int order = 2;
     bool use_triangles = false;
+    /// Meaning of column 5 (W4) and the log reference omega_ref.
+    SSTOmegaVariable omega_variable = SSTOmegaVariable::RHO_OMEGA;
+    double omega_ref = 1.0;
 };
 
 enum class SSTDecayIntegrator { SSPRK3, PointImplicitSSPRK3 };
@@ -66,8 +73,10 @@ enum class SSTDecayIntegrator { SSPRK3, PointImplicitSSPRK3 };
 /** Diagnostics of one DG state at one time, evaluated at all volume quadrature points. */
 struct SSTDecaySample {
     double t = 0.0;
-    double k_mean = 0.0;      ///< Domain mean of k = (rho k)/rho (quadrature-weighted).
-    double omega_mean = 0.0;  ///< Domain mean of omega.
+    double k_mean = 0.0;          ///< Domain mean of k = (rho k)/rho (quadrature-weighted).
+    double omega_mean = 0.0;      ///< Domain mean of omega (decoded on the log path).
+    double log_omega_mean = 0.0;  ///< Domain mean of ln(omega/omega_ref).
+    double log_omega_exact = 0.0;
     double k_exact = 0.0;
     double omega_exact = 0.0;
     double k_rel_error = 0.0;      ///< (k_mean - k_exact)/k_exact

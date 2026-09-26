@@ -79,6 +79,7 @@ struct PointValues {
     double p = 0.0;
     double k = 0.0;
     double omega = 0.0;
+    double log_omega = 0.0;
     SSTFrozenMeanEvaluation evaluation;
 };
 
@@ -88,8 +89,9 @@ SSTDecayingTurbulenceCase::SSTDecayingTurbulenceCase(
     const SSTDecayingTurbulenceParameters& parameters)
     : parameters_(parameters) {
     const auto& prm = parameters_;
-    if (prm.k0 <= 0.0 || prm.omega0 <= 0.0 || prm.density <= 0.0 || prm.pressure <= 0.0 ||
-        prm.wall_distance <= 0.0 || prm.expected_F1 < 0.0 || prm.expected_F1 > 1.0) {
+    if (prm.k0 <= 0.0 || prm.omega0 <= 0.0 || prm.omega_ref <= 0.0 || prm.density <= 0.0 ||
+        prm.pressure <= 0.0 || prm.wall_distance <= 0.0 || prm.expected_F1 < 0.0 ||
+        prm.expected_F1 > 1.0) {
         throw std::invalid_argument("SST decaying turbulence: invalid parameters");
     }
     mesh_ = MeshCreator::create_rectangular_mesh(prm.dx, prm.use_triangles, prm.xmin, prm.xmax,
@@ -108,7 +110,8 @@ SSTDecayingTurbulenceCase::SSTDecayingTurbulenceCase(
     operator_ = std::make_shared<SSTCoupledResidualOperator>(
         prm.gamma, prm.molecular_viscosity, prm.prandtl, prm.turbulent_prandtl,
         prm.penalty_prefactor, [d](const Vec2&) { return d; }, std::move(no_boundaries),
-        prm.turbulent_flux_scale);
+        prm.turbulent_flux_scale, SSTCoupledResidualOperator::kDefaultWallDistanceFloor,
+        prm.omega_variable, prm.omega_ref);
     solver_ = std::make_unique<SSTCoupledSolver>(mesh_, operator_);
 }
 
@@ -116,8 +119,14 @@ SSTCoupledSolver::State SSTDecayingTurbulenceCase::initial_state() const {
     const auto& prm = parameters_;
     const Vec4 mean = primitive_to_conserved(
         Vec4{prm.density, prm.velocity_x, prm.velocity_y, prm.pressure}, prm.gamma);
-    const std::array<double, kVars> values{
-        mean[0], mean[1], mean[2], mean[3], prm.density * prm.k0, prm.density * prm.omega0};
+    const std::array<double, kVars> values{mean[0],
+                                           mean[1],
+                                           mean[2],
+                                           mean[3],
+                                           prm.density * prm.k0,
+                                           prm.omega_variable == SSTOmegaVariable::RHO_LOG_OMEGA
+                                               ? prm.density * std::log(prm.omega0 / prm.omega_ref)
+                                               : prm.density * prm.omega0};
     SSTCoupledSolver::State state;
     state.reserve(mesh_->get_n_elements());
     for (int e = 0; e < mesh_->get_n_elements(); ++e) {
@@ -150,7 +159,11 @@ SSTDecaySample SSTDecayingTurbulenceCase::sample(const SSTCoupledSolver::State& 
     const auto& weights = space->get_volume_quad()->weights;
     const DView2& phi = space->get_volume_basis_values();
     const int n_q = static_cast<int>(weights.extent(0));
-    const SSTFrozenMeanModel model;
+    // Same closure configuration as the solver (production form, realizability), separate
+    // counters so that sampling does not pollute the solver's activation counts.
+    const SSTFrozenMeanModel& solver_model = operator_->model();
+    const SSTFrozenMeanModel model(solver_model.production_form(), solver_model.realizability());
+    const bool log_path = prm.omega_variable == SSTOmegaVariable::RHO_LOG_OMEGA;
 
     std::vector<PointValues> points;
     std::vector<double> point_weights;
@@ -176,7 +189,9 @@ SSTDecaySample SSTDecayingTurbulenceCase::sample(const SSTCoupledSolver::State& 
                 (prm.gamma - 1.0) * (U[SSTStateLayout::MEAN_TOTAL_ENERGY] -
                                      0.5 * point.rho * (point.u * point.u + point.v * point.v));
             point.k = U[SSTStateLayout::DENSITY_K] / point.rho;
-            point.omega = U[SSTStateLayout::DENSITY_OMEGA] / point.rho;
+            const double phi5 = U[SSTStateLayout::DENSITY_OMEGA] / point.rho;
+            point.omega = log_path ? prm.omega_ref * std::exp(phi5) : phi5;
+            point.log_omega = log_path ? phi5 : std::log(phi5 / prm.omega_ref);
 
             // Same primitive-gradient and strain/vorticity construction as the residual.
             const Vec2 grad_rho = G[SSTStateLayout::DENSITY];
@@ -185,9 +200,29 @@ SSTDecaySample SSTDecayingTurbulenceCase::sample(const SSTCoupledSolver::State& 
             grad_u /= point.rho;
             grad_v /= point.rho;
             Vec2 grad_k = G[SSTStateLayout::DENSITY_K] - point.k * grad_rho;
-            Vec2 grad_omega = G[SSTStateLayout::DENSITY_OMEGA] - point.omega * grad_rho;
+            Vec2 grad_phi5 = G[SSTStateLayout::DENSITY_OMEGA] - phi5 * grad_rho;
             grad_k /= point.rho;
-            grad_omega /= point.rho;
+            grad_phi5 /= point.rho;
+            if (log_path) {
+                SSTLogOmegaState log_state;
+                log_state.density = point.rho;
+                log_state.turbulent_kinetic_energy = point.k;
+                log_state.log_omega = phi5;
+                log_state.omega_ref = prm.omega_ref;
+                log_state.molecular_viscosity = prm.molecular_viscosity;
+                log_state.wall_distance = prm.wall_distance;
+                log_state.strain_xx = grad_u[0];
+                log_state.strain_yy = grad_v[1];
+                log_state.strain_xy = 0.5 * (grad_u[1] + grad_v[0]);
+                log_state.vorticity = std::abs(grad_v[0] - grad_u[1]);
+                log_state.grad_turbulent_kinetic_energy = grad_k;
+                log_state.grad_log_omega = grad_phi5;
+                point.evaluation = model.evaluate_log_omega(log_state).closure;
+                points.push_back(point);
+                point_weights.push_back(weights[q] * std::abs(elem.J_det_vol(q, 0)));
+                continue;
+            }
+            const Vec2 grad_omega = grad_phi5;
             SSTFrozenMeanState model_state;
             model_state.density = point.rho;
             model_state.turbulent_kinetic_energy = point.k;
@@ -208,7 +243,7 @@ SSTDecaySample SSTDecayingTurbulenceCase::sample(const SSTCoupledSolver::State& 
     }
 
     double area = 0.0;
-    std::array<double, 6> sums{};  // rho, u, v, p, k, omega
+    std::array<double, 7> sums{};  // rho, u, v, p, k, omega, log omega
     for (size_t n = 0; n < points.size(); ++n) {
         const auto& pt = points[n];
         const double w = point_weights[n];
@@ -219,9 +254,10 @@ SSTDecaySample SSTDecayingTurbulenceCase::sample(const SSTCoupledSolver::State& 
         sums[3] += w * pt.p;
         sums[4] += w * pt.k;
         sums[5] += w * pt.omega;
+        sums[6] += w * pt.log_omega;
     }
-    std::array<double, 6> means{};
-    for (int i = 0; i < 6; ++i) {
+    std::array<double, 7> means{};
+    for (int i = 0; i < 7; ++i) {
         means[i] = sums[i] / area;
     }
 
@@ -231,6 +267,8 @@ SSTDecaySample SSTDecayingTurbulenceCase::sample(const SSTCoupledSolver::State& 
     s.omega_mean = means[5];
     s.k_exact = exact_k(t);
     s.omega_exact = exact_omega(t);
+    s.log_omega_mean = means[6];
+    s.log_omega_exact = std::log(s.omega_exact / prm.omega_ref);
     s.k_rel_error = (s.k_mean - s.k_exact) / s.k_exact;
     s.omega_rel_error = (s.omega_mean - s.omega_exact) / s.omega_exact;
     s.rho_mean_drift = means[0] - prm.density;

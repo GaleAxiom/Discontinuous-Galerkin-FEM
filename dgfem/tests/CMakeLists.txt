@@ -77,6 +77,7 @@ add_executable(dgfem_tests
     turbulence/sst_energy_convention_test.cpp
     turbulence/sst_closure_snapshot_test.cpp
     turbulence/sst_scalar_flux_consistency_test.cpp
+    turbulence/sst_log_omega_test.cpp
 )
 
 # repository root (one above the CMake root dgfem/), for tests that read committed data under tools/

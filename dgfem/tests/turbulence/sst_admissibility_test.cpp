@@ -201,3 +201,31 @@ TEST(SSTAdmissibilityTest, D7AcceptsNegativeKAndDoesNotLimitTheStepOnK) {
     delta[0](0, SSTStateLayout::DENSITY_K) = -0.08;  // k: 0.04 -> -0.04
     EXPECT_DOUBLE_EQ(SSTAdmissibility::max_admissible_step(base, delta, space), 1.0);
 }
+
+// W4 (spec L7): log path -- no omega floor or margin (a step that lowers log_omega by any amount
+// is accepted), a non-finite or overflowing log_omega is LOG_OMEGA, minima report omega and
+// log_omega.
+TEST(SSTAdmissibilityTest, LogOmegaPathHasNoOmegaFloorAndRejectsOverflow) {
+    auto mesh = make_mesh(2);
+    const auto space = mesh->get_dg_space();
+    SSTAdmissibilityOptions options;
+    options.omega_variable = SSTOmegaVariable::RHO_LOG_OMEGA;
+    options.omega_ref = 1.0;
+    const auto base = constant_state(mesh, 0.04, std::log(2.0));
+    const auto report = SSTAdmissibility::inspect(base, space, options);
+    EXPECT_TRUE(report.admissible);
+    EXPECT_NEAR(report.min_specific_dissipation_rate, 2.0, 1e-13);
+    EXPECT_NEAR(report.min_log_omega, std::log(2.0), 1e-14);
+
+    auto delta = constant_state(mesh, 0.0, 0.0);
+    for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+        delta[0](0, v) = 0.0;
+    }
+    delta[0](0, SSTStateLayout::DENSITY_LOG_OMEGA) = -30.0;  // omega: 2 -> 2e-13
+    EXPECT_DOUBLE_EQ(SSTAdmissibility::max_admissible_step(base, delta, space, options), 1.0);
+
+    const auto huge = constant_state(mesh, 0.04, 800.0);
+    const auto rejected = SSTAdmissibility::inspect(huge, space, options);
+    EXPECT_FALSE(rejected.admissible);
+    EXPECT_EQ(rejected.first_failure, SSTAdmissibilityFailure::LOG_OMEGA);
+}

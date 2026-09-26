@@ -32,6 +32,11 @@ struct SSTAdmissibilityOptions {
      * fraction-to-the-boundary margin suitable for an explicit or Newton step.
      */
     double fraction_to_boundary = 0.5;
+
+    /// Meaning of column 5 (W4). On the log path there is no omega floor or margin: log_omega
+    /// only has to be finite and <= SSTStateLayout::log_omega_max(omega_ref) (spec L7).
+    SSTOmegaVariable omega_variable = SSTOmegaVariable::RHO_OMEGA;
+    double omega_ref = 1.0;
 };
 
 enum class SSTAdmissibilityFailure {
@@ -39,8 +44,9 @@ enum class SSTAdmissibilityFailure {
     NONFINITE_STATE,
     DENSITY,
     PRESSURE,
-    TURBULENT_KINETIC_ENERGY,  ///< non-finite k only (D7: a negative k is admissible)
-    SPECIFIC_DISSIPATION_RATE,
+    TURBULENT_KINETIC_ENERGY,   ///< non-finite k only (D7: a negative k is admissible)
+    SPECIFIC_DISSIPATION_RATE,  ///< rho*omega path: omega non-finite or below its floor
+    LOG_OMEGA,                  ///< log path: log_omega non-finite or above log_omega_max
     STATE_LAYOUT,
 };
 
@@ -58,7 +64,10 @@ struct SSTAdmissibilityReport {
     double min_density = std::numeric_limits<double>::infinity();
     double min_pressure = std::numeric_limits<double>::infinity();
     double min_turbulent_kinetic_energy = std::numeric_limits<double>::infinity();
+    /// Physical omega (decoded on the log path).
     double min_specific_dissipation_rate = std::numeric_limits<double>::infinity();
+    /// ln(omega/omega_ref) (computed on both paths).
+    double min_log_omega = std::numeric_limits<double>::infinity();
 };
 
 /**

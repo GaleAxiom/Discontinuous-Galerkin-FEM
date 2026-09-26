@@ -31,6 +31,9 @@ struct SSTStepControlStats {
     std::int64_t closure_evaluations = 0;
     std::int64_t k_clipped = 0;
     std::int64_t production_limited = 0;
+    /// Log-omega realizability limiter activations omega_r = 3 lambda_max(S*) > omega (spec L4,
+    /// decision O4: must be 0 in the verification cases).
+    std::int64_t omega_realizability_clipped = 0;
 
     void record_step_fraction(double alpha) {
         ++step_fraction_evaluations;
@@ -44,6 +47,7 @@ struct SSTStepControlStats {
         closure_evaluations = counts.evaluations;
         k_clipped = counts.k_clipped;
         production_limited = counts.production_limited;
+        omega_realizability_clipped = counts.omega_realizability_clipped;
     }
 };
 

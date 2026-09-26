@@ -8,6 +8,7 @@
 #include <cmath>
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -55,22 +56,49 @@ void SSTFrozenMeanModel::validate(const SSTFrozenMeanState& state) {
     }
 }
 
-SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate(const SSTFrozenMeanState& state) const {
-    validate(state);
+void SSTFrozenMeanModel::validate(const SSTLogOmegaState& state) {
+    require_positive_finite(state.density, "density");
+    if (!is_finite_strict(state.turbulent_kinetic_energy)) {
+        throw std::invalid_argument("SST k must be finite");  // D7: sign handled by k_bar
+    }
+    if (!is_finite_strict(state.log_omega)) {
+        throw std::invalid_argument("SST log omega must be finite");
+    }
+    require_positive_finite(state.omega_ref, "omega_ref");
+    require_positive_finite(state.molecular_viscosity, "molecular viscosity");
+    require_positive_finite(state.wall_distance, "wall distance");
+    require_nonnegative_finite(state.vorticity, "vorticity");
+    for (double value :
+         {state.strain_xx, state.strain_yy, state.strain_xy, state.grad_turbulent_kinetic_energy[0],
+          state.grad_turbulent_kinetic_energy[1], state.grad_log_omega[0],
+          state.grad_log_omega[1]}) {
+        if (!is_finite_strict(value)) {
+            throw std::invalid_argument("SST strain components and gradients must be finite");
+        }
+    }
+}
 
-    const double rho = state.density;
+double SSTFrozenMeanModel::strain_lambda_max(double strain_xx, double strain_yy,
+                                             double strain_xy) noexcept {
+    // S* = S - div/3 I with S_zz = 0 (2D mean flow): in-plane eigenvalues
+    // div/6 +- sqrt((S_xx - S_yy)^2/4 + S_xy^2), out-of-plane eigenvalue -div/3 (spec L4).
+    const double divergence = strain_xx + strain_yy;
+    const double radius =
+        std::sqrt(0.25 * (strain_xx - strain_yy) * (strain_xx - strain_yy) + strain_xy * strain_xy);
+    return std::max(divergence / 6.0 + radius, -divergence / 3.0);
+}
+
+SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate_closure(double rho, double k_input,
+                                                             double omega, double mu, double d,
+                                                             double strain_rate, double vorticity,
+                                                             double divergence,
+                                                             double cd_kw_raw) const {
     // D7 (Bassi et al.): k_bar = max(k, 0) everywhere in the closure; the conserved rho k is
     // untouched by the caller, so conservation holds, and every clip is counted.
-    const bool k_clipped = state.turbulent_kinetic_energy < 0.0;
-    const double k = std::max(state.turbulent_kinetic_energy, 0.0);
-    const double omega = state.specific_dissipation_rate;
-    const double mu = state.molecular_viscosity;
-    const double d = state.wall_distance;
+    const bool k_clipped = k_input < 0.0;
+    const double k = std::max(k_input, 0.0);
     const double nu = mu / rho;
-    const double grad_dot =
-        dot(state.grad_turbulent_kinetic_energy, state.grad_specific_dissipation_rate);
 
-    const double cd_kw_raw = 2.0 * rho * sigma_omega2() * grad_dot / omega;
     const double cd_kw = std::max(cd_kw_raw, 1.0e-20);
     const double arg1 =
         std::min(std::max(std::sqrt(k) / (beta_star() * omega * d), 500.0 * nu / (d * d * omega)),
@@ -82,7 +110,8 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate(const SSTFrozenMeanState& s
     evaluation.k_closure = k;
     evaluation.cross_diffusion_kw = cd_kw;
     evaluation.k_clipped = k_clipped;
-    evaluation.coefficients.F1 = std::tanh(std::pow(arg1, 4.0));
+    evaluation.coefficients.F1 =
+        blending_override_ ? *blending_override_ : std::tanh(std::pow(arg1, 4.0));
     evaluation.coefficients.F2 = std::tanh(std::pow(arg2, 2.0));
     evaluation.coefficients.sigma_k =
         blend(sigma_k_inner(), sigma_k_outer(), evaluation.coefficients.F1);
@@ -92,7 +121,7 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate(const SSTFrozenMeanState& s
     evaluation.coefficients.gamma = blend(gamma_inner(), gamma_outer(), evaluation.coefficients.F1);
 
     const double viscosity_denominator =
-        std::max(a1() * omega, state.vorticity * evaluation.coefficients.F2);
+        std::max(a1() * omega, vorticity * evaluation.coefficients.F2);
     evaluation.coefficients.turbulent_viscosity = rho * a1() * k / viscosity_denominator;
     evaluation.coefficients.diffusion_k =
         mu + evaluation.coefficients.sigma_k * evaluation.coefficients.turbulent_viscosity;
@@ -102,12 +131,12 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate(const SSTFrozenMeanState& s
     const double mu_t = evaluation.coefficients.turbulent_viscosity;
     if (production_form_ == SSTProductionForm::VORTICITY) {
         // SST-Vm: P = mu_t Omega^2.
-        evaluation.production_k_raw = mu_t * state.vorticity * state.vorticity;
+        evaluation.production_k_raw = mu_t * vorticity * vorticity;
     } else {
         // SST: P = tau_ij du_i/dx_j = 2 mu_t S_ij S_ij - 2/3 mu_t div^2 - 2/3 rho k div
         // (decision D2 drops -2/3 rho k delta_ij from the mean momentum/energy only, not here).
-        const double div = state.velocity_divergence;
-        evaluation.production_k_raw = 2.0 * mu_t * state.strain_rate * state.strain_rate -
+        const double div = divergence;
+        evaluation.production_k_raw = 2.0 * mu_t * strain_rate * strain_rate -
                                       2.0 / 3.0 * mu_t * div * div - 2.0 / 3.0 * rho * k * div;
     }
     // TMR SST (Menter 1994): the production limiter min(P, 20 beta* rho omega k) acts in the
@@ -121,12 +150,12 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate(const SSTFrozenMeanState& s
     // the D7 clip gives k_bar = 0 and mu_t = 0. Algebraically identical for k > 0.
     const double gamma = evaluation.coefficients.gamma;
     if (production_form_ == SSTProductionForm::VORTICITY) {
-        evaluation.sources.production_omega = gamma * rho * state.vorticity * state.vorticity;
+        evaluation.sources.production_omega = gamma * rho * vorticity * vorticity;
     } else {
-        const double div = state.velocity_divergence;
+        const double div = divergence;
         evaluation.sources.production_omega =
             gamma * rho *
-            (2.0 * state.strain_rate * state.strain_rate - 2.0 / 3.0 * div * div -
+            (2.0 * strain_rate * strain_rate - 2.0 / 3.0 * div * div -
              2.0 / 3.0 * div * viscosity_denominator / a1());
     }
     evaluation.production_limited = evaluation.production_k_raw > evaluation.sources.production_k;
@@ -138,11 +167,73 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate(const SSTFrozenMeanState& s
         counters_->production_limited.fetch_add(1, std::memory_order_relaxed);
     }
     evaluation.sources.destruction_omega = evaluation.coefficients.beta * rho * omega * omega;
+    return evaluation;
+}
+
+SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate(const SSTFrozenMeanState& state) const {
+    validate(state);
+    const double rho = state.density;
+    const double omega = state.specific_dissipation_rate;
+    const double grad_dot =
+        dot(state.grad_turbulent_kinetic_energy, state.grad_specific_dissipation_rate);
+    const double cd_kw_raw = 2.0 * rho * sigma_omega2() * grad_dot / omega;
+    SSTFrozenMeanEvaluation evaluation = evaluate_closure(
+        rho, state.turbulent_kinetic_energy, omega, state.molecular_viscosity, state.wall_distance,
+        state.strain_rate, state.vorticity, state.velocity_divergence, cd_kw_raw);
     evaluation.cross_diffusion_coefficient =
         2.0 * (1.0 - evaluation.coefficients.F1) * rho * sigma_omega2() / omega;
     evaluation.sources.cross_diffusion_omega = evaluation.cross_diffusion_coefficient * grad_dot;
-
     return evaluation;
+}
+
+SSTLogOmegaEvaluation SSTFrozenMeanModel::evaluate_log_omega(const SSTLogOmegaState& state) const {
+    validate(state);
+    const double rho = state.density;
+    SSTLogOmegaEvaluation result;
+    result.omega = state.omega_ref * std::exp(state.log_omega);
+    result.lambda_max = strain_lambda_max(state.strain_xx, state.strain_yy, state.strain_xy);
+    // Realizability (spec L4, derived bound, O3): omega_r >= 3 lambda_max(S*).
+    result.log_omega_r0 = result.lambda_max > 0.0
+                              ? std::log(3.0 * result.lambda_max / state.omega_ref)
+                              : -std::numeric_limits<double>::infinity();
+    result.realizability_clipped =
+        realizability_ == SSTRealizabilityLimiter::ON && state.log_omega < result.log_omega_r0;
+    result.log_omega_r = result.realizability_clipped ? result.log_omega_r0 : state.log_omega;
+    result.omega_r = result.realizability_clipped ? 3.0 * result.lambda_max : result.omega;
+    if (!is_finite_strict(result.omega) || !(result.omega > 0.0)) {
+        throw std::invalid_argument("SST omega_ref exp(log omega) must be finite and positive");
+    }
+    if (result.realizability_clipped) {
+        counters_->omega_realizability_clipped.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    const double omega_r = result.omega_r;
+    const double strain_rate = std::sqrt(
+        std::max(0.0, state.strain_xx * state.strain_xx + state.strain_yy * state.strain_yy +
+                          2.0 * state.strain_xy * state.strain_xy));
+    // grad k . grad omega/omega = grad k . grad log_omega exactly: C_Dkw carries no 1/omega and
+    // keeps its 1e-20 floor in the original units (spec L3). grad log_omega is the unclipped one.
+    const double grad_dot = dot(state.grad_turbulent_kinetic_energy, state.grad_log_omega);
+    const double cd_kw_raw = 2.0 * rho * sigma_omega2() * grad_dot;
+    result.closure =
+        evaluate_closure(rho, state.turbulent_kinetic_energy, omega_r, state.molecular_viscosity,
+                         state.wall_distance, strain_rate, state.vorticity,
+                         state.strain_xx + state.strain_yy, cd_kw_raw);
+    const auto& coefficients = result.closure.coefficients;
+    // rho*omega-unit cross diffusion D_omegak = 2 (1-F1) rho sigma_w2 grad k . grad omega/omega.
+    result.closure.cross_diffusion_coefficient =
+        2.0 * (1.0 - coefficients.F1) * rho * sigma_omega2() / omega_r;
+    result.closure.sources.cross_diffusion_omega =
+        2.0 * (1.0 - coefficients.F1) * rho * sigma_omega2() * grad_dot;
+
+    // Sources of the rho*log_omega equation: the omega sources divided by omega_r, plus the exact
+    // image of the omega diffusion, Gamma_omega |grad log_omega|^2 (spec L2/L3).
+    result.sources.production = result.closure.sources.production_omega / omega_r;
+    result.sources.destruction = coefficients.beta * rho * omega_r;
+    result.sources.cross_diffusion = result.closure.sources.cross_diffusion_omega / omega_r;
+    result.sources.gradient =
+        coefficients.diffusion_omega * dot(state.grad_log_omega, state.grad_log_omega);
+    return result;
 }
 
 }  // namespace dgfem

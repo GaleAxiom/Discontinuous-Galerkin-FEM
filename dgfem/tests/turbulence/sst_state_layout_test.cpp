@@ -1,3 +1,4 @@
+#include <cmath>
 #include <dgfem/turbulence/sst_state_layout.hpp>
 
 #include <limits>
@@ -66,4 +67,31 @@ TEST(SSTStateLayoutTest, D7AcceptsZeroAndSlightlyNegativeTurbulentKineticEnergy)
     const SSTConservativeState nan_k{1.0, 0.2, 0.0, 2.0, std::numeric_limits<double>::quiet_NaN(),
                                      1.0};
     EXPECT_FALSE(SSTStateLayout::is_admissible(nan_k));
+}
+
+// W4 (spec L7): on the rho*log_omega path column 5 only has to give a finite log_omega at most
+// log_omega_max(omega_ref) = ln(DBL_MAX/omega_ref) - 10; any sign is admissible.
+TEST(SSTStateLayoutTest, LogOmegaPathAcceptsAnyFiniteLogOmegaBelowTheOverflowBound) {
+    const auto log_path = SSTOmegaVariable::RHO_LOG_OMEGA;
+    const double omega_ref = 2.0;
+    EXPECT_NEAR(SSTStateLayout::log_omega_max(omega_ref),
+                std::log(std::numeric_limits<double>::max() / omega_ref) - 10.0, 1e-12);
+    for (const double log_omega : {-40.0, -1.0, 0.0, 5.0, 690.0}) {
+        const SSTConservativeState state{2.0, 0.2, 0.0, 3.0, -1.0e-6, 2.0 * log_omega};
+        EXPECT_TRUE(SSTStateLayout::is_admissible(state, log_path, omega_ref)) << log_omega;
+        EXPECT_NO_THROW(SSTStateLayout::validate(state, log_path, omega_ref));
+    }
+    const SSTConservativeState too_large{1.0, 0.0, 0.0, 3.0, 0.1, 700.0};
+    EXPECT_FALSE(SSTStateLayout::is_admissible(too_large, log_path, 1.0));
+    EXPECT_THROW(SSTStateLayout::validate(too_large, log_path, 1.0), std::invalid_argument);
+    // The rho*omega path still requires rho*omega > 0.
+    const SSTConservativeState negative{1.0, 0.0, 0.0, 3.0, 0.1, -1.0};
+    EXPECT_TRUE(SSTStateLayout::is_admissible(negative, log_path, 1.0));
+    EXPECT_FALSE(SSTStateLayout::is_admissible(negative, SSTOmegaVariable::RHO_OMEGA, 1.0));
+
+    const Vec4 mean{2.0, 0.5, -0.25, 3.0};
+    const auto state = SSTStateLayout::from_mean_state(mean, 0.04, 8.0, log_path, omega_ref);
+    EXPECT_DOUBLE_EQ(state.density_specific_dissipation_rate, 2.0 * std::log(4.0));
+    EXPECT_DOUBLE_EQ(SSTStateLayout::log_specific_dissipation_rate(state), std::log(4.0));
+    EXPECT_NEAR(SSTStateLayout::specific_dissipation_rate(state, log_path, omega_ref), 8.0, 1e-14);
 }

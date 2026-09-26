@@ -8,6 +8,8 @@
 
 #include "dgfem/core/space.hpp"
 
+#include <cmath>
+
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -23,6 +25,7 @@ struct PointMetrics {
     double pressure = std::numeric_limits<double>::quiet_NaN();
     double turbulent_kinetic_energy = std::numeric_limits<double>::quiet_NaN();
     double specific_dissipation_rate = std::numeric_limits<double>::quiet_NaN();
+    double log_omega = std::numeric_limits<double>::quiet_NaN();
 };
 
 void validate_options(const SSTAdmissibilityOptions& options) {
@@ -35,6 +38,9 @@ void validate_options(const SSTAdmissibilityOptions& options) {
         if (!is_finite_strict(floor) || floor <= 0.0) {
             throw std::invalid_argument("SST admissibility floors must be finite and positive");
         }
+    }
+    if (!is_finite_strict(options.omega_ref) || options.omega_ref <= 0.0) {
+        throw std::invalid_argument("SST admissibility omega_ref must be finite and positive");
     }
     if (!is_finite_strict(options.fraction_to_boundary) || options.fraction_to_boundary < 0.0 ||
         options.fraction_to_boundary >= 1.0) {
@@ -115,7 +121,16 @@ PointMetrics evaluate_point(const SSTConservativeState& state,
 
     metrics.pressure = SSTStateLayout::pressure(state, options.gamma);
     metrics.turbulent_kinetic_energy = SSTStateLayout::turbulent_kinetic_energy(state);
-    metrics.specific_dissipation_rate = SSTStateLayout::specific_dissipation_rate(state);
+    const bool log_path = options.omega_variable == SSTOmegaVariable::RHO_LOG_OMEGA;
+    if (log_path) {
+        metrics.log_omega = SSTStateLayout::log_specific_dissipation_rate(state);
+        metrics.specific_dissipation_rate = options.omega_ref * std::exp(metrics.log_omega);
+    } else {
+        metrics.specific_dissipation_rate = SSTStateLayout::specific_dissipation_rate(state);
+        metrics.log_omega = metrics.specific_dissipation_rate > 0.0
+                                ? std::log(metrics.specific_dissipation_rate / options.omega_ref)
+                                : std::numeric_limits<double>::quiet_NaN();
+    }
 
     if (!is_finite_strict(metrics.pressure)) {
         metrics.failure = SSTAdmissibilityFailure::PRESSURE;
@@ -125,7 +140,13 @@ PointMetrics evaluate_point(const SSTConservativeState& state,
         metrics.failure = SSTAdmissibilityFailure::TURBULENT_KINETIC_ENERGY;
         return metrics;
     }
-    if (!is_finite_strict(metrics.specific_dissipation_rate)) {
+    if (log_path) {
+        if (!is_finite_strict(metrics.log_omega) ||
+            metrics.log_omega > SSTStateLayout::log_omega_max(options.omega_ref)) {
+            metrics.failure = SSTAdmissibilityFailure::LOG_OMEGA;
+            return metrics;
+        }
+    } else if (!is_finite_strict(metrics.specific_dissipation_rate)) {
         metrics.failure = SSTAdmissibilityFailure::SPECIFIC_DISSIPATION_RATE;
         return metrics;
     }
@@ -134,8 +155,9 @@ PointMetrics evaluate_point(const SSTConservativeState& state,
         return metrics;
     }
     // D7 (Bassi, spec L7): k only has to be finite (checked above); its sign is handled inside
-    // the closure by k_bar = max(k, 0), so there is no k floor.
-    if (metrics.specific_dissipation_rate <= options.specific_dissipation_rate_floor) {
+    // the closure by k_bar = max(k, 0), so there is no k floor. On the log path omega > 0 holds
+    // by construction and there is no omega floor either.
+    if (!log_path && metrics.specific_dissipation_rate <= options.specific_dissipation_rate_floor) {
         metrics.failure = SSTAdmissibilityFailure::SPECIFIC_DISSIPATION_RATE;
         return metrics;
     }
@@ -144,7 +166,8 @@ PointMetrics evaluate_point(const SSTConservativeState& state,
     // above. The smaller floor is used here because the separate density/pressure floors have
     // already been enforced explicitly.
     const double layout_floor = std::min(options.density_floor, options.pressure_floor);
-    if (!SSTStateLayout::is_admissible(state, options.gamma, layout_floor)) {
+    if (!SSTStateLayout::is_admissible(state, options.omega_variable, options.omega_ref,
+                                       options.gamma, layout_floor)) {
         metrics.failure = SSTAdmissibilityFailure::STATE_LAYOUT;
         return metrics;
     }
@@ -165,6 +188,7 @@ void update_report(SSTAdmissibilityReport& report, const PointMetrics& metrics, 
     update_minimum(metrics.pressure, report.min_pressure);
     update_minimum(metrics.turbulent_kinetic_energy, report.min_turbulent_kinetic_energy);
     update_minimum(metrics.specific_dissipation_rate, report.min_specific_dissipation_rate);
+    update_minimum(metrics.log_omega, report.min_log_omega);
 
     if (!metrics.admissible) {
         report.admissible = false;
@@ -218,11 +242,13 @@ bool trial_is_feasible(const std::vector<DView2>& state, const std::vector<DView
                 }
 
                 const double fraction = options.fraction_to_boundary;
-                // No fraction-to-boundary on k (D7): k may change sign.
+                // No fraction-to-boundary on k (D7): k may change sign; none on omega on the log
+                // path (spec L7; the |d log_omega| trust region is W5, decision O5).
+                const bool omega_margin = options.omega_variable == SSTOmegaVariable::RHO_OMEGA &&
+                                          candidate_metrics.specific_dissipation_rate <
+                                              fraction * base_metrics.specific_dissipation_rate;
                 if (candidate_metrics.density < fraction * base_metrics.density ||
-                    candidate_metrics.pressure < fraction * base_metrics.pressure ||
-                    candidate_metrics.specific_dissipation_rate <
-                        fraction * base_metrics.specific_dissipation_rate) {
+                    candidate_metrics.pressure < fraction * base_metrics.pressure || omega_margin) {
                     return false;
                 }
             }

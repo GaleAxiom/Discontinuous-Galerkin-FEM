@@ -82,6 +82,8 @@ double SSTCoupledSolver::max_admissible_step(const State& state, const State& de
     validate_state(delta, "delta");
     SSTAdmissibilityOptions options;
     options.gamma = residual_operator_->gamma();
+    options.omega_variable = residual_operator_->omega_variable();
+    options.omega_ref = residual_operator_->omega_ref();
     const auto report = SSTAdmissibility::inspect(state, mesh_->get_dg_space(), options);
     if (!report.admissible) {
         throw std::invalid_argument("SST coupled base state is not admissible");
