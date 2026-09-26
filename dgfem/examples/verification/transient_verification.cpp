@@ -162,12 +162,10 @@ void run_sod(double T_final, double dt, const std::string& out_dir) {
     auto mesh = MeshSetup::create_standard_mesh(false, 1, 0.01, 4, 0.0, 1.0, 0.0, 0.02);
     const Vec4 left_prim{rhoL, 0.0, 0.0, pL};
     const Vec4 right_prim{rhoR, 0.0, 0.0, pR};
-    const Vec4 left_conserved = primitive_to_conserved(left_prim, kGamma);
-    const Vec4 right_conserved = primitive_to_conserved(right_prim, kGamma);
     mesh->set_boundary_condition_euler(
-        "Left", std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, left_conserved));
+        "Left", std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, left_prim));
     mesh->set_boundary_condition_euler(
-        "Right", std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, right_conserved));
+        "Right", std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, right_prim));
     auto slip =
         std::make_shared<BoundaryConditionEuler>(BCTypeEuler::SLIP_WALL, Vec4{1.0, 0.0, 0.0, 1.0});
     mesh->set_boundary_condition_euler("Bottom", slip);

@@ -46,9 +46,9 @@ namespace {
 // Every consumer of a BoundaryConditionEuler's evaluated vector (euler_weak_formulation.cpp,
 // navier_stokes_weak_formulation.cpp) unconditionally reads indices 0-3 regardless of BC type
 // (see the class doc comment's per-type convention table) -- this is the one invariant common
-// to every convention, so it's the one thing worth catching here. It does NOT catch a
-// right-sized vector holding the WRONG convention (e.g. primitive where conserved was
-// expected); that class of bug still relies on the doc comment and caller discipline.
+// to every BC type, so it's the one thing worth catching here. It does NOT catch a
+// right-sized vector holding conserved values where the (uniform) primitive {rho, u, v, p}
+// convention is expected; that still relies on the doc comment and caller discipline.
 void check_bc_vector_size(const DynVec& v) {
     if (v.size() < 4) {
         throw std::invalid_argument(

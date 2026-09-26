@@ -224,10 +224,9 @@ DynVec SSTCoupledResidualOperator::mean_ghost(
 
     switch (bc->get_type()) {
     case BCTypeEuler::FAR_FIELD: {
+        // PRIMITIVE {rho, u, v, p} (see conditions.hpp).
         const DynVec value = bc->evaluate(x);
-        for (int v = 0; v < 4; ++v) {
-            ghost[v] = value[v];
-        }
+        ghost = primitive_to_conserved(Vec4{value[0], value[1], value[2], value[3]}, gamma_);
         break;
     }
     case BCTypeEuler::SLIP_WALL: {

@@ -48,7 +48,8 @@ DView2 constant_state(const std::shared_ptr<DGMesh>& mesh, double rho = 1.0,
 }
 
 void set_far_field_boundaries(const std::shared_ptr<DGMesh>& mesh) {
-    const auto bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, mean_state());
+    const auto bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD,
+                                                             Vec4{1.0, 0.0, 0.0, 1.2});
     for (const auto& [name, unused] : mesh->get_boundary_tags()) {
         (void)unused;
         mesh->set_boundary_condition_euler(name, bc);

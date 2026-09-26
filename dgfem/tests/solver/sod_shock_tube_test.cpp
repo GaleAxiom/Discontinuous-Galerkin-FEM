@@ -101,11 +101,11 @@ void run_sod_solve(LimiterMode mode, Fn&& consume, double kappa = 0.0,
         /*ymin=*/0.0,
         /*ymax=*/0.02);
 
-    Vec4 left_conserved = primitive_to_conserved(Vec4{kRhoL, kUL, 0.0, kPL}, kGamma);
-    Vec4 right_conserved = primitive_to_conserved(Vec4{kRhoR, kUR, 0.0, kPR}, kGamma);
-    auto left_bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, left_conserved);
-    auto right_bc =
-        std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, right_conserved);
+    // FAR_FIELD values are primitive {rho, u, v, p}.
+    auto left_bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD,
+                                                            Vec4{kRhoL, kUL, 0.0, kPL});
+    auto right_bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD,
+                                                             Vec4{kRhoR, kUR, 0.0, kPR});
     auto slip_bc =
         std::make_shared<BoundaryConditionEuler>(BCTypeEuler::SLIP_WALL, Vec4{1.0, 0.0, 0.0, 1.0});
     mesh->set_boundary_condition_euler("Left", left_bc);
@@ -229,12 +229,10 @@ TEST(SodShockTubeTest, IndicatorWenoSurvivesNearVacuumWhereUnlimitedFails) {
         gmsh::initialize();
 
         auto mesh = MeshSetup::create_standard_mesh(false, 1, strong_dx, 4, 0.0, 1.0, 0.0, 0.02);
-        Vec4 left_conserved = primitive_to_conserved(Vec4{rho_L, u_L, 0.0, p_L}, kGamma);
-        Vec4 right_conserved = primitive_to_conserved(Vec4{rho_R, u_R, 0.0, p_R}, kGamma);
-        auto left_bc =
-            std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, left_conserved);
-        auto right_bc =
-            std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, right_conserved);
+        auto left_bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD,
+                                                                Vec4{rho_L, u_L, 0.0, p_L});
+        auto right_bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD,
+                                                                 Vec4{rho_R, u_R, 0.0, p_R});
         auto slip_bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::SLIP_WALL,
                                                                 Vec4{1.0, 0.0, 0.0, 1.0});
         mesh->set_boundary_condition_euler("Left", left_bc);

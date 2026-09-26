@@ -326,11 +326,14 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
                 }
                 break;
             }
-            case BCTypeEuler::FAR_FIELD:
+            case BCTypeEuler::FAR_FIELD: {
+                // PRIMITIVE {rho, u, v, p} (see conditions.hpp).
+                const Vec4 U_ff = primitive_to_conserved(bc_data4, get_gamma());
                 for (int v = 0; v < 4; ++v) {
-                    U_bc[v] = bc_data4[v];
+                    U_bc[v] = U_ff[v];
                 }
                 break;
+            }
             case BCTypeEuler::SLIP_WALL:
                 // A true free-slip/symmetry viscous wall has zero tangential shear and zero
                 // normal flux, not a Dirichlet pin toward an arbitrary stored value -- leave

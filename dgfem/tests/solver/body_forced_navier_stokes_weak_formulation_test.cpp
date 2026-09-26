@@ -41,8 +41,8 @@ protected:
     }
 };
 
-std::shared_ptr<BoundaryConditionEuler> make_far_field_bc(const Vec4& conserved_state) {
-    return std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, conserved_state);
+std::shared_ptr<BoundaryConditionEuler> make_far_field_bc(const Vec4& primitive_state) {
+    return std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, primitive_state);
 }
 
 void set_all_boundaries(std::shared_ptr<DGMesh> mesh,
@@ -153,7 +153,7 @@ TEST_F(BodyForcedNavierStokesWeakFormulationTest,
 
     auto mesh = MeshSetup::create_standard_mesh(false, 1, 0.1, kNVars, 0.0, 0.2, 0.0, 0.2);
     Vec4 mean_flow = primitive_to_conserved(Vec4{rho0, u0, 0.0, p0}, gamma);
-    auto far_field_bc = make_far_field_bc(mean_flow);
+    auto far_field_bc = make_far_field_bc(Vec4{rho0, u0, 0.0, p0});  // primitive
     set_all_boundaries(mesh, far_field_bc);
 
     NavierStokesWeakFormulation base_wf(gamma, 1.0e-3, 0.72, 5.0);

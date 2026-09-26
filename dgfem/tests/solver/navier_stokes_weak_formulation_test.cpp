@@ -40,8 +40,8 @@ DView2 make_constant_coeffs(int n_basis, const Vec4& conserved_state, double phi
     return coeffs;
 }
 
-std::shared_ptr<BoundaryConditionEuler> make_far_field_bc(const Vec4& conserved_state) {
-    return std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, conserved_state);
+std::shared_ptr<BoundaryConditionEuler> make_far_field_bc(const Vec4& primitive_state) {
+    return std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, primitive_state);
 }
 
 std::shared_ptr<BoundaryConditionEuler> make_no_slip_bc(double rho, double p) {
@@ -260,7 +260,7 @@ TEST(NavierStokesWeakFormulationTest, UniformFlowHasZeroResidual) {
     Vec4 uniform_primitive{1.0, 0.5, 0.0, 1.0};
     Vec4 uniform_conserved = primitive_to_conserved(uniform_primitive, gamma);
 
-    auto far_field_bc = make_far_field_bc(uniform_conserved);
+    auto far_field_bc = make_far_field_bc(uniform_primitive);
     set_all_boundaries(mesh, far_field_bc);
 
     auto weak_form = std::make_shared<NavierStokesWeakFormulation>(gamma, 1.0e-3, 0.72, 5.0);
@@ -321,7 +321,7 @@ TEST(NavierStokesWeakFormulationTest, UniformFlowHasZeroResidualDubinerBasis) {
     Vec4 uniform_primitive{1.0, 0.5, 0.0, 1.0};
     Vec4 uniform_conserved = primitive_to_conserved(uniform_primitive, gamma);
 
-    auto far_field_bc = make_far_field_bc(uniform_conserved);
+    auto far_field_bc = make_far_field_bc(uniform_primitive);
     set_all_boundaries(mesh, far_field_bc);
 
     auto weak_form = std::make_shared<NavierStokesWeakFormulation>(gamma, 1.0e-3, 0.72, 5.0);
@@ -681,11 +681,8 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowBoundaryFaceResidualMatchesAnalyt
     auto mesh = setup.mesh;
     auto space = setup.space;
     const auto& u_coeffs = setup.u_coeffs;
-    auto shear_bc =
-        std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, [gamma](const Vec2& x) {
-            Vec4 primitive{1.0, x[1], 0.0, 1.0};
-            return primitive_to_conserved(primitive, gamma);
-        });
+    auto shear_bc = std::make_shared<BoundaryConditionEuler>(
+        BCTypeEuler::FAR_FIELD, [](const Vec2& x) { return Vec4{1.0, x[1], 0.0, 1.0}; });
     set_all_boundaries(mesh, shear_bc);
     mesh->build_precomputed_faces();
     set_all_boundaries(mesh, shear_bc);
@@ -742,9 +739,9 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowBoundaryFaceResidualMatchesAnalyt
                 Vec4 bc_data{bc_data_dyn[0], bc_data_dyn[1], bc_data_dyn[2], bc_data_dyn[3]};
                 switch (bc_ptr->get_type()) {
                 case BCTypeEuler::NO_SLIP_WALL:
+                case BCTypeEuler::FAR_FIELD:
                     U_bc = primitive_to_conserved(bc_data, gamma);
                     break;
-                case BCTypeEuler::FAR_FIELD:
                 case BCTypeEuler::SLIP_WALL:
                 case BCTypeEuler::PERIODIC:
                 default:
@@ -948,7 +945,7 @@ TEST(NavierStokesWeakFormulationTest, WallMomentumFluxDiagnosticIsZeroForNonWall
     mesh->initialize_dg_space(space, 4);
 
     Vec4 uniform_conserved = primitive_to_conserved(Vec4{1.0, 0.5, 0.0, 1.0}, gamma);
-    auto far_field_bc = make_far_field_bc(uniform_conserved);
+    auto far_field_bc = make_far_field_bc(Vec4{1.0, 0.5, 0.0, 1.0});
     set_all_boundaries(mesh, far_field_bc);
 
     auto weak_form = std::make_shared<NavierStokesWeakFormulation>(gamma, 1.0e-3, 0.72, 5.0);
@@ -978,7 +975,7 @@ TEST(NavierStokesWeakFormulationTest, FarFieldBoundaryGeneratesResidual) {
     // Far-field state deliberately differs from the interior state -- a matching far-field
     // state would just be the zero-residual case already covered by UniformFlowHasZeroResidual.
     Vec4 far_field_primitive{1.2, 0.8, 0.1, 1.1};
-    auto far_field_bc = make_far_field_bc(primitive_to_conserved(far_field_primitive, gamma));
+    auto far_field_bc = make_far_field_bc(far_field_primitive);
     set_all_boundaries(mesh, far_field_bc);
 
     auto weak_form = std::make_shared<NavierStokesWeakFormulation>(gamma, 1.0e-3, 0.72, 5.0);

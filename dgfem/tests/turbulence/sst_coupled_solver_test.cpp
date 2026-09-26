@@ -19,8 +19,7 @@ std::shared_ptr<DGMesh> make_mesh() {
     try {
         gmsh::clear();
         gmsh::finalize();
-    } catch (...) {
-    }
+    } catch (...) {}
     gmsh::initialize();
     auto mesh = MeshCreator::create_rectangular_mesh(1.0, false, 0.0, 1.0, 0.0, 1.0);
     mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 1), 6);
@@ -39,8 +38,7 @@ SSTCoupledSolver::State constant_state(const std::shared_ptr<DGMesh>& mesh) {
 
 void set_boundaries(const std::shared_ptr<DGMesh>& mesh) {
     const Vec4 primitive{1.0, 0.0, 0.0, 1.2};
-    const auto bc = std::make_shared<BoundaryConditionEuler>(
-        BCTypeEuler::FAR_FIELD, primitive_to_conserved(primitive));
+    const auto bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, primitive);
     for (const auto& [name, unused] : mesh->get_boundary_tags()) {
         (void)unused;
         mesh->set_boundary_condition_euler(name, bc);

@@ -232,10 +232,10 @@ DView2 EulerWeakFormulation::boundary_face_residual(int /*elem_id*/, const DView
 
         switch (bc->get_type()) {
         case BCTypeEuler::FAR_FIELD: {
+            // PRIMITIVE {rho, u, v, p}, like every other BC type (see conditions.hpp).
             DynVec bc_full = bc->evaluate(x_q);
-            for (int v = 0; v < 4; ++v) {
-                U_R_q4[v] = bc_full[v];
-            }
+            U_R_q4 = primitive_to_conserved(Vec4{bc_full[0], bc_full[1], bc_full[2], bc_full[3]},
+                                            gamma_);
             break;
         }
         case BCTypeEuler::SLIP_WALL: {
