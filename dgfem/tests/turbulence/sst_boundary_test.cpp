@@ -273,3 +273,23 @@ TEST(SSTBoundaryTest, ZeroGradientOutflowPreservesUniformK) {
         }
     }
 }
+
+// D6 (decided 2026-09-26): omega_wall = 10 * 6 nu/(beta1 Delta_d1^2) with a FIXED physical first
+// distance Delta_d1 = 0.1 nu/u_tau (Delta_d1+ = 0.1), never the mesh size. In wall units
+// (nu = u_tau = 1) omega_wall+ = 60/(0.075 * 0.01) = 8e4, the value of tools/sst_channel_1d.py.
+TEST(SSTBoundaryTest, D6WallOmegaHelperUsesAFixedFirstDistance) {
+    EXPECT_DOUBLE_EQ(sst_wall_first_distance(1.0, 1.0), 0.1);
+    EXPECT_NEAR(sst_wall_omega(1.0, sst_wall_first_distance(1.0, 1.0)), 8.0e4, 1e-9);
+    // Channel Re_tau = 550 (delta = u_tau = 1, nu = 1/550): Delta_d1 = 0.1/550.
+    const double nu = 1.0 / 550.0;
+    const double d1 = sst_wall_first_distance(nu, 1.0, 0.1);
+    EXPECT_NEAR(d1, 0.1 / 550.0, 1e-18);
+    EXPECT_NEAR(sst_wall_omega(nu, d1), 60.0 * nu / (0.075 * d1 * d1), 1e-6);
+    // Exact near-wall profile omega = 6 nu/(beta1 (y + y0)^2) through omega_wall: y0 = d1/sqrt(10).
+    const double y0 =
+        std::sqrt(6.0 * nu / (SSTFrozenMeanModel::beta_inner() * sst_wall_omega(nu, d1)));
+    EXPECT_NEAR(y0, d1 / std::sqrt(10.0), 1e-15);
+    EXPECT_THROW(static_cast<void>(sst_wall_omega(0.0, 0.1)), std::invalid_argument);
+    EXPECT_THROW(static_cast<void>(sst_wall_omega(1.0, -0.1)), std::invalid_argument);
+    EXPECT_THROW(static_cast<void>(sst_wall_first_distance(1.0, 0.0)), std::invalid_argument);
+}

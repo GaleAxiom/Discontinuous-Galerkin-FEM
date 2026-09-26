@@ -58,4 +58,18 @@ struct SSTTurbulenceBoundaryData {
 
 using SSTBoundaryProvider = std::function<SSTTurbulenceBoundaryData(int elem_id, int face_id)>;
 
+/**
+ * Wall value of omega (decision D6, TMR SST): omega_wall = 10 * 6 nu/(beta1 Delta_d1^2).
+ *
+ * Delta_d1 is a FIXED physical first distance (Delta_d1+ = 0.1, see sst_wall_first_distance),
+ * never derived from the mesh size, so the wall datum does not change under h/p refinement. The
+ * exact near-wall solution omega = 6 nu/(beta1 (y + y0)^2) then has y0 = Delta_d1/sqrt(10).
+ * On the log-omega path the residual imposes ln(omega_wall/omega_ref) (spec L6).
+ */
+[[nodiscard]] double sst_wall_omega(double nu, double delta_d1);
+
+/** D6 first distance Delta_d1 = delta_d1_plus nu/u_tau (default Delta_d1+ = 0.1); pass an
+ *  estimated u_tau (a factor-2 error moves c_f by < 0.15 %, tools/sst_channel_1d.py). */
+[[nodiscard]] double sst_wall_first_distance(double nu, double u_tau, double delta_d1_plus = 0.1);
+
 }  // namespace dgfem
