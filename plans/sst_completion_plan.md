@@ -6,7 +6,7 @@ tmbwg.github.io/turbmodels/ (sst.html and flatplate_sst.html). Changes from rev.
 **[rev2]**.
 
 ## Progress tracker (single source of truth; update on every merge, agent result or decision)
-Last updated: 2026-09-26 17:50, `SA` @ `b6a7863` (515/515 tests pass). Not pushed: `origin/SA` is behind by about 40 commits.
+Last updated: 2026-09-26 18:05, `SA` @ `b6a7863` (515/515 tests pass). Not pushed: `origin/SA` is behind by about 40 commits.
 
 | Item | Status | Branch / worktree | Commits | Evidence (output/verification/…) | Waiting on |
 |---|---|---|---|---|---|
@@ -15,7 +15,7 @@ Last updated: 2026-09-26 17:50, `SA` @ `b6a7863` (515/515 tests pass). Not pushe
 | SST penalty scaling and stable-dt estimate | ✅ merged | fix/sst-penalty-stability | 96bd41c | sst_stability/dt_crit.png | — |
 | W3a TMR SST alignment (γ, limiter, P, SST/SST-Vm, D2, D3, D7 clip) | ✅ merged (peer session) | w3a/tmr-alignment | 3cd9f2d | sst_tmr_alignment/ | — |
 | W6-B exact 1D channel reference, C++ closure cross-check, D6 default | ✅ merged | w6b/channel-1d-reference | 0f6201a | sst_channel_1d/ | — |
-| **Wave 2** SIPG adjoint term (laminar and SST), S3, isothermal wall, NS MMS | 🟡 diagnosis near done | wave2/sipg (dgfem-wt-A-transient) | 0c86e9e..8fd2ddb | ns_sipg_mms/{before,after,diagnosis} | **Root causes found:** (1) the heat_conduction MMS had the wrong BCs (b929a00); (2) **the laminar penalty acted on all 4 conserved jumps, including continuity** (Phase 3 suspected issue #8). Now the Hartmann–Houston G-weighted penalty (8fd2ddb): box μ=1 p=2 error 2.1e-2→1.05e-4, velocity rate 1.90→2.97. Remaining: p=3, SIPG vs IIPG with the new penalty, plots, full suite, then the user's visual check. After the merge, re-run couette/shear/pipe (≈20 s each), because the laminar numerics change. |
+| **Wave 2** SIPG adjoint term (laminar and SST), S3, isothermal wall, NS MMS, G-weighted penalty | 🟢 done, **waiting on the user's visual check** | wave2/sipg (dgfem-wt-A-transient) | 0c86e9e..27d0f50 (504/504 tests) | ns_sipg_mms/diagnosis/{convergence,theta_and_penalty}.png | Root causes: the heat_conduction harness BC (b929a00); the scalar conserved-jump penalty → G-weighted (8fd2ddb); the Newton accept tolerance (360063a). Velocity rates now ≈p+1 at all p. SIPG is optimal at even p while IIPG/NIPG degrade, as theory predicts. Before merging: regenerate sst_decay and dt_crit (the laminar penalty change affects the SST mean flow), and check the G-weighted penalty against Hartmann–Houston 2008 (it was written from memory). After merging: re-run couette/shear/pipe (≈20 s each). |
 | W4 step 1 log-ω spec | ✅ merged; the user accepted all recommendations (spec §L12) | w4/logomega-spec | 6ff3520, b6a7863 | spec chapter "Log-omega formulation (W4)" | — |
 | W3b h⊥ check; laminar boundary-penalty check (turbulent side done in 48f819a) | ⏳ blocked | — | — | — | Wave 2 merge |
 | W4 steps 2–5: log-ω code, R1 flux consistency, D7 admissibility, realizability (default ON, with counter), D6 wall helper, equivalence and near-wall tests | ⏳ blocked | — | — | — | Wave 2 merge (the spec is approved) |
