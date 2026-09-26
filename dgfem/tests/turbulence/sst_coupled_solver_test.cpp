@@ -1,10 +1,14 @@
+#include <cmath>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
 #include <dgfem/turbulence/sst_coupled_solver.hpp>
+#include <dgfem/turbulence/sst_frozen_mean_model.hpp>
 #include <dgfem/turbulence/sst_state_layout.hpp>
 #include <dgfem/utils/mesh_creation.hpp>
 
+#include <algorithm>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -96,4 +100,61 @@ TEST(SSTCoupledSolverTest, ComputesAPhysicalStepFractionForANegativeTurbulenceUp
     const double alpha = solver.max_admissible_step(state, delta);
     EXPECT_GT(alpha, 0.0);
     EXPECT_LT(alpha, 1.0);
+}
+
+TEST(SSTCoupledSolverTest, StableStepMatchesTheAdvectiveViscousAndSourceRateFormula) {
+    auto mesh = make_mesh();
+    set_boundaries(mesh);
+    auto op = make_operator();
+    auto solver = SSTCoupledSolver(mesh, op);
+    const auto state = constant_state(mesh);
+
+    // Constant state: every quadrature point carries the same values.
+    const auto space = mesh->get_dg_space();
+    const double phi0 = space->get_volume_basis_values()(0, 0);
+    const double rho = phi0 * state[0](0, SSTStateLayout::DENSITY);
+    const double rho_E = phi0 * state[0](0, SSTStateLayout::MEAN_TOTAL_ENERGY);
+    const double k = phi0 * state[0](0, SSTStateLayout::DENSITY_K) / rho;
+    const double omega = phi0 * state[0](0, SSTStateLayout::DENSITY_OMEGA) / rho;
+    const double gamma = 1.4;
+    const double pressure = (gamma - 1.0) * rho_E;  // zero velocity
+    SSTFrozenMeanState model_state;
+    model_state.density = rho;
+    model_state.turbulent_kinetic_energy = k;
+    model_state.specific_dissipation_rate = omega;
+    model_state.molecular_viscosity = 1.0e-3;
+    model_state.wall_distance = 0.1;
+    const auto evaluation = SSTFrozenMeanModel().evaluate(model_state);
+    const double mu = 1.0e-3;
+    const double mu_t = evaluation.coefficients.turbulent_viscosity;
+    ASSERT_GT(mu_t, 10.0 * mu);  // the turbulent part must dominate for the check to bite
+    const double nu = std::max(
+        {4.0 / 3.0 * (mu + mu_t) / rho, gamma * (mu / 0.72 + mu_t / 0.9) / rho,
+         evaluation.coefficients.diffusion_k / rho, evaluation.coefficients.diffusion_omega / rho});
+    const int p = space->get_order();
+    const double h = 1.0;  // unit square, one element
+    const double expected_rate = (2.0 * p + 1.0) * std::sqrt(gamma * pressure / rho) / h +
+                                 2.0 * 5.0 * std::pow(p + 1.0, 4) * nu / (h * h) +
+                                 std::max(SSTFrozenMeanModel::beta_star() * omega,
+                                          2.0 * evaluation.coefficients.beta * omega);
+
+    const auto rates = solver.local_stability_rates(state);
+    ASSERT_EQ(rates.size(), 1U);
+    EXPECT_NEAR(rates[0], expected_rate, 1.0e-12 * expected_rate);
+    EXPECT_NEAR(solver.max_stable_dt(state), 1.0 / expected_rate, 1.0e-12 / expected_rate);
+    EXPECT_NEAR(solver.max_stable_dt(state, 0.5), 0.5 / expected_rate, 1.0e-12 / expected_rate);
+    EXPECT_EQ(solver.local_max_stable_dt(state, 0.5).size(), 1U);
+    EXPECT_THROW((void)solver.max_stable_dt(state, 0.0), std::invalid_argument);
+}
+
+TEST(SSTCoupledSolverTest, StableStepShrinksWithTheEddyViscosity) {
+    auto mesh = make_mesh();
+    set_boundaries(mesh);
+    auto solver = SSTCoupledSolver(mesh, make_operator());
+    auto state = constant_state(mesh);
+    const double dt_low = solver.max_stable_dt(state);
+    // 25x rho k at fixed omega: mu_t = rho k/omega grows 25x and the viscous rate dominates.
+    state[0](0, SSTStateLayout::DENSITY_K) *= 25.0;
+    const double dt_high = solver.max_stable_dt(state);
+    EXPECT_LT(dt_high, 0.2 * dt_low);
 }

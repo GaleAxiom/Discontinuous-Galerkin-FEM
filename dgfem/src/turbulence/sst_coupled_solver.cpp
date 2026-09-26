@@ -10,14 +10,16 @@
 #include "dgfem/time_integration/point_implicit_time_integrator.hpp"
 #include "dgfem/turbulence/sst_state_layout.hpp"
 
+#include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 namespace dgfem {
 
-SSTCoupledSolver::SSTCoupledSolver(
-    std::shared_ptr<DGMesh> mesh, std::shared_ptr<SSTCoupledResidualOperator> residual_operator)
+SSTCoupledSolver::SSTCoupledSolver(std::shared_ptr<DGMesh> mesh,
+                                   std::shared_ptr<SSTCoupledResidualOperator> residual_operator)
     : mesh_(std::move(mesh)), residual_operator_(std::move(residual_operator)),
       assembler_(mesh_, residual_operator_),
       mass_inverse_blocks_(assembler_.assemble_mass_inverse_blocks()) {
@@ -41,8 +43,7 @@ void SSTCoupledSolver::validate_state(const State& state, const char* name) cons
     }
 }
 
-void SSTCoupledSolver::validate_timesteps(const State& state,
-                                          const std::vector<double>& dt) const {
+void SSTCoupledSolver::validate_timesteps(const State& state, const std::vector<double>& dt) const {
     if (dt.size() != state.size()) {
         throw std::invalid_argument("SST coupled timestep vector size mismatch");
     }
@@ -58,10 +59,9 @@ SSTCoupledSolver::State SSTCoupledSolver::compute_rhs(const State& state) const 
     const State residual = assembler_.assemble(state);
     State rhs(residual.size());
     for (size_t elem_id = 0; elem_id < residual.size(); ++elem_id) {
-        rhs[elem_id] = DView2("sst_coupled_rhs", residual[elem_id].extent(0),
-                              residual[elem_id].extent(1));
-        gemm('N', 'N', 1.0, mass_inverse_blocks_[elem_id], residual[elem_id], 0.0,
-             rhs[elem_id]);
+        rhs[elem_id] =
+            DView2("sst_coupled_rhs", residual[elem_id].extent(0), residual[elem_id].extent(1));
+        gemm('N', 'N', 1.0, mass_inverse_blocks_[elem_id], residual[elem_id], 0.0, rhs[elem_id]);
     }
     return rhs;
 }
@@ -89,8 +89,43 @@ double SSTCoupledSolver::max_admissible_step(const State& state, const State& de
     return SSTAdmissibility::max_admissible_step(state, delta, mesh_->get_dg_space(), options);
 }
 
+std::vector<double> SSTCoupledSolver::local_stability_rates(const State& state) const {
+    validate_state(state, "state");
+    const auto dg_space = mesh_->get_dg_space();
+    std::vector<double> rates(state.size());
+    for (int elem_id = 0; elem_id < mesh_->get_n_elements(); ++elem_id) {
+        const DView2 vertices = mesh_->get_element_vertices(elem_id);
+        const int n_vertices = static_cast<int>(vertices.extent(0));
+        double h_elem = std::numeric_limits<double>::max();
+        for (int i = 0; i < n_vertices; ++i) {
+            for (int j = i + 1; j < n_vertices; ++j) {
+                h_elem = std::min(h_elem, norm(row2(vertices, i) - row2(vertices, j)));
+            }
+        }
+        rates[elem_id] = residual_operator_->local_stability_rate(
+            elem_id, state[elem_id], mesh_->get_element_data(elem_id), dg_space, h_elem);
+    }
+    return rates;
+}
+
+std::vector<double> SSTCoupledSolver::local_max_stable_dt(const State& state, double cfl) const {
+    if (!is_finite_strict(cfl) || cfl <= 0.0) {
+        throw std::invalid_argument("SST coupled stable-step CFL must be finite and positive");
+    }
+    std::vector<double> dt = local_stability_rates(state);
+    for (double& value : dt) {
+        value = cfl / value;
+    }
+    return dt;
+}
+
+double SSTCoupledSolver::max_stable_dt(const State& state, double cfl) const {
+    const std::vector<double> dt = local_max_stable_dt(state, cfl);
+    return *std::min_element(dt.begin(), dt.end());
+}
+
 SSTCoupledSolver::State SSTCoupledSolver::advance(const State& state,
-                                                   const std::vector<double>& dt) const {
+                                                  const std::vector<double>& dt) const {
     validate_state(state, "state");
     validate_timesteps(state, dt);
     SSPRK3TimeIntegrator integrator;
@@ -103,8 +138,8 @@ SSTCoupledSolver::State SSTCoupledSolver::advance(const State& state,
     return integrator.step(state, dt, context);
 }
 
-SSTCoupledSolver::State SSTCoupledSolver::advance_point_implicit(
-    const State& state, const std::vector<double>& dt) const {
+SSTCoupledSolver::State
+SSTCoupledSolver::advance_point_implicit(const State& state, const std::vector<double>& dt) const {
     validate_state(state, "state");
     validate_timesteps(state, dt);
     PointImplicitTimeIntegrator integrator;

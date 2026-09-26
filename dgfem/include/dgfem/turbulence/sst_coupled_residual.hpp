@@ -71,7 +71,9 @@ public:
 
     [[nodiscard]] double gamma() const noexcept { return gamma_; }
     [[nodiscard]] double molecular_viscosity() const noexcept { return molecular_viscosity_; }
+    [[nodiscard]] double prandtl() const noexcept { return prandtl_; }
     [[nodiscard]] double turbulent_prandtl() const noexcept { return turbulent_prandtl_; }
+    [[nodiscard]] double penalty_prefactor() const noexcept { return penalty_prefactor_; }
     [[nodiscard]] double turbulent_flux_scale() const noexcept { return turbulent_flux_scale_; }
     [[nodiscard]] double wall_distance_floor() const noexcept { return wall_distance_floor_; }
     /** Number of closure evaluations (volume and face points) at which the floor was applied. */
@@ -90,6 +92,29 @@ public:
                                               const ElementData& elem_data,
                                               std::shared_ptr<DGSpace> dg_space) const;
 
+    /**
+     * @brief Explicit stability rate (1/time) of one element; the local stable step is
+     *        dt = cfl / rate (cfl = 1 is the nominal limit in this normalization).
+     *
+     * Same structure as NavierStokesWeakFormulation::compute_local_stability_rate, extended to
+     * all six equations. Maximised over the element's volume quadrature points:
+     *
+     *   advective  (2p+1) (|u| + c) / h            (rho k, rho omega advect with |u| <= |u|+c)
+     *   viscous    max(sigma0, 1) (p+1)^4 nu_max / h^2, with
+     *              nu_max = max( 4/3 (mu + s mu_t)/rho,                      momentum
+     *                            gamma (mu/Pr + s mu_t/Pr_t)/rho,            energy (thermal)
+     *                            (mu + sigma_k mu_t)/rho, (mu + sigma_omega mu_t)/rho )  k, omega
+     *              (s = turbulent_flux_scale; the k/omega diffusivities always use mu_t)
+     *   source     max(beta* omega, 2 beta omega)   (destruction Jacobian magnitudes)
+     *
+     * rate = advective + viscous + source. h_elem is the element size used by the caller (the
+     * shortest vertex-to-vertex distance, as in CompressibleDGSolverBase).
+     */
+    [[nodiscard]] double local_stability_rate(int elem_id, const DView2& state,
+                                              const ElementData& elem_data,
+                                              std::shared_ptr<DGSpace> dg_space,
+                                              double h_elem) const;
+
 private:
     struct PointData;
     struct TurbulentFlux;
@@ -107,6 +132,7 @@ private:
 
     double gamma_;
     double molecular_viscosity_;
+    double prandtl_;
     double turbulent_prandtl_;
     double penalty_prefactor_;
     double turbulent_flux_scale_;

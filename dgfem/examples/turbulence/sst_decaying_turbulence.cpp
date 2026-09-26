@@ -155,7 +155,9 @@ int main(int argc, char** argv) {
         base.turbulent_prandtl = cfg.require<double>("turbulence", "turbulent_prandtl");
         base.penalty_prefactor = cfg.require<double>("turbulence", "penalty_prefactor");
         const double t_final = cfg.require<double>("time", "t_final");
-        const int n_steps = cfg.require<int>("time", "n_steps");
+        const int config_n_steps = cfg.require<int>("time", "n_steps");
+        const bool use_stable_dt = cfg.get<bool>("time", "use_stable_dt", false);
+        const double stable_cfl = cfg.get<double>("time", "cfl", 0.5);
         const int sample_every = cfg.require<int>("time", "sample_every");
         const int levels = cfg.require<int>("time", "refinement_levels");
         const int vtk_resolution = cfg.require<int>("vtk", "resolution_factor");
@@ -174,8 +176,9 @@ int main(int argc, char** argv) {
                     SSTFrozenMeanModel::beta_outer(), base.k0, base.omega0, base.velocity_x,
                     base.velocity_y, t_final,
                     SSTFrozenMeanModel::beta_star() * base.omega0 * t_final);
-        std::printf("mesh: dx = %g (%s), p = %d; base dt = %g; output: %s\n", base.dx,
-                    base.use_triangles ? "triangles" : "quads", base.order, t_final / n_steps,
+        std::printf("mesh: dx = %g (%s), p = %d; %s; output: %s\n", base.dx,
+                    base.use_triangles ? "triangles" : "quads", base.order,
+                    use_stable_dt ? "dt from SSTCoupledSolver::max_stable_dt" : "fixed dt",
                     out_dir.c_str());
 
         std::ofstream conv(out_dir + "/sst_decay_convergence.csv");
@@ -187,6 +190,19 @@ int main(int argc, char** argv) {
             prm.wall_distance = variant.wall_distance;
             prm.expected_F1 = variant.expected_F1;
             const SSTDecayingTurbulenceCase decay(prm);
+            // Fixed step from the config by default. With time.use_stable_dt the base step is
+            // cfl * max_stable_dt of the initial state, rounded down to divide t_final; the
+            // initial state is the most restrictive one here (omega and mu_t = rho k/omega only
+            // decrease), so the step stays inside the estimate for the whole run.
+            int n_steps = config_n_steps;
+            if (use_stable_dt) {
+                const double dt_stable =
+                    decay.solver().max_stable_dt(decay.initial_state(), stable_cfl);
+                n_steps = static_cast<int>(std::ceil(t_final / dt_stable));
+                std::printf("max_stable_dt(cfl = %g) = %.6g -> n_steps = %d\n", stable_cfl,
+                            dt_stable, n_steps);
+            }
+            std::printf("base dt = %g (n_steps = %d)\n", t_final / n_steps, n_steps);
             std::printf("\n--- variant %s: d = %g, analytic beta = %.6f (expected F1 = %g), "
                         "%d elements ---\n",
                         variant.name.c_str(), variant.wall_distance, decay.analytic_beta(),

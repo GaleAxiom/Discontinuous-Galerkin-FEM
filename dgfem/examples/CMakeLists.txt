@@ -51,6 +51,9 @@ dgfem_add_example(s1_advection_inflow verification/s1_advection_inflow.cpp)
 dgfem_add_example(s2_periodic_advection verification/s2_periodic_advection.cpp)
 dgfem_add_example(s4_laplace_clockwise verification/s4_laplace_clockwise.cpp)
 dgfem_add_example(sst_verification verification/sst_verification.cpp)
+# SSPRK3 dt_crit bisection for the coupled SST operator (uniform periodic state + 1e-10 seed):
+#   sst_stability_study out.csv [k0=.. dx=.. order=.. steps=.. flux_scale=..]
+dgfem_add_example(sst_stability_study verification/sst_stability_study.cpp)
 dgfem_add_example(transient_verification verification/transient_verification.cpp)
 
 # --- turbulence/ (SST verification examples; small, seconds-long runs) ---

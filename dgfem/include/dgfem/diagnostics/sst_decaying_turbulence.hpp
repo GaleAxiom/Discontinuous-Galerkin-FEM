@@ -45,6 +45,9 @@ struct SSTDecayingTurbulenceParameters {
     double prandtl = 0.72;
     double turbulent_prandtl = 0.9;
     double penalty_prefactor = 5.0;
+    /** SSTCoupledResidualOperator turbulent_flux_scale (0 drops the turbulent mean-flow stress,
+     *  heat flux and their penalty; k/omega diffusion keeps the full mu_t). */
+    double turbulent_flux_scale = 1.0;
     double wall_distance = 1.0e-3;  ///< Constant d(x); steers F1 (see file comment).
     /** Blending value the analytic solution assumes (1 -> beta1, 0 -> beta2). */
     double expected_F1 = 1.0;
