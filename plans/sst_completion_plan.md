@@ -6,7 +6,7 @@ tmbwg.github.io/turbmodels/ (sst.html and flatplate_sst.html). Changes from rev.
 **[rev2]**.
 
 ## Progress tracker (single source of truth; update on every merge, agent result or decision)
-Last updated: 2026-09-26 17:10, `SA` @ `0f6201a` (515/515 tests pass). Not pushed: `origin/SA` is behind by about 40 commits.
+Last updated: 2026-09-26 17:30, `SA` @ `0f6201a` (515/515 tests pass). Not pushed: `origin/SA` is behind by about 40 commits.
 
 | Item | Status | Branch / worktree | Commits | Evidence (output/verification/…) | Waiting on |
 |---|---|---|---|---|---|
@@ -16,7 +16,7 @@ Last updated: 2026-09-26 17:10, `SA` @ `0f6201a` (515/515 tests pass). Not pushe
 | W3a TMR SST alignment (γ, limiter, P, SST/SST-Vm, D2, D3, D7 clip) | ✅ merged (peer session) | w3a/tmr-alignment | 3cd9f2d | sst_tmr_alignment/ | — |
 | W6-B exact 1D channel reference, C++ closure cross-check, D6 default | ✅ merged | w6b/channel-1d-reference | 0f6201a | sst_channel_1d/ | — |
 | **Wave 2** SIPG adjoint term (laminar and SST), S3, isothermal wall, NS MMS | 🟡 being diagnosed | wave2/sipg (dgfem-wt-A-transient) | 0c86e9e..b929a00 | ns_sipg_mms/{before,after,diagnosis} | Agent: heat_conduction plateau (MMS harness bug, fixed in b929a00) and box rates ≈p (is SIPG effective? SIPG/IIPG/NIPG at μ=1). Then the user's visual check. |
-| **W4 step 1** log-ω spec (documentation only) | 🟡 running | w4/logomega-spec (dgfem-wt-C-sst) | — | — | Agent, then the user reviews the maths and answers its open questions |
+| **W4 step 1** log-ω spec (documentation only) | 🟢 written, **waiting on user review** | w4/logomega-spec (dgfem-wt-C-sst) | 6ff3520 | spec chapter "Log-omega formulation (W4)", L1–L11 | User answers O1 (broken vs lifted gradient for Γ\|∇ω̃\|²), O3 (the realizability bound is derived, not checked against Bassi's paper), O4 (realizability switch default), O5–O8, R1 (scalar flux not consistent with mass flux), R3 |
 | W3b h⊥ check; laminar boundary-penalty check (turbulent side done in 48f819a) | ⏳ blocked | — | — | — | Wave 2 merge |
 | W4 steps 2–5: log-ω code, equivalence, near-wall test | ⏳ blocked | — | — | — | Wave 2 merge and user approval of the W4 spec |
 | W5 implicit solver for 6 variables (rescoped) | ⏳ blocked | — | — | — | W4 |
@@ -36,6 +36,11 @@ Last updated: 2026-09-26 17:10, `SA` @ `0f6201a` (515/515 tests pass). Not pushe
 - The θ-switch experiment patch is at `scratchpad/main/wave2_theta_experiment.patch`.
 
 **Open observations:**
+- **Contradictions the W4 spec found in the current code (fix in W4 steps 2–5):**
+  - `SSTStateLayout::is_admissible`/`validate` and `SSTAdmissibility` still reject ρk ≤ 0, against D7.
+  - The evaluator only receives √(SᵢⱼSᵢⱼ), but the realizability bound needs the strain components.
+  - There is no D6 wall-ω helper in C++.
+  - The ρk/ρω scalar flux is not built from the continuity mass flux (R1).
 - In the 1D channel at Re_τ 550, the μt-limiter ratio sits at ≈1.00 across the log layer, where ~0.97 would be expected at equilibrium. It is model behaviour (Python and C++ agree), but keep it in mind when comparing the DG channel with DNS.
 - The `max_stable_dt` estimate at cfl=1 can be up to 10% optimistic at μt/μ=100, so use cfl ≤ 0.8.
 
