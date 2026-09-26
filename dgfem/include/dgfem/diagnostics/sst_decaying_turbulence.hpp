@@ -64,7 +64,7 @@ struct SSTDecayingTurbulenceParameters {
     int order = 2;
     bool use_triangles = false;
     /// Meaning of column 5 (W4) and the log reference omega_ref.
-    SSTOmegaVariable omega_variable = SSTOmegaVariable::RHO_OMEGA;
+    SSTOmegaVariable omega_variable = kDefaultSSTOmegaVariable;
     double omega_ref = 1.0;
 };
 

@@ -20,13 +20,14 @@
  *   viscous   max(sigma0,1)(p+1)^4 nu_max/h^2 with nu_max = max(4/3 (mu+mu_t)/rho,
  *             gamma (mu/Pr + mu_t/Pr_t)/rho, (mu + sigma_k mu_t)/rho, (mu + sigma_w mu_t)/rho)
  *             (NavierStokesWeakFormulation's form, extended with the turbulent coefficients)
- *   source    max(beta* omega, 2 beta omega)
+ *   source    max(beta* omega, 2 beta omega)  (log path: max(beta* omega, beta omega))
  *   estimate  1 / (acoustic + viscous + source)
  * and, when the solver provides it, SSTCoupledSolver::max_stable_dt(state, 1).
  *
  * Usage: sst_stability_study out.csv [key=value ...]
  *   k0=1e-8,0.01,0.1,1,10  dx=0.25,0.125  order=1,2  steps=200  flux_scale=1
  *   perturbation=1e-10  growth_limit=100  rel_tol=0.03
+ *   omega_variable=rho_omega|rho_log_omega (default: the operator default)
  */
 
 #include <Kokkos_Core.hpp>
@@ -75,6 +76,7 @@ struct Options {
     double perturbation = 1.0e-10;
     double growth_limit = 100.0;
     double rel_tol = 0.03;
+    SSTOmegaVariable omega_variable = SSTDecayingTurbulenceParameters{}.omega_variable;
 };
 
 struct Estimates {
@@ -88,6 +90,7 @@ struct Estimates {
 };
 
 Estimates analytic_estimates(const SSTDecayingTurbulenceParameters& prm) {
+    const double omega_factor = prm.omega_variable == SSTOmegaVariable::RHO_LOG_OMEGA ? 1.0 : 2.0;
     Estimates e;
     const double rho = prm.density;
     e.mu_t = rho * prm.k0 / prm.omega0;  // S = 0 -> no SST limiter: mu_t = rho k/omega
@@ -109,7 +112,7 @@ Estimates analytic_estimates(const SSTDecayingTurbulenceParameters& prm) {
     e.viscous_rate = std::max(prm.penalty_prefactor, 1.0) * p1 * p1 * p1 * p1 * nu / (h * h);
     const double beta =
         F1 * SSTFrozenMeanModel::beta_inner() + (1.0 - F1) * SSTFrozenMeanModel::beta_outer();
-    e.source_rate = std::max(SSTFrozenMeanModel::beta_star(), 2.0 * beta) * prm.omega0;
+    e.source_rate = std::max(SSTFrozenMeanModel::beta_star(), omega_factor * beta) * prm.omega0;
     return e;
 }
 
@@ -144,12 +147,13 @@ struct Trial {
 Trial run_trial(const SSTDecayingTurbulenceCase& decay, double dt, const Options& options) {
     const auto& prm = decay.parameters();
     SSTCoupledSolver::State state = decay.initial_state();
-    const std::vector<double> scales{prm.density,
-                                     prm.density * std::max(std::abs(prm.velocity_x), 0.1),
-                                     prm.density * std::max(std::abs(prm.velocity_y), 0.1),
-                                     prm.pressure / (prm.gamma - 1.0),
-                                     prm.density * prm.k0,
-                                     prm.density * prm.omega0};
+    const std::vector<double> scales{
+        prm.density, prm.density * std::max(std::abs(prm.velocity_x), 0.1),
+        prm.density * std::max(std::abs(prm.velocity_y), 0.1), prm.pressure / (prm.gamma - 1.0),
+        prm.density * prm.k0,
+        // relative omega perturbation = absolute log-omega one
+        prm.omega_variable == SSTOmegaVariable::RHO_LOG_OMEGA ? prm.density
+                                                              : prm.density * prm.omega0};
     for (int e = 0; e < static_cast<int>(state.size()); ++e) {
         for (int i = 0; i < static_cast<int>(state[e].extent(0)); ++i) {
             for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
@@ -225,6 +229,12 @@ int main(int argc, char** argv) {
                 options.growth_limit = std::stod(value);
             } else if (key == "rel_tol") {
                 options.rel_tol = std::stod(value);
+            } else if (key == "omega_variable") {
+                if (value != "rho_omega" && value != "rho_log_omega") {
+                    throw std::invalid_argument("omega_variable must be rho_omega|rho_log_omega");
+                }
+                options.omega_variable = value == "rho_log_omega" ? SSTOmegaVariable::RHO_LOG_OMEGA
+                                                                  : SSTOmegaVariable::RHO_OMEGA;
             } else {
                 throw std::invalid_argument("unknown option " + key);
             }
@@ -233,6 +243,7 @@ int main(int argc, char** argv) {
         if (out_file.has_parent_path()) {
             std::filesystem::create_directories(out_file.parent_path());
         }
+        std::printf("omega variable: %s\n", sst_omega_variable_name(options.omega_variable));
         std::ofstream out(out_path);
         out << "k0,mu_t,mu_t_end,dx,order,steps,flux_scale,dt_stable,dt_unstable,dt_crit,"
                "dt_acoustic,dt_viscous,dt_source,dt_estimate,ratio_crit_over_estimate,"
@@ -247,6 +258,7 @@ int main(int argc, char** argv) {
                     prm.order = static_cast<int>(order_value);
                     prm.k0 = k0;
                     prm.turbulent_flux_scale = options.flux_scale;
+                    prm.omega_variable = options.omega_variable;
                     const auto t0 = std::chrono::steady_clock::now();
                     const SSTDecayingTurbulenceCase decay(prm);
                     const Estimates est = analytic_estimates(prm);
