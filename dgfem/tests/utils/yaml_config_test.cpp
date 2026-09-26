@@ -15,6 +15,7 @@
 #include <string>
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 using namespace dgfem::config;
 
@@ -23,8 +24,14 @@ namespace {
 class YamlConfigTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        path_ = (std::filesystem::temp_directory_path() / "dgfem_yaml_config_test_fixture.yaml")
-                    .string();
+        // Unique per test and per process: ctest runs each gtest case as its own process, in
+        // parallel, so a single shared filename lets one test's TearDown() delete (or a SetUp()
+        // truncate) the file while another test is still reading it.
+        const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+        const std::string file_name = std::string("dgfem_yaml_config_test_") +
+                                      info->test_suite_name() + "_" + info->name() + "_" +
+                                      std::to_string(::getpid()) + ".yaml";
+        path_ = (std::filesystem::temp_directory_path() / file_name).string();
 
         std::ofstream out(path_);
         out << "config:\n"
