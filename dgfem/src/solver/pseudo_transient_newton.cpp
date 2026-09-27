@@ -159,6 +159,17 @@ PseudoTransientNewtonSolver::PseudoTransientNewtonSolver(PseudoTransientConfig c
         config_.max_steps < 0) {
         throw std::invalid_argument("PseudoTransientConfig: invalid parameters");
     }
+    if (!(config_.cfl_min_growth >= 1.0 && config_.cfl_min_growth <= config_.cfl_growth_max)) {
+        throw std::invalid_argument(
+            "PseudoTransientConfig: cfl_min_growth must be in [1, cfl_growth_max]");
+    }
+    if (config_.local_trust_attempts < 0) {
+        throw std::invalid_argument("PseudoTransientConfig: local_trust_attempts must be >= 0");
+    }
+    if (!(config_.max_residual_growth >= 1.0) || !std::isfinite(config_.max_residual_growth)) {
+        throw std::invalid_argument(
+            "PseudoTransientConfig: max_residual_growth must be finite and >= 1");
+    }
     if (config_.stagnation_window < 0 || config_.stagnation_window == 1 ||
         !(config_.stagnation_improvement > 0.0 && config_.stagnation_improvement < 1.0) ||
         !(config_.stagnation_cfl_fraction >= 0.0 && config_.stagnation_cfl_fraction <= 1.0) ||

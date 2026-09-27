@@ -466,6 +466,28 @@ TEST(PseudoTransientNewtonTest, RejectionWithAStaleJacobianRefreshesIt) {
     EXPECT_FALSE(r.history[3].jacobian_refreshed);
 }
 
+TEST(PseudoTransientNewtonTest, ConfigValidationRejectsInvalidParameters) {
+    int index = 0;
+    auto invalid = [&index](const std::function<void(PseudoTransientConfig&)>& edit) {
+        PseudoTransientConfig config;
+        edit(config);
+        EXPECT_THROW(PseudoTransientNewtonSolver{config}, std::invalid_argument)
+            << "case " << index;
+        ++index;
+    };
+    invalid([](auto& c) { c.cfl_min_growth = 0.5; });
+    invalid([](auto& c) { c.cfl_min_growth = 20.0; });  // > cfl_growth_max
+    invalid([](auto& c) { c.local_trust_attempts = -1; });
+    invalid([](auto& c) { c.max_residual_growth = 0.5; });
+    invalid([](auto& c) { c.stagnation_window = 1; });
+    invalid([](auto& c) { c.stagnation_improvement = 1.0; });
+    invalid([](auto& c) { c.stagnation_cfl_fraction = 1.5; });
+    invalid([](auto& c) { c.floor_max_relative = 0.0; });
+    PseudoTransientConfig ok;
+    ok.stagnation_window = 0;  // disabled
+    EXPECT_NO_THROW(PseudoTransientNewtonSolver{ok});
+}
+
 TEST(PseudoTransientNewtonTest, MassMatricesAndEquationScalesDefineTheNorms) {
     // Two variables of very different magnitude; unit mass matrices of different sizes.
     const int n_elem = 2;

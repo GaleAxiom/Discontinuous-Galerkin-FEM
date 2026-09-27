@@ -89,7 +89,8 @@ private:
  * y_cells_factor = m gives n x (m n) cells (n in x, m n in y). y_stretch = beta > 0 then maps
  * y -> (exp(beta y) - 1) / (exp(beta) - 1), a smooth wall-normal grading toward y = 0 refined
  * consistently with n: the bottom-row aspect ratio dx/dy tends to m (exp(beta) - 1)/beta and the
- * top-row one to m (1 - exp(-beta))/beta (m = 4, beta = 5: 118 and 0.79).
+ * top-row one to m (1 - exp(-beta))/beta (m = 4, beta = 5: limits 118 and 0.79; the measured
+ * max aspect ratio is 100.5 / 106.1 / 109.0 / 111.9 at n = 4 / 6 / 8 / 12, approaching 118).
  */
 [[nodiscard]] std::shared_ptr<DGMesh> make_unit_square_quad_mesh(int n, double distortion = 0.0,
                                                                  double y_stretch = 0.0,

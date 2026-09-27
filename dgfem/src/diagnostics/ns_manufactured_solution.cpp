@@ -509,6 +509,10 @@ NSManufacturedResult run_ns_manufactured_solution(const NSManufacturedOptions& o
             const Vec4 U = solution->conserved(x);
             return DynVec{U[0], U[1], U[2], U[3]};
         };
+        // Invalid configuration (std::invalid_argument) is a caller error and propagates; any
+        // failure of the solve itself (runtime_error, a non-admissible state reported as
+        // invalid_argument, Trilinos/Amesos2 std::exception) is recorded as a failed run.
+        (void)PseudoTransientNewtonSolver(config);
         try {
             const PseudoTransientResult r = solver.solve_to_steady_state_ptc(ic, config);
             result.pseudo_steps = r.steps;
@@ -524,7 +528,7 @@ NSManufacturedResult run_ns_manufactured_solution(const NSManufacturedOptions& o
                 result.failure = "PTC stopped: " + r.stop_reason;
             }
             result.state = solver.flatten_state(r.state);
-        } catch (const std::runtime_error& error) {
+        } catch (const std::exception& error) {
             result.converged = false;
             result.stop_reason = "exception";
             result.failure = error.what();
