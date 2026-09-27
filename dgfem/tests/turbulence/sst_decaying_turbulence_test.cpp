@@ -177,6 +177,7 @@ TEST(SSTDecayingTurbulenceTest, SolverStableStepEstimateIsStable) {
     struct Case {
         int order;
         double k0;
+        double dx = 0.25;
     };
     // Returns true when the perturbation stays bounded over 200 steps at dt_factor * estimate.
     auto stable_at = [](const SSTDecayingTurbulenceCase& decay, double dt_factor) {
@@ -220,17 +221,19 @@ TEST(SSTDecayingTurbulenceTest, SolverStableStepEstimateIsStable) {
         }
         return dev <= 2.0 * dev_half;
     };
-    for (const Case c :
-         {Case{1, 1.0e-8}, Case{1, 0.1}, Case{1, 1.0}, Case{1, 10.0}, Case{2, 0.1}, Case{2, 1.0}}) {
+    // The last case is the study's tightest one (dx = 0.125, p = 2, k0 = 1e-8: measured
+    // dt_crit / estimate = 1.066).
+    for (const Case c : {Case{1, 1.0e-8}, Case{1, 0.1}, Case{1, 1.0}, Case{1, 10.0}, Case{2, 0.1},
+                         Case{2, 1.0}, Case{2, 1.0e-8, 0.125}}) {
         SSTDecayingTurbulenceParameters prm;
         prm.omega_variable = SSTOmegaVariable::RHO_LOG_OMEGA;
-        prm.dx = 0.25;
+        prm.dx = c.dx;
         prm.order = c.order;
         prm.k0 = c.k0;
         const SSTDecayingTurbulenceCase decay(prm);
-        EXPECT_TRUE(stable_at(decay, 1.0)) << "p=" << c.order << " k0=" << c.k0;
+        EXPECT_TRUE(stable_at(decay, 1.0)) << "p=" << c.order << " k0=" << c.k0 << " dx=" << c.dx;
         // Control: the harness detects instability 1.6x above the estimate (measured
         // dt_crit / estimate is 1.07-1.44 over the study).
-        EXPECT_FALSE(stable_at(decay, 1.6)) << "p=" << c.order << " k0=" << c.k0;
+        EXPECT_FALSE(stable_at(decay, 1.6)) << "p=" << c.order << " k0=" << c.k0 << " dx=" << c.dx;
     }
 }
