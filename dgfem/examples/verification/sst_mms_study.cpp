@@ -7,7 +7,11 @@
  * so a sweep can be split across calls to stay under the 10-minute run cap):
  *   sst_mms_study <out_dir> case=k_only|omega_only|all variable=log|rho order=P cells=4,8,16
  *                 [mu=1e-3] [k0=0.04] [omega0=5] [wall_offset=0.3] [distortion=0.08] [cfl=0.8]
- *                 [tol=1e-10] [max_steps=..] [max_seconds=540] [vtk=0|1] [tag=name]
+ *                 [tol=1e-10] [iter_frac=0] [max_steps=..] [max_seconds=540] [vtk=0|1]
+ *                 [tag=name]
+ *
+ * mode=unsteady [t_final=0.02] [max_dt=0] reproduces the W7 time-accurate gate
+ * (run_sst_manufactured, wall_offset default 0.45) and writes err vs projection error per mesh.
  *
  * Output: <out_dir>/<tag>.csv (one row per mesh: errors of every conserved column and of the
  * specific k and phi5, projection errors, convergence flags, closure ranges), history_*.csv (the
@@ -87,9 +91,42 @@ int run(int argc, char** argv) {
     options.max_steps = std::stoi(get("max_steps", "2000000"));
     options.check_interval = std::stoi(get("check", "25"));
     options.order = std::stoi(get("order", "1"));
+    options.iteration_error_fraction = std::stod(get("iter_frac", "0"));
     const bool vtk = get("vtk", "0") == "1";
     const std::string tag =
         get("tag", which + "_" + variable + "_p" + std::to_string(options.order));
+
+    if (get("mode", "steady") == "unsteady") {
+        // Reproduction of the W7 time-accurate gate (run_sst_manufactured): error at t_final of the
+        // unsteady MMS vs the projection error, to explain the old p = 1 rates.
+        SSTManufacturedOptions u;
+        u.solution = options.solution;
+        u.solution.wall_offset = std::stod(get("wall_offset", "0.45"));
+        u.order = options.order;
+        u.distortion = options.distortion;
+        u.t_final = std::stod(get("t_final", "0.02"));
+        u.cfl = std::stod(get("cfl", "0.2"));
+        u.max_dt = std::stod(get("max_dt", "0"));
+        std::ofstream ucsv(out_dir + "/" + tag + ".csv", std::ios::app);
+        ucsv.precision(12);
+        ucsv << "case,variable,order,n_cells,h,t_final,dt,steps,err_k,err_phi5,proj_rho_k,"
+                "proj_rho_5,err_rho_k,err_rho_5\n";
+        for (const int n : parse_ints(get("cells", "2,4"))) {
+            u.cells_per_side = n;
+            const auto r = run_sst_manufactured(u);
+            ucsv << which << ',' << variable << ',' << r.order << ',' << n << ',' << r.h << ','
+                 << u.t_final << ',' << r.dt << ',' << r.n_steps << ',' << r.l2_error_k << ','
+                 << r.l2_error_phi5 << ',' << r.l2_projection_error[4] << ','
+                 << r.l2_projection_error[5] << ',' << r.l2_error[4] << ',' << r.l2_error[5]
+                 << '\n';
+            std::printf("unsteady %s n=%d t=%.3g steps=%d err_rho_k=%.4e proj=%.4e "
+                        "err_rho_5=%.4e proj=%.4e\n",
+                        tag.c_str(), n, u.t_final, r.n_steps, r.l2_error[4],
+                        r.l2_projection_error[4], r.l2_error[5], r.l2_projection_error[5]);
+            std::fflush(stdout);
+        }
+        return 0;
+    }
 
     const std::string csv_path = out_dir + "/" + tag + ".csv";
     const bool new_file = !std::filesystem::exists(csv_path);
@@ -102,7 +139,7 @@ int run(int argc, char** argv) {
                "proj_rho_5,F1_min,F1_max,mu_t_ratio_min,mu_t_ratio_max,arg_ratio_min,"
                "cd_ratio_min,viscosity_limiter_ratio_min,production_limiter_ratio_min,"
                "realizability_ratio_min,production_limited,realizability_clipped,k_clipped,"
-               "evaluations\n";
+               "evaluations,iteration_error_ratio,stopped_by_iteration_error\n";
     }
     for (const int n : parse_ints(get("cells", "4,8"))) {
         options.cells_per_side = n;
@@ -126,13 +163,15 @@ int run(int argc, char** argv) {
             << r.mu_t_ratio_max << ',' << r.arg_ratio_min << ',' << r.cd_ratio_min << ','
             << r.viscosity_limiter_ratio_min << ',' << r.production_limiter_ratio_min << ','
             << r.realizability_ratio_min << ',' << r.production_limited << ','
-            << r.realizability_clipped << ',' << r.k_clipped << ',' << r.evaluations << '\n';
+            << r.realizability_clipped << ',' << r.k_clipped << ',' << r.evaluations << ','
+            << s.iteration_error_ratio << ',' << s.stopped_by_iteration_error << '\n';
         csv.flush();
         std::printf("%s n=%d steps=%d t=%.1fs conv=%d plateau=%d r=%.2e dErr=%.1e err_k=%.3e "
-                    "err_phi5=%.3e err_rho=%.3e err_rhoE=%.3e\n",
+                    "err_phi5=%.3e err_rho=%.3e err_rhoE=%.3e iter/disc=%.1e\n",
                     tag.c_str(), n, r.n_steps, r.wall_seconds, static_cast<int>(s.converged),
                     static_cast<int>(s.plateau), s.normalised_residual, s.error_change,
-                    r.l2_error_k, r.l2_error_phi5, r.l2_error[0], r.l2_error[3]);
+                    r.l2_error_k, r.l2_error_phi5, r.l2_error[0], r.l2_error[3],
+                    s.iteration_error_ratio);
         std::fflush(stdout);
     }
     return 0;

@@ -11,6 +11,8 @@
 #include "dgfem/diagnostics/ns_manufactured_solution.hpp"
 #include "dgfem/diagnostics/sst_consistency_checks.hpp"
 #include "dgfem/diagnostics/sst_log_omega_verification.hpp"
+#include "dgfem/quadrature/factory.hpp"
+#include "dgfem/reference/mapping.hpp"
 #include "dgfem/solver/dg_residual_assembler.hpp"
 #include "dgfem/turbulence/sst_boundary.hpp"
 #include "dgfem/turbulence/sst_frozen_mean_model.hpp"
@@ -286,7 +288,8 @@ StrongForm<S> strong_form(const SSTManufacturedParameters& prm, const std::array
     S source_5;
     if (log_path) {
         // Spec L2 boxed equation: sources divided by omega, plus Gamma_w |grad log omega|^2.
-        source_5 = P_w / w - beta * rho * w + cross / w + Gamma_w * (phi5x * phi5x + phi5y * phi5y);
+        source_5 = P_w / w - beta * rho * w + cross / w +
+                   (1.0 - prm.test_omit_gradient_term) * Gamma_w * (phi5x * phi5x + phi5y * phi5y);
     } else {
         source_5 = P_w - beta * rho * w * w + cross;
     }
@@ -505,24 +508,37 @@ struct ErrorNorms {
     double phi5 = 0.0;
 };
 
+/**
+ * L2 errors on an over-integrated (p+3)^2 Gauss rule mapped to every element, independent of the
+ * solver's (p+1)^2 rule: for tensor Q_p the solver rule has exactly n_basis points, so the L2
+ * projection interpolates the exact solution there and its error (the leading ~P_{p+1} part of
+ * any DG error) is invisible on that rule (W7b: the W7 gates measured on the solver rule).
+ */
 ErrorNorms l2_errors(const DGMesh& mesh, const State& state, const SSTManufacturedSolution& sol,
                      double t) {
     const auto space = mesh.get_dg_space();
-    const DView1& weights = space->get_volume_quad()->weights;
-    const DView2& phi = space->get_volume_basis_values();
-    const int n_basis = space->get_basis()->get_n_basis();
+    const auto basis = space->get_basis();
+    const auto mapping = space->get_mapping();
+    const int n_basis = basis->get_n_basis();
+    const auto rule = QuadratureFactory::gauss_legendre_quad(space->get_order() + 3);
+    const int n_q = static_cast<int>(rule->weights.extent(0));
+    std::vector<DView1> phi(n_q);
+    for (int q = 0; q < n_q; ++q) {
+        phi[q] = basis->evaluate(row2(rule->points, q));
+    }
     ErrorNorms norms;
     for (int e = 0; e < mesh.get_n_elements(); ++e) {
-        const auto& elem = mesh.get_element_data(e);
-        for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+        const DView2 vertices = mesh.get_element_vertices(e);
+        for (int q = 0; q < n_q; ++q) {
+            const MappingData map = mapping->compute_mapping(vertices, row2(rule->points, q));
             std::array<double, 6> Uh{};
             for (int i = 0; i < n_basis; ++i) {
                 for (int v = 0; v < kVars; ++v) {
-                    Uh[v] += phi(q, i) * state[e](i, v);
+                    Uh[v] += phi[q][i] * state[e](i, v);
                 }
             }
-            const auto Ue = sol.conserved(row2(elem.quad_points_vol, q), t);
-            const double w = weights[q] * std::abs(elem.J_det_vol(q, 0));
+            const auto Ue = sol.conserved(map.x_phys, t);
+            const double w = rule->weights[q] * std::abs(map.J_T_det);
             for (int v = 0; v < kVars; ++v) {
                 norms.conserved[v] += w * (Uh[v] - Ue[v]) * (Uh[v] - Ue[v]);
             }
@@ -556,7 +572,7 @@ void closure_ranges_and_vtk(const std::shared_ptr<DGMesh>& mesh, const State& st
     const auto space = mesh->get_dg_space();
     const DView2& phi = space->get_volume_basis_values();
     const int n_q = static_cast<int>(phi.extent(0));
-    constexpr int n_fields = kVars + 4;
+    constexpr int n_fields = kVars + 6;
     const bool write_vtk = !vtk_error_file.empty();
     DView2 flat("sst_mms_error_flat", n_elem, write_vtk ? n_basis * n_fields : 1);
     for (int e = 0; e < n_elem; ++e) {
@@ -599,6 +615,8 @@ void closure_ranges_and_vtk(const std::shared_ptr<DGMesh>& mesh, const State& st
                 values[kVars + 1][q] = ratio;
                 values[kVars + 2][q] = rho_k_h / rho_h - Ue[4] / Ue[0];
                 values[kVars + 3][q] = rho_5_h / rho_h - Ue[5] / Ue[0];
+                values[kVars + 4][q] = rho_k_h / rho_h;
+                values[kVars + 5][q] = rho_5_h / rho_h;
             }
         }
         if (write_vtk) {
@@ -614,9 +632,11 @@ void closure_ranges_and_vtk(const std::shared_ptr<DGMesh>& mesh, const State& st
         const bool log_path = prm.omega_variable == SSTOmegaVariable::RHO_LOG_OMEGA;
         const std::string c5 = log_path ? "err_rho_log_omega" : "err_rho_omega";
         const std::string s5 = log_path ? "err_log_omega" : "err_omega";
+        const std::string h5 = log_path ? "log_omega_h" : "omega_h";
         VTKWriter::write_flat_matrix_solution(mesh, flat,
                                               {"err_rho", "err_rho_u", "err_rho_v", "err_rho_E",
-                                               "err_rho_k", c5, "F1", "mu_t_over_mu", "err_k", s5},
+                                               "err_rho_k", c5, "F1", "mu_t_over_mu", "err_k", s5,
+                                               "k_h", h5},
                                               vtk_error_file, 3);
     }
 }
@@ -867,8 +887,15 @@ SSTManufacturedSteadyResult run_sst_manufactured_steady(const SSTManufacturedSte
         }
         return r;
     };
+    // Error of the evolved variables only (frozen columns keep their projection error).
     const auto error_measure = [&](const ErrorNorms& e) {
-        double m = std::max(e.k, e.phi5);
+        double m = 0.0;
+        if (solution->evolves(4)) {
+            m = std::max(m, e.k);
+        }
+        if (solution->evolves(5)) {
+            m = std::max(m, e.phi5);
+        }
         for (int v = 0; v < kVars; ++v) {
             if (solution->evolves(v)) {
                 m = std::max(m, e.conserved[v]);
@@ -885,16 +912,26 @@ SSTManufacturedSteadyResult run_sst_manufactured_steady(const SSTManufacturedSte
     std::ofstream history;
     if (!opts.history_file.empty()) {
         history.open(opts.history_file);
+        history.precision(12);
         history << "step,wall_seconds,normalised_residual,err_k,err_phi5,err_rho,err_rho_u,"
-                   "err_rho_v,err_rho_E\n";
+                   "err_rho_v,err_rho_E,iteration_error_ratio\n";
     }
     double r = 1.0;
     double r_min = 1.0;
     std::vector<double> r_min_history;
-    double previous_error = error_measure(l2_errors(*mesh, state, *solution, 0.0));
+    std::vector<double> error_history;
+    // Iteration-error estimate: per-column change of U over each check interval.
+    State previous_check_state = state;
+    std::vector<std::array<double, 6>> change_history;
+    int small_iteration_error_checks = 0;
     int step = 0;
     while (true) {
         if (step % opts.check_interval == 0) {
+            if (step > 0) {
+                change_history.push_back(
+                    l2_norms(*mesh, combine(1.0, state, -1.0, previous_check_state, 0.0, L)));
+                previous_check_state = state;
+            }
             const auto norms = l2_norms(*mesh, L);
             r = normalised(norms, out.initial_residual);
             out.final_residual = norms;
@@ -902,15 +939,41 @@ SSTManufacturedSteadyResult run_sst_manufactured_steady(const SSTManufacturedSte
             r_min_history.push_back(r_min);
             const ErrorNorms errors = l2_errors(*mesh, state, *solution, 0.0);
             const double error = error_measure(errors);
-            out.error_change = std::abs(error - previous_error) / std::max(error, 1e-300);
-            previous_error = error;
+            error_history.push_back(error);
+            out.iteration_error_ratio = std::numeric_limits<double>::infinity();
+            const std::size_t n_changes = change_history.size();
+            if (n_changes >= 4) {
+                double ratio = 0.0;
+                for (int v = 0; v < kVars; ++v) {
+                    if (!solution->evolves(v)) {
+                        continue;
+                    }
+                    double rho = 0.0;
+                    for (std::size_t j = n_changes - 3; j < n_changes; ++j) {
+                        rho = std::max(rho, change_history[j][v] /
+                                                std::max(change_history[j - 1][v], 1e-300));
+                    }
+                    const double estimate = rho < 1.0 ? change_history.back()[v] * rho / (1.0 - rho)
+                                                      : std::numeric_limits<double>::infinity();
+                    ratio = std::max(ratio, estimate / std::max(errors.conserved[v], 1e-300));
+                }
+                out.iteration_error_ratio = ratio;
+            }
+            small_iteration_error_checks =
+                out.iteration_error_ratio <= opts.iteration_error_fraction
+                    ? small_iteration_error_checks + 1
+                    : 0;
+            const std::size_t lag =
+                std::min<std::size_t>(error_history.size() - 1, opts.plateau_checks);
+            out.error_change = std::abs(error - error_history[error_history.size() - 1 - lag]) /
+                               std::max(error, 1e-300);
             if (history.is_open()) {
                 history << step << ',' << elapsed() << ',' << r << ',' << errors.k << ','
                         << errors.phi5;
                 for (int v = 0; v < 4; ++v) {
                     history << ',' << errors.conserved[v];
                 }
-                history << '\n';
+                history << ',' << out.iteration_error_ratio << '\n';
             }
             if (!std::isfinite(r)) {
                 throw std::runtime_error("run_sst_manufactured_steady: residual is not finite");
@@ -919,8 +982,13 @@ SSTManufacturedSteadyResult run_sst_manufactured_steady(const SSTManufacturedSte
                 out.converged = true;
                 break;
             }
+            if (opts.iteration_error_fraction > 0.0 && small_iteration_error_checks >= 3) {
+                out.converged = true;
+                out.stopped_by_iteration_error = true;
+                break;
+            }
             const int n_checks = static_cast<int>(r_min_history.size());
-            if (n_checks > opts.plateau_checks &&
+            if (n_checks > opts.plateau_checks && r_min <= opts.plateau_threshold &&
                 r_min > opts.plateau_factor * r_min_history[n_checks - 1 - opts.plateau_checks]) {
                 out.plateau = true;
                 break;

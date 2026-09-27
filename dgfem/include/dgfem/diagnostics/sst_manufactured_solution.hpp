@@ -68,6 +68,10 @@ struct SSTManufacturedParameters {
     /// true: every field is evaluated at t = 0 whatever t is passed (steady manufactured solution,
     /// dU/dt = 0; used by run_sst_manufactured_steady).
     bool steady = false;
+    /// TEST HOOK (negative control): the manufactured strong form omits this fraction of the
+    /// log-path Gamma_omega |grad log_omega|^2 source, i.e. the forcing is built from a model with
+    /// a missing term. 0 (default) = the correct model. The steady gates must detect 1.
+    double test_omit_gradient_term = 0.0;
 };
 
 /** Diagnostics of the closure along the exact solution (branch margins > 1: switch inactive). */
@@ -238,9 +242,9 @@ struct SSTManufacturedResult {
  * Normalised residual: r = max over evolved columns c of ||(M^-1 R(U))_c||_L2 / ||(M^-1
  * R(U_0))_c||_L2, i.e. the reduction of the pseudo-time derivative relative to the truncation
  * residual of the projected exact solution U_0. The march stops when r <= residual_tolerance
- * (converged), or on a plateau (the minimum r has not decreased by a factor plateau_factor over
- * the last plateau_checks checks; the error has then stopped changing and is reported with
- * plateau = true), or at max_steps / max_wall_seconds (not converged).
+ * (converged), or on a plateau (r <= plateau_threshold and the minimum r has not decreased by a
+ * factor plateau_factor over the last plateau_checks checks; the error has then stopped changing
+ * and is reported with plateau = true), or at max_steps / max_wall_seconds (not converged).
  */
 struct SSTManufacturedSteadyOptions {
     SSTManufacturedParameters solution;
@@ -255,6 +259,13 @@ struct SSTManufacturedSteadyOptions {
     int check_interval = 50;
     int plateau_checks = 40;
     double plateau_factor = 0.5;
+    /// A plateau is only declared once r <= plateau_threshold: before that the residual can stay
+    /// near 1e-2 for many checks while the initial transient is advected out of the domain.
+    double plateau_threshold = 1.0e-6;
+    /// > 0: also stop (converged, stopped_by_iteration_error) once the estimated iteration error
+    /// (see SSTManufacturedSteadyResult::iteration_error_ratio) is <= this fraction of the
+    /// discretisation error for 3 consecutive checks. 0 (default): residual tolerance only.
+    double iteration_error_fraction = 0.0;
     /// If non-empty: VTK of the pointwise error U_h - U (projected) plus F1 and mu_t/mu.
     std::string vtk_error_file;
     /// If non-empty: CSV history (step, pseudo_time_min, residual, errors) of the march.
@@ -268,9 +279,19 @@ struct SSTManufacturedSteadyResult {
     double normalised_residual = 0.0;
     std::array<double, 6> initial_residual{};  ///< ||(M^-1 R(U_0))_c||_L2
     std::array<double, 6> final_residual{};
-    /// Relative change of ||k_h - k|| / ||phi5_h - phi5|| / max_c ||U_h - U||_c over the last
-    /// residual check interval (how settled the reported error is).
+    /// Relative change of the error of the evolved variables (max of ||k_h - k||, ||phi5_h -
+    /// phi5||,
+    /// ||U_h - U||_c over the evolved columns) over the last plateau_checks residual checks (how
+    /// settled the reported error is).
     double error_change = 0.0;
+    /**
+     * Estimated iteration error relative to the discretisation error: max over evolved columns c
+     * of est_c / ||U_h - U||_c with est_c = d_c rho/(1 - rho) (geometric tail of the pseudo-time
+     * march), d_c = ||U^n - U^{n-check}||_c the change over the last check interval and rho the
+     * largest ratio d_c(n)/d_c(n-1) over the last 3 intervals (infinite if rho >= 1).
+     */
+    double iteration_error_ratio = 0.0;
+    bool stopped_by_iteration_error = false;
     int n_elements = 0;
     int n_dofs = 0;
 };
