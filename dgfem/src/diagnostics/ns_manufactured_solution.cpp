@@ -402,6 +402,14 @@ std::shared_ptr<DGMesh> make_unit_square_quad_mesh(int n, double distortion, dou
     return std::make_shared<DGMesh>(vertices, elements, element_tags, tags, edges);
 }
 
+namespace {
+NSManufacturedResult measure_errors(const NSManufacturedOptions& opts,
+                                    const NSManufacturedSolution& exact,
+                                    const std::shared_ptr<DGMesh>& mesh,
+                                    const std::shared_ptr<DGSpace>& space,
+                                    NSManufacturedResult result);
+}  // namespace
+
 NSManufacturedResult run_ns_manufactured_solution(const NSManufacturedOptions& opts) {
     const double mu_t0 = opts.frozen_turbulent_viscosity;
     const bool frozen_sst = mu_t0 > 0.0;
@@ -491,6 +499,40 @@ NSManufacturedResult run_ns_manufactured_solution(const NSManufacturedOptions& o
         const Vec4 U = solution->conserved(x);
         return DynVec{U[0], U[1], U[2], U[3]};
     };
+    if (opts.pseudo_transient) {
+        PseudoTransientConfig config;
+        config.criterion.relative_tol = opts.residual_tol_rel;
+        config.max_steps = opts.ptc_max_steps;
+        // The start is the projected exact solution (close to the discrete steady state).
+        config.cfl_initial = 100.0;
+        auto ic = [solution](const Vec2& x) -> DynVec {
+            const Vec4 U = solution->conserved(x);
+            return DynVec{U[0], U[1], U[2], U[3]};
+        };
+        try {
+            const PseudoTransientResult r = solver.solve_to_steady_state_ptc(ic, config);
+            result.pseudo_steps = r.steps;
+            result.jacobian_refreshes = r.jacobian_refreshes;
+            result.residual_evaluations = r.residual_evaluations;
+            result.initial_residual = r.history.front().residual.total_l2;
+            result.final_residual = r.history.back().residual.total_l2;
+            result.converged = r.converged;
+            if (!r.converged) {
+                result.failure = "PTC stopped: " + r.stop_reason;
+            }
+            result.state = solver.flatten_state(r.state);
+        } catch (const std::runtime_error& error) {
+            result.converged = false;
+            result.failure = error.what();
+            const double nan = std::numeric_limits<double>::quiet_NaN();
+            result.l2_error = Vec4{nan, nan, nan, nan};
+            result.l2_error_total = nan;
+            result.l2_error_velocity = nan;
+            result.l2_error_temperature = nan;
+            return result;
+        }
+        return measure_errors(opts, *solution, mesh, space, std::move(result));
+    }
     std::vector<DView2> frames;
     double accept_tol = 0.0;
     auto fresh_integrator = [&solver, &newton]() {
@@ -544,6 +586,17 @@ NSManufacturedResult run_ns_manufactured_solution(const NSManufacturedOptions& o
     result.converged =
         solver.step_control_stats().steady_converged || result.final_residual <= accept_tol;
     result.state = frames.back();
+    return measure_errors(opts, *solution, mesh, space, std::move(result));
+}
+
+namespace {
+
+NSManufacturedResult measure_errors(const NSManufacturedOptions& opts,
+                                    const NSManufacturedSolution& exact,
+                                    const std::shared_ptr<DGMesh>& mesh,
+                                    const std::shared_ptr<DGSpace>& space,
+                                    NSManufacturedResult result) {
+    const NSManufacturedSolution* solution = &exact;
 
     // Error norms on an over-integrated rule ((p+3)^2 Gauss points), independent of the
     // solver's (p+1)^2 rule: the leading L2-projection error ~ P_{p+1}(xi) vanishes at the
@@ -593,5 +646,7 @@ NSManufacturedResult run_ns_manufactured_solution(const NSManufacturedOptions& o
     result.n_dofs = mesh->get_n_elements() * n_basis * 4;
     return result;
 }
+
+}  // namespace
 
 }  // namespace dgfem

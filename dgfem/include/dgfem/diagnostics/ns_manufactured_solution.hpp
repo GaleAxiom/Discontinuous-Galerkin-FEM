@@ -118,6 +118,14 @@ struct NSManufacturedOptions {
     /// accepted pseudo-steps are replayed and their final state is used.
     double residual_accept_rel = 1.0e-5;
     double target_cfl = 1.0e8;
+    /// W5b: solve with the pseudo-transient continuation Newton path
+    /// (solve_to_steady_state_ptc, pseudo_transient_newton.hpp) instead of the legacy
+    /// ImplicitEulerNewton pseudo-steps at target_cfl. Stop criterion: every equation's
+    /// normalised residual (mass-inverted) below residual_tol_rel times its value at the
+    /// projected exact solution; converged = that criterion (residual_accept_rel unused).
+    /// CFL0 = 100 (the start is the projected exact solution).
+    bool pseudo_transient = false;
+    int ptc_max_steps = 100;
     /// Wall-normal grading beta and y-cell multiplier of make_unit_square_quad_mesh.
     double y_stretch = 0.0;
     int y_cells_factor = 1;
@@ -146,7 +154,10 @@ struct NSManufacturedResult {
     double l2_error_temperature = 0.0;
     bool converged = false;  ///< steady residual below the accept tolerance (see options)
     int pseudo_steps = 0;
-    double initial_residual = 0.0;  ///< residual of the projected exact solution
+    int jacobian_refreshes = 0;          ///< pseudo_transient only
+    long long residual_evaluations = 0;  ///< pseudo_transient only
+    /// Residual of the projected exact solution (legacy: ||R||; pseudo_transient: ||M^-1 R||).
+    double initial_residual = 0.0;
     double final_residual = 0.0;
     std::string failure;  ///< non-empty if the Newton path threw (errors are then NaN)
     /// Non-empty if a pseudo-step failed after the accept tolerance was reached and the accepted
