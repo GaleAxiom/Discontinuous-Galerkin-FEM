@@ -514,15 +514,19 @@ NSManufacturedResult run_ns_manufactured_solution(const NSManufacturedOptions& o
             result.pseudo_steps = r.steps;
             result.jacobian_refreshes = r.jacobian_refreshes;
             result.residual_evaluations = r.residual_evaluations;
-            result.initial_residual = r.history.front().residual.total_l2;
-            result.final_residual = r.history.back().residual.total_l2;
+            result.initial_residual = r.history.front().residual.scaled_l2;
+            result.final_residual = r.history.back().residual.scaled_l2;
+            result.final_max_relative = r.history.back().residual.max_relative;
             result.converged = r.converged;
+            result.floor_reached = r.floor_reached;
+            result.stop_reason = r.stop_reason;
             if (!r.converged) {
                 result.failure = "PTC stopped: " + r.stop_reason;
             }
             result.state = solver.flatten_state(r.state);
         } catch (const std::runtime_error& error) {
             result.converged = false;
+            result.stop_reason = "exception";
             result.failure = error.what();
             const double nan = std::numeric_limits<double>::quiet_NaN();
             result.l2_error = Vec4{nan, nan, nan, nan};

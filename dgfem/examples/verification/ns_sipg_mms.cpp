@@ -150,7 +150,8 @@ int main(int argc, char** argv) {
     csv << "family,distortion,p,n,h,n_dofs,converged,pseudo_steps,initial_residual,final_residual,"
            "err_rho,err_rhou,err_rhov,err_rhoE,err_total,rate_rho,rate_rhou,rate_rhov,rate_rhoE,"
            "rate_total,seconds,err_velocity,err_T,rate_velocity,rate_T,max_aspect_ratio,y_stretch,"
-           "mu_t,steady_solver,jacobian_refreshes,residual_evaluations\n";
+           "mu_t,steady_solver,jacobian_refreshes,residual_evaluations,stop_reason,floor_reached,"
+           "final_max_relative\n";
     csv << std::scientific << std::setprecision(8);
     std::cout << std::scientific << std::setprecision(4);
 
@@ -212,10 +213,13 @@ int main(int argc, char** argv) {
             csv << "," << seconds << "," << r.l2_error_velocity << "," << r.l2_error_temperature
                 << "," << rate_velocity << "," << rate_T << "," << r.max_aspect_ratio << ","
                 << y_stretch << "," << mu_t << "," << (use_ptc ? "ptc" : "legacy") << ","
-                << r.jacobian_refreshes << "," << r.residual_evaluations << "\n";
+                << r.jacobian_refreshes << "," << r.residual_evaluations << ","
+                << (use_ptc ? r.stop_reason : std::string("legacy")) << "," << r.floor_reached
+                << "," << r.final_max_relative << "\n";
             csv.flush();
             std::cout << "RESULT family=" << to_string(family) << " p=" << p << " n=" << n
-                      << " converged=" << r.converged << " steps=" << r.pseudo_steps
+                      << " converged=" << r.converged << " stop=" << r.stop_reason
+                      << " max_rel=" << r.final_max_relative << " steps=" << r.pseudo_steps
                       << " res=" << r.final_residual << " err_total=" << r.l2_error_total
                       << " err_rhoE=" << r.l2_error[3] << " rate_total=" << rate[4]
                       << " rate_rhoE=" << rate[3] << " err_vel=" << r.l2_error_velocity

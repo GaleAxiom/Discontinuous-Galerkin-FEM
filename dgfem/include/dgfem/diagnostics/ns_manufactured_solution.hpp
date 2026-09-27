@@ -122,7 +122,8 @@ struct NSManufacturedOptions {
     /// (solve_to_steady_state_ptc, pseudo_transient_newton.hpp) instead of the legacy
     /// ImplicitEulerNewton pseudo-steps at target_cfl. Stop criterion: every equation's
     /// normalised residual (mass-inverted) below residual_tol_rel times its value at the
-    /// projected exact solution; converged = that criterion (residual_accept_rel unused).
+    /// projected exact solution; converged = that criterion (residual_accept_rel unused). A PTC
+    /// stop at the residual floor sets floor_reached and is NOT counted as converged.
     /// CFL0 = 100 (the start is the projected exact solution).
     bool pseudo_transient = false;
     int ptc_max_steps = 100;
@@ -154,9 +155,15 @@ struct NSManufacturedResult {
     double l2_error_temperature = 0.0;
     bool converged = false;  ///< steady residual below the accept tolerance (see options)
     int pseudo_steps = 0;
-    int jacobian_refreshes = 0;          ///< pseudo_transient only
+    int jacobian_refreshes = 0;  ///< pseudo_transient only
+    /// pseudo_transient only: PTC stop_reason ("converged", "floor", "stagnated", ...,
+    /// "exception"); floor_reached = stagnated at the residual floor (NOT converged).
+    std::string stop_reason;
+    bool floor_reached = false;
+    double final_max_relative = 0.0;     ///< pseudo_transient only: max_v r_v / r_ref_v
     long long residual_evaluations = 0;  ///< pseudo_transient only
-    /// Residual of the projected exact solution (legacy: ||R||; pseudo_transient: ||M^-1 R||).
+    /// Residual of the projected exact solution (legacy: ||R||; pseudo_transient: the scaled
+    /// physical-L2 norm of M^-1 R, sqrt(sum_v (||L_v||_{L2} / ||U_v||_{L2})^2)).
     double initial_residual = 0.0;
     double final_residual = 0.0;
     std::string failure;  ///< non-empty if the Newton path threw (errors are then NaN)
