@@ -21,6 +21,14 @@
  *    at least 1/relative_tol from its own reference).
  *  - Absolute test: max_v r_v / reference_scales[v] <= absolute_tol, or max_v r_v <= absolute_tol
  *    when no scales are given (raw absolute tolerance per equation).
+ *  - Units (W5b round 2): r_v carries the units of U_v / time, so r_v of DIFFERENT equations are
+ *    not comparable. Optional equation_scales s_v (units of U_v, e.g. the L2 norm of the
+ *    conserved variable over the domain) make them comparable: q_v = r_v / s_v (units 1/time).
+ *    With equation_scales set, (a) the reference floor is applied to q_v:
+ *    r_ref_v >= reference_floor_rel * s_v * max_w (r_ref_w / s_w), and (b) scaled_l2 =
+ *    sqrt(sum_v q_v^2) is the combined norm (used by PTC for the SER CFL law and the growth
+ *    test). Without equation_scales the old unscaled behaviour is kept (s_v = 1).
+ *    The relative-drop test compares each equation only with ITSELF, so it is unit-free.
  *  - A disabled test (tolerance <= 0) never passes. Converged = (rel OR abs), or (rel AND abs)
  *    when require_both is set and both are enabled.
  */
@@ -50,12 +58,17 @@ struct SteadyConvergenceCriterion {
     /// reference is far below the dominant one (e.g. rho v ~ 1e-6 x rho E) is judged against
     /// this floor instead, so its relative drop is not limited by round-off of the others.
     double reference_floor_rel = 1.0e-3;
+    /// Optional per-equation magnitude scales (units of the conserved variable, positive) used
+    /// only for cross-equation comparisons (reference floor, scaled_l2). Empty: s_v = 1.
+    std::vector<double> equation_scales;
 };
 
 struct SteadyResidualRecord {
     int iteration = 0;
     /// sqrt(sum_v r_v^2).
     double total_l2 = 0.0;
+    /// sqrt(sum_v (r_v / s_v)^2) with the criterion's equation_scales (= total_l2 without).
+    double scaled_l2 = 0.0;
     std::vector<double> per_equation;
     /// rhat_v (see the file comment).
     std::vector<double> normalized;
@@ -82,6 +95,8 @@ public:
     [[nodiscard]] const SteadyConvergenceCriterion& criterion() const noexcept {
         return criterion_;
     }
+    /** sqrt(sum_v (r_v / s_v)^2) with the criterion's equation_scales (s_v = 1 if unset). */
+    [[nodiscard]] double scaled_l2(const std::vector<double>& per_equation) const;
     /** Measured references r_ref_v (empty before the first record). */
     [[nodiscard]] const std::vector<double>& measured_reference() const noexcept {
         return reference_;
@@ -97,6 +112,14 @@ public:
     /** Same for a flattened vector with global_dof = (e * n_basis + i) * n_vars + v. */
     [[nodiscard]] static std::vector<double> per_equation_l2(const std::vector<double>& flat,
                                                              int n_vars);
+    /**
+     * Mass-weighted (physical L2) per-equation norms of a flattened modal field
+     * c (global_dof = (e * n_basis + i) * n_vars + v): r_v = sqrt(sum_e c_ev^T M_e c_ev) with the
+     * element mass matrices M_e (n_basis x n_basis) = ||c_v||_{L2(Omega)} of the DG function.
+     */
+    [[nodiscard]] static std::vector<double>
+    per_equation_mass_l2(const std::vector<double>& flat, int n_vars,
+                         const std::vector<DView2>& mass_matrices);
 
 private:
     SteadyConvergenceCriterion criterion_;

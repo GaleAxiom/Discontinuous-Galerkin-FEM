@@ -24,6 +24,12 @@ SteadyResidualMonitor::SteadyResidualMonitor(SteadyConvergenceCriterion criterio
     if (!(criterion_.reference_floor_rel >= 0.0)) {
         throw std::invalid_argument("SteadyConvergenceCriterion: reference_floor_rel must be >= 0");
     }
+    for (double scale : criterion_.equation_scales) {
+        if (!(std::isfinite(scale) && scale > 0.0)) {
+            throw std::invalid_argument(
+                "SteadyConvergenceCriterion: equation_scales must be finite and positive");
+        }
+    }
     for (double scale : criterion_.reference_scales) {
         if (!(std::isfinite(scale) && scale > 0.0)) {
             throw std::invalid_argument(
@@ -44,6 +50,12 @@ const SteadyResidualRecord& SteadyResidualMonitor::record(int iteration,
     if (!criterion_.reference_scales.empty() && criterion_.reference_scales.size() != n) {
         throw std::invalid_argument("SteadyResidualMonitor: reference_scales size mismatch");
     }
+    if (!criterion_.equation_scales.empty() && criterion_.equation_scales.size() != n) {
+        throw std::invalid_argument("SteadyResidualMonitor: equation_scales size mismatch");
+    }
+    auto unit = [this](size_t v) {
+        return criterion_.equation_scales.empty() ? 1.0 : criterion_.equation_scales[v];
+    };
     if (criterion_.reference_window == 0 ||
         static_cast<int>(history_.size()) < criterion_.reference_window) {
         if (reference_.empty()) {
@@ -54,11 +66,14 @@ const SteadyResidualRecord& SteadyResidualMonitor::record(int iteration,
                 reference_[v] = std::max(reference_[v], r[v]);
             }
         }
-        const double largest = *std::max_element(reference_.begin(), reference_.end());
-        const double floor =
-            std::max(criterion_.reference_floor_rel * largest, std::numeric_limits<double>::min());
-        for (double& value : reference_) {
-            value = std::max(value, floor);
+        double largest = 0.0;  // in scaled units (1/time when equation_scales are set)
+        for (size_t v = 0; v < n; ++v) {
+            largest = std::max(largest, reference_[v] / unit(v));
+        }
+        for (size_t v = 0; v < n; ++v) {
+            const double floor = std::max(criterion_.reference_floor_rel * largest * unit(v),
+                                          std::numeric_limits<double>::min());
+            reference_[v] = std::max(reference_[v], floor);
         }
     }
 
@@ -85,6 +100,7 @@ const SteadyResidualRecord& SteadyResidualMonitor::record(int iteration,
         }
     }
     rec.total_l2 = std::sqrt(sum_sq);
+    rec.scaled_l2 = scaled_l2(r);
     rec.normalized_rms = std::sqrt(rms / static_cast<double>(n));
 
     const bool rel_enabled = criterion_.relative_tol > 0.0;
@@ -98,6 +114,15 @@ const SteadyResidualRecord& SteadyResidualMonitor::record(int iteration,
     }
     history_.push_back(std::move(rec));
     return history_.back();
+}
+
+double SteadyResidualMonitor::scaled_l2(const std::vector<double>& r) const {
+    double sum = 0.0;
+    for (size_t v = 0; v < r.size(); ++v) {
+        const double s = criterion_.equation_scales.empty() ? 1.0 : criterion_.equation_scales[v];
+        sum += (r[v] / s) * (r[v] / s);
+    }
+    return std::sqrt(sum);
 }
 
 double SteadyResidualMonitor::orders_dropped() const {
@@ -169,6 +194,40 @@ std::vector<double> SteadyResidualMonitor::per_equation_l2(const std::vector<dou
     }
     for (double& value : sums) {
         value = std::sqrt(value);
+    }
+    return sums;
+}
+
+std::vector<double>
+SteadyResidualMonitor::per_equation_mass_l2(const std::vector<double>& flat, int n_vars,
+                                            const std::vector<DView2>& mass_matrices) {
+    if (mass_matrices.empty()) {
+        throw std::invalid_argument("SteadyResidualMonitor: empty mass matrices");
+    }
+    const size_t n_elem = mass_matrices.size();
+    const int n_basis = static_cast<int>(mass_matrices.front().extent(0));
+    if (n_vars <= 0 || flat.size() != n_elem * static_cast<size_t>(n_basis * n_vars)) {
+        throw std::invalid_argument("SteadyResidualMonitor: mass-weighted norm size mismatch");
+    }
+    std::vector<double> sums(n_vars, 0.0);
+    for (size_t e = 0; e < n_elem; ++e) {
+        const DView2& M = mass_matrices[e];
+        const size_t base = e * static_cast<size_t>(n_basis * n_vars);
+        for (int v = 0; v < n_vars; ++v) {
+            double value = 0.0;
+            for (int i = 0; i < n_basis; ++i) {
+                const double ci = flat[base + static_cast<size_t>(i * n_vars + v)];
+                double row = 0.0;
+                for (int j = 0; j < n_basis; ++j) {
+                    row += M(i, j) * flat[base + static_cast<size_t>(j * n_vars + v)];
+                }
+                value += ci * row;
+            }
+            sums[v] += value;
+        }
+    }
+    for (double& value : sums) {
+        value = std::sqrt(std::max(value, 0.0));
     }
     return sums;
 }

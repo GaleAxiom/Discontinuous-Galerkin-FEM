@@ -18,6 +18,7 @@
 
 #include <fstream>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -138,6 +139,58 @@ PipeCase make_pipe_case(double dx) {
 }
 
 }  // namespace
+
+TEST(SteadyResidualMonitorTest, EquationScalesMakeTheFloorAndCombinedNormUnitConsistent) {
+    // Equation 0 has large units (e.g. rho E ~ 1e3), equation 1 small (rho ~ 1). Residuals
+    // (1e3, 1e-2) are the SAME relative size 1 and 1e-2 per unit magnitude. Unscaled, the floor
+    // 1e-3 * 1e3 = 1 would lift equation 1's reference 100x; scaled it must not.
+    SteadyConvergenceCriterion c;
+    c.relative_tol = 1.0e-6;
+    c.reference_floor_rel = 1.0e-3;
+    SteadyResidualMonitor unscaled(c);
+    unscaled.record(0, {1.0e3, 1.0e-2});
+    EXPECT_DOUBLE_EQ(unscaled.measured_reference()[1], 1.0);
+    c.equation_scales = {1.0e3, 1.0};
+    SteadyResidualMonitor scaled(c);
+    const auto& r0 = scaled.record(0, {1.0e3, 1.0e-2});
+    EXPECT_DOUBLE_EQ(scaled.measured_reference()[1], 1.0e-2);
+    EXPECT_NEAR(r0.scaled_l2, std::sqrt(1.0 + 1.0e-4), 1e-14);
+    EXPECT_NEAR(r0.total_l2, std::hypot(1.0e3, 1.0e-2), 1e-9);
+    // Floor in scaled units: equation 1 with residual 1e-8 (scaled 1e-8 << 1e-3 x 1) is lifted to
+    // 1e-3 x 1 x s_1 = 1e-3.
+    SteadyResidualMonitor floored(c);
+    floored.record(0, {1.0e3, 1.0e-8});
+    EXPECT_DOUBLE_EQ(floored.measured_reference()[1], 1.0e-3);
+    c.equation_scales = {1.0};
+    EXPECT_THROW(SteadyResidualMonitor(c).record(0, {1.0, 2.0}), std::invalid_argument);
+    c.equation_scales = {1.0, 0.0};
+    EXPECT_THROW(SteadyResidualMonitor{c}, std::invalid_argument);
+}
+
+TEST(SteadyResidualMonitorTest, MassWeightedNormIsThePhysicalL2Norm) {
+    // Two 1D P1 elements of widths 1 and 1e-2 (Legendre basis 1, x on [-1,1]; M = h/2 diag(2,
+    // 2/3)). A unit coefficient on the thin element counts 1e-2 as much as on the thick one;
+    // the unweighted coefficient norm treats them equally.
+    std::vector<DView2> mass;
+    for (double h : {1.0, 1.0e-2}) {
+        DView2 m("m", 2, 2);
+        m(0, 0) = h;
+        m(1, 1) = h / 3.0;
+        mass.push_back(m);
+    }
+    // n_vars = 1: flat = [e0 c0, e0 c1, e1 c0, e1 c1].
+    const std::vector<double> thick{1.0, 0.0, 0.0, 0.0};
+    const std::vector<double> thin{0.0, 0.0, 1.0, 0.0};
+    EXPECT_NEAR(SteadyResidualMonitor::per_equation_mass_l2(thick, 1, mass)[0], 1.0, 1e-15);
+    EXPECT_NEAR(SteadyResidualMonitor::per_equation_mass_l2(thin, 1, mass)[0], 0.1, 1e-15);
+    EXPECT_NEAR(SteadyResidualMonitor::per_equation_l2(thin, 1)[0], 1.0, 1e-15);
+    const std::vector<double> two_vars{3.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0};
+    const auto r = SteadyResidualMonitor::per_equation_mass_l2(two_vars, 2, mass);
+    EXPECT_NEAR(r[0], 3.0, 1e-14);
+    EXPECT_NEAR(r[1], std::sqrt(1.0 / 3.0), 1e-14);
+    EXPECT_THROW((void)SteadyResidualMonitor::per_equation_mass_l2(thick, 2, mass),
+                 std::invalid_argument);
+}
 
 TEST(SteadyConvergenceSolverTest, PipePhysicsAbsoluteToleranceIsUnreachableButRelativeStops) {
     // Before (fail-before evidence): the pipe example's raw absolute tolerance 1e-12 on the
