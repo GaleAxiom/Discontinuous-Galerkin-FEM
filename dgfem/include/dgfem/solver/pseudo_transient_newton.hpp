@@ -115,7 +115,11 @@ struct PseudoTransientConfig {
     /// Also refresh after an accepted stale-J step with rhat_{n+1}/rhat_n above this.
     double jacobian_refresh_ratio = 0.5;
     /// Reject a trial step whose combined residual q (file comment) exceeds this factor times
-    /// the current one (>= 1).
+    /// the current one (>= 1). 100 is deliberately loose: PTC transients legitimately raise q
+    /// (SST channel, 24 el p = 2: accepted growth x29 at step 11, then 10 orders in 23 steps);
+    /// tighter values throttle the CFL ramp -- 10: 114 steps (6 rejections, 37 s), 3: not
+    /// converged in 200 steps (0.56 orders) (output/verification/sst_implicit/r2/
+    /// channel_re100_growth*). A genuinely bad step is caught by the CFL cut on the next steps.
     double max_residual_growth = 100.0;
     double min_step_fraction = 1.0e-3;
     int max_rejections_per_step = 12;
