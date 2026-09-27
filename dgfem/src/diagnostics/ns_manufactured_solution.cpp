@@ -503,6 +503,7 @@ NSManufacturedResult run_ns_manufactured_solution(const NSManufacturedOptions& o
         PseudoTransientConfig config;
         config.criterion.relative_tol = opts.residual_tol_rel;
         config.max_steps = opts.ptc_max_steps;
+        config.jacobian_max_age = opts.ptc_jacobian_max_age;
         // The start is the projected exact solution (close to the discrete steady state).
         config.cfl_initial = 100.0;
         auto ic = [solution](const Vec2& x) -> DynVec {

@@ -128,6 +128,7 @@ struct NSManufacturedOptions {
     /// CFL0 = 100 (the start is the projected exact solution).
     bool pseudo_transient = false;
     int ptc_max_steps = 100;
+    int ptc_jacobian_max_age = 1;  ///< PseudoTransientConfig::jacobian_max_age
     /// Wall-normal grading beta and y-cell multiplier of make_unit_square_quad_mesh.
     double y_stretch = 0.0;
     int y_cells_factor = 1;

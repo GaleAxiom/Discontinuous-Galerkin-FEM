@@ -6,13 +6,13 @@
  * Usage: ns_sipg_mms <output_dir> [family=box|heat_conduction|isothermal_wall|adiabatic_wall]
  * [distortion=0] [max_n=16] [mu=0.01] [sigma0=5] [max_order=3] [max_n_p3=8] [theta=1]
  * [min_order=1] [residual_tol_rel=1e-7] [y_stretch=0] [mu_t=0] [min_n=4] [y_cells_factor=1]
- * [steady_solver=legacy|ptc]. steady_solver = ptc uses the W5b pseudo-transient continuation Newton
- * path (NSManufacturedOptions::pseudo_transient; residual_tol_rel is then the normalised
- * per-equation relative drop); legacy is the ImplicitEulerNewton pseudo-step path.
- * y_stretch = beta grades the mesh toward y = 0 (bottom-row aspect ratio up to (e^beta - 1)/beta);
- * mu_t > 0 evaluates the viscous terms with the SST coupled residual at that frozen uniform eddy
- * viscosity (see NSManufacturedOptions::frozen_turbulent_viscosity). Mesh sequence n = 4, 6, 8, 12,
- * 16,
+ * [steady_solver=legacy|ptc] [jacobian_max_age=1]. steady_solver = ptc uses the W5b
+ * pseudo-transient continuation Newton path (NSManufacturedOptions::pseudo_transient;
+ * residual_tol_rel is then the normalised per-equation relative drop); legacy is the
+ * ImplicitEulerNewton pseudo-step path. y_stretch = beta grades the mesh toward y = 0 (bottom-row
+ * aspect ratio up to (e^beta - 1)/beta); mu_t > 0 evaluates the viscous terms with the SST coupled
+ * residual at that frozen uniform eddy viscosity (see
+ * NSManufacturedOptions::frozen_turbulent_viscosity). Mesh sequence n = 4, 6, 8, 12, 16,
  * ... up to max_n. Writes <output_dir>/<family>_errors.csv (one row per (p, n), with observed L2
  * rates) and, for the finest mesh of each p, <family>_p<p>_n<n>.vtk (primitive solution) and
  * <family>_p<p>_n<n>_error.vtk (U_h - Pi_h U_exact per conserved variable).
@@ -111,7 +111,7 @@ int main(int argc, char** argv) {
                   << " <output_dir> [box|heat_conduction|isothermal_wall|adiabatic_wall] "
                      "[distortion] [max_n] [mu] [sigma0] [max_order] [max_n_p3] [theta] "
                      "[min_order] [residual_tol_rel] [y_stretch] [mu_t] [min_n] [y_cells_factor] "
-                     "[legacy|ptc]"
+                     "[legacy|ptc] [jacobian_max_age]"
                   << std::endl;
         return 2;
     }
@@ -134,6 +134,7 @@ int main(int argc, char** argv) {
     const int min_n = argc > 14 ? std::stoi(argv[14]) : 4;
     const int y_cells_factor = argc > 15 ? std::stoi(argv[15]) : 1;
     const bool use_ptc = argc > 16 && std::string(argv[16]) == "ptc";
+    const int jacobian_max_age = argc > 17 ? std::stoi(argv[17]) : 1;
     // Mesh sequence 4, 6, 8, 12, 16, 24, ... (ratio 1.5 / 1.33 steps keep the p = 3 cost down).
     std::vector<int> sizes;
     for (int n = 4; n <= max_n; n = (n % 3 == 0) ? n * 4 / 3 : n * 3 / 2) {
@@ -178,6 +179,7 @@ int main(int argc, char** argv) {
             opts.y_cells_factor = y_cells_factor;
             opts.frozen_turbulent_viscosity = mu_t;
             opts.pseudo_transient = use_ptc;
+            opts.ptc_jacobian_max_age = jacobian_max_age;
             const auto t0 = std::chrono::steady_clock::now();
             const NSManufacturedResult r = run_ns_manufactured_solution(opts);
             const double seconds =
