@@ -227,3 +227,25 @@ TEST(PseudoTransientNewtonTest, SlowlyDecayingResidualStillRampsTheCfl) {
     const PseudoTransientResult ser = PseudoTransientNewtonSolver(config).solve(problem, u0);
     EXPECT_FALSE(ser.converged);
 }
+
+TEST(PseudoTransientNewtonTest, ObserverSeesTheInitialAndEveryAcceptedState) {
+    const int n_elem = 4;
+    auto problem = linear_problem(n_elem, 1.0, 0.0);
+    std::vector<int> steps;
+    std::vector<double> first_values;
+    problem.on_accepted_step = [&](int step, const State& state) {
+        steps.push_back(step);
+        first_values.push_back(state[0](0, 0));
+    };
+    const State u0 = make_state(n_elem, 1, [](int, int) { return 3.0; });
+    PseudoTransientConfig config;
+    config.criterion.relative_tol = 1.0e-10;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(r.converged);
+    ASSERT_EQ(static_cast<int>(steps.size()), r.steps + 1);
+    for (int n = 0; n <= r.steps; ++n) {
+        EXPECT_EQ(steps[n], n);
+    }
+    EXPECT_DOUBLE_EQ(first_values.front(), 3.0);
+    EXPECT_DOUBLE_EQ(first_values.back(), r.state[0](0, 0));
+}

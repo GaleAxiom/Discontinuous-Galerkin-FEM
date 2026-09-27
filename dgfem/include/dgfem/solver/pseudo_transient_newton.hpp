@@ -116,6 +116,9 @@ struct PseudoTransientProblem {
     std::function<double(const State&, const State&)> fd_feasibility;
     /// Face adjacency (build_face_adjacency); required for the coloured Jacobian.
     std::vector<std::vector<int>> adjacency;
+    /// Optional observer, called with the initial state (step 0) and after every accepted
+    /// pseudo-step with the new state (diagnostics only; e.g. per-step closure statistics).
+    std::function<void(int step, const State& state)> on_accepted_step;
 };
 
 struct PseudoTransientStep {
