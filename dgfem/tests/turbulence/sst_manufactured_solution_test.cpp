@@ -250,3 +250,45 @@ TEST(SSTManufacturedSolutionTest, Gate5MultiElementMuTToZeroRecoversLaminarMeanR
     EXPECT_GT(reference, 1.0e-8);
     EXPECT_LT(difference / reference, 1.0e-8);
 }
+
+// W7b item 2: the steady MMS has dU/dt = 0 identically, and the explicit pseudo-time march reaches
+// the discrete steady state, whose error does not depend on the pseudo-time step (no temporal
+// error), unlike the time-accurate W7 runs above.
+TEST(SSTManufacturedSolutionTest, SteadyMmsHasNoTimeDerivative) {
+    SSTManufacturedParameters parameters;
+    parameters.steady = true;
+    const SSTManufacturedSolution solution(parameters);
+    const auto terms = solution.terms(Vec2{0.3, 0.6}, 0.7);
+    for (int c = 0; c < 6; ++c) {
+        EXPECT_EQ(terms.time_derivative[c], 0.0);
+    }
+    const auto u0 = solution.conserved(Vec2{0.3, 0.6}, 0.0);
+    const auto u1 = solution.conserved(Vec2{0.3, 0.6}, 0.7);
+    for (int c = 0; c < 6; ++c) {
+        EXPECT_EQ(u0[c], u1[c]);
+    }
+}
+
+TEST(SSTManufacturedSolutionTest, SteadyMarchConvergesAndItsErrorIsIndependentOfPseudoTimeStep) {
+    SSTManufacturedSteadyOptions options;
+    options.solution.which = SSTManufacturedCase::K_ONLY;
+    options.solution.wall_offset = 0.3;
+    options.cells_per_side = 4;
+    options.order = 1;
+    options.distortion = 0.08;
+    const auto a = run_sst_manufactured_steady(options);
+    options.cfl = 0.4;
+    const auto b = run_sst_manufactured_steady(options);
+
+    EXPECT_TRUE(a.converged);
+    EXPECT_TRUE(b.converged);
+    EXPECT_LE(a.normalised_residual, 1.0e-10);
+    EXPECT_GT(b.errors.n_steps, a.errors.n_steps);
+    // Same discrete steady state whatever the pseudo-time step.
+    EXPECT_NEAR(a.errors.l2_error_k, b.errors.l2_error_k, 1.0e-8 * a.errors.l2_error_k);
+    // It is not the projection: the discrete solution error exceeds the best approximation.
+    EXPECT_GT(a.errors.l2_error[4], a.errors.l2_projection_error[4]);
+    // Frozen columns stay at the projection (up to the round-off of the SSPRK3 convex combination).
+    EXPECT_NEAR(a.errors.l2_error[0], a.errors.l2_projection_error[0], 1.0e-14);
+    EXPECT_NEAR(a.errors.l2_error[5], a.errors.l2_projection_error[5], 1.0e-14);
+}

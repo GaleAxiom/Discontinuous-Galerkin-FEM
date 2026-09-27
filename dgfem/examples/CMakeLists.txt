@@ -66,6 +66,9 @@ dgfem_add_example(ns_sipg_mms verification/ns_sipg_mms.cpp)
 dgfem_add_example(sst_freestream_r1 verification/sst_freestream_r1.cpp)
 # W4: log-omega near-wall exact solution (T4) and log-omega vs rho*omega equivalence (T3).
 dgfem_add_example(sst_logomega_verification verification/sst_logomega_verification.cpp)
+# W7b: steady SST manufactured-solution sweeps (Gate 3 k/omega alone, Gate 5 all six):
+#   sst_mms_study <out_dir> case=.. variable=log|rho order=P cells=4,8,16 [key=value ...]
+dgfem_add_example(sst_mms_study verification/sst_mms_study.cpp)
 
 # --- turbulence/ (SST verification examples; small, seconds-long runs) ---
 

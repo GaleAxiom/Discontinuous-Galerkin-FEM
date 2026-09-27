@@ -65,6 +65,9 @@ struct SSTManufacturedParameters {
     double omega_amplitude = 0.2;
     /// d = y + wall_offset (analytic wall distance of a notional wall at y = -wall_offset).
     double wall_offset = 0.45;
+    /// true: every field is evaluated at t = 0 whatever t is passed (steady manufactured solution,
+    /// dU/dt = 0; used by run_sst_manufactured_steady).
+    bool steady = false;
 };
 
 /** Diagnostics of the closure along the exact solution (branch margins > 1: switch inactive). */
@@ -222,5 +225,57 @@ struct SSTManufacturedResult {
  * the stage times; frozen columns (Gate 3) have their right-hand side set to zero.
  */
 [[nodiscard]] SSTManufacturedResult run_sst_manufactured(const SSTManufacturedOptions& options);
+
+/**
+ * Steady MMS: the manufactured solution with parameters.steady = true (forced to true) is a
+ * steady solution of the forced equations; the discrete steady state U_h (R_h(U_h) = 0) is reached
+ * by explicit SSPRK3 pseudo-time marching with LOCAL time steps dt_e = cfl / rate_e
+ * (SSTCoupledSolver::local_max_stable_dt of the projected exact state), starting from the L2
+ * projection of the exact solution. The steady state does not depend on dt, so ||U_h - U|| is a
+ * purely spatial error (no temporal error at all). Frozen columns (Gate 3) keep their projected
+ * exact values (their right-hand side is zeroed).
+ *
+ * Normalised residual: r = max over evolved columns c of ||(M^-1 R(U))_c||_L2 / ||(M^-1
+ * R(U_0))_c||_L2, i.e. the reduction of the pseudo-time derivative relative to the truncation
+ * residual of the projected exact solution U_0. The march stops when r <= residual_tolerance
+ * (converged), or on a plateau (the minimum r has not decreased by a factor plateau_factor over
+ * the last plateau_checks checks; the error has then stopped changing and is reported with
+ * plateau = true), or at max_steps / max_wall_seconds (not converged).
+ */
+struct SSTManufacturedSteadyOptions {
+    SSTManufacturedParameters solution;
+    int cells_per_side = 4;
+    int order = 1;
+    double distortion = 0.0;
+    double penalty_prefactor = 5.0;
+    double cfl = 0.8;
+    double residual_tolerance = 1.0e-10;
+    int max_steps = 200000;
+    double max_wall_seconds = 540.0;
+    int check_interval = 50;
+    int plateau_checks = 40;
+    double plateau_factor = 0.5;
+    /// If non-empty: VTK of the pointwise error U_h - U (projected) plus F1 and mu_t/mu.
+    std::string vtk_error_file;
+    /// If non-empty: CSV history (step, pseudo_time_min, residual, errors) of the march.
+    std::string history_file;
+};
+
+struct SSTManufacturedSteadyResult {
+    SSTManufacturedResult errors;  ///< n_steps, dt (min local), l2 errors, closure ranges
+    bool converged = false;
+    bool plateau = false;
+    double normalised_residual = 0.0;
+    std::array<double, 6> initial_residual{};  ///< ||(M^-1 R(U_0))_c||_L2
+    std::array<double, 6> final_residual{};
+    /// Relative change of ||k_h - k|| / ||phi5_h - phi5|| / max_c ||U_h - U||_c over the last
+    /// residual check interval (how settled the reported error is).
+    double error_change = 0.0;
+    int n_elements = 0;
+    int n_dofs = 0;
+};
+
+[[nodiscard]] SSTManufacturedSteadyResult
+run_sst_manufactured_steady(const SSTManufacturedSteadyOptions& options);
 
 }  // namespace dgfem
