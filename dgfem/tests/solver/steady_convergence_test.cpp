@@ -235,7 +235,6 @@ TEST(SteadyConvergenceSolverTest, PipePhysicsPseudoTransientNewtonDropsTenOrders
     config.criterion.relative_tol = 1.0e-10;
     config.criterion.reference_window = 0;
     config.max_steps = 100;
-    config.verbose = std::getenv("DGFEM_W5B_OUT") != nullptr;
     const PseudoTransientResult r = solver.solve_to_steady_state_ptc(c.ic, config);
     ASSERT_TRUE(r.converged) << r.stop_reason;
     EXPECT_TRUE(solver.step_control_stats().steady_converged);
@@ -262,34 +261,4 @@ TEST(SteadyConvergenceSolverTest, PipePhysicsPseudoTransientNewtonDropsTenOrders
         max_rel = std::max(max_rel, std::abs(u_h - u_avg) / u_avg);
     }
     EXPECT_LT(max_rel, 0.05);
-    if (const char* dir = std::getenv("DGFEM_W5B_OUT")) {
-        std::filesystem::create_directories(dir);
-        r.write_csv(std::string(dir) + "/pipe_physics_ptc_history.csv");
-        std::cout << "PIPE_PTC steps=" << r.steps << " orders=" << r.orders_dropped
-                  << " refreshes=" << r.jacobian_refreshes << " evals=" << r.residual_evaluations
-                  << " wall=" << r.wall_seconds << " max_rel_u=" << max_rel << std::endl;
-    }
-}
-
-// Experiment (not part of the suite): how far the explicit pipe-physics solve gets in a given
-// number of steps. DGFEM_W5B_STEPS / DGFEM_W5B_DX select the run.
-TEST(SteadyConvergenceSolverTest, DISABLED_PipePhysicsExplicitDecayExperiment) {
-    const int steps =
-        std::getenv("DGFEM_W5B_STEPS") ? std::atoi(std::getenv("DGFEM_W5B_STEPS")) : 10000;
-    const double dx = std::getenv("DGFEM_W5B_DX") ? std::atof(std::getenv("DGFEM_W5B_DX")) : 0.1;
-    PipeCase c = make_pipe_case(dx);
-    NavierStokesDGSolver solver(c.mesh, c.weak_form);
-    solver.set_verbose(false);
-    SteadyConvergenceCriterion criterion;
-    criterion.relative_tol = 1.0e-14;
-    criterion.reference_window = 0;
-    solver.set_steady_convergence_criterion(criterion);
-    (void)solver.solve_to_steady_state(c.ic, steps, 0.0, 1000000, 0.6);
-    const auto& h = solver.steady_residual_history();
-    for (size_t i = 0; i < h.size(); i += std::max<size_t>(1, h.size() / 20)) {
-        std::cout << "EXPLICIT step=" << h[i].iteration << " total=" << h[i].total_l2
-                  << " max_rel=" << h[i].max_relative << std::endl;
-    }
-    std::cout << "EXPLICIT final step=" << h.back().iteration << " total=" << h.back().total_l2
-              << " max_rel=" << h.back().max_relative << std::endl;
 }

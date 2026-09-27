@@ -257,7 +257,6 @@ TEST(SSTCoupledSolverTest, PseudoTransientSteadySolveConvergesWithTheLocalLogOme
     config.criterion.relative_tol = 1.0e-9;
     config.max_steps = 100;
     config.cfl_initial = 100.0;  // large first step: the trust region must act
-    config.verbose = std::getenv("DGFEM_W5B_VERBOSE") != nullptr;
     solver.reset_step_control_stats();
     const PseudoTransientResult r = solver.solve_steady(state, config);
     ASSERT_TRUE(r.converged) << r.stop_reason;
