@@ -66,6 +66,9 @@ dgfem_add_example(ns_sipg_mms verification/ns_sipg_mms.cpp)
 dgfem_add_example(sst_freestream_r1 verification/sst_freestream_r1.cpp)
 # W4: log-omega near-wall exact solution (T4) and log-omega vs rho*omega equivalence (T3).
 dgfem_add_example(sst_logomega_verification verification/sst_logomega_verification.cpp)
+# W5b: pseudo-transient Newton steady acceptance (SST channel strip from the 1D reference; SST
+# MMS implicit vs explicit):  sst_implicit_steady <out_dir> channel|mms [key=value ...]
+dgfem_add_example(sst_implicit_steady verification/sst_implicit_steady.cpp)
 
 # --- turbulence/ (SST verification examples; small, seconds-long runs) ---
 
