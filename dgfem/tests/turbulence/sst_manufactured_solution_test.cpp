@@ -14,7 +14,6 @@
 #include <dgfem/turbulence/sst_coupled_residual.hpp>
 #include <dgfem/turbulence/sst_coupled_solver.hpp>
 #include <dgfem/turbulence/sst_state_layout.hpp>
-#include <dgfem/utils/mesh_creation.hpp>
 #include <dgfem/weak_forms/navier_stokes_weak_formulation.hpp>
 
 #include <algorithm>
@@ -23,21 +22,11 @@
 #include <memory>
 #include <vector>
 
-#include <gmsh.h>
 #include <gtest/gtest.h>
 
 using namespace dgfem;
 
 namespace {
-
-void reset_gmsh() {
-    try {
-        gmsh::clear();
-        gmsh::finalize();
-    } catch (...) {  // NOLINT(bugprone-empty-catch): gmsh may not be initialized yet
-    }
-    gmsh::initialize();
-}
 
 SSTManufacturedOptions scalar_mms_options(SSTManufacturedCase which,
                                           SSTOmegaVariable omega_variable) {
@@ -332,49 +321,137 @@ TEST(SSTManufacturedSolutionTest, Gate5PeriodicSsprk3StepsConserveDomainTotals) 
     }
 }
 
-TEST(SSTManufacturedSolutionTest, Gate5MultiElementMuTToZeroRecoversLaminarMeanResidual) {
-    reset_gmsh();
-    auto mesh = MeshCreator::create_rectangular_mesh(0.5, false);
-    mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 1), 6);
-    mesh->set_periodic_boundaries("Left", "Right");
-    mesh->set_periodic_boundaries("Bottom", "Top");
+// W7b item 6: mu_t -> 0 limit of the FULL assembled residual (volume + interior faces + boundary
+// faces, via DGResidualAssembler) on a distorted 3 x 3 P2 mesh with far-field sides, an
+// isothermal no-slip wall (bottom) and a moving adiabatic no-slip wall (top). rho k = 0 exactly
+// gives mu_t = rho a1 k / max(a1 omega, Omega F2) = 0 exactly, so the mean-flow columns must equal
+// the laminar four-state residual (Euler + laminar SIPG) assembled term by term, to rounding.
+// (The old test compared volume residuals only, at k0 = 1e-10, with the broken gradient.)
+TEST(SSTManufacturedSolutionTest, Gate5MuTZeroFullResidualEqualsLaminarWithWallsAndFarFields) {
+    const double gamma = 1.4;
+    const double mu = 0.01;
+    const double prandtl = 0.72;
+    const double sigma0 = 5.0;
+    const double omega0 = 50.0;
+    for (const auto variable : {SSTOmegaVariable::RHO_LOG_OMEGA, SSTOmegaVariable::RHO_OMEGA}) {
+        auto mesh = make_unit_square_quad_mesh(3, 0.15);
+        mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 2), 6);
+        const auto space = mesh->get_dg_space();
+        auto ns =
+            std::make_shared<NSManufacturedSolution>(NSManufacturedFamily::Box, gamma, mu, prandtl);
+        auto far_field = std::make_shared<BoundaryConditionEuler>(
+            BCTypeEuler::FAR_FIELD, [ns](const Vec2& x) -> DynVec {
+                const Vec4 w = ns->primitive(x);
+                return DynVec{w[0], w[1], w[2], w[3]};
+            });
+        for (const auto& [name, unused] : mesh->get_boundary_tags()) {
+            (void)unused;
+            mesh->set_boundary_condition_euler(name, far_field);
+        }
+        auto isothermal = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
+                                                                   DynVec{1.0, 0.0, 0.0, 1.0});
+        isothermal->set_isothermal_wall_temperature(0.8);
+        mesh->set_boundary_condition_euler("Bottom", isothermal);
+        auto moving_adiabatic = std::make_shared<BoundaryConditionEuler>(
+            BCTypeEuler::NO_SLIP_WALL, DynVec{1.0, 0.3, 0.0, 1.0});
+        mesh->set_boundary_condition_euler("Top", moving_adiabatic);
 
-    SSTManufacturedParameters parameters;
-    parameters.omega_variable = SSTOmegaVariable::RHO_LOG_OMEGA;
-    parameters.k0 = 1.0e-10;
-    parameters.wall_offset = 10.0;
-    SSTManufacturedSolution solution(parameters);
-    const auto state =
-        project_state(mesh, [&](const Vec2& x) { return solution.conserved(x, 0.0); });
-    auto coupled = make_periodic_operator(SSTOmegaVariable::RHO_LOG_OMEGA, 10.0);
-    coupled->set_log_omega_gradient_source(SSTLogOmegaGradientSource::BROKEN);
-    NavierStokesWeakFormulation laminar(1.4, 1.0e-3, 0.72, 5.0);
-    const auto space = mesh->get_dg_space();
+        const double phi5 = variable == SSTOmegaVariable::RHO_LOG_OMEGA ? std::log(omega0) : omega0;
+        const auto state = project_state(mesh, [&](const Vec2& x) {
+            const Vec4 U = ns->conserved(x);
+            return std::array<double, 6>{U[0], U[1], U[2], U[3], 0.0, phi5 * U[0]};
+        });
+        SSTBoundaryProvider provider = [omega0](int, int) {
+            SSTTurbulenceBoundaryData data;
+            data.k_value = [](const Vec2&) { return 0.0; };
+            data.omega_value = [omega0](const Vec2&) { return omega0; };
+            return data;
+        };
+        auto sst = std::make_shared<SSTCoupledResidualOperator>(
+            gamma, mu, prandtl, 0.9, sigma0,
+            [](const Vec2& x) { return std::min(x[1], 1.0 - x[1]); }, provider, 1.0,
+            SSTCoupledResidualOperator::kDefaultWallDistanceFloor, variable, 1.0);
+        const auto full = DGResidualAssembler(mesh, sst).assemble(state);
 
-    double difference = 0.0;
-    double reference = 0.0;
-    for (int e = 0; e < mesh->get_n_elements(); ++e) {
-        DView2 mean("w7_mean", state[e].extent(0), 4);
-        for (int i = 0; i < static_cast<int>(state[e].extent(0)); ++i) {
-            for (int v = 0; v < 4; ++v) {
-                mean(i, v) = state[e](i, v);
+        // Laminar four-state residual, assembled term by term.
+        const NavierStokesWeakFormulation laminar(gamma, mu, prandtl, sigma0);
+        const auto four = [&](int e) {
+            DView2 m("w7b_four", state[e].extent(0), 4);
+            for (int i = 0; i < static_cast<int>(state[e].extent(0)); ++i) {
+                for (int v = 0; v < 4; ++v) {
+                    m(i, v) = state[e](i, v);
+                }
+            }
+            return m;
+        };
+        std::vector<DView2> expected;
+        for (int e = 0; e < mesh->get_n_elements(); ++e) {
+            DView2 r("w7b_expected", state[e].extent(0), 4);
+            const auto& elem = mesh->get_element_data(e);
+            const auto vol = laminar.volume_residual(e, four(e), elem, space);
+            const auto visc = laminar.viscous_volume_residual(e, four(e), elem, space);
+            for (int i = 0; i < static_cast<int>(r.extent(0)); ++i) {
+                for (int v = 0; v < 4; ++v) {
+                    r(i, v) = vol(i, v) + visc(i, v);
+                }
+            }
+            expected.push_back(r);
+        }
+        const auto add = [](DView2& target, const DView2& c) {
+            for (int i = 0; i < static_cast<int>(target.extent(0)); ++i) {
+                for (int v = 0; v < 4; ++v) {
+                    target(i, v) += c(i, v);
+                }
+            }
+        };
+        for (const auto& face : mesh->get_interior_faces()) {
+            const auto& fL = mesh->get_element_face_data(face.elem_L, face.face_L);
+            const auto& fR = mesh->get_element_face_data(face.elem_R, face.face_R);
+            const auto inv =
+                laminar.interior_face_residual(face.elem_L, face.elem_R, four(face.elem_L),
+                                               four(face.elem_R), fL, fR, space, face.permutation);
+            const auto vis = laminar.viscous_interior_face_residual(
+                face.elem_L, face.elem_R, four(face.elem_L), four(face.elem_R), fL, fR, space,
+                face.permutation);
+            add(expected[face.elem_L], std::get<0>(inv));
+            add(expected[face.elem_L], std::get<0>(vis));
+            add(expected[face.elem_R], std::get<1>(inv));
+            add(expected[face.elem_R], std::get<1>(vis));
+        }
+        int wall_faces = 0;
+        for (const auto& face : mesh->get_boundary_face_data()) {
+            wall_faces += (face.bc_tag == "Bottom" || face.bc_tag == "Top") ? 1 : 0;
+            const auto& fd = mesh->get_element_face_data(face.elem_L, face.face_L);
+            add(expected[face.elem_L],
+                laminar.boundary_face_residual(face.elem_L, four(face.elem_L), fd, face.bc_euler,
+                                               space));
+            add(expected[face.elem_L],
+                laminar.viscous_boundary_face_residual(face.elem_L, four(face.elem_L), fd,
+                                                       face.bc_euler, space));
+        }
+        ASSERT_EQ(wall_faces, 6);
+
+        double difference = 0.0;
+        double entry = 0.0;
+        int identical = 0;
+        int entries = 0;
+        for (int e = 0; e < mesh->get_n_elements(); ++e) {
+            for (int i = 0; i < static_cast<int>(expected[e].extent(0)); ++i) {
+                for (int v = 0; v < 4; ++v) {
+                    difference = std::max(difference, std::abs(full[e](i, v) - expected[e](i, v)));
+                    entry = std::max(entry, std::abs(expected[e](i, v)));
+                    identical += full[e](i, v) == expected[e](i, v) ? 1 : 0;
+                    ++entries;
+                }
             }
         }
-        const auto& element = mesh->get_element_data(e);
-        const auto expected_volume = laminar.volume_residual(e, mean, element, space);
-        const auto expected_viscous = laminar.viscous_volume_residual(e, mean, element, space);
-        const auto actual = coupled->volume_residual(e, state[e], element, space);
-        for (int i = 0; i < static_cast<int>(actual.extent(0)); ++i) {
-            for (int v = 0; v < 4; ++v) {
-                const double expected = expected_volume(i, v) + expected_viscous(i, v);
-                difference = std::max(difference, std::abs(actual(i, v) - expected));
-                reference = std::max(reference, std::abs(expected));
-            }
-        }
+        std::printf("mu_t = 0 (%s): max |SST - laminar| / max |laminar| = %.3e, bit-identical "
+                    "entries %d / %d\n",
+                    variable == SSTOmegaVariable::RHO_LOG_OMEGA ? "log" : "rho", difference / entry,
+                    identical, entries);
+        ASSERT_GT(entry, 1.0e-3);
+        EXPECT_LE(difference / entry, 1.0e-14);
     }
-
-    EXPECT_GT(reference, 1.0e-8);
-    EXPECT_LT(difference / reference, 1.0e-8);
 }
 
 // W7b item 2: the steady MMS has dU/dt = 0 identically, and the explicit pseudo-time march reaches
