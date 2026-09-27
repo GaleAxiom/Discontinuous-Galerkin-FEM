@@ -187,9 +187,13 @@ std::array<T, N_FIELDS> fields(const SSTManufacturedParameters& prm, const T& x,
     const T tw = (all || prm.which == SSTManufacturedCase::OMEGA_ONLY) ? tt : T(0.0);
     const double T0 = 1.0 / prm.gamma;
     std::array<T, N_FIELDS> f;
-    f[RHO] = 1.0 + 0.1 * sin(pi * x + 0.5 + 0.8 * tm) * cos(pi * y + 0.25);
-    f[U] = 0.5 + 0.1 * cos(pi * x + 0.6 * tm) * sin(pi * y + 0.3);
-    f[V] = 0.15 + 0.1 * sin(pi * x + 0.2) * cos(pi * y - 0.5 * tm);
+    f[RHO] = 1.0 + prm.rho_amplitude * sin(pi * x + 0.5 + 0.8 * tm) * cos(pi * y + 0.25);
+    f[U] = 0.5 + prm.velocity_amplitude * cos(pi * x + 0.6 * tm) * sin(pi * y + 0.3);
+    f[V] = 0.15 + prm.velocity_amplitude * sin(pi * x + 0.2) * cos(pi * y - 0.5 * tm);
+    if (prm.linear_velocity) {
+        f[U] = 0.5 + prm.velocity_amplitude * (0.8 * x + 0.6 * y - 0.7);
+        f[V] = 0.15 + prm.velocity_amplitude * (0.5 * x - 0.8 * y + 0.15);
+    }
     f[TEMP] = T0 * (1.0 + 0.1 * cos(pi * x + 0.1 - 0.4 * tm) * sin(pi * y + 0.7));
     f[K] =
         prm.k0 * (1.0 + prm.k_amplitude * sin(pi * x + 0.4 + 0.7 * tk) * cos(0.8 * pi * y + 0.2));

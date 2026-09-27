@@ -7,8 +7,8 @@
  * so a sweep can be split across calls to stay under the 10-minute run cap):
  *   sst_mms_study <out_dir> case=k_only|omega_only|all variable=log|rho order=P cells=4,8,16
  *                 [mu=1e-3] [k0=0.04] [omega0=5] [wall_offset=0.3] [distortion=0.08] [cfl=0.8]
- *                 [tol=1e-10] [iter_frac=0] [max_steps=..] [max_seconds=540] [vtk=0|1]
- *                 [tag=name]
+ *                 [tol=1e-10] [iter_frac=0] [penalty=5] [rho_amp=0.1] [vel_amp=0.1]
+ * [linear_velocity=0|1] [omit_grad=0] [max_steps=..] [max_seconds=540] [vtk=0|1] [tag=name]
  *
  * mode=unsteady [t_final=0.02] [max_dt=0] reproduces the W7 time-accurate gate
  * (run_sst_manufactured, wall_offset default 0.45) and writes err vs projection error per mesh.
@@ -82,6 +82,10 @@ int run(int argc, char** argv) {
         variable == "rho" ? SSTOmegaVariable::RHO_OMEGA : SSTOmegaVariable::RHO_LOG_OMEGA;
     options.solution.molecular_viscosity = std::stod(get("mu", "1e-3"));
     options.solution.k0 = std::stod(get("k0", "0.04"));
+    options.solution.rho_amplitude = std::stod(get("rho_amp", "0.1"));
+    options.solution.velocity_amplitude = std::stod(get("vel_amp", "0.1"));
+    options.solution.linear_velocity = get("linear_velocity", "0") == "1";
+    options.solution.test_omit_gradient_term = std::stod(get("omit_grad", "0"));
     options.solution.omega0 = std::stod(get("omega0", "5"));
     options.solution.wall_offset = std::stod(get("wall_offset", "0.3"));
     options.distortion = std::stod(get("distortion", "0.08"));
@@ -92,6 +96,7 @@ int run(int argc, char** argv) {
     options.check_interval = std::stoi(get("check", "25"));
     options.order = std::stoi(get("order", "1"));
     options.iteration_error_fraction = std::stod(get("iter_frac", "0"));
+    options.penalty_prefactor = std::stod(get("penalty", "5"));
     const bool vtk = get("vtk", "0") == "1";
     const std::string tag =
         get("tag", which + "_" + variable + "_p" + std::to_string(options.order));

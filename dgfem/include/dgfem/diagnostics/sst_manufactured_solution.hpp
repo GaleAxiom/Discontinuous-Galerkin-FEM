@@ -59,6 +59,16 @@ struct SSTManufacturedParameters {
     double molecular_viscosity = 1.0e-3;
     double prandtl = 0.72;
     double turbulent_prandtl = 0.9;
+    /// Amplitude of the density variation (rho = 1 + rho_amplitude sin(..) cos(..)). 0 makes the
+    /// frozen Gate 3 density exactly representable (no inter-element density jumps).
+    double rho_amplitude = 0.1;
+    /// Amplitude of the velocity variation (u = 0.5 + a cos(..) sin(..), v = 0.15 + a ...). 0 gives
+    /// a uniform mean flow (no strain: P_k = 0) whose projection is exact.
+    double velocity_amplitude = 0.1;
+    /// Diagnostic: a LINEAR mean velocity (u = 0.5 + a (0.8 x + 0.6 y - 0.7), v = 0.15 +
+    /// a (0.5 x - 0.8 y + 0.15), a = velocity_amplitude): constant strain, reproduced exactly by
+    /// the L2 projection on any Q_p (p >= 1) mapped-bilinear element.
+    bool linear_velocity = false;
     double k0 = 0.04;
     double k_amplitude = 0.2;
     double omega0 = 5.0;
