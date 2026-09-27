@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Plot W5b pseudo-transient Newton residual histories (sst_implicit_steady output).
 
-Usage: plot_sst_implicit.py <out_dir>
+Usage: plot_sst_implicit.py <out_dir> [explicit_dir]
 
 Reads <out_dir>/channel_history.csv (PTC), optionally channel_fixed_dt_history.csv (the pre-W5b
 fixed-dt backward Euler path from the same start), mms_ptc_history.csv and
@@ -10,6 +10,8 @@ per-equation residual (max_v r_v / r_v(0)) against pseudo-step / iteration, plus
 If channel_kclip.csv exists, also writes <out_dir>/k_clipped.png: D7 k<0 clip counts per PTC step
 (all closure evaluations of the step incl. Jacobian probes; one residual evaluation at the
 accepted state) and the number of closure points with k < 0 in the accepted state.
+If explicit_dir (a channel_explicit run) is given, also writes <out_dir>/ptc_vs_explicit.png:
+max relative residual of PTC (per pseudo-step) and of explicit SSPRK3 with local dt (per step).
 """
 
 import csv
@@ -77,6 +79,22 @@ def main():
         ax.legend(loc="lower left")
     fig.tight_layout()
     fig.savefig(os.path.join(out, "residual_history.png"), dpi=130)
+
+    if len(sys.argv) > 2:
+        ex = load(os.path.join(sys.argv[2], "channel_explicit_history.csv"))
+        if ch and ex:
+            fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
+            axes[0].semilogy(col(ch, "step"), col(ch, "max_relative"), color=BLUE, lw=2,
+                             marker="o", ms=4)
+            axes[0].set_xlabel("PTC pseudo-step")
+            axes[0].set_title("PTC Newton: max_v r_v / r_v(0)")
+            axes[1].semilogy(col(ex, "step"), col(ex, "max_relative"), color=GREEN, lw=1.5)
+            axes[1].set_xlabel("explicit SSPRK3 step (local dt)")
+            axes[1].set_title("explicit: max_v r_v / r_v(0)")
+            for ax in axes:
+                ax.grid(True, which="major", color=GRID)
+            fig.tight_layout()
+            fig.savefig(os.path.join(out, "ptc_vs_explicit.png"), dpi=130)
 
     kc = load(os.path.join(out, "channel_kclip.csv"))
     if kc:

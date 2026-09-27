@@ -50,12 +50,14 @@
 #include <filesystem>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
@@ -73,7 +75,15 @@ struct Args {
     std::map<std::string, std::string> values;
     [[nodiscard]] double num(const std::string& key, double fallback) const {
         const auto it = values.find(key);
-        return it == values.end() ? fallback : std::stod(it->second);
+        if (it == values.end()) {
+            return fallback;
+        }
+        size_t used = 0;
+        const double value = std::stod(it->second, &used);
+        if (used != it->second.size()) {
+            throw std::invalid_argument("bad number for " + key + ": '" + it->second + "'");
+        }
+        return value;
     }
     [[nodiscard]] std::string str(const std::string& key, const std::string& fallback) const {
         const auto it = values.find(key);
@@ -241,7 +251,21 @@ State project_channel(const std::shared_ptr<DGMesh>& mesh, const Reference& ref,
     return state;
 }
 
-int run_channel(const std::filesystem::path& out, const Args& args) {
+struct Channel {
+    Reference ref;
+    double re_tau = 0.0;
+    int order = 0;
+    double gamma = 1.4;
+    double omega_ref = 1.0;
+    double omega_wall = 0.0;
+    std::shared_ptr<DGMesh> mesh;
+    std::shared_ptr<SSTCoupledResidualOperator> op;
+    std::unique_ptr<SSTCoupledSolver> solver;
+    State u0;
+};
+
+/** Channel strip, operator, solver and the projected 1D-reference start (shared by the cases). */
+Channel make_channel(const Args& args) {
     const std::string ref_path = args.str("ref", "");
     const Reference ref = Reference::read(ref_path);
     const double re_tau = args.num("re_tau", 100.0);
@@ -272,10 +296,112 @@ int run_channel(const std::filesystem::path& out, const Args& args) {
         gamma, mu, 0.72, 0.9, 5.0, [](const Vec2& x) { return std::min(x[1], 2.0 - x[1]); },
         std::move(walls), 1.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor,
         SSTOmegaVariable::RHO_LOG_OMEGA, omega_ref, /*body_force_x=*/1.0);
-    SSTCoupledSolver solver(mesh, op);
+    auto solver = std::make_unique<SSTCoupledSolver>(mesh, op);
     const double k_factor = args.num("k_ic_factor", 1.0);
     const double omega_factor = args.num("omega_ic_factor", 1.0);
     const State u0 = project_channel(mesh, ref, gamma, omega_ref, k_factor, omega_factor);
+    Channel ch{ref, re_tau, order, gamma, omega_ref, omega_wall, mesh, op, std::move(solver), u0};
+    return ch;
+}
+
+/** Writes a per-element modal state (text, full precision) with a step counter. */
+void write_state(const std::filesystem::path& path, const State& s, long long step) {
+    std::ofstream f(path);
+    f << std::setprecision(17) << step << " " << s.size() << " " << s[0].extent(0) << " "
+      << s[0].extent(1) << "\n";
+    for (const auto& e : s) {
+        for (int i = 0; i < static_cast<int>(e.extent(0)); ++i) {
+            for (int v = 0; v < static_cast<int>(e.extent(1)); ++v) {
+                f << e(i, v) << (v + 1 < static_cast<int>(e.extent(1)) ? " " : "\n");
+            }
+        }
+    }
+    if (!f) {
+        throw std::runtime_error("cannot write state " + path.string());
+    }
+}
+
+State read_state(const std::filesystem::path& path, long long* step) {
+    std::ifstream f(path);
+    long long st = 0;
+    size_t n_elem = 0;
+    int n_basis = 0;
+    int n_vars = 0;
+    if (!(f >> st >> n_elem >> n_basis >> n_vars)) {
+        throw std::runtime_error("cannot read state " + path.string());
+    }
+    State s;
+    for (size_t e = 0; e < n_elem; ++e) {
+        DView2 c("restart_state", n_basis, n_vars);
+        for (int i = 0; i < n_basis; ++i) {
+            for (int v = 0; v < n_vars; ++v) {
+                if (!(f >> c(i, v))) {
+                    throw std::runtime_error("truncated state " + path.string());
+                }
+            }
+        }
+        s.push_back(c);
+    }
+    if (step != nullptr) {
+        *step = st;
+    }
+    return s;
+}
+
+/** k = rho k / rho at every closure point (volume + face traces): {count<0, points, min k}. */
+struct KScan {
+    int negative = 0;
+    int points = 0;
+    double min_k = std::numeric_limits<double>::infinity();
+    double y_min_k = 0.0;
+};
+KScan scan_k(const DGMesh& mesh, const State& s) {
+    KScan out;
+    const auto& phi_vol = mesh.get_dg_space()->get_volume_basis_values();
+    auto point_k = [](const DView2& c, const DView2& phi, int q) {
+        double rho = 0.0;
+        double rk = 0.0;
+        for (int i = 0; i < static_cast<int>(phi.extent(1)); ++i) {
+            rho += phi(q, i) * c(i, SSTStateLayout::DENSITY);
+            rk += phi(q, i) * c(i, SSTStateLayout::DENSITY_K);
+        }
+        return rk / rho;
+    };
+    auto note = [&out](double k, double y) {
+        ++out.points;
+        out.negative += k < 0.0 ? 1 : 0;
+        if (k < out.min_k) {
+            out.min_k = k;
+            out.y_min_k = y;
+        }
+    };
+    for (int e = 0; e < mesh.get_n_elements(); ++e) {
+        const auto& elem = mesh.get_element_data(e);
+        for (int q = 0; q < static_cast<int>(phi_vol.extent(0)); ++q) {
+            note(point_k(s[e], phi_vol, q), elem.quad_points_vol(q, 1));
+        }
+        for (int f = 0; f < 4; ++f) {
+            const FaceData& fd = mesh.get_face_data(e, f);
+            for (int q = 0; q < static_cast<int>(fd.phi.extent(0)); ++q) {
+                note(point_k(s[e], fd.phi, q), fd.quad_points(q, 1));
+            }
+        }
+    }
+    return out;
+}
+
+int run_channel(const std::filesystem::path& out, const Args& args) {
+    Channel ch = make_channel(args);
+    const Reference& ref = ch.ref;
+    const double re_tau = ch.re_tau;
+    const int order = ch.order;
+    const double gamma = ch.gamma;
+    const double omega_ref = ch.omega_ref;
+    const double omega_wall = ch.omega_wall;
+    const auto& mesh = ch.mesh;
+    const auto& op = ch.op;
+    SSTCoupledSolver& solver = *ch.solver;
+    const State& u0 = ch.u0;
 
     PseudoTransientConfig config;
     config.cfl_initial = args.num("cfl0", 1.0);
@@ -285,6 +411,7 @@ int run_channel(const std::filesystem::path& out, const Args& args) {
     config.linear_solver =
         args.str("linear", "klu") == "gmres" ? PTCLinearSolver::GMRES_ILU : PTCLinearSolver::KLU2;
     config.time_limit_seconds = args.num("time_limit", 500.0);
+    config.max_residual_growth = args.num("max_growth", config.max_residual_growth);
     config.verbose = true;
     std::cout << "channel Re_tau=" << re_tau << " elements=" << mesh->get_n_elements()
               << " p=" << order << " dofs=" << mesh->get_n_elements() * u0[0].extent(0) * kVars
@@ -377,6 +504,7 @@ int run_channel(const std::filesystem::path& out, const Args& args) {
     };
     const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
     kclip.flush();
+    write_state(out / "channel_ptc_state.txt", r.state, r.steps);
     r.write_csv((out / "channel_history.csv").string());
     // Closure counts of the solve itself (the per-step diagnostic evaluations subtracted).
     SSTModelActivationCounts solve_counts = model.activation_counts();
@@ -473,6 +601,182 @@ int run_channel(const std::filesystem::path& out, const Args& args) {
               << " wall=" << r.wall_seconds << "s fixed_dt_orders=" << fixed_orders << " in "
               << fixed_steps_done << " steps" << std::endl;
     return r.converged ? 0 : 3;
+}
+
+/** Flat copy (global_dof = (e * n_basis + i) * n_vars + v). */
+std::vector<double> flat_of(const State& s) {
+    std::vector<double> f;
+    for (const auto& e : s) {
+        for (int i = 0; i < static_cast<int>(e.extent(0)); ++i) {
+            for (int v = 0; v < static_cast<int>(e.extent(1)); ++v) {
+                f.push_back(e(i, v));
+            }
+        }
+    }
+    return f;
+}
+
+/**
+ * case = channel_explicit: explicit SSPRK3 with LOCAL time steps (dt_e =
+ * local_max_stable_dt(cfl_exp = 0.8), admissibility bound as in SSTCoupledSolver::advance) from the
+ * SAME projected 1D-reference start as the channel case, independent of the PTC result, until the
+ * same mass-weighted normalised criterion reaches exp_tol (1e-10) or exp_max_steps / time_limit
+ * (seconds, default 540). Restart: restart_in=<state file> continues from a written state (its
+ * initial residual norms are read from <state file>.r0 so the relative criterion keeps the original
+ * reference); the final state is always written to <out>/channel_explicit_state.txt (+ .r0).
+ * ptc_state=<file> (channel_ptc_state.txt of a channel run) adds the per-variable difference to
+ * channel_explicit_summary.csv. History (every 500 steps) is APPENDED to
+ * channel_explicit_history.csv.
+ */
+int run_channel_explicit(const std::filesystem::path& out, const Args& args) {
+    Channel ch = make_channel(args);
+    SSTCoupledSolver& solver = *ch.solver;
+    const PseudoTransientProblem problem = solver.make_pseudo_transient_problem();
+    const double cfl_exp = args.num("cfl_exp", 0.8);
+    const double time_limit = args.num("time_limit", 540.0);
+    const long long max_steps = static_cast<long long>(args.num("exp_max_steps", 1.0e9));
+    SteadyConvergenceCriterion crit;
+    crit.relative_tol = args.num("exp_tol", 1.0e-10);
+    crit.equation_scales = problem.equation_scales(ch.u0);
+    SteadyResidualMonitor monitor(crit);
+    auto norms = [&](const State& rhs) {
+        return SteadyResidualMonitor::per_equation_mass_l2(flat_of(rhs), kVars,
+                                                           problem.mass_matrices);
+    };
+    State s = ch.u0;
+    long long step0 = 0;
+    std::vector<double> r0;
+    const std::string restart_in = args.str("restart_in", "");
+    if (!restart_in.empty()) {
+        s = read_state(restart_in, &step0);
+        std::ifstream f(restart_in + ".r0");
+        double value = 0.0;
+        while (f >> value) {
+            r0.push_back(value);
+        }
+        if (static_cast<int>(r0.size()) != kVars) {
+            throw std::runtime_error("missing/invalid " + restart_in + ".r0");
+        }
+    } else {
+        r0 = norms(solver.compute_rhs(ch.u0));
+    }
+    monitor.record(0, r0);
+    const bool fresh = restart_in.empty();
+    std::ofstream hist(out / "channel_explicit_history.csv",
+                       fresh ? std::ios::trunc : std::ios::app);
+    hist << std::scientific << std::setprecision(10);
+    if (fresh) {
+        hist << "step,wall_s,max_relative,scaled_l2";
+        for (int v = 0; v < kVars; ++v) {
+            hist << ",r_" << v;
+        }
+        hist << "\n";
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    long long step = step0;
+    const SteadyResidualRecord* rec = nullptr;
+    // SSPRK3 with local dt, the stage-0 residual shared with the monitor (3 residual
+    // evaluations per step); admissibility as in SSTCoupledSolver::advance.
+    SSPRK3TimeIntegrator ssprk3;
+    ResidualContext ctx;
+    ctx.rhs_func = [&solver](const State& u) { return solver.compute_rhs(u); };
+    ctx.max_physical_step = [&solver](const State& u, const State& d) {
+        return solver.max_admissible_step(u, d);
+    };
+    for (;; ++step) {
+        ctx.rhs_at_u_n = solver.compute_rhs(s);
+        const State& rhs = ctx.rhs_at_u_n;
+        rec = &monitor.record(static_cast<int>(step), norms(rhs));
+        const double elapsed =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const bool stop = rec->converged || step >= max_steps || elapsed > time_limit ||
+                          !std::isfinite(rec->max_relative);
+        if (step % 500 == 0 || stop) {
+            hist << step << "," << elapsed << "," << rec->max_relative << "," << rec->scaled_l2;
+            for (double value : rec->per_equation) {
+                hist << "," << value;
+            }
+            hist << "\n";
+            hist.flush();
+        }
+        if (step % 20000 == 0 || stop) {
+            std::cout << "EXPLICIT step " << step << " rel=" << rec->max_relative
+                      << " t=" << elapsed << std::endl;
+        }
+        if (stop) {
+            break;
+        }
+        const std::vector<double> dt = solver.local_max_stable_dt(s, cfl_exp);
+        s = ssprk3.step(s, dt, ctx);
+    }
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    write_state(out / "channel_explicit_state.txt", s, step);
+    {
+        std::ofstream f(out / "channel_explicit_state.txt.r0");
+        f << std::setprecision(17);
+        for (double value : r0) {
+            f << value << "\n";
+        }
+    }
+    const KScan k = scan_k(*ch.mesh, s);
+    std::ofstream sum(out / "channel_explicit_summary.csv");
+    sum << "segment_start,final_step,segment_wall_s,converged,final_max_relative,k_negative_points,"
+           "k_points,min_k,y_min_k";
+    std::array<double, kVars> maxdiff{};
+    std::array<double, kVars> reldiff{};
+    std::array<double, kVars> l2rel{};
+    const std::string ptc_path = args.str("ptc_state", "");
+    if (!ptc_path.empty()) {
+        const State p = read_state(ptc_path, nullptr);
+        std::array<double, kVars> scale{};
+        State d;
+        for (size_t e = 0; e < s.size(); ++e) {
+            DView2 c("diff", s[e].extent(0), kVars);
+            for (int i = 0; i < static_cast<int>(s[e].extent(0)); ++i) {
+                for (int v = 0; v < kVars; ++v) {
+                    c(i, v) = s[e](i, v) - p[e](i, v);
+                    maxdiff[v] = std::max(maxdiff[v], std::abs(c(i, v)));
+                    scale[v] = std::max(scale[v], std::abs(p[e](i, v)));
+                }
+            }
+            d.push_back(c);
+        }
+        const auto dn =
+            SteadyResidualMonitor::per_equation_mass_l2(flat_of(d), kVars, problem.mass_matrices);
+        const auto pn =
+            SteadyResidualMonitor::per_equation_mass_l2(flat_of(p), kVars, problem.mass_matrices);
+        for (int v = 0; v < kVars; ++v) {
+            reldiff[v] = maxdiff[v] / scale[v];
+            // rho v ~ 0: relative to the momentum magnitude (same scales as the residual norm).
+            l2rel[v] = dn[v] / crit.equation_scales[v];
+            (void)pn;
+        }
+        for (int v = 0; v < kVars; ++v) {
+            sum << ",maxcoef_rel_" << v;
+        }
+        for (int v = 0; v < kVars; ++v) {
+            sum << ",l2_rel_" << v;
+        }
+    }
+    sum << "\n"
+        << std::setprecision(10) << step0 << "," << step << "," << seconds << "," << rec->converged
+        << "," << rec->max_relative << "," << k.negative << "," << k.points << "," << k.min_k << ","
+        << k.y_min_k;
+    if (!ptc_path.empty()) {
+        for (int v = 0; v < kVars; ++v) {
+            sum << "," << reldiff[v];
+        }
+        for (int v = 0; v < kVars; ++v) {
+            sum << "," << l2rel[v];
+        }
+    }
+    sum << "\n";
+    std::cout << "CHANNEL_EXPLICIT steps " << step0 << "->" << step << " rel=" << rec->max_relative
+              << " converged=" << rec->converged << " wall=" << seconds
+              << "s k<0 points=" << k.negative << "/" << k.points << " min_k=" << k.min_k
+              << std::endl;
+    return rec->converged ? 0 : 3;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -683,7 +987,8 @@ int run_mms(const std::filesystem::path& out, const Args& args) {
 int main(int argc, char** argv) {
     Kokkos::ScopeGuard kokkos_guard(argc, argv);
     if (argc < 3) {
-        std::cerr << "usage: sst_implicit_steady <out_dir> channel|mms [key=value ...]\n";
+        std::cerr << "usage: sst_implicit_steady <out_dir> channel|channel_explicit|mms [key=value "
+                     "...]\n";
         return 2;
     }
     try {
@@ -701,6 +1006,9 @@ int main(int argc, char** argv) {
         const std::string which = argv[2];
         if (which == "channel") {
             return run_channel(out, args);
+        }
+        if (which == "channel_explicit") {
+            return run_channel_explicit(out, args);
         }
         if (which == "mms") {
             return run_mms(out, args);
