@@ -348,6 +348,124 @@ TEST(PseudoTransientNewtonTest, ExitStatusTimeLimit) {
     EXPECT_FALSE(r.converged);
 }
 
+TEST(PseudoTransientNewtonTest, MinStepFractionRejectsAndExhaustsIntoRejectionsStatus) {
+    // Every update is admissible only to 1e-4 < min_step_fraction (1e-3): each attempt is
+    // rejected, the CFL is cut, and after max_rejections_per_step the solve stops.
+    auto problem = linear_problem(4, 1.0, 0.0);
+    problem.max_step = [](const State&, const State&) { return 1.0e-4; };
+    const State u0 = make_state(4, 1, [](int e, int) { return 2.0 + e; });
+    PseudoTransientConfig config;
+    config.max_rejections_per_step = 3;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    EXPECT_EQ(r.status, PTCStatus::REJECTIONS);
+    EXPECT_EQ(r.stop_reason, "rejections");
+    EXPECT_EQ(r.rejected_steps, 4);
+    EXPECT_EQ(r.steps, 0);
+    EXPECT_FALSE(r.converged);
+}
+
+TEST(PseudoTransientNewtonTest, MinStepFractionRejectionRecoversAtASmallerCfl) {
+    // Updates larger than 10 are admissible only to 1e-4 (rejected); smaller ones fully.
+    auto problem = linear_problem(4, 1.0, 0.0);
+    problem.max_step = [](const State&, const State& delta) {
+        for (const auto& d : delta) {
+            if (std::abs(d(0, 0)) > 10.0) {
+                return 1.0e-4;
+            }
+        }
+        return 1.0;
+    };
+    const State u0 = make_state(4, 1, [](int e, int) { return 101.0 + e; });
+    PseudoTransientConfig config;
+    config.cfl_initial = 1.0e6;
+    config.criterion.relative_tol = 1.0e-10;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(r.converged) << r.stop_reason;
+    EXPECT_GT(r.history[1].rejections, 0);
+    EXPECT_LT(r.history[1].cfl, config.cfl_initial);
+}
+
+TEST(PseudoTransientNewtonTest, ResidualGrowthRejectsAFiniteOvershoot) {
+    // L = -(exp(u) - e): Newton from u = -5 at CFL 1e6 overshoots to u ~ 397, where the residual
+    // is finite (~1e172) but grew by >> max_residual_growth: rejected, CFL cut, then converges.
+    const int n_elem = 4;
+    PseudoTransientProblem problem;
+    problem.rhs = [n_elem](const State& u) {
+        State out = make_state(n_elem, 1, [](int, int) { return 0.0; });
+        for (int e = 0; e < n_elem; ++e) {
+            out[e](0, 0) = -(std::exp(u[e](0, 0)) - std::exp(1.0));
+        }
+        return out;
+    };
+    problem.stability_rates = [n_elem](const State&) { return std::vector<double>(n_elem, 1.0); };
+    problem.adjacency = chain(n_elem);
+    const State u0 = make_state(n_elem, 1, [](int, int) { return -5.0; });
+    PseudoTransientConfig config;
+    config.cfl_initial = 1.0e6;
+    config.criterion.relative_tol = 1.0e-10;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(r.converged) << r.stop_reason;
+    EXPECT_GT(r.history[1].rejections, 0);
+    EXPECT_LT(r.history[1].cfl, config.cfl_initial);
+    for (const auto& row : r.history) {
+        EXPECT_LT(row.residual.total_l2, 1.0e3);  // no accepted step carries the overshoot
+    }
+}
+
+TEST(PseudoTransientNewtonTest, SlowStaleJacobianStepTriggersARefresh) {
+    // L = -(exp(u) - e) from u = 0.5 with a Jacobian that never ages out (max_age 100): the
+    // chord iteration with J(0.5) contracts by |1 - e/e^0.5| ~ 0.65 > jacobian_refresh_ratio
+    // (0.5) per step, so a stale step refreshes J. With the ratio rule disabled J is never
+    // refreshed after the first assembly.
+    const int n_elem = 3;
+    PseudoTransientProblem problem;
+    problem.rhs = [n_elem](const State& u) {
+        State out = make_state(n_elem, 1, [](int, int) { return 0.0; });
+        for (int e = 0; e < n_elem; ++e) {
+            out[e](0, 0) = -(std::exp(u[e](0, 0)) - std::exp(1.0));
+        }
+        return out;
+    };
+    problem.stability_rates = [n_elem](const State&) { return std::vector<double>(n_elem, 1.0); };
+    problem.adjacency = chain(n_elem);
+    const State u0 = make_state(n_elem, 1, [](int, int) { return 0.5; });
+    PseudoTransientConfig config;
+    config.cfl_initial = 1.0e8;
+    config.jacobian_max_age = 100;
+    config.max_steps = 300;
+    config.criterion.relative_tol = 1.0e-10;
+    const PseudoTransientResult with_rule = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(with_rule.converged) << with_rule.stop_reason;
+    EXPECT_GT(with_rule.jacobian_refreshes, 1);
+    config.jacobian_refresh_ratio = 1.0e30;
+    const PseudoTransientResult no_rule = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(no_rule.converged) << no_rule.stop_reason;
+    EXPECT_EQ(no_rule.jacobian_refreshes, 1);
+    EXPECT_GT(no_rule.steps, with_rule.steps);
+}
+
+TEST(PseudoTransientNewtonTest, RejectionWithAStaleJacobianRefreshesIt) {
+    // Linear problem, J never ages out and the ratio rule is off: J is assembled once, EXCEPT
+    // that the rejected attempt on step 2 (stale J, age 1) refreshes it before the retry.
+    auto problem = linear_problem(4, 1.0, 0.0);
+    auto calls = std::make_shared<int>(0);
+    problem.max_step = [calls](const State&, const State&) { return ++*calls == 2 ? 1.0e-4 : 1.0; };
+    problem.fd_feasibility = [](const State&, const State&) { return 1.0; };  // FD probes
+    const State u0 = make_state(4, 1, [](int e, int) { return 2.0 + e; });
+    PseudoTransientConfig config;
+    config.jacobian_max_age = 100;
+    config.jacobian_refresh_ratio = 1.0e30;
+    config.criterion.relative_tol = 1.0e-10;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(r.converged) << r.stop_reason;
+    EXPECT_EQ(r.rejected_steps, 1);
+    EXPECT_EQ(r.history[2].rejections, 1);
+    EXPECT_EQ(r.jacobian_refreshes, 2);
+    EXPECT_TRUE(r.history[1].jacobian_refreshed);
+    EXPECT_TRUE(r.history[2].jacobian_refreshed);
+    EXPECT_FALSE(r.history[3].jacobian_refreshed);
+}
+
 TEST(PseudoTransientNewtonTest, MassMatricesAndEquationScalesDefineTheNorms) {
     // Two variables of very different magnitude; unit mass matrices of different sizes.
     const int n_elem = 2;
