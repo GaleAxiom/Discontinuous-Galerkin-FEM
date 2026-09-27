@@ -260,12 +260,18 @@ PseudoTransientResult CompressibleDGSolverBase::solve_to_steady_state_ptc(
         return compute_max_physical_step(u, delta);
     };
     problem.adjacency = build_element_adjacency_list();
+    // Physical L2 residual norms and conserved-variable scales (momentum components share
+    // ||rho |u| ||), see pseudo_transient_newton.hpp.
+    problem.mass_matrices = mass_matrices_from_inverse(M_inv_blocks_);
+    problem.equation_scales = [mass = problem.mass_matrices](const StateVector& u) {
+        return conserved_equation_scales(u, mass, {1, 2});
+    };
 
     const PseudoTransientNewtonSolver solver(config);
     PseudoTransientResult result = solver.solve(problem, u0);
     step_stats_.rejected_steps = result.rejected_steps;
     step_stats_.steady_converged = result.converged;
-    step_stats_.reached_max_steps = result.stop_reason == "max_steps";
+    step_stats_.reached_max_steps = result.status == PTCStatus::MAX_STEPS;
     {
         std::ostringstream msg;
         msg << "PTC steady solve: " << result.stop_reason << " after " << result.steps

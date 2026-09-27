@@ -159,9 +159,15 @@ PseudoTransientNewtonSolver::PseudoTransientNewtonSolver(PseudoTransientConfig c
         config_.max_steps < 0) {
         throw std::invalid_argument("PseudoTransientConfig: invalid parameters");
     }
-    if (std::getenv("DGFEM_PTC_VERBOSE") != nullptr) {
-        config_.verbose = true;  // diagnostic switch for drivers that do not expose verbose
+    if (config_.stagnation_window < 0 || config_.stagnation_window == 1 ||
+        !(config_.stagnation_improvement > 0.0 && config_.stagnation_improvement < 1.0) ||
+        !(config_.stagnation_cfl_fraction >= 0.0 && config_.stagnation_cfl_fraction <= 1.0) ||
+        !(config_.floor_max_relative > 0.0)) {
+        throw std::invalid_argument("PseudoTransientConfig: invalid stagnation parameters");
     }
+    // Logging-only diagnostic switch for drivers that do not expose verbose: config_ (and so the
+    // solve) is unchanged.
+    log_ = config_.verbose || std::getenv("DGFEM_PTC_VERBOSE") != nullptr;
 }
 
 PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientProblem& problem,
@@ -188,7 +194,21 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
     const auto feasibility = problem.fd_feasibility ? problem.fd_feasibility : problem.max_step;
 
     PseudoTransientResult result;
-    SteadyResidualMonitor monitor(config_.criterion);
+    SteadyConvergenceCriterion criterion = config_.criterion;
+    if (criterion.equation_scales.empty() && problem.equation_scales) {
+        criterion.equation_scales = problem.equation_scales(initial);
+    }
+    result.equation_scales = criterion.equation_scales;
+    if (!problem.mass_matrices.empty() &&
+        static_cast<int>(problem.mass_matrices.size()) != static_cast<int>(initial.size())) {
+        throw std::invalid_argument("PseudoTransientProblem: mass_matrices size mismatch");
+    }
+    SteadyResidualMonitor monitor(criterion);
+    auto norms = [&problem](const std::vector<double>& flat, int n_vars) {
+        return problem.mass_matrices.empty() ? SteadyResidualMonitor::per_equation_l2(flat, n_vars)
+                                             : SteadyResidualMonitor::per_equation_mass_l2(
+                                                   flat, n_vars, problem.mass_matrices);
+    };
 
     StateVector u_state = initial;
     std::vector<double> u = flatten(initial, n_basis, n_vars);
@@ -207,8 +227,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
     if (!all_finite(F)) {
         throw std::runtime_error("PseudoTransientNewtonSolver: non-finite initial residual");
     }
-    const SteadyResidualRecord* rec =
-        &monitor.record(0, SteadyResidualMonitor::per_equation_l2(F, n_vars));
+    const SteadyResidualRecord* rec = &monitor.record(0, norms(F, n_vars));
     {
         PseudoTransientStep row;
         row.step = 0;
@@ -253,11 +272,13 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
 
     if (rec->converged) {
         result.converged = true;
+        result.status = PTCStatus::CONVERGED;
         result.stop_reason = "converged";
     }
 
     for (int step = 1; step <= config_.max_steps && !result.converged; ++step) {
         if (config_.time_limit_seconds > 0.0 && elapsed() > config_.time_limit_seconds) {
+            result.status = PTCStatus::TIME_LIMIT;
             result.stop_reason = "time_limit";
             break;
         }
@@ -271,7 +292,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
             refreshed_this_step = true;
         }
 
-        const double rhat_old = rec->total_l2;
+        const double rhat_old = rec->scaled_l2;
         int rejections = 0;
         int local_limited = 0;
         int linear_iters = 0;
@@ -378,7 +399,8 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                 why = error.what();
             }
             if (!failed) {
-                if (l2_norm(F_new) > config_.max_residual_growth * rhat_old) {
+                if (monitor.scaled_l2(norms(F_new, n_vars)) >
+                    config_.max_residual_growth * rhat_old) {
                     failed = true;
                     why = "residual growth";
                 }
@@ -386,7 +408,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
             if (failed) {
                 ++rejections;
                 ++result.rejected_steps;
-                if (config_.verbose) {
+                if (log_) {
                     std::cout << "PTC step " << step << " rejected (" << why << ") at CFL " << cfl
                               << std::endl;
                 }
@@ -400,6 +422,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
             accepted = true;
         }
         if (!accepted) {
+            result.status = PTCStatus::REJECTIONS;
             result.stop_reason = "rejections";
             break;
         }
@@ -407,12 +430,12 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         u = std::move(u_new);
         F = std::move(F_new);
         u_state = unflatten(u, n_elem, n_basis, n_vars);
-        rec = &monitor.record(step, SteadyResidualMonitor::per_equation_l2(F, n_vars));
+        rec = &monitor.record(step, norms(F, n_vars));
         const bool stale = !refreshed_this_step;
         ++jacobian_age;
         ++result.steps;
 
-        const double rhat_new = rec->total_l2;
+        const double rhat_new = rec->scaled_l2;
         const double ratio = rhat_new / rhat_old;
         if (stale && ratio > config_.jacobian_refresh_ratio) {
             force_refresh = true;
@@ -448,7 +471,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         row.residual = *rec;
         result.history.push_back(row);
         result.linear_iterations += linear_iters;
-        if (config_.verbose) {
+        if (log_) {
             std::cout << std::scientific << std::setprecision(3) << "PTC " << step
                       << " cfl=" << cfl_used << " rel=" << rec->max_relative << " rms=" << rhat_new
                       << " alpha=" << alpha << " rej=" << rejections << " loc=" << local_limited
@@ -460,10 +483,44 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         }
         if (rec->converged) {
             result.converged = true;
+            result.status = PTCStatus::CONVERGED;
             result.stop_reason = "converged";
+        } else if (config_.stagnation_window > 0 && step > config_.stagnation_window) {
+            // Stagnation in the Newton regime (file comment).
+            const int w = config_.stagnation_window;
+            const auto& h = result.history;  // h[k].step == k
+            bool newton_regime = true;
+            double best_recent = std::numeric_limits<double>::infinity();
+            for (int k = step - w + 1; k <= step; ++k) {
+                newton_regime =
+                    newton_regime && h[k].cfl >= config_.stagnation_cfl_fraction * config_.cfl_max;
+                best_recent = std::min(best_recent, h[k].residual.max_relative);
+            }
+            double best_before = std::numeric_limits<double>::infinity();
+            for (int k = 0; k <= step - w; ++k) {
+                best_before = std::min(best_before, h[k].residual.max_relative);
+            }
+            if (newton_regime && best_recent > config_.stagnation_improvement * best_before) {
+                const double best = std::min(best_recent, best_before);
+                if (best <= config_.floor_max_relative) {
+                    result.floor_reached = true;
+                    result.status = PTCStatus::FLOOR_REACHED;
+                    result.stop_reason = "floor";
+                } else {
+                    result.status = PTCStatus::STAGNATED;
+                    result.stop_reason = "stagnated";
+                }
+                if (log_) {
+                    std::cout << "PTC stop: " << result.stop_reason << " (best max_relative "
+                              << best << " over the last " << w << " Newton-regime steps)"
+                              << std::endl;
+                }
+                break;
+            }
         }
     }
     if (result.stop_reason.empty()) {
+        result.status = PTCStatus::MAX_STEPS;
         result.stop_reason = "max_steps";
     }
     result.state = unflatten(u, n_elem, n_basis, n_vars);
@@ -483,7 +540,7 @@ void PseudoTransientResult::write_csv(const std::string& path) const {
     }
     const size_t n = history.empty() ? 0 : history.front().residual.per_equation.size();
     out << "step,cfl,min_dt,max_dt,step_fraction,rejections,local_limited,jacobian_refreshed,"
-           "linear_iters,residual_evals,jacobian_refreshes,wall_s,total_l2,max_relative,"
+           "linear_iters,residual_evals,jacobian_refreshes,wall_s,total_l2,scaled_l2,max_relative,"
            "normalized_rms";
     for (size_t v = 0; v < n; ++v) {
         out << ",r_" << v;
@@ -497,8 +554,8 @@ void PseudoTransientResult::write_csv(const std::string& path) const {
             << row.step_fraction << "," << row.rejections << "," << row.locally_limited_elements
             << "," << (row.jacobian_refreshed ? 1 : 0) << "," << row.linear_iterations << ","
             << row.residual_evaluations << "," << row.jacobian_refreshes << "," << row.wall_seconds
-            << "," << row.residual.total_l2 << "," << row.residual.max_relative << ","
-            << row.residual.normalized_rms;
+            << "," << row.residual.total_l2 << "," << row.residual.scaled_l2 << ","
+            << row.residual.max_relative << "," << row.residual.normalized_rms;
         for (double value : row.residual.per_equation) {
             out << "," << value;
         }
@@ -507,6 +564,46 @@ void PseudoTransientResult::write_csv(const std::string& path) const {
         }
         out << "\n";
     }
+}
+
+std::vector<DView2> mass_matrices_from_inverse(const std::vector<DView2>& inverse) {
+    std::vector<DView2> mass;
+    mass.reserve(inverse.size());
+    for (const DView2& block : inverse) {
+        mass.push_back(invert_dense(block));
+    }
+    return mass;
+}
+
+std::vector<double> conserved_equation_scales(const std::vector<DView2>& state,
+                                              const std::vector<DView2>& mass,
+                                              const std::vector<int>& momentum_components,
+                                              const std::vector<int>& density_scaled) {
+    if (state.empty() || mass.size() != state.size()) {
+        throw std::invalid_argument("conserved_equation_scales: state / mass size mismatch");
+    }
+    const int n_basis = static_cast<int>(state[0].extent(0));
+    const int n_vars = static_cast<int>(state[0].extent(1));
+    const std::vector<double> flat = flatten(state, n_basis, n_vars);
+    const std::vector<double> norms =
+        SteadyResidualMonitor::per_equation_mass_l2(flat, n_vars, mass);
+    std::vector<double> scales = norms;
+    double momentum_sq = 0.0;
+    for (int v : momentum_components) {
+        momentum_sq += norms.at(v) * norms.at(v);
+    }
+    for (int v : momentum_components) {
+        scales.at(v) = std::sqrt(momentum_sq);
+    }
+    for (int v : density_scaled) {
+        scales.at(v) = norms.at(0);
+    }
+    for (double& value : scales) {
+        if (!(value > 0.0)) {
+            value = norms.at(0);
+        }
+    }
+    return scales;
 }
 
 }  // namespace dgfem

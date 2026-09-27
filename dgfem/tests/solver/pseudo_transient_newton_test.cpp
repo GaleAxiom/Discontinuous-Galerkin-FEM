@@ -9,6 +9,9 @@
 #include <dgfem/solver/pseudo_transient_newton.hpp>
 
 #include <algorithm>
+#include <functional>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -248,4 +251,123 @@ TEST(PseudoTransientNewtonTest, ObserverSeesTheInitialAndEveryAcceptedState) {
     }
     EXPECT_DOUBLE_EQ(first_values.front(), 3.0);
     EXPECT_DOUBLE_EQ(first_values.back(), r.state[0](0, 0));
+}
+
+namespace {
+
+/** L = -(u - 1) + noise: the noise changes on every evaluation (a residual floor of size q). */
+PseudoTransientProblem noisy_problem(int n_elem, double q) {
+    PseudoTransientProblem problem = linear_problem(n_elem, 1.0, 0.0);
+    auto base = problem.rhs;
+    auto calls = std::make_shared<long long>(0);
+    problem.rhs = [base, calls, q](const State& u) {
+        State out = base(u);
+        ++*calls;
+        for (size_t e = 0; e < out.size(); ++e) {
+            out[e](0, 0) += q * std::sin(1.0e3 * static_cast<double>(*calls) + 7.0 * e);
+        }
+        return out;
+    };
+    return problem;
+}
+
+PseudoTransientConfig fixed_cfl_config(double cfl) {
+    PseudoTransientConfig config;
+    config.cfl_initial = cfl;
+    config.cfl_max = cfl;
+    config.cfl_min = std::min(cfl, 1.0e-3);
+    config.cfl_growth_max = 1.0;
+    config.cfl_min_growth = 1.0;
+    config.criterion.relative_tol = 1.0e-14;
+    config.max_steps = 80;
+    return config;
+}
+
+}  // namespace
+
+TEST(PseudoTransientNewtonTest, ExitStatusConvergedIsTheOnlyConvergedStatus) {
+    const auto problem = linear_problem(4, 1.0, 0.0);
+    const State u0 = make_state(4, 1, [](int e, int) { return 2.0 + e; });
+    PseudoTransientConfig config;
+    config.criterion.relative_tol = 1.0e-10;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    EXPECT_EQ(r.status, PTCStatus::CONVERGED);
+    EXPECT_EQ(r.stop_reason, "converged");
+    EXPECT_TRUE(r.converged);
+    EXPECT_FALSE(r.floor_reached);
+}
+
+TEST(PseudoTransientNewtonTest, ExitStatusFloorReachedAtARoundOffFloor) {
+    // Floor 1e-12 on an O(1) initial residual; tolerance 1e-14 is unreachable. Newton-regime
+    // CFL (cfl = cfl_max): stops after the stagnation window as "floor", NOT converged.
+    const PseudoTransientConfig config = fixed_cfl_config(1.0);
+    const State u0 = make_state(4, 1, [](int e, int) { return 2.0 + e; });
+    const PseudoTransientResult r =
+        PseudoTransientNewtonSolver(config).solve(noisy_problem(4, 1.0e-12), u0);
+    EXPECT_EQ(r.status, PTCStatus::FLOOR_REACHED);
+    EXPECT_EQ(r.stop_reason, "floor");
+    EXPECT_FALSE(r.converged);
+    EXPECT_TRUE(r.floor_reached);
+    EXPECT_LT(r.steps, 70);
+    EXPECT_LT(r.history.back().residual.max_relative, 1.0e-10);
+}
+
+TEST(PseudoTransientNewtonTest, ExitStatusStagnatedAboveTheFloorThreshold) {
+    const PseudoTransientConfig config = fixed_cfl_config(1.0);
+    const State u0 = make_state(4, 1, [](int e, int) { return 2.0 + e; });
+    const PseudoTransientResult r =
+        PseudoTransientNewtonSolver(config).solve(noisy_problem(4, 1.0e-3), u0);
+    EXPECT_EQ(r.status, PTCStatus::STAGNATED);
+    EXPECT_EQ(r.stop_reason, "stagnated");
+    EXPECT_FALSE(r.converged);
+    EXPECT_FALSE(r.floor_reached);
+}
+
+TEST(PseudoTransientNewtonTest, NoStagnationStopOutsideTheNewtonRegimeGivesMaxSteps) {
+    // Same plateau, but the CFL (1) stays below stagnation_cfl_fraction x cfl_max (0.1 x 1e8):
+    // a plateau there is the pseudo-transient itself, so the solve runs to max_steps.
+    PseudoTransientConfig config = fixed_cfl_config(1.0);
+    config.cfl_max = 1.0e8;
+    config.max_steps = 40;
+    const State u0 = make_state(4, 1, [](int e, int) { return 2.0 + e; });
+    const PseudoTransientResult r =
+        PseudoTransientNewtonSolver(config).solve(noisy_problem(4, 1.0e-3), u0);
+    EXPECT_EQ(r.status, PTCStatus::MAX_STEPS);
+    EXPECT_EQ(r.stop_reason, "max_steps");
+    EXPECT_EQ(r.steps, 40);
+    EXPECT_FALSE(r.converged);
+}
+
+TEST(PseudoTransientNewtonTest, ExitStatusTimeLimit) {
+    const auto problem = linear_problem(4, 1.0e-2, 0.0);
+    const State u0 = make_state(4, 1, [](int e, int) { return 2.0 + e; });
+    PseudoTransientConfig config;
+    config.time_limit_seconds = 1.0e-12;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    EXPECT_EQ(r.status, PTCStatus::TIME_LIMIT);
+    EXPECT_FALSE(r.converged);
+}
+
+TEST(PseudoTransientNewtonTest, MassMatricesAndEquationScalesDefineTheNorms) {
+    // Two variables of very different magnitude; unit mass matrices of different sizes.
+    const int n_elem = 2;
+    auto problem = linear_problem(n_elem, 1.0, 0.0);
+    for (double h : {1.0, 1.0e-2}) {
+        DView2 m("m", 1, 1);
+        m(0, 0) = h;
+        problem.mass_matrices.push_back(m);
+    }
+    problem.equation_scales = [](const State&) { return std::vector<double>{1.0, 1.0e3}; };
+    const State u0 = make_state(n_elem, 2, [](int e, int v) { return (v == 0 ? 2.0 : 1.0e3) + e; });
+    PseudoTransientConfig config;
+    config.criterion.relative_tol = 1.0e-10;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(r.converged);
+    ASSERT_EQ(r.equation_scales.size(), 2U);
+    EXPECT_DOUBLE_EQ(r.equation_scales[1], 1.0e3);
+    // r_0 = sqrt(1 * 1^2 + 1e-2 * 2^2) at u0 (L = -(u - 1)).
+    EXPECT_NEAR(r.history[0].residual.per_equation[0], std::sqrt(1.0 + 4.0e-2), 1e-12);
+    const double r1 = r.history[0].residual.per_equation[1];
+    EXPECT_NEAR(r.history[0].residual.scaled_l2,
+                std::hypot(r.history[0].residual.per_equation[0], r1 / 1.0e3), 1e-12);
 }

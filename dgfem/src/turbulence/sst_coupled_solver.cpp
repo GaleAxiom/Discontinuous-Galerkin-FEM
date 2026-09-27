@@ -273,6 +273,15 @@ PseudoTransientProblem SSTCoupledSolver::make_pseudo_transient_problem() const {
         return max_admissible_step(current, delta);
     };
     problem.adjacency = element_adjacency_;
+    // Physical L2 residual norms; conserved-variable scales with shared momentum scale and, on
+    // the log path, ||rho|| for rho ln(omega/omega_ref) (pseudo_transient_newton.hpp).
+    problem.mass_matrices = mass_matrices_from_inverse(mass_inverse_blocks_);
+    const bool log_path = residual_operator_->omega_variable() == SSTOmegaVariable::RHO_LOG_OMEGA;
+    problem.equation_scales = [mass = problem.mass_matrices, log_path](const State& u) {
+        return conserved_equation_scales(
+            u, mass, {SSTStateLayout::MOMENTUM_X, SSTStateLayout::MOMENTUM_Y},
+            log_path ? std::vector<int>{SSTStateLayout::DENSITY_LOG_OMEGA} : std::vector<int>{});
+    };
     return problem;
 }
 
