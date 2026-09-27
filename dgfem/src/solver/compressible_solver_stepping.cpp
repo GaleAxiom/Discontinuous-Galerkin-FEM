@@ -84,6 +84,11 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
     constexpr int kReferenceWindowSteps = 10;
     constexpr double kReferenceFloor = 1e-12;
     std::vector<double> residual_ref(n_vars, 0.0);
+    std::optional<SteadyResidualMonitor> monitor;
+    steady_history_.clear();
+    if (steady_criterion_) {
+        monitor.emplace(*steady_criterion_);
+    }
 
     for (int step = 0; step < max_steps; ++step) {
         std::vector<double> rates = compute_local_stability_rates(u_current);
@@ -153,6 +158,18 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
                                      std::to_string(step) + ".");
             step_stats_.steady_converged = true;
             break;
+        }
+        if (monitor) {
+            const SteadyResidualRecord& rec = monitor->record(step, residual_norm_per_var);
+            steady_history_.push_back(rec);
+            if (rec.converged) {
+                std::ostringstream msg;
+                msg << "Converged: normalised steady criterion met at step " << step
+                    << " (max relative residual " << rec.max_relative << ").";
+                log(Stage::TimeStep, msg.str());
+                step_stats_.steady_converged = true;
+                break;
+            }
         }
 
         // `residual` above is exactly assemble_residual(u_current) -- the same, expensive
