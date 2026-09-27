@@ -79,10 +79,10 @@ def main():
                     reference_slope(ax, pts, order, COLORS[order])
                     for (h, e, row), rate in zip(pts[1:], r):
                         table.append(["gate3", case, variable, order, row["n_cells"], column,
-                                      e, rate, row["converged"], row["normalised_residual"],
+                                      e, rate, row["converged"], row["plateau"], row["normalised_residual"],
                                       row.get("iteration_error_ratio", ""), row["wall_seconds"]])
                     table.append(["gate3", case, variable, order, pts[0][2]["n_cells"], column,
-                                  pts[0][1], "", pts[0][2]["converged"],
+                                  pts[0][1], "", pts[0][2]["converged"], pts[0][2]["plateau"],
                                   pts[0][2]["normalised_residual"],
                                   pts[0][2].get("iteration_error_ratio", ""),
                                   pts[0][2]["wall_seconds"]])
@@ -115,10 +115,10 @@ def main():
                 reference_slope(ax, pts, order, COLORS[order])
                 for (h, e, row), rate in zip(pts[1:], r):
                     table.append(["gate5", "all", variable, order, row["n_cells"], column, e,
-                                  rate, row["converged"], row["normalised_residual"],
+                                  rate, row["converged"], row["plateau"], row["normalised_residual"],
                                   row.get("iteration_error_ratio", ""), row["wall_seconds"]])
                 table.append(["gate5", "all", variable, order, pts[0][2]["n_cells"], column,
-                              pts[0][1], "", pts[0][2]["converged"],
+                              pts[0][1], "", pts[0][2]["converged"], pts[0][2]["plateau"],
                               pts[0][2]["normalised_residual"],
                               pts[0][2].get("iteration_error_ratio", ""),
                               pts[0][2]["wall_seconds"]])
@@ -134,7 +134,7 @@ def main():
     with open(os.path.join(root, "rates.csv"), "w", newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(["gate", "case", "variable", "order", "n_cells", "quantity", "l2_error",
-                         "rate_from_previous_mesh", "converged", "normalised_residual",
+                         "rate_from_previous_mesh", "converged", "plateau", "normalised_residual",
                          "iteration_error_over_discretisation_error", "wall_seconds"])
         for row in sorted(table, key=lambda r: (r[0], r[1], r[2], r[3], r[5], int(r[4]))):
             writer.writerow(row)
