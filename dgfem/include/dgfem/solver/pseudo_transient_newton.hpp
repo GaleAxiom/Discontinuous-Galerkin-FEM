@@ -16,7 +16,10 @@
  *
  * CFL law (switched evolution relaxation, SER): after an accepted step
  *     CFL_{n+1} = CFL_n * (rhat_{n} / rhat_{n+1})^ser_exponent,
- * with the growth factor clipped to [1/cfl_growth_max, cfl_growth_max] and CFL clipped to
+ * with the growth factor clipped to [1/cfl_growth_max, cfl_growth_max], raised to at least
+ * cfl_min_growth (2) after a clean step (alpha = 1, no local limiting, ||L|| not increased: a
+ * slowly decaying residual otherwise freezes the CFL near CFL0 -- seen on the graded NS MMS),
+ * and CFL clipped to
  * [cfl_min, cfl_max]; rhat is the combined discrete L2 norm ||L(u)||_2 over every DOF (the raw,
  * unnormalised residual: per-equation normalisation by an initial residual that is ~0 for some
  * equation -- e.g. rho v in a start from an exact velocity profile -- made the ratio erratic).
@@ -67,6 +70,8 @@ struct PseudoTransientConfig {
     double cfl_max = 1.0e8;
     double ser_exponent = 1.0;
     double cfl_growth_max = 10.0;
+    /// Minimum growth after a clean step (alpha = 1, no local limiting, ||L|| not increased).
+    double cfl_min_growth = 2.0;
     double cfl_cut_on_reject = 0.1;
     /// Newton (chord) iterations per pseudo-step; 1 = classic PTC.
     int newton_iters_per_step = 1;

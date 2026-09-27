@@ -16,6 +16,7 @@
 #include <BelosTpetraAdapter.hpp>
 #include <Ifpack2_RILUK.hpp>
 #include <cmath>
+#include <cstdlib>
 
 #include <algorithm>
 #include <chrono>
@@ -157,6 +158,9 @@ PseudoTransientNewtonSolver::PseudoTransientNewtonSolver(PseudoTransientConfig c
         config_.newton_iters_per_step < 1 || config_.jacobian_max_age < 1 ||
         config_.max_steps < 0) {
         throw std::invalid_argument("PseudoTransientConfig: invalid parameters");
+    }
+    if (std::getenv("DGFEM_PTC_VERBOSE") != nullptr) {
+        config_.verbose = true;  // diagnostic switch for drivers that do not expose verbose
     }
 }
 
@@ -412,6 +416,11 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         }
         double growth = std::pow(1.0 / std::max(ratio, 1.0e-300), config_.ser_exponent);
         growth = std::clamp(growth, 1.0 / config_.cfl_growth_max, config_.cfl_growth_max);
+        if (alpha >= 1.0 && ratio <= 1.0 && local_limited == 0) {
+            // Clean step that did not raise the residual: grow at least geometrically, so a
+            // slowly decaying residual (SER ratio ~ 1) does not freeze the CFL near CFL0.
+            growth = std::max(growth, config_.cfl_min_growth);
+        }
         if (alpha < 1.0) {
             growth = std::min(growth, std::max(alpha, 1.0 / config_.cfl_growth_max));
         }

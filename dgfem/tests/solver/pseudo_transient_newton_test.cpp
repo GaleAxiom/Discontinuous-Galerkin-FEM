@@ -205,3 +205,25 @@ TEST(PseudoTransientNewtonTest, RejectsAnOvershootingStepAndCutsTheCfl) {
         EXPECT_NEAR(r.state[e](0, 0), 1.0, 1.0e-9);
     }
 }
+
+TEST(PseudoTransientNewtonTest, SlowlyDecayingResidualStillRampsTheCfl) {
+    // Stiffness far below the stability rate (a = 1e-2, rate 1): one step at CFL c reduces the
+    // residual by 1/(1 + 0.01 c) only, so pure SER grows the CFL by ~1% per step and needs
+    // hundreds of steps (the graded NS MMS stalled like this at CFL0 = 1: 100 steps, rel 0.7).
+    // After a clean step the CFL grows at least x cfl_min_growth = 2.
+    const int n_elem = 5;
+    const auto problem = linear_problem(n_elem, 1.0e-2, 0.0);
+    const State u0 = make_state(n_elem, 1, [](int e, int) { return 2.0 + e; });
+    PseudoTransientConfig config;
+    config.criterion.relative_tol = 1.0e-10;
+    config.max_steps = 60;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(r.converged) << r.stop_reason;
+    EXPECT_LT(r.steps, 30);
+    EXPECT_NEAR(r.history[2].cfl, 2.0, 1e-12);
+    EXPECT_NEAR(r.history[3].cfl, 4.0, 1e-12);
+
+    config.cfl_min_growth = 1.0;  // pure SER (the pre-fix behaviour)
+    const PseudoTransientResult ser = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    EXPECT_FALSE(ser.converged);
+}
