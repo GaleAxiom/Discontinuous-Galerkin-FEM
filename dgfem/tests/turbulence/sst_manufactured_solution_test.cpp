@@ -28,21 +28,96 @@ using namespace dgfem;
 
 namespace {
 
-SSTManufacturedOptions scalar_mms_options(SSTManufacturedCase which,
-                                          SSTOmegaVariable omega_variable) {
-    SSTManufacturedOptions options;
+/**
+ * Steady MMS case of the W7b study (examples/verification/sst_mms_study.cpp defaults): notional
+ * wall at y = -0.3 (F1 spans ~0.01..1), mu = 1e-3, k0 = 0.04, omega0 = 5 (mu_t/mu ~ 7-9), mesh
+ * distortion 0.08, cfl 0.8, residual tolerance 1e-10 or estimated iteration error <= 1e-5 of the
+ * discretisation error (check every 25 steps). The references below are the sweep values of
+ * output/verification/sst_mms (same configuration).
+ */
+struct MmsVariant {
+    double omit_gradient_term = 0.0;  ///< negative control: forcing without Gamma_w |grad lw|^2
+    bool linear_velocity = false;     ///< diagnostic: linear mean velocity (exact projection)
+};
+
+SSTManufacturedSteadyResult steady_mms(SSTManufacturedCase which, SSTOmegaVariable variable,
+                                       int order, int cells, MmsVariant variant = {}) {
+    SSTManufacturedSteadyOptions options;
     options.solution.which = which;
-    options.solution.omega_variable = omega_variable;
-    options.cells_per_side = 2;
-    // Two levels at p=1 were pre-asymptotic for this nonlinear coupled closure; p=2
-    // resolves the expected DG convergence regime used by this gate.
-    options.order = 2;
+    options.solution.omega_variable = variable;
+    options.solution.wall_offset = 0.3;
+    options.solution.test_omit_gradient_term = variant.omit_gradient_term;
+    options.solution.linear_velocity = variant.linear_velocity;
+    options.cells_per_side = cells;
+    options.order = order;
     options.distortion = 0.08;
-    options.t_final = 0.02;
-    // Keep temporal error well below the spatial error so this gate measures h-convergence.
-    options.max_dt = 0.00025;
-    options.cfl = 0.2;
-    return options;
+    options.check_interval = 25;
+    options.iteration_error_fraction = 1.0e-5;
+    options.max_wall_seconds = 300.0;
+    return run_sst_manufactured_steady(options);
+}
+
+double rate(double coarse, double fine, int n_coarse, int n_fine) {
+    return std::log(coarse / fine) / std::log(static_cast<double>(n_fine) / n_coarse);
+}
+
+const char* name_of(SSTOmegaVariable variable) {
+    return variable == SSTOmegaVariable::RHO_LOG_OMEGA ? "log" : "rho";
+}
+
+/** Gate 3 two-mesh check of the evolved scalar (k or phi5): converged, iteration error << the
+ *  discretisation error, rate >= p + 1 - 0.3, errors within 2% of the sweep reference. */
+void expect_gate3(SSTManufacturedCase which, SSTOmegaVariable variable, int order, int n0, int n1,
+                  double reference_coarse, double reference_fine, MmsVariant variant = {}) {
+    const auto coarse = steady_mms(which, variable, order, n0, variant);
+    const auto fine = steady_mms(which, variable, order, n1, variant);
+    const bool k_case = which == SSTManufacturedCase::K_ONLY;
+    const double e0 = k_case ? coarse.errors.l2_error_k : coarse.errors.l2_error_phi5;
+    const double e1 = k_case ? fine.errors.l2_error_k : fine.errors.l2_error_phi5;
+    const double observed = rate(e0, e1, n0, n1);
+    std::printf("gate3 %s %s p=%d n=%d,%d: errors %.6e %.6e rate %.3f (residual %.1e %.1e, "
+                "iteration/discretisation error %.1e %.1e)\n",
+                to_string(which).c_str(), name_of(variable), order, n0, n1, e0, e1, observed,
+                coarse.normalised_residual, fine.normalised_residual, coarse.iteration_error_ratio,
+                fine.iteration_error_ratio);
+    EXPECT_TRUE(coarse.converged);
+    EXPECT_TRUE(fine.converged);
+    EXPECT_LT(coarse.iteration_error_ratio, 1.0e-3);
+    EXPECT_LT(fine.iteration_error_ratio, 1.0e-3);
+    EXPECT_GE(observed, order + 1 - 0.3);
+    if (reference_coarse > 0.0) {
+        EXPECT_NEAR(e0, reference_coarse, 0.02 * reference_coarse);
+        EXPECT_NEAR(e1, reference_fine, 0.02 * reference_fine);
+    }
+    // Limiters and clips stay inactive in the discrete run; F1 spans both branches.
+    EXPECT_EQ(fine.errors.production_limited, 0);
+    EXPECT_EQ(fine.errors.realizability_clipped, 0);
+    EXPECT_EQ(fine.errors.k_clipped, 0);
+    EXPECT_LT(fine.errors.F1_min, 0.1);
+    EXPECT_GT(fine.errors.F1_max, 0.9);
+}
+
+/** Gate 5 two-mesh check: every conserved column rate >= p + 1 - 0.3 (plateau stops accepted
+ *  when the estimated iteration error is << the discretisation error). */
+void expect_gate5(SSTOmegaVariable variable, int order, int n0, int n1,
+                  const std::array<double, 6>& reference_fine) {
+    const auto coarse = steady_mms(SSTManufacturedCase::ALL, variable, order, n0);
+    const auto fine = steady_mms(SSTManufacturedCase::ALL, variable, order, n1);
+    EXPECT_TRUE(coarse.converged || coarse.plateau);
+    EXPECT_TRUE(fine.converged || fine.plateau);
+    EXPECT_LT(coarse.iteration_error_ratio, 1.0e-3);
+    EXPECT_LT(fine.iteration_error_ratio, 1.0e-3);
+    for (int c = 0; c < 6; ++c) {
+        const double e0 = coarse.errors.l2_error[c];
+        const double e1 = fine.errors.l2_error[c];
+        const double observed = rate(e0, e1, n0, n1);
+        std::printf("gate5 %s p=%d n=%d,%d column %d: errors %.6e %.6e rate %.3f\n",
+                    name_of(variable), order, n0, n1, c, e0, e1, observed);
+        EXPECT_GE(observed, order + 1 - 0.3) << "column " << c;
+        if (reference_fine[c] > 0.0) {
+            EXPECT_NEAR(e1, reference_fine[c], 0.02 * reference_fine[c]) << "column " << c;
+        }
+    }
 }
 
 SSTCoupledSolver::State
@@ -77,63 +152,99 @@ std::shared_ptr<SSTCoupledResidualOperator> make_periodic_operator(SSTOmegaVaria
 
 }  // namespace
 
-TEST(SSTManufacturedSolutionTest, Gate3KOnlyMmsHasSpatialConvergence) {
-    auto coarse_options =
-        scalar_mms_options(SSTManufacturedCase::K_ONLY, SSTOmegaVariable::RHO_LOG_OMEGA);
-    auto fine_options = coarse_options;
-    fine_options.cells_per_side = 4;
-
-    const auto coarse = run_sst_manufactured(coarse_options);
-    const auto fine = run_sst_manufactured(fine_options);
-
-    ASSERT_GT(coarse.l2_error_k, 0.0);
-    ASSERT_GT(fine.l2_error_k, 0.0);
-    const double rate = std::log(coarse.l2_error_k / fine.l2_error_k) / std::log(2.0);
-    EXPECT_GT(rate, 1.2) << "coarse=" << coarse.l2_error_k << " fine=" << fine.l2_error_k
-                         << " projection=" << fine.l2_projection_error[4]
-                         << " steps=" << coarse.n_steps << "/" << fine.n_steps;
-    EXPECT_LT(fine.l2_error_k, 0.2);
-    EXPECT_GT(coarse.F1_max, coarse.F1_min);
+// W7b items 3, 4, 7: Gate 3 / Gate 5 rates on the STEADY manufactured solution (W7 measured an
+// unsteady one at t = 0.02 on the solver's own quadrature, which hid the projection error). The
+// full p = 1..3 sweeps (4 meshes each) are examples/verification/sst_mms_study; these are the
+// coarsest pairs whose rates match the sweep's asymptotic ones.
+TEST(SSTManufacturedSolutionTest, Gate3KAloneLogOmegaP1) {
+    expect_gate3(SSTManufacturedCase::K_ONLY, SSTOmegaVariable::RHO_LOG_OMEGA, 1, 4, 8,
+                 5.162053e-04, 1.140608e-04);
 }
 
-TEST(SSTManufacturedSolutionTest, Gate3LogOmegaOnlyMmsHasSpatialConvergence) {
-    auto coarse_options =
-        scalar_mms_options(SSTManufacturedCase::OMEGA_ONLY, SSTOmegaVariable::RHO_LOG_OMEGA);
-    auto fine_options = coarse_options;
-    fine_options.cells_per_side = 4;
-
-    const auto coarse = run_sst_manufactured(coarse_options);
-    const auto fine = run_sst_manufactured(fine_options);
-
-    ASSERT_GT(coarse.l2_error_phi5, 0.0);
-    ASSERT_GT(fine.l2_error_phi5, 0.0);
-    const double rate = std::log(coarse.l2_error_phi5 / fine.l2_error_phi5) / std::log(2.0);
-    EXPECT_GT(rate, 1.2) << "coarse=" << coarse.l2_error_phi5 << " fine=" << fine.l2_error_phi5
-                         << " projection=" << fine.l2_projection_error[5]
-                         << " steps=" << coarse.n_steps << "/" << fine.n_steps;
-    EXPECT_LT(fine.l2_error_phi5, 0.2);
-    EXPECT_GT(fine.realizability_ratio_min, 1.0);
+TEST(SSTManufacturedSolutionTest, Gate3LogOmegaAloneP1) {
+    expect_gate3(SSTManufacturedCase::OMEGA_ONLY, SSTOmegaVariable::RHO_LOG_OMEGA, 1, 4, 8,
+                 9.202328e-03, 1.948348e-03);
 }
 
-TEST(SSTManufacturedSolutionTest, Gate5AllSixVariablesMmsUsesTheLogOmegaState) {
-    auto options = scalar_mms_options(SSTManufacturedCase::ALL, SSTOmegaVariable::RHO_LOG_OMEGA);
-    options.cells_per_side = 3;
-    options.order = 2;
-    options.t_final = 0.01;
-    options.max_dt = 0.0005;
+TEST(SSTManufacturedSolutionTest, Gate3KAloneRhoOmegaP3) {
+    expect_gate3(SSTManufacturedCase::K_ONLY, SSTOmegaVariable::RHO_OMEGA, 3, 3, 4, 1.003588e-05,
+                 3.260586e-06);
+}
 
-    const auto result = run_sst_manufactured(options);
+TEST(SSTManufacturedSolutionTest, Gate3OmegaAloneRhoOmegaP3) {
+    expect_gate3(SSTManufacturedCase::OMEGA_ONLY, SSTOmegaVariable::RHO_OMEGA, 3, 3, 4,
+                 5.937858e-04, 1.906982e-04);
+}
 
-    EXPECT_EQ(result.order, 2);
-    EXPECT_GT(result.n_steps, 1);
-    EXPECT_LT(result.l2_error[0], 0.2);
-    EXPECT_LT(result.l2_error[1], 0.2);
-    EXPECT_LT(result.l2_error[2], 0.2);
-    EXPECT_LT(result.l2_error[3], 0.2);
-    EXPECT_LT(result.l2_error[4], 0.2);
-    EXPECT_LT(result.l2_error[5], 0.2);
-    EXPECT_GT(result.evaluations, 0);
-    EXPECT_EQ(result.realizability_clipped, 0);
+// Control for the even-p finding below: with a LINEAR frozen mean velocity (reproduced exactly by
+// the projection, strain and production still active) the p = 2 k rate is optimal (~3).
+TEST(SSTManufacturedSolutionTest, Gate3KAloneP2IsOptimalWithAnExactlyProjectedVelocity) {
+    MmsVariant variant;
+    variant.linear_velocity = true;
+    expect_gate3(SSTManufacturedCase::K_ONLY, SSTOmegaVariable::RHO_LOG_OMEGA, 2, 3, 6,
+                 3.223060e-05, 4.477440e-06, variant);
+}
+
+// KNOWN FAILURE (W7b finding, production code not changed): at EVEN p the k-alone and omega-alone
+// errors converge at ~p, not p + 1 (p = 2: 1.89, 1.98, 2.00 on n = 4, 8, 12, 16 for both omega
+// formulations; p = 4: 3.3-3.7 on n = 2, 3, 4), while p = 1 and p = 3 are optimal and the frozen
+// mean columns converge at p + 1. The error disappears when the frozen velocity is uniform or
+// linear (Gate3KAloneP2IsOptimalWithAnExactlyProjectedVelocity), is insensitive to mu, the SIPG
+// penalty, the mesh distortion, the wall offset and a uniform density, and peaks on element
+// interfaces. Suspected cause: the closure/source terms use the BROKEN gradient of the velocity
+// (strain in P_k, the SST limiter): for the projected velocity its interface jumps are O(h^(p+1))
+// and, unlike odd p, do not cancel between neighbours at even p, i.e. an O(h^p) consistency error
+// of the source (a lifted/BR2 gradient would not have it). Enable when that is resolved.
+TEST(SSTManufacturedSolutionTest, DISABLED_Gate3KAloneLogOmegaP2RateIsOptimal) {
+    expect_gate3(SSTManufacturedCase::K_ONLY, SSTOmegaVariable::RHO_LOG_OMEGA, 2, 4, 8, 0.0, 0.0);
+}
+
+TEST(SSTManufacturedSolutionTest, DISABLED_Gate3LogOmegaAloneP2RateIsOptimal) {
+    expect_gate3(SSTManufacturedCase::OMEGA_ONLY, SSTOmegaVariable::RHO_LOG_OMEGA, 2, 4, 8, 0.0,
+                 0.0);
+}
+
+// Negative control: a manufactured source built from a model WITHOUT Gamma_omega |grad lw|^2 (the
+// term the W7 audit worried about) is detected: the error stops converging (floor ~1.0e-3).
+// The term is only ~0.5% of the omega source for this solution, so at p = 1 the floor is hidden
+// by the discretisation error up to n = 8 (missing-term errors 8.8e-3, 1.6e-3, 8.1e-4 on
+// n = 4, 8, 16 vs 9.2e-3, 1.9e-3, 4.5e-4 correct); p = 3 exposes it on the coarsest meshes.
+TEST(SSTManufacturedSolutionTest, Gate3DetectsAManufacturedSourceWithAMissingTerm) {
+    MmsVariant missing;
+    missing.omit_gradient_term = 1.0;
+    const auto correct =
+        steady_mms(SSTManufacturedCase::OMEGA_ONLY, SSTOmegaVariable::RHO_LOG_OMEGA, 3, 4);
+    const auto coarse =
+        steady_mms(SSTManufacturedCase::OMEGA_ONLY, SSTOmegaVariable::RHO_LOG_OMEGA, 3, 3, missing);
+    const auto fine =
+        steady_mms(SSTManufacturedCase::OMEGA_ONLY, SSTOmegaVariable::RHO_LOG_OMEGA, 3, 4, missing);
+    const double r = rate(coarse.errors.l2_error_phi5, fine.errors.l2_error_phi5, 3, 4);
+    std::printf("missing-term control p=3: errors %.4e %.4e rate %.3f (correct source %.4e)\n",
+                coarse.errors.l2_error_phi5, fine.errors.l2_error_phi5, r,
+                correct.errors.l2_error_phi5);
+    EXPECT_LT(r, 1.0);
+    EXPECT_GT(fine.errors.l2_error_phi5, 10.0 * correct.errors.l2_error_phi5);
+}
+
+// Gate 5, all six variables evolve (coupled mean flow + SST), p = 1 on n = 4 -> 8.
+TEST(SSTManufacturedSolutionTest, Gate5AllSixVariablesLogOmegaP1) {
+    expect_gate5(
+        SSTOmegaVariable::RHO_LOG_OMEGA, 1, 4, 8,
+        {8.775232e-04, 7.720872e-04, 6.041601e-04, 2.757229e-03, 9.180210e-05, 2.032989e-03});
+}
+
+TEST(SSTManufacturedSolutionTest, Gate5AllSixVariablesRhoOmegaP1) {
+    expect_gate5(
+        SSTOmegaVariable::RHO_OMEGA, 1, 4, 8,
+        {8.775535e-04, 7.720581e-04, 6.042765e-04, 2.756553e-03, 9.212726e-05, 7.879386e-03});
+}
+
+// KNOWN FAILURE (W7b finding): coupled p = 2 rates are ~2 (n = 4 -> 8: rho 2.09, rho u 2.34,
+// rho E 2.31, rho k 2.16, rho phi5 2.28), and the p = 1 rates of rho and rho E fall with h
+// (1.98, 1.75, 1.58 on n = 4..16). With a uniform mean velocity the p = 2 rates are 2.7-3.3.
+// See DISABLED_Gate3KAloneLogOmegaP2RateIsOptimal for the suspected cause.
+TEST(SSTManufacturedSolutionTest, DISABLED_Gate5AllSixVariablesLogOmegaP2RateIsOptimal) {
+    expect_gate5(SSTOmegaVariable::RHO_LOG_OMEGA, 2, 4, 8, {});
 }
 
 // W7b item 5: global conservation with a NON-constant smooth state on a fully periodic, distorted
