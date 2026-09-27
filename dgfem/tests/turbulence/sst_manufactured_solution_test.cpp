@@ -4,18 +4,24 @@
  */
 
 #include <cmath>
+#include <cstdio>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
+#include <dgfem/diagnostics/ns_manufactured_solution.hpp>
 #include <dgfem/diagnostics/sst_consistency_checks.hpp>
 #include <dgfem/diagnostics/sst_manufactured_solution.hpp>
+#include <dgfem/solver/dg_residual_assembler.hpp>
 #include <dgfem/turbulence/sst_coupled_residual.hpp>
+#include <dgfem/turbulence/sst_coupled_solver.hpp>
 #include <dgfem/turbulence/sst_state_layout.hpp>
 #include <dgfem/utils/mesh_creation.hpp>
 #include <dgfem/weak_forms/navier_stokes_weak_formulation.hpp>
 
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <memory>
+#include <vector>
 
 #include <gmsh.h>
 #include <gtest/gtest.h>
@@ -80,37 +86,6 @@ std::shared_ptr<SSTCoupledResidualOperator> make_periodic_operator(SSTOmegaVaria
         omega_variable, 1.0);
 }
 
-double integrate_test_function(const std::shared_ptr<DGMesh>& mesh, int elem_id, int basis_id) {
-    const auto space = mesh->get_dg_space();
-    const auto& element = mesh->get_element_data(elem_id);
-    const auto& weights = space->get_volume_quad()->weights;
-    const auto& phi = space->get_volume_basis_values();
-    double integral = 0.0;
-    for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
-        integral += weights[q] * std::abs(element.J_det_vol(q, 0)) * phi(q, basis_id);
-    }
-    return integral;
-}
-
-SSTCoupledSolver::State constant_log_state(const std::shared_ptr<DGMesh>& mesh, double rho,
-                                           double k, double omega) {
-    const int n_basis = mesh->get_dg_space()->get_basis()->get_n_basis();
-    SSTCoupledSolver::State state;
-    state.reserve(mesh->get_n_elements());
-    for (int e = 0; e < mesh->get_n_elements(); ++e) {
-        DView2 coefficients("w7_constant_state", n_basis, SSTStateLayout::N_VARIABLES);
-        coefficients(0, SSTStateLayout::DENSITY) = rho;
-        coefficients(0, SSTStateLayout::MOMENTUM_X) = 0.3 * rho;
-        coefficients(0, SSTStateLayout::MOMENTUM_Y) = -0.1 * rho;
-        coefficients(0, SSTStateLayout::MEAN_TOTAL_ENERGY) =
-            rho / (1.4 - 1.0) + 0.5 * rho * (0.3 * 0.3 + 0.1 * 0.1);
-        coefficients(0, SSTStateLayout::DENSITY_K) = rho * k;
-        coefficients(0, SSTStateLayout::DENSITY_LOG_OMEGA) = rho * std::log(omega);
-        state.push_back(coefficients);
-    }
-    return state;
-}
-
 }  // namespace
 
 TEST(SSTManufacturedSolutionTest, Gate3KOnlyMmsHasSpatialConvergence) {
@@ -172,38 +147,189 @@ TEST(SSTManufacturedSolutionTest, Gate5AllSixVariablesMmsUsesTheLogOmegaState) {
     EXPECT_EQ(result.realizability_clipped, 0);
 }
 
-TEST(SSTManufacturedSolutionTest, Gate5PeriodicAssemblyConservesFluxesGlobally) {
-    reset_gmsh();
-    auto mesh = MeshCreator::create_rectangular_mesh(0.5, false);
-    mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 1), 6);
+// W7b item 5: global conservation with a NON-constant smooth state on a fully periodic, distorted
+// mesh (the old version used a constant state, for which every flux vanishes identically).
+// (a) Testing the assembled residual with v = 1 (coefficients of the projection of 1):
+//     sum_e (R_e - V_e) . 1 = sum of all face contributions = 0 to round-off for all six
+//     equations (V_e: volume residual; its v = 1 part is the source integral, since grad 1 = 0),
+//     and the mean-flow volume parts vanish too (no sources, no body force).
+// (b) Three SSPRK3 steps: the domain totals int U_h of rho, rho u, rho v, rho E change by
+//     round-off only, and those of rho k, rho phi5 change by exactly dt (S(U)/6 + S(U1)/6 +
+//     2 S(U2)/3), S = the volume source integrals of the stages.
+namespace {
+
+std::array<double, 6> periodic_state(const Vec2& x, SSTOmegaVariable variable) {
+    const double pi2 = 2.0 * M_PI;
+    const double rho = 1.0 + 0.1 * std::sin(pi2 * x[0]) * std::cos(pi2 * x[1]);
+    const double u = 0.3 + 0.1 * std::cos(pi2 * x[1] + 0.3);
+    const double v = -0.1 + 0.05 * std::sin(pi2 * x[0] + 0.2);
+    const double p = (1.0 / 1.4) * (1.0 + 0.1 * std::cos(pi2 * (x[0] + x[1])));
+    const double k = 0.04 * (1.0 + 0.2 * std::sin(pi2 * x[0] + 0.4) * std::cos(pi2 * x[1]));
+    const double omega = 5.0 * (1.0 + 0.2 * std::cos(pi2 * x[1] - 0.3) * std::sin(pi2 * x[0]));
+    const double phi5 = variable == SSTOmegaVariable::RHO_LOG_OMEGA ? std::log(omega) : omega;
+    return {rho, rho * u, rho * v, p / 0.4 + 0.5 * rho * (u * u + v * v), rho * k, rho * phi5};
+}
+
+std::shared_ptr<DGMesh> periodic_distorted_mesh(int n, int order) {
+    auto mesh = make_unit_square_quad_mesh(n, 0.1);
+    mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", order), 6);
     mesh->set_periodic_boundaries("Left", "Right");
     mesh->set_periodic_boundaries("Bottom", "Top");
+    return mesh;
+}
 
-    auto op = make_periodic_operator(SSTOmegaVariable::RHO_LOG_OMEGA);
-    DGResidualAssembler assembler(mesh, op);
-    const auto state = constant_log_state(mesh, 1.0, 0.04, 2.0);
-    const auto residual = assembler.assemble(state);
-    const auto evaluation = SSTFrozenMeanModel{}.evaluate_log_omega(
-        SSTLogOmegaState{1.0, 0.04, std::log(2.0), 1.0, 1.0e-3, 10.0, 0.0, 0.0, 0.0, 0.0,
-                         Vec2{0.0, 0.0}, Vec2{0.0, 0.0}});
-    const double expected_k = evaluation.closure.sources.source_k();
-    const double expected_log_omega = evaluation.sources.total();
+/** Coefficients of the L2 projection of 1 on every element (sum_i a_i phi_i = 1 exactly). */
+std::vector<std::vector<double>> unit_coefficients(const DGMesh& mesh) {
+    std::vector<std::vector<double>> a;
+    for (int e = 0; e < mesh.get_n_elements(); ++e) {
+        a.push_back(sst_project_scalar(mesh, e, [](const Vec2&) { return 1.0; }));
+    }
+    return a;
+}
 
-    double domain = 0.0;
-    std::array<double, 6> integrated{};
-    for (int e = 0; e < mesh->get_n_elements(); ++e) {
-        domain += integrate_test_function(mesh, e, 0);
-        for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
-            integrated[v] += residual[e](0, v);
+std::array<double, 6> tested_with_one(const std::vector<double>& a, const DView2& R) {
+    std::array<double, 6> out{};
+    for (int i = 0; i < static_cast<int>(a.size()); ++i) {
+        for (int v = 0; v < 6; ++v) {
+            out[v] += a[i] * R(i, v);
         }
     }
+    return out;
+}
 
-    EXPECT_NEAR(integrated[0], 0.0, 1.0e-12);
-    EXPECT_NEAR(integrated[1], 0.0, 1.0e-12);
-    EXPECT_NEAR(integrated[2], 0.0, 1.0e-12);
-    EXPECT_NEAR(integrated[3], 0.0, 1.0e-12);
-    EXPECT_NEAR(integrated[4], expected_k * domain, 1.0e-12);
-    EXPECT_NEAR(integrated[5], expected_log_omega * domain, 1.0e-12);
+std::array<double, 6> domain_totals(const DGMesh& mesh, const std::vector<DView2>& state) {
+    const auto space = mesh.get_dg_space();
+    const DView1& weights = space->get_volume_quad()->weights;
+    const DView2& phi = space->get_volume_basis_values();
+    std::array<double, 6> totals{};
+    for (int e = 0; e < mesh.get_n_elements(); ++e) {
+        const auto& elem = mesh.get_element_data(e);
+        for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+            const double w = weights[q] * std::abs(elem.J_det_vol(q, 0));
+            for (int i = 0; i < static_cast<int>(phi.extent(1)); ++i) {
+                for (int v = 0; v < 6; ++v) {
+                    totals[v] += w * phi(q, i) * state[e](i, v);
+                }
+            }
+        }
+    }
+    return totals;
+}
+
+/** Volume-residual integrals (tested with 1) = source integrals, after prepare_residual. */
+std::array<double, 6> source_integrals(const std::shared_ptr<DGMesh>& mesh,
+                                       const SSTCoupledResidualOperator& op,
+                                       const std::vector<DView2>& state,
+                                       const std::vector<std::vector<double>>& a) {
+    op.prepare_residual(state, *mesh);
+    std::array<double, 6> out{};
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        const auto t = tested_with_one(
+            a[e], op.volume_residual(e, state[e], mesh->get_element_data(e), mesh->get_dg_space()));
+        for (int v = 0; v < 6; ++v) {
+            out[v] += t[v];
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST(SSTManufacturedSolutionTest, Gate5PeriodicNonConstantStateFaceFluxesCancelGlobally) {
+    for (const auto variable : {SSTOmegaVariable::RHO_LOG_OMEGA, SSTOmegaVariable::RHO_OMEGA}) {
+        auto mesh = periodic_distorted_mesh(4, 2);
+        ASSERT_TRUE(mesh->get_boundary_face_data().empty());
+        const auto state =
+            project_state(mesh, [variable](const Vec2& x) { return periodic_state(x, variable); });
+        auto op = make_periodic_operator(variable, 0.5);
+        DGResidualAssembler assembler(mesh, op);
+        const auto residual = assembler.assemble(state);
+        const auto a = unit_coefficients(*mesh);
+
+        std::array<double, 6> face_sum{}, face_scale{}, volume_sum{}, volume_scale{};
+        for (int e = 0; e < mesh->get_n_elements(); ++e) {
+            const DView2 volume =
+                op->volume_residual(e, state[e], mesh->get_element_data(e), mesh->get_dg_space());
+            const auto total = tested_with_one(a[e], residual[e]);
+            const auto vol = tested_with_one(a[e], volume);
+            for (int v = 0; v < 6; ++v) {
+                face_sum[v] += total[v] - vol[v];
+                face_scale[v] += std::abs(total[v] - vol[v]);
+                volume_sum[v] += vol[v];
+                volume_scale[v] += std::abs(volume(0, v)) + std::abs(volume(1, v));
+            }
+        }
+        for (int v = 0; v < 6; ++v) {
+            std::printf("periodic faces (%s) column %d: |sum| / sum|.| = %.2e (scale %.2e)\n",
+                        variable == SSTOmegaVariable::RHO_LOG_OMEGA ? "log" : "rho", v,
+                        std::abs(face_sum[v]) / face_scale[v], face_scale[v]);
+            EXPECT_GT(face_scale[v], 1.0e-4) << "column " << v << " has no face flux to cancel";
+            EXPECT_LT(std::abs(face_sum[v]), 1.0e-13 * face_scale[v])
+                << "column " << v << ": face contributions do not cancel";
+        }
+        for (int v = 0; v < 4; ++v) {
+            EXPECT_LT(std::abs(volume_sum[v]), 1.0e-13 * volume_scale[v]) << "column " << v;
+        }
+        // The turbulence columns do have sources (accounted for, not assumed zero).
+        EXPECT_GT(std::abs(volume_sum[4]), 1.0e-4);
+        EXPECT_GT(std::abs(volume_sum[5]), 1.0e-4);
+    }
+}
+
+TEST(SSTManufacturedSolutionTest, Gate5PeriodicSsprk3StepsConserveDomainTotals) {
+    for (const auto variable : {SSTOmegaVariable::RHO_LOG_OMEGA, SSTOmegaVariable::RHO_OMEGA}) {
+        auto mesh = periodic_distorted_mesh(4, 2);
+        auto state =
+            project_state(mesh, [variable](const Vec2& x) { return periodic_state(x, variable); });
+        auto op = make_periodic_operator(variable, 0.5);
+        SSTCoupledSolver solver(mesh, op);
+        const double dt = solver.max_stable_dt(state);
+        const auto a = unit_coefficients(*mesh);
+        const auto axpy = [](const std::vector<DView2>& x, double alpha,
+                             const std::vector<DView2>& y, double beta,
+                             const std::vector<DView2>& L, double c) {
+            std::vector<DView2> out;
+            for (std::size_t e = 0; e < x.size(); ++e) {
+                DView2 o("w7b_stage", x[e].extent(0), x[e].extent(1));
+                for (int i = 0; i < static_cast<int>(x[e].extent(0)); ++i) {
+                    for (int v = 0; v < 6; ++v) {
+                        o(i, v) = alpha * x[e](i, v) + beta * y[e](i, v) + c * L[e](i, v);
+                    }
+                }
+                out.push_back(o);
+            }
+            return out;
+        };
+        const auto initial = domain_totals(*mesh, state);
+        std::array<double, 6> predicted = initial;
+        for (int step = 0; step < 3; ++step) {
+            const auto S0 = source_integrals(mesh, *op, state, a);
+            const auto u1 = axpy(state, 1.0, state, 0.0, solver.compute_rhs(state), dt);
+            const auto S1 = source_integrals(mesh, *op, u1, a);
+            const auto u2 = axpy(state, 0.75, u1, 0.25, solver.compute_rhs(u1), 0.25 * dt);
+            const auto S2 = source_integrals(mesh, *op, u2, a);
+            state = axpy(state, 1.0 / 3.0, u2, 2.0 / 3.0, solver.compute_rhs(u2), 2.0 / 3.0 * dt);
+            for (int v = 0; v < 6; ++v) {
+                predicted[v] += dt * (S0[v] / 6.0 + S1[v] / 6.0 + 2.0 / 3.0 * S2[v]);
+            }
+        }
+        const auto final_totals = domain_totals(*mesh, state);
+        for (int v = 0; v < 6; ++v) {
+            const double scale = std::abs(initial[v]) + 1.0;
+            std::printf("SSPRK3 totals (%s) column %d: initial %.15e change %.3e "
+                        "|final - predicted| %.2e\n",
+                        variable == SSTOmegaVariable::RHO_LOG_OMEGA ? "log" : "rho", v, initial[v],
+                        final_totals[v] - initial[v], std::abs(final_totals[v] - predicted[v]));
+            EXPECT_LT(std::abs(final_totals[v] - predicted[v]), 1.0e-13 * scale)
+                << "column " << v << " total " << final_totals[v] << " predicted " << predicted[v]
+                << " initial " << initial[v];
+            if (v < 4) {
+                EXPECT_LT(std::abs(final_totals[v] - initial[v]), 1.0e-13 * scale);
+            } else {
+                EXPECT_GT(std::abs(final_totals[v] - initial[v]), 1.0e-8);
+            }
+        }
+    }
 }
 
 TEST(SSTManufacturedSolutionTest, Gate5MultiElementMuTToZeroRecoversLaminarMeanResidual) {
