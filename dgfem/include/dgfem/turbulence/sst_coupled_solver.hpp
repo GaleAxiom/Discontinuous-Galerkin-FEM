@@ -6,6 +6,7 @@
 #pragma once
 
 #include "dgfem/solver/dg_residual_assembler.hpp"
+#include "dgfem/solver/pseudo_transient_newton.hpp"
 #include "dgfem/time_integration/implicit_euler_newton_time_integrator.hpp"
 #include "dgfem/time_integration/time_integrator_base.hpp"
 #include "dgfem/turbulence/sst_admissibility.hpp"
@@ -46,6 +47,24 @@ public:
     advance_implicit(const State& state, const std::vector<double>& dt,
                      ImplicitEulerNewtonConfig config = ImplicitEulerNewtonConfig{}) const;
     [[nodiscard]] double max_admissible_step(const State& state, const State& delta) const;
+
+    /**
+     * Steady solve by pseudo-transient continuation (W5b, pseudo_transient_newton.hpp): local
+     * pseudo-time steps cfl * local_max_stable_dt(state, cfl = 1), coloured FD Jacobian of
+     * compute_rhs reused across CFL changes, KLU2 (or ILU(k)-GMRES) with a reused symbolic
+     * factorisation. Admissibility: rho > 0 and p > 0 with the fraction-to-boundary margin (D7:
+     * k <= 0 is never rejected). On the log-omega path the one-decade trust region
+     * |delta log omega| <= ln 10 is applied PER ELEMENT (PseudoTransientProblem::element_max_step:
+     * it cuts only the offending elements' pseudo-time steps) and, as the final safeguard, to the
+     * whole update. Step counts and closure activations go to step_control_stats().
+     */
+    [[nodiscard]] PseudoTransientResult
+    solve_steady(const State& initial, const PseudoTransientConfig& config = {}) const;
+    /** The PseudoTransientProblem solve_steady() uses (for custom drivers/tests). */
+    [[nodiscard]] PseudoTransientProblem make_pseudo_transient_problem() const;
+    /** Per-element max_newton_admissible_step (trust region included on the log path). */
+    [[nodiscard]] std::vector<double> element_newton_admissible_steps(const State& state,
+                                                                      const State& delta) const;
 
     /**
      * Per-element explicit stability rates (1/time) from

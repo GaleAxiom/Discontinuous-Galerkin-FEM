@@ -72,10 +72,13 @@ struct SolverParams {
     /// analytic velocity profile and the residual first grows while T develops).
     double residual_tol_rel;
     int save_every;
+    /// "ptc" (pseudo-transient Newton, default) or "explicit" (SSPRK3 local time stepping).
+    std::string method;
+    int ptc_max_steps;
 };
 
 /**
- * Steady solve with the normalised relative stop criterion (W5b: the
+ * Steady solve with the configured method and the normalised relative stop criterion (W5b: the
  * former raw absolute residual_tol = 1e-12 was unreachable -- the explicit residual only decays
  * with the slowest thermal mode, see steady_convergence_test.cpp). Returns the final flat state;
  * appends the per-iteration combined residual to residual_history when given.
@@ -86,6 +89,25 @@ DView2 solve_pipe(NavierStokesDGSolver& solver, const std::function<DynVec(const
     SteadyConvergenceCriterion criterion;
     criterion.relative_tol = solv.residual_tol_rel;
     criterion.reference_window = 0;
+    if (solv.method == "ptc") {
+        PseudoTransientConfig config;
+        config.criterion = criterion;
+        config.max_steps = solv.ptc_max_steps;
+        const PseudoTransientResult r = solver.solve_to_steady_state_ptc(ic, config);
+        std::cout << "PTC steady solve: " << r.stop_reason << ", " << r.steps << " pseudo-steps, "
+                  << r.jacobian_refreshes << " Jacobian refreshes, " << r.residual_evaluations
+                  << " residual evaluations, " << r.orders_dropped << " orders, " << r.wall_seconds
+                  << " s" << (r.converged ? "" : " -- NOT converged") << std::endl;
+        if (residual_history) {
+            for (const auto& row : r.history) {
+                residual_history->push_back(row.residual.total_l2);
+            }
+        }
+        return solver.flatten_state(r.state);
+    }
+    if (solv.method != "explicit") {
+        throw std::runtime_error("pipe_gt1_laminar_example: solver.method must be ptc|explicit");
+    }
     solver.set_steady_convergence_criterion(criterion);
     auto frames = solver.solve_to_steady_state(ic, solv.max_steps, /*residual_tol=*/0.0,
                                                solv.save_every, target_cfl);
@@ -190,6 +212,8 @@ int main(int argc, char** argv) {
         const int max_steps = cfg.require<int>("solver", "max_steps");
         const double residual_tol_rel = cfg.require<double>("solver", "residual_tol_rel");
         const int save_every = cfg.require<int>("solver", "save_every");
+        const std::string method = cfg.get<std::string>("solver", "method", "ptc");
+        const int ptc_max_steps = cfg.get<int>("solver", "ptc_max_steps", 200);
         const double target_cfl_opt = cfg.require<double>("solver", "target_cfl");
 
         const double gamma = cfg.require<double>("physics", "gamma");
@@ -206,7 +230,7 @@ int main(int argc, char** argv) {
         const double force_x = 12.0 * mu * u_bulk_target / (height * height);
 
         const PhysicsParams phys{gamma, height, mu, force_x, prandtl, penalty, wall_temperature};
-        const SolverParams solv{max_steps, residual_tol_rel, save_every};
+        const SolverParams solv{max_steps, residual_tol_rel, save_every, method, ptc_max_steps};
 
         if (study == "h_refinement") {
             std::cout << "=== Pipe GT1 laminar h-refinement study (order=1 fixed) ===\n";

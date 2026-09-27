@@ -9,6 +9,7 @@
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/reconstruction/reconstruction_technique_base.hpp"
 #include "dgfem/reconstruction/troubled_cell_indicator_base.hpp"
+#include "dgfem/solver/pseudo_transient_newton.hpp"
 #include "dgfem/solver/steady_convergence.hpp"
 #include "dgfem/time_integration/time_integrator_base.hpp"
 #include "dgfem/time_integration/timestep_controller_base.hpp"
@@ -411,6 +412,22 @@ protected:
     [[nodiscard]] std::pair<double, double>
     compute_density_range(const StateVector& u_coeffs) const;
 
+    /**
+     * @brief Steady solve by pseudo-transient continuation Newton (W5b, see
+     * pseudo_transient_newton.hpp): local pseudo-time steps CFL / rate_e from
+     * compute_local_stability_rates, the coloured FD Jacobian of the mass-inverted residual,
+     * KLU2 (or ILU(k)-GMRES) with a reused symbolic factorisation, compute_max_physical_step as
+     * the admissibility bound (rho, p > 0). The stop criterion is config.criterion (normalised
+     * per-equation residuals of M^{-1} R). Requires the limiter to be disabled (a limiter is a
+     * non-smooth projection, see ImplicitEulerNewtonTimeIntegrator's SCOPE note).
+     * steady_converged/reached_max_steps in step_control_stats() are set accordingly.
+     */
+    [[nodiscard]] PseudoTransientResult
+    solve_to_steady_state_ptc(std::function<DynVec(const Vec2&)> initial_condition,
+                              const PseudoTransientConfig& config);
+    /** Flat (n_elem x n_basis*n_vars) copy of a per-element state, the frame layout. */
+    [[nodiscard]] DView2 flatten_state(const StateVector& state) const;
+
     // Populates ResidualContext::max_physical_step (see that field's doc comment in
     // time_integrator_base.hpp): the largest alpha in [0,1] such that u + alpha*delta stays
     // physically realizable (rho >= tau*rho_base, p >= tau*p_base) for the supported
@@ -486,7 +503,9 @@ public:
     [[nodiscard]] std::vector<DView2> solve(std::function<DynVec(const Vec2&)> initial_condition,
                                             double T_final, double dt, int save_every = 1);
 
+    using CompressibleDGSolverBase::flatten_state;
     using CompressibleDGSolverBase::solve_to_steady_state;
+    using CompressibleDGSolverBase::solve_to_steady_state_ptc;
 };
 
 /**
@@ -512,7 +531,9 @@ public:
     [[nodiscard]] std::vector<DView2> solve(std::function<DynVec(const Vec2&)> initial_condition,
                                             double T_final, double dt, int save_every = 1);
 
+    using CompressibleDGSolverBase::flatten_state;
     using CompressibleDGSolverBase::solve_to_steady_state;
+    using CompressibleDGSolverBase::solve_to_steady_state_ptc;
 };
 
 }  // namespace dgfem

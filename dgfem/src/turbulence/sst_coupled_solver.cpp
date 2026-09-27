@@ -234,6 +234,59 @@ SSTCoupledSolver::State SSTCoupledSolver::advance_implicit(const State& state,
     throw std::runtime_error("SST coupled implicit step retry loop failed");
 }
 
+std::vector<double> SSTCoupledSolver::element_newton_admissible_steps(const State& state,
+                                                                      const State& delta) const {
+    validate_state(state, "state");
+    validate_state(delta, "delta");
+    SSTAdmissibilityOptions options;
+    options.gamma = residual_operator_->gamma();
+    options.omega_variable = residual_operator_->omega_variable();
+    options.omega_ref = residual_operator_->omega_ref();
+    if (options.omega_variable == SSTOmegaVariable::RHO_LOG_OMEGA) {
+        options.log_omega_step_limit = std::log(10.0);
+    }
+    std::vector<double> fractions(state.size(), 1.0);
+    const auto space = mesh_->get_dg_space();
+    for (size_t e = 0; e < state.size(); ++e) {
+        fractions[e] =
+            SSTAdmissibility::max_admissible_step({state[e]}, {delta[e]}, space, options);
+    }
+    return fractions;
+}
+
+PseudoTransientProblem SSTCoupledSolver::make_pseudo_transient_problem() const {
+    PseudoTransientProblem problem;
+    problem.rhs = [this](const State& current) { return compute_rhs(current); };
+    problem.stability_rates = [this](const State& current) {
+        return local_stability_rates(current);
+    };
+    problem.max_step = [this](const State& current, const State& delta) {
+        const double alpha = max_newton_admissible_step(current, delta);
+        stats_.record_step_fraction(alpha);
+        return alpha;
+    };
+    problem.element_max_step = [this](const State& current, const State& delta) {
+        return element_newton_admissible_steps(current, delta);
+    };
+    // Finite-difference probes only need rho > 0, p > 0 (no trust region for a 1e-8 probe).
+    problem.fd_feasibility = [this](const State& current, const State& delta) {
+        return max_admissible_step(current, delta);
+    };
+    problem.adjacency = element_adjacency_;
+    return problem;
+}
+
+PseudoTransientResult SSTCoupledSolver::solve_steady(const State& initial,
+                                                     const PseudoTransientConfig& config) const {
+    validate_state(initial, "initial state");
+    const PseudoTransientNewtonSolver solver(config);
+    PseudoTransientResult result = solver.solve(make_pseudo_transient_problem(), initial);
+    stats_.steps += result.steps;
+    stats_.rejected_steps += result.rejected_steps;
+    stats_.set_closure_counts(residual_operator_->model().activation_counts());
+    return result;
+}
+
 void SSTCoupledSolver::reset_step_control_stats() const {
     stats_ = SSTStepControlStats{};
     residual_operator_->model().reset_activation_counts();

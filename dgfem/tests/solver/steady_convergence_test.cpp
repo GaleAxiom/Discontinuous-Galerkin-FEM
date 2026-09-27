@@ -174,6 +174,50 @@ TEST(SteadyConvergenceSolverTest, PipePhysicsAbsoluteToleranceIsUnreachableButRe
     ASSERT_EQ(history.front().per_equation.size(), 4U);
 }
 
+TEST(SteadyConvergenceSolverTest, PipePhysicsPseudoTransientNewtonDropsTenOrders) {
+    PipeCase c = make_pipe_case(0.1);
+    NavierStokesDGSolver solver(c.mesh, c.weak_form);
+    solver.set_verbose(false);
+    PseudoTransientConfig config;
+    config.criterion.relative_tol = 1.0e-10;
+    config.criterion.reference_window = 0;
+    config.max_steps = 100;
+    config.verbose = std::getenv("DGFEM_W5B_OUT") != nullptr;
+    const PseudoTransientResult r = solver.solve_to_steady_state_ptc(c.ic, config);
+    ASSERT_TRUE(r.converged) << r.stop_reason;
+    EXPECT_TRUE(solver.step_control_stats().steady_converged);
+    EXPECT_GE(r.orders_dropped, 10.0);
+    EXPECT_LT(r.steps, 60);
+    EXPECT_EQ(r.symbolic_factorizations, 1);
+    // Cell-average velocity against the analytic Poiseuille profile (p = 1, 10 cells).
+    const DView2 flat = solver.flatten_state(r.state);
+    double max_rel = 0.0;
+    for (int e = 0; e < c.mesh->get_n_elements(); ++e) {
+        const DView2 vertices = c.mesh->get_element_vertices(e);
+        double y0 = 1e30;
+        double y1 = -1e30;
+        for (int k = 0; k < static_cast<int>(vertices.extent(0)); ++k) {
+            y0 = std::min(y0, vertices(k, 1));
+            y1 = std::max(y1, vertices(k, 1));
+        }
+        // Mean of f/(2 mu) y (H - y) over [y0, y1].
+        auto antiderivative = [&](double y) {
+            return c.force_x / (2.0 * c.mu) * (c.height * y * y / 2.0 - y * y * y / 3.0);
+        };
+        const double u_avg = (antiderivative(y1) - antiderivative(y0)) / (y1 - y0);
+        const double u_h = flat(e, 1) / flat(e, 0);
+        max_rel = std::max(max_rel, std::abs(u_h - u_avg) / u_avg);
+    }
+    EXPECT_LT(max_rel, 0.05);
+    if (const char* dir = std::getenv("DGFEM_W5B_OUT")) {
+        std::filesystem::create_directories(dir);
+        r.write_csv(std::string(dir) + "/pipe_physics_ptc_history.csv");
+        std::cout << "PIPE_PTC steps=" << r.steps << " orders=" << r.orders_dropped
+                  << " refreshes=" << r.jacobian_refreshes << " evals=" << r.residual_evaluations
+                  << " wall=" << r.wall_seconds << " max_rel_u=" << max_rel << std::endl;
+    }
+}
+
 // Experiment (not part of the suite): how far the explicit pipe-physics solve gets in a given
 // number of steps. DGFEM_W5B_STEPS / DGFEM_W5B_DX select the run.
 TEST(SteadyConvergenceSolverTest, DISABLED_PipePhysicsExplicitDecayExperiment) {

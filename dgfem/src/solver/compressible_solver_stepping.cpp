@@ -241,6 +241,46 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
     return saved_frames;
 }
 
+PseudoTransientResult CompressibleDGSolverBase::solve_to_steady_state_ptc(
+    std::function<DynVec(const Vec2&)> initial_condition, const PseudoTransientConfig& config) {
+    if (limiter_enabled_) {
+        throw std::invalid_argument(
+            "solve_to_steady_state_ptc: the slope limiter must be disabled for a Newton solve");
+    }
+    step_stats_ = StepControlStats{};
+    compute_mass_matrix_inverse_blocks();
+    const StateVector u0 = project_initial_condition(std::move(initial_condition));
+
+    PseudoTransientProblem problem;
+    problem.rhs = [this](const StateVector& u) { return apply_mass_inv(assemble_residual(u)); };
+    problem.stability_rates = [this](const StateVector& u) {
+        return compute_local_stability_rates(u);
+    };
+    problem.max_step = [this](const StateVector& u, const StateVector& delta) {
+        return compute_max_physical_step(u, delta);
+    };
+    problem.adjacency = build_element_adjacency_list();
+
+    const PseudoTransientNewtonSolver solver(config);
+    PseudoTransientResult result = solver.solve(problem, u0);
+    step_stats_.rejected_steps = result.rejected_steps;
+    step_stats_.steady_converged = result.converged;
+    step_stats_.reached_max_steps = result.stop_reason == "max_steps";
+    {
+        std::ostringstream msg;
+        msg << "PTC steady solve: " << result.stop_reason << " after " << result.steps
+            << " pseudo-steps, " << result.jacobian_refreshes << " Jacobian refreshes, "
+            << result.residual_evaluations << " residual evaluations, " << result.orders_dropped
+            << " orders, " << result.wall_seconds << " s";
+        log(Stage::TimeStep, msg.str());
+    }
+    return result;
+}
+
+DView2 CompressibleDGSolverBase::flatten_state(const StateVector& state) const {
+    return flatten_frames({state})[0];
+}
+
 std::vector<DView2>
 CompressibleDGSolverBase::run_time_integration(std::function<DynVec(const Vec2&)> initial_condition,
                                                double T_final, double dt, int save_every) {

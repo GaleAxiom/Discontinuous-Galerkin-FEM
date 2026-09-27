@@ -12,9 +12,9 @@
  *    iterations (default 1, i.e. the initial residual; reference_window = 0: over ALL records
  *    so far, i.e. the running peak -- for starts close to the steady state, whose residual first
  *    grows during the transient, e.g. the pipe example started from the analytic profile),
- *    floored at
- *    reference_floor_rel * max_w r_ref_w so that an equation whose initial residual is (nearly)
- *    zero -- e.g. rho v in a shear-free start -- does not make its ratio meaningless.
+ *    floored at reference_floor_rel * max_w r_ref_w (default 1e-3) so that an equation whose
+ *    initial residual is (nearly) zero -- e.g. rho v in a shear-free start -- does not make its
+ *    ratio meaningless or limited by round-off.
  *  - Normalised residual rhat_v = r_v / s_v with s_v = reference_scales[v] when the caller gives
  *    fixed (e.g. free-stream-based) scales, else s_v = r_ref_v.
  *  - Relative-drop test: max_v r_v / r_ref_v <= relative_tol (i.e. every equation has dropped by
@@ -46,8 +46,10 @@ struct SteadyConvergenceCriterion {
     /// The measured reference is the maximum over this many first records (>= 1), or over all
     /// records so far (running peak) when 0.
     int reference_window = 1;
-    /// Floor on every measured reference, relative to the largest one.
-    double reference_floor_rel = 1.0e-8;
+    /// Floor on every measured reference, relative to the largest one. An equation whose own
+    /// reference is far below the dominant one (e.g. rho v ~ 1e-6 x rho E) is judged against
+    /// this floor instead, so its relative drop is not limited by round-off of the others.
+    double reference_floor_rel = 1.0e-3;
 };
 
 struct SteadyResidualRecord {

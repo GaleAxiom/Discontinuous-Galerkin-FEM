@@ -1,4 +1,5 @@
 #include <cmath>
+#include <cstdlib>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
 #include <dgfem/turbulence/sst_coupled_solver.hpp>
@@ -210,4 +211,79 @@ TEST(SSTCoupledSolverTest, StepControlStatsCountStepsClosureAndStepFraction) {
     solver.reset_step_control_stats();
     EXPECT_EQ(solver.step_control_stats().steps, 0);
     EXPECT_EQ(solver.residual_operator()->model().activation_counts().evaluations, 0);
+}
+
+TEST(SSTCoupledSolverTest, PseudoTransientSteadySolveConvergesWithTheLocalLogOmegaTrustRegion) {
+    // W5b: 3 x 3 p = 1 box, far field (u = 0.3) with k/omega Dirichlet data, log-omega path. The
+    // start is the uniform far-field state with log omega raised by 5 (> ln 10) in the centre
+    // element, so the one-decade trust region is active there. The steady state balances
+    // inflow, diffusion and destruction.
+    try {
+        gmsh::clear();
+        gmsh::finalize();
+    } catch (...) {}
+    gmsh::initialize();
+    auto mesh = MeshCreator::create_rectangular_mesh(1.0 / 3.0, false, 0.0, 1.0, 0.0, 1.0);
+    mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 1), 6);
+    const Vec4 primitive{1.0, 0.3, 0.0, 1.0};
+    const auto bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, primitive);
+    for (const auto& [name, unused] : mesh->get_boundary_tags()) {
+        (void)unused;
+        mesh->set_boundary_condition_euler(name, bc);
+    }
+    SSTBoundaryProvider turbulence_boundaries = [](int, int) {
+        SSTTurbulenceBoundaryData data;
+        data.k_value = [](const Vec2&) { return 0.01; };
+        data.omega_value = [](const Vec2&) { return 2.0; };
+        return data;
+    };
+    auto op = std::make_shared<SSTCoupledResidualOperator>(
+        1.4, 1.0e-2, 0.72, 0.9, 5.0, [](const Vec2& x) { return 0.1 + x[1]; },
+        std::move(turbulence_boundaries), 1.0,
+        SSTCoupledResidualOperator::kDefaultWallDistanceFloor, SSTOmegaVariable::RHO_LOG_OMEGA);
+    SSTCoupledSolver solver(mesh, op);
+    const int n_basis = mesh->get_dg_space()->get_basis()->get_n_basis();
+    SSTCoupledSolver::State state;
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        DView2 c("sst_ptc_state", n_basis, SSTStateLayout::N_VARIABLES);
+        c(0, SSTStateLayout::DENSITY) = 1.0;
+        c(0, SSTStateLayout::MOMENTUM_X) = 0.3;
+        c(0, SSTStateLayout::MEAN_TOTAL_ENERGY) = 1.0 / 0.4 + 0.5 * 0.09;
+        c(0, SSTStateLayout::DENSITY_K) = 0.01;
+        c(0, SSTStateLayout::DENSITY_LOG_OMEGA) = std::log(2.0) + (e == 4 ? 5.0 : 0.0);
+        state.push_back(c);
+    }
+    PseudoTransientConfig config;
+    config.criterion.relative_tol = 1.0e-9;
+    config.max_steps = 100;
+    config.cfl_initial = 100.0;  // large first step: the trust region must act
+    config.verbose = std::getenv("DGFEM_W5B_VERBOSE") != nullptr;
+    solver.reset_step_control_stats();
+    const PseudoTransientResult r = solver.solve_steady(state, config);
+    ASSERT_TRUE(r.converged) << r.stop_reason;
+    EXPECT_GE(r.orders_dropped, 9.0);
+    EXPECT_EQ(r.symbolic_factorizations, 1);
+    int limited = 0;
+    for (const auto& row : r.history) {
+        limited += row.locally_limited_elements;
+    }
+    EXPECT_GT(limited, 0);
+    EXPECT_EQ(solver.step_control_stats().steps, r.steps);
+    SSTAdmissibilityOptions log_options;
+    log_options.omega_variable = SSTOmegaVariable::RHO_LOG_OMEGA;
+    EXPECT_TRUE(SSTAdmissibility::inspect(r.state, mesh->get_dg_space(), log_options).admissible);
+    // The steady state satisfies the discrete equations: rhs 9 orders below the start.
+    const auto rhs0 = solver.compute_rhs(state);
+    const auto rhs1 = solver.compute_rhs(r.state);
+    double n0 = 0.0;
+    double n1 = 0.0;
+    for (size_t e = 0; e < rhs0.size(); ++e) {
+        for (int i = 0; i < n_basis; ++i) {
+            for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+                n0 += rhs0[e](i, v) * rhs0[e](i, v);
+                n1 += rhs1[e](i, v) * rhs1[e](i, v);
+            }
+        }
+    }
+    EXPECT_LT(std::sqrt(n1), 1.0e-8 * std::sqrt(n0));
 }
