@@ -670,6 +670,27 @@ int main(int argc, char** argv) {
             ptc.max_residual_growth =
                 config.get<double>("solver", "ptc_max_residual_growth", ptc.max_residual_growth);
             ptc.verbose = config.get<bool>("solver", "ptc_verbose", true);
+            {
+                // ptc_linear_solver: klu (default) | gmres_ilu | jfnk (W26).
+                const std::string linear =
+                    config.get<std::string>("solver", "ptc_linear_solver", "klu");
+                if (linear == "klu") {
+                    ptc.linear_solver = PTCLinearSolver::KLU2;
+                } else if (linear == "gmres_ilu") {
+                    ptc.linear_solver = PTCLinearSolver::GMRES_ILU;
+                } else if (linear == "jfnk") {
+                    ptc.linear_solver = PTCLinearSolver::JFNK;
+                } else {
+                    throw std::invalid_argument("solver.ptc_linear_solver: klu|gmres_ilu|jfnk");
+                }
+                ptc.jfnk_precond_age =
+                    config.get<int>("solver", "ptc_jfnk_precond_age", ptc.jfnk_precond_age);
+                ptc.jfnk_tol = config.get<double>("solver", "ptc_jfnk_tol", ptc.jfnk_tol);
+                ptc.jfnk_max_iters =
+                    config.get<int>("solver", "ptc_jfnk_max_iters", ptc.jfnk_max_iters);
+                ptc.jfnk_refresh_iters =
+                    config.get<int>("solver", "ptc_jfnk_refresh_iters", ptc.jfnk_refresh_iters);
+            }
             if (!restart_in.empty() && std::filesystem::exists(restart_in + ".ptc")) {
                 const sst_io::PTCContinuation previous =
                     sst_io::read_continuation(restart_in + ".ptc");

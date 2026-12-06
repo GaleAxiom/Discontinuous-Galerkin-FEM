@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -33,6 +34,41 @@ namespace dgfem {
 using namespace newton_detail;
 
 namespace {
+
+/** y = alpha f(x) + beta y, column by column, for a flat-vector map f (JFNK operators). */
+class FlatFunctionOperator : public TpetraOperator {
+public:
+    using Function = std::function<void(const std::vector<double>&, std::vector<double>&)>;
+    FlatFunctionOperator(Teuchos::RCP<const TpetraMap> map, Function f)
+        : map_(std::move(map)), f_(std::move(f)) {}
+    [[nodiscard]] Teuchos::RCP<const TpetraMap> getDomainMap() const override { return map_; }
+    [[nodiscard]] Teuchos::RCP<const TpetraMap> getRangeMap() const override { return map_; }
+    void apply(const TpetraMultiVector& X, TpetraMultiVector& Y,
+               Teuchos::ETransp /*mode*/ = Teuchos::NO_TRANS,
+               TpetraScalar alpha = Teuchos::ScalarTraits<TpetraScalar>::one(),
+               TpetraScalar beta = Teuchos::ScalarTraits<TpetraScalar>::zero()) const override {
+        const size_t n = X.getLocalLength();
+        std::vector<double> x(n);
+        std::vector<double> y(n);
+        for (size_t col = 0; col < X.getNumVectors(); ++col) {
+            {
+                auto xv = X.getLocalViewHost(Tpetra::Access::ReadOnly);
+                for (size_t i = 0; i < n; ++i) {
+                    x[i] = xv(i, col);
+                }
+            }
+            f_(x, y);
+            auto yv = Y.getLocalViewHost(Tpetra::Access::ReadWrite);
+            for (size_t i = 0; i < n; ++i) {
+                yv(i, col) = alpha * y[i] + (beta == 0.0 ? 0.0 : beta * yv(i, col));
+            }
+        }
+    }
+
+private:
+    Teuchos::RCP<const TpetraMap> map_;
+    Function f_;
+};
 
 /**
  * Persistent linear solver for (diag(shift) - J) x = b on a fixed ElementBlockJacobian pattern:
@@ -57,7 +93,7 @@ public:
             jacobian.fill_shifted_negative(*matrix_, shift);
         }
         DGFEM_SCOPED_TIMER("ptc_factorization");
-        if (config_.linear_solver == PTCLinearSolver::KLU2) {
+        if (config_.linear_solver != PTCLinearSolver::GMRES_ILU) {
             if (klu_.is_null()) {
                 klu_ = Amesos2::create<TpetraCrsMatrix, TpetraMultiVector>("klu2", matrix_, sol_,
                                                                            rhs_);
@@ -92,7 +128,7 @@ public:
         }
         sol_->putScalar(0.0);
         int iterations = 0;
-        if (config_.linear_solver == PTCLinearSolver::KLU2) {
+        if (config_.linear_solver != PTCLinearSolver::GMRES_ILU) {
             klu_->solve();
         } else {
             using LinearProblem =
@@ -129,6 +165,75 @@ public:
         return iterations;
     }
 
+    /**
+     * JFNK: x ~ A^{-1} b by GMRES on the matrix-free operator `matvec` (y = A v), right-
+     * preconditioned by the last KLU2 factorisation (lagged). Returns the iteration count.
+     */
+    int solve_jfnk(const std::vector<double>& b, std::vector<double>& x,
+                   const FlatFunctionOperator::Function& matvec) {
+        DGFEM_SCOPED_TIMER("ptc_jfnk_solve");
+        const size_t n = b.size();
+        {
+            auto view = rhs_->getLocalViewHost(Tpetra::Access::OverwriteAll);
+            for (size_t i = 0; i < n; ++i) {
+                view(i, 0) = b[i];
+            }
+        }
+        sol_->putScalar(0.0);
+        if (prec_rhs_.is_null()) {
+            prec_rhs_ = Teuchos::rcp(new TpetraMultiVector(map_, 1));
+            prec_sol_ = Teuchos::rcp(new TpetraMultiVector(map_, 1));
+        }
+        auto prec = Teuchos::rcp(new FlatFunctionOperator(
+            map_, [this](const std::vector<double>& in, std::vector<double>& out) {
+                DGFEM_SCOPED_TIMER("ptc_jfnk_precond");
+                {
+                    auto view = prec_rhs_->getLocalViewHost(Tpetra::Access::OverwriteAll);
+                    for (size_t i = 0; i < in.size(); ++i) {
+                        view(i, 0) = in[i];
+                    }
+                }
+                klu_->solve(prec_sol_.get(), prec_rhs_.get());
+                auto view = prec_sol_->getLocalViewHost(Tpetra::Access::ReadOnly);
+                out.resize(in.size());
+                for (size_t i = 0; i < in.size(); ++i) {
+                    out[i] = view(i, 0);
+                }
+            }));
+        auto op = Teuchos::rcp(new FlatFunctionOperator(map_, matvec));
+        using LinearProblem = Belos::LinearProblem<TpetraScalar, TpetraMultiVector, TpetraOperator>;
+        using SolverManager =
+            Belos::PseudoBlockGmresSolMgr<TpetraScalar, TpetraMultiVector, TpetraOperator>;
+        auto problem = Teuchos::rcp(
+            new LinearProblem(Teuchos::rcp_implicit_cast<const TpetraOperator>(op), sol_, rhs_));
+        problem->setRightPrec(Teuchos::rcp_implicit_cast<const TpetraOperator>(prec));
+        if (!problem->setProblem()) {
+            throw std::runtime_error("PTC: Belos setProblem failed");
+        }
+        auto params = Teuchos::rcp(new Teuchos::ParameterList());
+        params->set("Maximum Iterations", config_.jfnk_max_iters);
+        params->set("Num Blocks", config_.jfnk_max_iters);
+        params->set("Convergence Tolerance", config_.jfnk_tol);
+        SolverManager manager(problem, params);
+        const Belos::ReturnType status = manager.solve();
+        const int iterations = manager.getNumIters();
+        last_achieved_ = manager.achievedTol();
+        if (status != Belos::Converged && !(manager.achievedTol() < 0.5)) {
+            throw std::runtime_error("PTC: JFNK GMRES did not converge (achieved " +
+                                     std::to_string(manager.achievedTol()) + ")");
+        }
+        x.resize(n);
+        auto view = sol_->getLocalViewHost(Tpetra::Access::ReadOnly);
+        for (size_t i = 0; i < n; ++i) {
+            x[i] = view(i, 0);
+            if (!std::isfinite(x[i])) {
+                throw std::runtime_error("PTC: non-finite linear solution");
+            }
+        }
+        return iterations;
+    }
+
+    [[nodiscard]] double last_achieved_tol() const noexcept { return last_achieved_; }
     [[nodiscard]] int numeric_factorizations() const noexcept { return numeric_; }
     [[nodiscard]] int symbolic_factorizations() const noexcept { return symbolic_; }
 
@@ -140,6 +245,9 @@ private:
     Teuchos::RCP<TpetraMultiVector> sol_;
     Teuchos::RCP<Amesos2::Solver<TpetraCrsMatrix, TpetraMultiVector>> klu_;
     Teuchos::RCP<Ifpack2::RILUK<TpetraRowMatrix>> ilu_;
+    Teuchos::RCP<TpetraMultiVector> prec_rhs_;
+    Teuchos::RCP<TpetraMultiVector> prec_sol_;
+    double last_achieved_ = 0.0;
     int numeric_ = 0;
     int symbolic_ = 0;
 };
@@ -156,7 +264,8 @@ PseudoTransientNewtonSolver::PseudoTransientNewtonSolver(PseudoTransientConfig c
         !(config_.cfl_max >= config_.cfl_min) || !(config_.cfl_growth_max >= 1.0) ||
         !(config_.cfl_cut_on_reject > 0.0 && config_.cfl_cut_on_reject < 1.0) ||
         config_.newton_iters_per_step < 1 || config_.jacobian_max_age < 1 ||
-        config_.max_steps < 0) {
+        config_.jfnk_precond_age < 1 || config_.jfnk_max_iters < 1 ||
+        !(config_.jfnk_tol > 0.0 && config_.jfnk_tol < 1.0) || config_.max_steps < 0) {
         throw std::invalid_argument("PseudoTransientConfig: invalid parameters");
     }
     if (!(config_.cfl_min_growth >= 1.0 && config_.cfl_min_growth <= config_.cfl_growth_max)) {
@@ -290,6 +399,39 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
     }
     std::vector<double> shift(n_dofs, 0.0);
     std::vector<double> delta;
+    const bool jfnk = config_.linear_solver == PTCLinearSolver::JFNK;
+    bool need_factor = true;  // JFNK: the lagged preconditioner must be refactored
+    // JFNK matrix-free operator y = diag(shift) v - [L(u + eps v) - L(u)] / eps at the current
+    // (u, F = L(u)); eps = sqrt(eps_mach) (1 + ||u||) / ||v||, shrunk until u + eps v is an
+    // admissible FD probe (fd_feasibility).
+    std::vector<double> jfnk_probe(n_dofs);
+    const FlatFunctionOperator::Function jfnk_matvec = [&](const std::vector<double>& v,
+                                                           std::vector<double>& y) {
+        y.assign(v.size(), 0.0);
+        const double v_norm = l2_norm(v);
+        if (!(v_norm > 0.0)) {
+            return;
+        }
+        double eps =
+            std::sqrt(std::numeric_limits<double>::epsilon()) * (1.0 + l2_norm(u)) / v_norm;
+        if (feasibility) {
+            for (int j = 0; j < n_dofs; ++j) {
+                jfnk_probe[j] = eps * v[j];
+            }
+            const StateVector probe_view = unflatten(jfnk_probe, n_elem, n_basis, n_vars);
+            const double a = std::clamp(feasibility(u_state, probe_view), 0.0, 1.0);
+            if (a < 1.0) {
+                eps *= std::max(0.5 * a, 1.0e-3);
+            }
+        }
+        for (int j = 0; j < n_dofs; ++j) {
+            jfnk_probe[j] = u[j] + eps * v[j];
+        }
+        const std::vector<double> F_pert = eval_rhs(jfnk_probe);
+        for (int j = 0; j < n_dofs; ++j) {
+            y[j] = shift[j] * v[j] - (F_pert[j] - F[j]) / eps;
+        }
+    };
 
     auto refresh_jacobian = [&]() {
         DGFEM_SCOPED_TIMER("ptc_jacobian");
@@ -303,6 +445,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
             linear = std::make_unique<ShiftedJacobianLinearSolver>(jacobian, config_);
         }
         jacobian_valid = true;
+        need_factor = true;
         jacobian_age = 0;
         force_refresh = false;
         ++result.jacobian_refreshes;
@@ -326,7 +469,8 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
             throw std::runtime_error("PTC: stability_rates size mismatch");
         }
         bool refreshed_this_step = false;
-        if (!jacobian_valid || force_refresh || jacobian_age >= config_.jacobian_max_age) {
+        const int max_age = jfnk ? config_.jfnk_precond_age : config_.jacobian_max_age;
+        if (!jacobian_valid || force_refresh || jacobian_age >= max_age) {
             refresh_jacobian();
             refreshed_this_step = true;
         }
@@ -369,8 +513,16 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                             shift[static_cast<size_t>(e) * n_local + k] = s;
                         }
                     }
-                    linear->refactor(jacobian, shift);
-                    linear_iters += linear->solve(F, delta);
+                    if (!jfnk) {
+                        linear->refactor(jacobian, shift);
+                        linear_iters += linear->solve(F, delta);
+                    } else {
+                        if (need_factor) {
+                            linear->refactor(jacobian, shift);
+                            need_factor = false;
+                        }
+                        linear_iters += linear->solve_jfnk(F, delta, jfnk_matvec);
+                    }
                     if (!problem.element_max_step || attempt >= config_.local_trust_attempts) {
                         break;
                     }
@@ -410,7 +562,8 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                         if (l2_norm(G) <= config_.inner_newton_tol_rel * l2_norm(F)) {
                             break;
                         }
-                        linear_iters += linear->solve(minus_G, delta);
+                        linear_iters += jfnk ? linear->solve_jfnk(minus_G, delta, jfnk_matvec)
+                                             : linear->solve(minus_G, delta);
                     }
                     const StateVector base_view = unflatten(u_k, n_elem, n_basis, n_vars);
                     const StateVector delta_view = unflatten(delta, n_elem, n_basis, n_vars);
@@ -456,6 +609,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                               << std::endl;
                 }
                 cfl = std::max(cfl * config_.cfl_cut_on_reject, config_.cfl_min);
+                need_factor = true;  // JFNK: refactor the preconditioner at the new shift
                 if (jacobian_age > 0) {
                     refresh_jacobian();
                     refreshed_this_step = true;
@@ -481,7 +635,12 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
 
         const double rhat_new = rec->scaled_l2;
         const double ratio = rhat_new / rhat_old;
-        if (stale && ratio > config_.jacobian_refresh_ratio) {
+        if (!jfnk && stale && ratio > config_.jacobian_refresh_ratio) {
+            force_refresh = true;
+        }
+        // JFNK: the Newton direction does not depend on the lagged preconditioner, only the
+        // GMRES iteration count does -- refresh when it degrades.
+        if (jfnk && linear_iters > config_.jfnk_refresh_iters) {
             force_refresh = true;
         }
         const double growth = pseudo_transient_cfl_growth(config_, ratio, alpha, local_limited);
@@ -510,8 +669,9 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
             std::cout << std::scientific << std::setprecision(3) << "PTC " << step
                       << " cfl=" << cfl_used << " rel=" << rec->max_relative << " rms=" << rhat_new
                       << " alpha=" << alpha << " rej=" << rejections << " loc=" << local_limited
-                      << " jac=" << refreshed_this_step << " evals=" << result.residual_evaluations
-                      << " t=" << row.wall_seconds << std::endl;
+                      << " jac=" << refreshed_this_step << " lin=" << linear_iters
+                      << " evals=" << result.residual_evaluations << " t=" << row.wall_seconds
+                      << std::endl;
         }
         if (problem.on_accepted_step) {
             problem.on_accepted_step(step, u_state);

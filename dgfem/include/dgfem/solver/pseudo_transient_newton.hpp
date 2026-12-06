@@ -81,6 +81,12 @@ namespace dgfem {
 enum class PTCLinearSolver {
     KLU2,       ///< Amesos2 KLU2 direct solve (required path)
     GMRES_ILU,  ///< Belos GMRES, right-preconditioned by Ifpack2 RILUK (ILU(k))
+    /// W26: Jacobian-free Newton-Krylov. Belos GMRES on the matrix-free operator
+    /// (diag(1/dt) - J) v ~ v/dt - [L(u + eps v) - L(u)]/eps (one residual evaluation per
+    /// Krylov iteration, eps = sqrt(eps_mach) (1 + ||u||) / ||v||, shrunk to stay feasible),
+    /// right-preconditioned by the KLU2 factorisation of diag(1/dt) - J_FD with the coloured-FD
+    /// Jacobian J_FD and its factorisation LAGGED (rebuilt every jfnk_precond_age steps).
+    JFNK,
 };
 
 struct PseudoTransientConfig {
@@ -144,6 +150,13 @@ struct PseudoTransientConfig {
     double gmres_tol = 1.0e-10;
     int gmres_max_iters = 400;
     int gmres_restart = 100;
+    /// JFNK (linear_solver = JFNK): rebuild the coloured-FD preconditioner Jacobian (and its
+    /// KLU2 factorisation, which then also keeps the shift of that step) every this many
+    /// accepted steps, after a rejection, or when GMRES needed more than jfnk_refresh_iters.
+    int jfnk_precond_age = 5;
+    double jfnk_tol = 1.0e-2;  ///< GMRES relative tolerance (inexact Newton)
+    int jfnk_max_iters = 60;
+    int jfnk_refresh_iters = 25;
     /// Default: every equation's normalised residual 10 orders below its initial value.
     SteadyConvergenceCriterion criterion = [] {
         SteadyConvergenceCriterion c;
