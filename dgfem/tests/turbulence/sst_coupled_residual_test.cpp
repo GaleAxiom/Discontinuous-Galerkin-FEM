@@ -1038,3 +1038,133 @@ TEST(SSTCoupledResidualTest, ChannelPointDataShearIncludesTheLaminarCrossDerivat
     EXPECT_DOUBLE_EQ(point.du_dy, 0.3);
     EXPECT_NEAR(point.total_shear_xy, (1.0e-3 + point.turbulent_viscosity) * (0.3 + 0.2), 1e-15);
 }
+
+// W29: sensor-based k-equation artificial viscosity.
+namespace {
+
+DView2 oscillating_k_state(const std::shared_ptr<DGMesh>& mesh) {
+    DView2 state = constant_state(mesh, 1.0, 0.04, 2.0);
+    state(1, SSTStateLayout::DENSITY_K) = 0.035;  // strong degree-p mode of k in every element
+    return state;
+}
+
+struct AllResiduals {
+    DView2 volume;
+    DView2 interior_L;
+    DView2 interior_R;
+    DView2 boundary;
+};
+
+AllResiduals all_residuals(const SSTCoupledResidualOperator& op,
+                           const std::shared_ptr<DGMesh>& mesh, const DView2& state) {
+    const auto space = mesh->get_dg_space();
+    prepare_uniform(op, mesh, state);
+    AllResiduals r;
+    r.volume = op.volume_residual(0, state, mesh->get_element_data(0), space);
+    const auto& face = mesh->get_interior_faces().front();
+    auto interior = op.interior_face_residual(face.elem_L, face.elem_R, state, state,
+                                              mesh->get_element_face_data(face.elem_L, face.face_L),
+                                              mesh->get_element_face_data(face.elem_R, face.face_R),
+                                              space, face.permutation);
+    r.interior_L = std::get<0>(interior);
+    r.interior_R = std::get<1>(interior);
+    const auto [elem_id, face_id] = mesh->get_boundary_faces().front();
+    r.boundary = op.boundary_face_residual(
+        elem_id, face_id, state, mesh->get_element_face_data(elem_id, face_id),
+        mesh->get_boundary_condition_euler(elem_id, face_id), space);
+    return r;
+}
+
+}  // namespace
+
+TEST(SSTCoupledResidualTest, KArtificialViscosityDisabledIsBitIdentical) {
+    auto mesh = make_mesh(0.5);
+    set_far_field_boundaries(mesh);
+    const DView2 state = oscillating_k_state(mesh);
+    auto plain = make_operator();
+    auto off = make_operator();
+    off->set_k_artificial_viscosity(false, 3.0, 0.5, 0.1);
+    const AllResiduals a = all_residuals(*plain, mesh, state);
+    const AllResiduals b = all_residuals(*off, mesh, state);
+    EXPECT_TRUE(off->k_av_epsilon().empty());
+    for (const auto& [x, y] :
+         {std::pair{a.volume, b.volume}, std::pair{a.interior_L, b.interior_L},
+          std::pair{a.interior_R, b.interior_R}, std::pair{a.boundary, b.boundary}}) {
+        for (int i = 0; i < static_cast<int>(x.extent(0)); ++i) {
+            for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+                EXPECT_EQ(x(i, v), y(i, v)) << i << ' ' << v;
+            }
+        }
+    }
+    DGResidualAssembler assembler_plain(mesh, plain);
+    DGResidualAssembler assembler_off(mesh, off);
+    const std::vector<DView2> states(mesh->get_n_elements(), state);
+    const auto ra = assembler_plain.assemble(states);
+    const auto rb = assembler_off.assemble(states);
+    for (std::size_t e = 0; e < ra.size(); ++e) {
+        for (int i = 0; i < static_cast<int>(ra[e].extent(0)); ++i) {
+            for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+                EXPECT_EQ(ra[e](i, v), rb[e](i, v));
+            }
+        }
+    }
+}
+
+TEST(SSTCoupledResidualTest, KArtificialViscositySensorIsOffForKInTheLowerDegreeSpace) {
+    // p = 1: P_{p-1} = constants, so a constant k must give eps = 0 on every element.
+    auto mesh = make_mesh(0.5);
+    set_far_field_boundaries(mesh);
+    auto op = make_operator();
+    op->set_k_artificial_viscosity(true, 1.0, 1.0, 1.0e-6);
+    prepare_uniform(*op, mesh, constant_state(mesh));
+    ASSERT_EQ(static_cast<int>(op->k_av_epsilon().size()), mesh->get_n_elements());
+    for (double eps : op->k_av_epsilon()) {
+        EXPECT_EQ(eps, 0.0);
+    }
+    EXPECT_EQ(op->k_av_stats().active_elements, 0);
+    EXPECT_LT(op->k_av_stats().max_sensor, -10.0);
+}
+
+TEST(SSTCoupledResidualTest, KArtificialViscosityIsActiveForAnOscillatingK) {
+    auto mesh = make_mesh(0.5);
+    set_far_field_boundaries(mesh);
+    auto op = make_operator();
+    op->set_k_artificial_viscosity(true, 1.0, 4.0, 1.0e-6);
+    prepare_uniform(*op, mesh, oscillating_k_state(mesh));
+    ASSERT_EQ(static_cast<int>(op->k_av_epsilon().size()), mesh->get_n_elements());
+    for (double eps : op->k_av_epsilon()) {
+        EXPECT_GT(eps, 0.0);
+    }
+    EXPECT_EQ(op->k_av_stats().active_elements, mesh->get_n_elements());
+    EXPECT_GT(op->k_av_stats().max_rho_epsilon_over_mu, 0.0);
+    EXPECT_DOUBLE_EQ(SSTCoupledResidualOperator::k_av_ramp(-2.0, 0.0, 1.0), 0.0);
+    EXPECT_DOUBLE_EQ(SSTCoupledResidualOperator::k_av_ramp(2.0, 0.0, 1.0), 1.0);
+    EXPECT_NEAR(SSTCoupledResidualOperator::k_av_ramp(0.0, 0.0, 1.0), 0.5, 1e-15);
+}
+
+TEST(SSTCoupledResidualTest, KArtificialViscosityChangesOnlyTheKColumn) {
+    auto mesh = make_mesh(0.5);
+    set_far_field_boundaries(mesh);
+    const DView2 state = oscillating_k_state(mesh);
+    auto plain = make_operator();
+    auto av = make_operator();
+    av->set_k_artificial_viscosity(true, 1.0, 4.0, 1.0e-6);
+    const AllResiduals a = all_residuals(*plain, mesh, state);
+    const AllResiduals b = all_residuals(*av, mesh, state);
+    ASSERT_GT(av->k_av_stats().active_elements, 0);
+    double max_k_change = 0.0;
+    for (const auto& [x, y] :
+         {std::pair{a.volume, b.volume}, std::pair{a.interior_L, b.interior_L},
+          std::pair{a.interior_R, b.interior_R}, std::pair{a.boundary, b.boundary}}) {
+        for (int i = 0; i < static_cast<int>(x.extent(0)); ++i) {
+            for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+                if (v == SSTStateLayout::DENSITY_K) {
+                    max_k_change = std::max(max_k_change, std::abs(x(i, v) - y(i, v)));
+                } else {
+                    EXPECT_EQ(x(i, v), y(i, v)) << i << ' ' << v;
+                }
+            }
+        }
+    }
+    EXPECT_GT(max_k_change, 0.0);
+}
