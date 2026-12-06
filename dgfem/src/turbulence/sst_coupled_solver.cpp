@@ -97,6 +97,34 @@ double SSTCoupledSolver::max_admissible_step(const State& state, const State& de
     return SSTAdmissibility::max_admissible_step(state, delta, mesh_->get_dg_space(), options);
 }
 
+double SSTCoupledSolver::fd_admissible_step(const State& state, const State& delta) const {
+    validate_state(state, "state");
+    validate_state(delta, "delta");
+    SSTAdmissibilityOptions options;
+    options.gamma = residual_operator_->gamma();
+    options.omega_variable = residual_operator_->omega_variable();
+    options.omega_ref = residual_operator_->omega_ref();
+    const auto space = mesh_->get_dg_space();
+    double alpha = 1.0;
+    for (size_t e = 0; e < delta.size(); ++e) {
+        const DView2& d = delta[e];
+        bool nonzero = false;
+        for (size_t i = 0; i < d.extent(0) && !nonzero; ++i) {
+            for (size_t v = 0; v < d.extent(1); ++v) {
+                if (d(i, v) != 0.0) {
+                    nonzero = true;
+                    break;
+                }
+            }
+        }
+        if (nonzero) {
+            alpha = std::min(
+                alpha, SSTAdmissibility::max_admissible_step({state[e]}, {d}, space, options));
+        }
+    }
+    return alpha;
+}
+
 double SSTCoupledSolver::max_newton_admissible_step(const State& state, const State& delta) const {
     validate_state(state, "state");
     validate_state(delta, "delta");
@@ -273,7 +301,7 @@ PseudoTransientProblem SSTCoupledSolver::make_pseudo_transient_problem() const {
     };
     // Finite-difference probes only need rho > 0, p > 0 (no trust region for a 1e-8 probe).
     problem.fd_feasibility = [this](const State& current, const State& delta) {
-        return max_admissible_step(current, delta);
+        return fd_admissible_step(current, delta);
     };
     problem.adjacency = element_adjacency_;
     // Physical L2 residual norms; conserved-variable scales with shared momentum scale and, on
