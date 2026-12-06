@@ -159,6 +159,8 @@ Last updated: 2026-12-06 ~14:50, `SA` @ `6a8b4f9` (W28 chain merged: flat plate,
 
 - 2026-12-06 **Strict families p=1 with the fixed Jacobian.** SA-neg: L0/L1/L2 converged in 91/35/77 steps; cf(0.97) 2.612/2.654/2.683e-3 (−3.5/−1.9/−0.8% vs TMR SA); C_D 2.749/2.790/2.823e-3 (−3.9/−2.4/−1.3%); observed cf order 1.5 → 2.0. **SST:** L0 converged (275 steps); L1 and L2 FAIL (chaotic ln ω residual, rejection lockout). The fixed Jacobian does not rescue SST p=1 on finer meshes, and SA converges on the same meshes, so the cause is in the SST closure, not the shared discretisation. Next: SA p-sequence on L0 (p=2, 3).
 
+- 2026-12-06 **SA-neg p=2 investigation (L0 and LE-clustered 1300 el):** reaches cf −0.3% (L0, step 30) then the residual grows smoothly (U shape, minimum ~step 15, CFL ~1e4), concentrated in the 1–5 cells just upstream of the leading edge (the symmetry→wall singularity). Ruled out, each by a direct test: LE mesh clustering (first dx 6e-3 → 2.7e-4: p=1 converged in 67 steps, p=2 same U), over-integration p+2 (same U), Jacobian (jacobian_check at the p=2 state: consistent, smooth), linear solve (JFNK tol 1e-4 / 300 its: same growth; KLU too slow at p=2, ~250 s/step). Conclusion: the p=2 discretisation has a growing mode at the LE singularity → W32f smooth Persson–Peraire sensor AV (differentiable C¹ ramp) in the SA residual, agent in progress.
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
