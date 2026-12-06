@@ -36,3 +36,5 @@ config:
     newton_tol_rel: 0.00001
   output:
     dir: output/verification/sst_channel
+  initial:
+    perturbation: 0.0
