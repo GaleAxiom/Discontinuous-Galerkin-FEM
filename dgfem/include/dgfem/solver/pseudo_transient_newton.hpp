@@ -79,8 +79,9 @@
 namespace dgfem {
 
 enum class PTCLinearSolver {
-    KLU2,       ///< Amesos2 KLU2 direct solve (required path)
-    GMRES_ILU,  ///< Belos GMRES, right-preconditioned by Ifpack2 RILUK (ILU(k))
+    KLU2,             ///< Amesos2 KLU2 direct solve (required path)
+    GMRES_ILU,        ///< Belos GMRES, right-preconditioned by Ifpack2 RILUK (ILU(k))
+    GMRES_BLOCK_ILU,  ///< Belos GMRES, right-preconditioned by element-block ILU(0) (dense blocks)
 };
 
 struct PseudoTransientConfig {
