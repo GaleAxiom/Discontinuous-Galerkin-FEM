@@ -251,6 +251,81 @@ TEST(PseudoTransientNewtonTest, MdfOrderedBlockIluIsExactOnAShuffledStronglyCoup
     EXPECT_EQ(mdf_once.linear_iterations, mdf.linear_iterations);
 }
 
+TEST(PseudoTransientNewtonTest, TwoLevelCoarseCorrectionMatchesKluWithFewerIterations) {
+    // Periodic ring, Q1-like element with 4 modes x 2 variables. The constant mode (m = 0) is
+    // strongly coupled between neighbours (c0 >> a), the higher modes weakly; natural block
+    // ILU(0) on a ring discards the wrap-around fill. The coarse correction on mode 0 (level 0)
+    // resolves the stiff mean coupling exactly; level 1 ({0, 1, p+1, p+2} = all 4 modes at
+    // p = 1) makes A0 = A, so every GMRES solve converges in one iteration.
+    const int n_elem = 16;
+    const int n_basis = 4;
+    const int n_vars = 2;
+    const double a = 1.0;
+    const double b = 0.3;
+    const std::vector<double> cm = {1.0e3, 2.0, 1.0, 0.5};
+    auto state = [&](const std::function<double(int, int, int)>& f) {
+        State s(n_elem);
+        for (int e = 0; e < n_elem; ++e) {
+            s[e] = DView2("ptc_state", n_basis, n_vars);
+            for (int m = 0; m < n_basis; ++m) {
+                for (int v = 0; v < n_vars; ++v) {
+                    s[e](m, v) = f(e, m, v);
+                }
+            }
+        }
+        return s;
+    };
+    PseudoTransientProblem problem;
+    problem.rhs = [&, state](const State& u) {
+        State out = state([](int, int, int) { return 0.0; });
+        for (int e = 0; e < n_elem; ++e) {
+            const int l = (e + n_elem - 1) % n_elem;
+            const int r = (e + 1) % n_elem;
+            for (int m = 0; m < n_basis; ++m) {
+                for (int v = 0; v < n_vars; ++v) {
+                    out[e](m, v) = -a * (u[e](m, v) - 1.0) +
+                                   b * (u[e]((m + 1) % n_basis, (v + 1) % n_vars) - 1.0) +
+                                   cm[m] * (u[l](m, v) + u[r](m, v) - 2.0 * u[e](m, v));
+                }
+            }
+        }
+        return out;
+    };
+    problem.stability_rates = [n_elem](const State&) { return std::vector<double>(n_elem, 1.0); };
+    problem.adjacency = chain(n_elem);
+    const State u0 = state([](int e, int m, int v) { return std::sin(e + 2.0 * v + 0.7 * m); });
+    auto run = [&](PTCLinearSolver solver, int coarse_level) {
+        PseudoTransientConfig config;
+        config.linear_solver = solver;
+        config.jfnk_preconditioner = PTCJfnkPreconditioner::BLOCK_ILU;
+        config.block_ilu_coarse_level = coarse_level;
+        config.cfl_initial = 1.0e3;
+        config.max_steps = 100;
+        config.criterion.relative_tol = 1.0e-11;
+        return PseudoTransientNewtonSolver(config).solve(problem, u0);
+    };
+    const auto klu = run(PTCLinearSolver::KLU2, -1);
+    const auto ilu = run(PTCLinearSolver::GMRES_BLOCK_ILU, -1);
+    const auto two0 = run(PTCLinearSolver::GMRES_BLOCK_ILU, 0);
+    const auto two1 = run(PTCLinearSolver::GMRES_BLOCK_ILU, 1);
+    const auto jfnk0 = run(PTCLinearSolver::JFNK, 0);
+    for (const auto* r : {&klu, &ilu, &two0, &two1, &jfnk0}) {
+        ASSERT_TRUE(r->converged) << r->stop_reason;
+        for (int e = 0; e < n_elem; ++e) {
+            for (int m = 0; m < n_basis; ++m) {
+                for (int v = 0; v < n_vars; ++v) {
+                    EXPECT_NEAR(r->state[e](m, v), klu.state[e](m, v), 1.0e-9);
+                }
+            }
+        }
+    }
+    EXPECT_GT(ilu.linear_iterations, 0);
+    EXPECT_LE(two0.linear_iterations, ilu.linear_iterations);
+    EXPECT_LE(two1.linear_iterations, two0.linear_iterations);
+    EXPECT_LE(two1.linear_iterations, 2 * (two1.steps + two1.rejected_steps));
+    EXPECT_GT(jfnk0.linear_iterations, 0);
+}
+
 TEST(PseudoTransientNewtonTest, LocalTrustRegionCutsOnlyTheOffendingElement) {
     // Element 0 starts 50 away from the steady state, the others 1e-2 away. The admissible
     // update is |alpha delta| <= 1 per element. With only the global bound every update is
@@ -611,6 +686,7 @@ TEST(PseudoTransientNewtonTest, ConfigValidationRejectsInvalidParameters) {
     invalid([](auto& c) { c.stagnation_improvement = 1.0; });
     invalid([](auto& c) { c.stagnation_cfl_fraction = 1.5; });
     invalid([](auto& c) { c.floor_max_relative = 0.0; });
+    invalid([](auto& c) { c.block_ilu_coarse_level = 2; });
     PseudoTransientConfig ok;
     ok.stagnation_window = 0;  // disabled
     EXPECT_NO_THROW(PseudoTransientNewtonSolver{ok});

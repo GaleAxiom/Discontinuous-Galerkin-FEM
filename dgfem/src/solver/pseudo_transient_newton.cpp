@@ -729,6 +729,161 @@ private:
 };
 
 /**
+ * Modal indices (within an element) of the coarse space of the two-level preconditioner. The
+ * basis is orthonormal and hierarchical with mode 0 the constant. Level 0: {0}. Level 1: the
+ * tensor-degree <= 1 modes of the tensor-product Legendre quad basis, whose mode index is
+ * j * (p + 1) + i for P_i(x) P_j(y) (legendre.cpp): {1, x, y, xy} = {0, 1, p + 1, p + 2}.
+ */
+std::vector<int> coarse_modes(int n_basis, int level) {
+    if (level == 0) {
+        return {0};
+    }
+    const int q = static_cast<int>(std::lround(std::sqrt(static_cast<double>(n_basis))));
+    if (level != 1 || q * q != n_basis || q < 2) {
+        throw std::invalid_argument(
+            "PTC: block_ilu_coarse_level 1 needs a tensor-Legendre quad basis with p >= 1");
+    }
+    return {0, 1, q, q + 1};
+}
+
+/**
+ * Two-level multiplicative preconditioner (Persson & Peraire, SIAM J. Sci. Comput. 30(6), 2008,
+ * Sec. 5): for r, x = P A0^{-1} R r, then x += M^{-1} (r - A x) with M the block ILU(0). The
+ * restriction R = P^T injects the coarse modes (coarse_modes()) of every element and variable;
+ * A0 = R A P is the same block pattern with n_coarse_modes * n_vars blocks, KLU2-factorised at
+ * every compute() (symbolic once). Cost per apply: one coarse KLU2 solve, one A apply (CRS) and
+ * one block-ILU apply; per refresh: a coarse numeric factorisation.
+ */
+class TwoLevelCoarseCorrection final : public TpetraOperator {
+public:
+    TwoLevelCoarseCorrection(const ElementBlockJacobian& pattern, Teuchos::RCP<const TpetraMap> map,
+                             Teuchos::RCP<const BlockILU0> fine,
+                             Teuchos::RCP<const TpetraCrsMatrix> a, int level)
+        : map_(std::move(map)), fine_(std::move(fine)), a_(std::move(a)), n_vars_(pattern.n_vars()),
+          n_local_(pattern.n_local()), modes_(coarse_modes(pattern.n_basis(), level)) {
+        const int n_elem = pattern.n_elements();
+        std::vector<std::vector<int>> adjacency(n_elem);
+        for (int e = 0; e < n_elem; ++e) {
+            const auto& cols = pattern.column_elements(e);
+            adjacency[e].assign(cols.begin() + 1, cols.end());
+        }
+        coarse_ = ElementBlockJacobian(adjacency, static_cast<int>(modes_.size()), n_vars_);
+        n_coarse_local_ = coarse_.n_local();
+        fine_index_.resize(n_coarse_local_);
+        for (int rc = 0; rc < n_coarse_local_; ++rc) {
+            fine_index_[rc] = modes_[rc / n_vars_] * n_vars_ + rc % n_vars_;
+        }
+        a0_ = coarse_.make_crs_pattern();
+        rc_ = Teuchos::rcp(new TpetraMultiVector(a0_->getRowMap(), 1));
+        xc_ = Teuchos::rcp(new TpetraMultiVector(a0_->getRowMap(), 1));
+        x_ = Teuchos::rcp(new TpetraMultiVector(map_, 1));
+        res_ = Teuchos::rcp(new TpetraMultiVector(map_, 1));
+        z_ = Teuchos::rcp(new TpetraMultiVector(map_, 1));
+        shift_c_.resize(static_cast<size_t>(coarse_.n_dofs()));
+    }
+
+    /** A0 = R (diag(shift) - J) P, then KLU2 numeric factorisation (symbolic reused). */
+    void compute(const ElementBlockJacobian& jacobian, const std::vector<double>& shift) {
+        DGFEM_SCOPED_TIMER("ptc_coarse_compute");
+        const int n_elem = coarse_.n_elements();
+        for (int e = 0; e < n_elem; ++e) {
+            const auto& cols = coarse_.column_elements(e);
+            for (int s = 0; s < static_cast<int>(cols.size()); ++s) {
+                const int fs = jacobian.slot(e, cols[s]);
+                for (int r = 0; r < n_coarse_local_; ++r) {
+                    for (int k = 0; k < n_coarse_local_; ++k) {
+                        coarse_.at(e, s, r, k) = jacobian.at(e, fs, fine_index_[r], fine_index_[k]);
+                    }
+                }
+            }
+            for (int r = 0; r < n_coarse_local_; ++r) {
+                shift_c_[static_cast<size_t>(e) * n_coarse_local_ + r] =
+                    shift[static_cast<size_t>(e) * n_local_ + fine_index_[r]];
+            }
+        }
+        coarse_.fill_shifted_negative(*a0_, shift_c_);
+        if (klu_.is_null()) {
+            klu_ = Amesos2::create<TpetraCrsMatrix, TpetraMultiVector>("klu2", a0_, xc_, rc_);
+            klu_->symbolicFactorization();
+        }
+        klu_->numericFactorization();
+    }
+
+    void apply(const TpetraMultiVector& X, TpetraMultiVector& Y, Teuchos::ETransp mode,
+               TpetraScalar alpha, TpetraScalar beta) const override {
+        if (mode != Teuchos::NO_TRANS) {
+            throw std::logic_error("TwoLevelCoarseCorrection: transpose apply not supported");
+        }
+        DGFEM_SCOPED_TIMER("ptc_coarse_apply");
+        const int n_elem = coarse_.n_elements();
+        const size_t n = static_cast<size_t>(n_elem) * n_local_;
+        for (size_t col = 0; col < X.getNumVectors(); ++col) {
+            {
+                auto xin = X.getLocalViewHost(Tpetra::Access::ReadOnly);
+                auto rc = rc_->getLocalViewHost(Tpetra::Access::OverwriteAll);
+                auto res = res_->getLocalViewHost(Tpetra::Access::OverwriteAll);
+                for (size_t i = 0; i < n; ++i) {
+                    res(i, 0) = xin(i, col);
+                }
+                for (int e = 0; e < n_elem; ++e) {
+                    for (int r = 0; r < n_coarse_local_; ++r) {
+                        rc(static_cast<size_t>(e) * n_coarse_local_ + r, 0) =
+                            xin(static_cast<size_t>(e) * n_local_ + fine_index_[r], col);
+                    }
+                }
+            }
+            // Coarse solve, prolongation x = P A0^{-1} R r.
+            klu_->solve(xc_.get(), rc_.get());
+            {
+                auto xc = xc_->getLocalViewHost(Tpetra::Access::ReadOnly);
+                auto x = x_->getLocalViewHost(Tpetra::Access::OverwriteAll);
+                for (size_t i = 0; i < n; ++i) {
+                    x(i, 0) = 0.0;
+                }
+                for (int e = 0; e < n_elem; ++e) {
+                    for (int r = 0; r < n_coarse_local_; ++r) {
+                        x(static_cast<size_t>(e) * n_local_ + fine_index_[r], 0) =
+                            xc(static_cast<size_t>(e) * n_coarse_local_ + r, 0);
+                    }
+                }
+            }
+            // Fine smoothing: x += M^{-1} (r - A x).
+            a_->apply(*x_, *res_, Teuchos::NO_TRANS, -1.0, 1.0);
+            fine_->apply(*res_, *z_, Teuchos::NO_TRANS, 1.0, 0.0);
+            auto x = x_->getLocalViewHost(Tpetra::Access::ReadOnly);
+            auto z = z_->getLocalViewHost(Tpetra::Access::ReadOnly);
+            auto y = Y.getLocalViewHost(Tpetra::Access::ReadWrite);
+            for (size_t i = 0; i < n; ++i) {
+                const double v = x(i, 0) + z(i, 0);
+                y(i, col) = beta == 0.0 ? alpha * v : alpha * v + beta * y(i, col);
+            }
+        }
+    }
+
+    [[nodiscard]] Teuchos::RCP<const TpetraMap> getDomainMap() const override { return map_; }
+    [[nodiscard]] Teuchos::RCP<const TpetraMap> getRangeMap() const override { return map_; }
+
+private:
+    Teuchos::RCP<const TpetraMap> map_;
+    Teuchos::RCP<const BlockILU0> fine_;
+    Teuchos::RCP<const TpetraCrsMatrix> a_;
+    int n_vars_;
+    int n_local_;
+    std::vector<int> modes_;
+    int n_coarse_local_ = 0;
+    std::vector<int> fine_index_;  ///< coarse local DOF -> fine local DOF (mode * n_vars + v)
+    ElementBlockJacobian coarse_;
+    std::vector<double> shift_c_;
+    Teuchos::RCP<TpetraCrsMatrix> a0_;
+    Teuchos::RCP<Amesos2::Solver<TpetraCrsMatrix, TpetraMultiVector>> klu_;
+    Teuchos::RCP<TpetraMultiVector> rc_;
+    Teuchos::RCP<TpetraMultiVector> xc_;
+    Teuchos::RCP<TpetraMultiVector> x_;
+    Teuchos::RCP<TpetraMultiVector> res_;
+    Teuchos::RCP<TpetraMultiVector> z_;
+};
+
+/**
  * Persistent linear solver for (diag(shift) - J) x = b on a fixed ElementBlockJacobian pattern:
  * the CRS matrix, the KLU2 solver object (symbolic factorisation computed once) or the RILUK
  * preconditioner (initialize() = symbolic phase, computed once) live across refreshes.
@@ -748,7 +903,8 @@ public:
     void refactor(const ElementBlockJacobian& jacobian, const std::vector<double>& shift) {
         // The CRS matrix is needed by KLU2 / RILUK and as the GMRES operator; JFNK with a
         // block-ILU or line preconditioner works on the ElementBlockJacobian blocks only.
-        if (config_.linear_solver != PTCLinearSolver::JFNK || kind_ == PrecKind::KLU) {
+        if (config_.linear_solver != PTCLinearSolver::JFNK || kind_ == PrecKind::KLU ||
+            two_level()) {
             DGFEM_SCOPED_TIMER("ptc_fill_matrix");
             jacobian.fill_shifted_negative(*matrix_, shift);
         }
@@ -768,6 +924,13 @@ public:
                 ++symbolic_;
             }
             block_ilu_->compute(jacobian, shift);
+            if (two_level()) {
+                if (coarse_.is_null()) {
+                    coarse_ = Teuchos::rcp(new TwoLevelCoarseCorrection(
+                        jacobian, map_, block_ilu_, matrix_, config_.block_ilu_coarse_level));
+                }
+                coarse_->compute(jacobian, shift);
+            }
         } else if (kind_ == PrecKind::LINE) {
             if (line_.is_null()) {
                 auto lines = build_lines(jacobian, config_.line_coupling_ratio);
@@ -841,7 +1004,9 @@ public:
                 Belos::PseudoBlockGmresSolMgr<TpetraScalar, TpetraMultiVector, TpetraOperator>;
             auto problem = Teuchos::rcp(new LinearProblem(
                 Teuchos::rcp_implicit_cast<const TpetraOperator>(matrix_), sol_, rhs_));
-            if (kind_ == PrecKind::BLOCK_ILU) {
+            if (kind_ == PrecKind::BLOCK_ILU && two_level()) {
+                problem->setRightPrec(coarse_);
+            } else if (kind_ == PrecKind::BLOCK_ILU) {
                 problem->setRightPrec(block_ilu_);
             } else if (kind_ == PrecKind::LINE) {
                 problem->setRightPrec(line_);
@@ -892,7 +1057,9 @@ public:
         }
         sol_->putScalar(0.0);
         Teuchos::RCP<const TpetraOperator> prec;
-        if (kind_ == PrecKind::BLOCK_ILU) {
+        if (kind_ == PrecKind::BLOCK_ILU && two_level()) {
+            prec = Teuchos::rcp_implicit_cast<const TpetraOperator>(coarse_);
+        } else if (kind_ == PrecKind::BLOCK_ILU) {
             prec = Teuchos::rcp_implicit_cast<const TpetraOperator>(block_ilu_);
         } else if (kind_ == PrecKind::LINE) {
             prec = Teuchos::rcp_implicit_cast<const TpetraOperator>(line_);
@@ -939,6 +1106,11 @@ public:
 private:
     /** Which factorisation backs refactor(): the direct solve or a GMRES / JFNK preconditioner. */
     enum class PrecKind { KLU, RILUK, BLOCK_ILU, LINE };
+
+    /** Block ILU(0) with the two-level coarse correction (config.block_ilu_coarse_level >= 0). */
+    [[nodiscard]] bool two_level() const noexcept {
+        return kind_ == PrecKind::BLOCK_ILU && config_.block_ilu_coarse_level >= 0;
+    }
 
     static PrecKind preconditioner_kind(const PseudoTransientConfig& config) {
         switch (config.linear_solver) {
@@ -997,6 +1169,7 @@ private:
     Teuchos::RCP<Amesos2::Solver<TpetraCrsMatrix, TpetraMultiVector>> klu_;
     Teuchos::RCP<Ifpack2::RILUK<TpetraRowMatrix>> ilu_;
     Teuchos::RCP<BlockILU0> block_ilu_;
+    Teuchos::RCP<TwoLevelCoarseCorrection> coarse_;
     Teuchos::RCP<LineJacobiOperator> line_;
     Teuchos::RCP<TpetraMultiVector> prec_rhs_;
     Teuchos::RCP<TpetraMultiVector> prec_sol_;
@@ -1024,6 +1197,10 @@ PseudoTransientNewtonSolver::PseudoTransientNewtonSolver(PseudoTransientConfig c
     if (!(config_.cfl_min_growth >= 1.0 && config_.cfl_min_growth <= config_.cfl_growth_max)) {
         throw std::invalid_argument(
             "PseudoTransientConfig: cfl_min_growth must be in [1, cfl_growth_max]");
+    }
+    if (config_.block_ilu_coarse_level < -1 || config_.block_ilu_coarse_level > 1) {
+        throw std::invalid_argument(
+            "PseudoTransientConfig: block_ilu_coarse_level must be -1, 0, 1");
     }
     if (config_.local_trust_attempts < 0) {
         throw std::invalid_argument("PseudoTransientConfig: local_trust_attempts must be >= 0");

@@ -19,7 +19,7 @@ using namespace newton_detail;
 
 ElementBlockJacobian::ElementBlockJacobian(const std::vector<std::vector<int>>& adjacency,
                                            int n_basis, int n_vars)
-    : n_local_(n_basis * n_vars) {
+    : n_local_(n_basis * n_vars), n_basis_(n_basis) {
     if (n_basis <= 0 || n_vars <= 0) {
         throw std::invalid_argument("ElementBlockJacobian: n_basis and n_vars must be positive");
     }

@@ -198,6 +198,13 @@ struct PseudoTransientConfig {
     /// MDF: recompute the ordering every this many block-ILU factorisations (1 = every Jacobian
     /// refresh); 0 = compute it once (first factorisation) and keep it.
     int block_ilu_reorder_age = 1;
+    /// Two-level multiplicative coarse-scale correction on top of the block ILU(0) (GMRES_BLOCK_ILU
+    /// and JFNK with BLOCK_ILU; Persson & Peraire, SIAM J. Sci. Comput. 30(6), 2008, Sec. 5):
+    /// x = P A0^{-1} R r, then x += M_ILU^{-1} (r - A x), with R = P^T the injection of the
+    /// low-order modes of the orthonormal modal basis and A0 = R A P factorised by KLU2.
+    /// -1 = off (default, bit-identical), 0 = constant mode only (p = 0),
+    /// 1 = tensor-degree <= 1 modes {1, x, y, xy} (Q1; tensor-Legendre quad basis only).
+    int block_ilu_coarse_level = -1;
     /// Default: every equation's normalised residual 10 orders below its initial value.
     SteadyConvergenceCriterion criterion = [] {
         SteadyConvergenceCriterion c;

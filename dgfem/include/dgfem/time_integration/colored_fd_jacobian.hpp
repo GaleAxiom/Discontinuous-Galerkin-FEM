@@ -47,6 +47,8 @@ public:
 
     [[nodiscard]] int n_elements() const noexcept { return static_cast<int>(columns_.size()); }
     [[nodiscard]] int n_local() const noexcept { return n_local_; }
+    [[nodiscard]] int n_basis() const noexcept { return n_basis_; }
+    [[nodiscard]] int n_vars() const noexcept { return n_basis_ > 0 ? n_local_ / n_basis_ : 0; }
     [[nodiscard]] int n_dofs() const noexcept { return n_elements() * n_local_; }
     /** Column elements of block row e: e itself first, then its face neighbours. */
     [[nodiscard]] const std::vector<int>& column_elements(int e) const { return columns_[e]; }
@@ -80,6 +82,7 @@ public:
 
 private:
     int n_local_ = 0;
+    int n_basis_ = 0;
     std::vector<std::vector<int>> columns_;
     std::vector<int> offsets_;
     std::vector<std::vector<double>> values_;

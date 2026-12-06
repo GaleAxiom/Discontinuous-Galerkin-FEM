@@ -1125,6 +1125,8 @@ int main(int argc, char** argv) {
             }
             ptc.block_ilu_reorder_age =
                 config.get<int>("solver", "ptc_block_ilu_reorder_age", ptc.block_ilu_reorder_age);
+            ptc.block_ilu_coarse_level =
+                config.get<int>("solver", "ptc_block_ilu_coarse_level", ptc.block_ilu_coarse_level);
         }
         if (!restart_in.empty() && std::filesystem::exists(restart_in + ".ptc")) {
             const sst_io::PTCContinuation previous = sst_io::read_continuation(restart_in + ".ptc");
