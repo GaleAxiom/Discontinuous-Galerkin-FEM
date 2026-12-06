@@ -6,7 +6,7 @@ tmbwg.github.io/turbmodels/ (sst.html and flatplate_sst.html). Changes from rev.
 **[rev2]**.
 
 ## Progress tracker (single source of truth; update on every merge, agent result or decision)
-Last updated: 2026-09-27 10:46, `SA` @ `920b359`. New orchestrator session `bdae91d7` took over from `208529bb` (handover: plans/ORCHESTRATOR_HANDOVER.md); W5b/W7b agents found dead at 08:59 (session limit) and relaunched on their branches at 09:02. plus uncommitted W6-A validation work (569/569 tests pass with it). W5 and W7 are PARTIAL after the audit; W5b and W7b running. Not pushed: `origin/SA` is behind by 107 commits.
+Last updated: 2026-12-06 status audit, `SA` @ `deb537a` (working tree: uncommitted W6-A diagnostics; SA build 569/569 pass). No activity since 2026-09-27 ~11:03; no agents or builds are running. Not recorded before: W5b round 2 committed 12 commits (b23649d..55ef6b8, items A–J); no report or review was logged. Its explicit Re=100 channel restart reached rel 1.6e-5 after 1.395M steps, not converged, 10/504 points with k<0 (min −1.3e-4 near the wall). seg7 ran 1063 s, over the 10-minute cap. W7b: the independent review launched 10:45 has no recorded outcome; handover at w7b/mms-rates:plans/w7b_status.md. Not pushed: origin/SA is behind by 114.
 
 | Item | Status | Branch / worktree | Commits | Evidence (output/verification/…) | Waiting on |
 |---|---|---|---|---|---|
