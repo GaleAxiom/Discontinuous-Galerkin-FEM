@@ -296,11 +296,11 @@ double state_pressure(const DynVec& state, double gamma) {
     return (gamma - 1.0) * (energy - 0.5 * rho * (u * u + v * v));
 }
 
-void write_profile(const std::string& path, const SSTCoupledSolver::State& state,
-                   const std::shared_ptr<DGMesh>& mesh,
-                   const std::shared_ptr<SSTCoupledResidualOperator>& op, double height,
-                   double re_tau, double gamma, double expected_tau_w,
-                   const ReferenceProfile& reference) {
+double write_profile(const std::string& path, const SSTCoupledSolver::State& state,
+                     const std::shared_ptr<DGMesh>& mesh,
+                     const std::shared_ptr<SSTCoupledResidualOperator>& op, double height,
+                     double re_tau, double gamma, double expected_tau_w,
+                     const ReferenceProfile& reference) {
     struct Point {
         double y, y_plus, u_plus, k_plus, omega, omega_plus, mu_t_over_mu, total_shear_over_tau_w,
             pressure, density, temperature, reference_u_plus, reference_k_plus, reference_omega,
@@ -375,6 +375,13 @@ void write_profile(const std::string& path, const SSTCoupledSolver::State& state
                << point.reference_k_plus << ',' << point.reference_omega << ','
                << point.reference_mu_t_over_mu << ',' << point.reference_total_shear << '\n';
     }
+    std::vector<double> wall_distance;
+    std::vector<double> shear;
+    for (const auto& point : points) {
+        wall_distance.push_back(point.y_plus / re_tau);
+        shear.push_back(point.total_shear_over_tau_w);
+    }
+    return channel::total_shear_max_relative_deviation(wall_distance, shear, height / 2.0);
 }
 
 struct WallSummary {
@@ -437,13 +444,14 @@ void write_summary(const std::string& path, int re_tau, int n_elements, double f
                    double bulk_mach, double target_mach, double initial_rhs, double final_rhs,
                    double initial_normalized_rhs, double final_normalized_rhs,
                    double residual_tolerance, bool converged, int completed_steps,
-                   double omega_wall, const WallSummary& wall) {
+                   double omega_wall, const WallSummary& wall, double total_shear_deviation) {
     std::ofstream output(path);
     output << "re_tau,n_elements,first_y_plus,expected_tau_w,measured_tau_w,wall_tau_rel_error,"
               "cf,bulk_velocity,bulk_mach,target_mach,bulk_mach_rel_error,initial_rhs_inf,"
               "final_rhs_inf,initial_normalized_rhs,final_normalized_rhs,residual_tolerance,"
               "converged,completed_steps,omega_wall,bottom_tau_w,top_tau_w,bottom_laminar,"
-              "bottom_turbulent,top_laminar,top_turbulent,bottom_faces,top_faces\n";
+              "bottom_turbulent,top_laminar,top_turbulent,bottom_faces,top_faces,"
+              "total_shear_max_rel_dev\n";
     output << std::setprecision(17) << re_tau << ',' << n_elements << ',' << first_y_plus << ','
            << expected_wall_shear << ',' << wall_shear << ','
            << (wall_shear - expected_wall_shear) / expected_wall_shear << ',' << cf << ','
@@ -453,7 +461,8 @@ void write_summary(const std::string& path, int re_tau, int n_elements, double f
            << residual_tolerance << ',' << (converged ? 1 : 0) << ',' << completed_steps << ','
            << omega_wall << ',' << wall.bottom_tau_w << ',' << wall.top_tau_w << ','
            << wall.bottom_laminar << ',' << wall.bottom_turbulent << ',' << wall.top_laminar << ','
-           << wall.top_turbulent << ',' << wall.bottom_faces << ',' << wall.top_faces << '\n';
+           << wall.top_turbulent << ',' << wall.bottom_faces << ',' << wall.top_faces << ','
+           << total_shear_deviation << '\n';
 }
 
 double bulk_velocity(const SSTCoupledSolver::State& state, const std::shared_ptr<DGMesh>& mesh,
@@ -602,8 +611,9 @@ int main(int argc, char** argv) {
             ++completed;
             converged = residual_tolerance > 0.0 && current_metrics.max <= residual_tolerance;
         }
-        write_profile(output_dir + "/sst_channel_profile.csv", state, mesh, op, height,
-                      static_cast<double>(re_tau), gamma, body_force * delta, reference);
+        const double total_shear_deviation =
+            write_profile(output_dir + "/sst_channel_profile.csv", state, mesh, op, height,
+                          static_cast<double>(re_tau), gamma, body_force * delta, reference);
         std::ofstream residuals(output_dir + "/sst_channel_residual_history.csv");
         residuals << "step,rhs_inf,normalized_rho,normalized_momentum_x,normalized_momentum_y,"
                      "normalized_energy,normalized_rho_k,normalized_rho_log_omega,normalized_max\n"
@@ -638,13 +648,21 @@ int main(int argc, char** argv) {
                       first_y_plus, body_force * delta, wall_diagnostics.tau_w, cf, bulk, bulk_mach,
                       target_mach, initial_rhs, residual_history.back().raw, initial_metrics.max,
                       residual_history.back().metrics.max, residual_tolerance, converged, completed,
-                      omega_wall, wall_diagnostics);
+                      omega_wall, wall_diagnostics, total_shear_deviation);
         std::cout << "SST channel Re_tau=" << re_tau << " elements=" << mesh->get_n_elements()
                   << " first y+=" << first_y_plus << " steps=" << completed
                   << " rhs_inf=" << residual_history.back().raw
                   << " normalized_rhs=" << residual_history.back().metrics.max
                   << " tau_w=" << wall_diagnostics.tau_w << " expected tau_w=" << body_force * delta
+                  << " total_shear_max_rel_dev=" << total_shear_deviation
                   << " bulk_mach=" << bulk_mach << " converged=" << (converged ? 1 : 0) << "\n";
+        // Optional assertion of the body-force-balance identity (meaningful at steady state only).
+        const double total_shear_tolerance = config.get<double>("solver", "total_shear_tol", 0.0);
+        if (total_shear_tolerance > 0.0 && total_shear_deviation > total_shear_tolerance) {
+            throw std::runtime_error("SST channel total-shear identity violated: max deviation " +
+                                     std::to_string(total_shear_deviation) +
+                                     " > solver.total_shear_tol");
+        }
         if (require_convergence && !converged) {
             throw std::runtime_error("SST channel did not reach solver.residual_tol within "
                                      "solver.max_steps");

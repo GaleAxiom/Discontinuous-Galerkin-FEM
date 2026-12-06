@@ -39,4 +39,36 @@ namespace dgfem::channel {
     return sst_wall_omega(nu, sst_wall_first_distance(nu, u_tau, delta_d1_plus));
 }
 
+/**
+ * Total-shear identity of a fully developed channel (body-force balance): the sign-symmetrised
+ * total shear, tau_total(y)/tau_w with tau_total = (mu + mu_t) du/dy (+ mu_t dv/dx) flipped on the
+ * upper half, equals 1 - d/delta, d = min(y, 2 delta - y) the wall distance.
+ *
+ * Returns max_i |s_i - (1 - d_i/delta)|, i.e. the deviation relative to tau_w (a pointwise relative
+ * deviation is ill-defined at the centreline where the shear vanishes).
+ */
+[[nodiscard]] inline double
+total_shear_max_relative_deviation(const std::vector<double>& wall_distance,
+                                   const std::vector<double>& total_shear_over_tau_w,
+                                   double delta) {
+    if (wall_distance.size() != total_shear_over_tau_w.size() || !(delta > 0.0)) {
+        throw std::invalid_argument("total_shear_max_relative_deviation: bad input");
+    }
+    double worst = 0.0;
+    for (std::size_t i = 0; i < wall_distance.size(); ++i) {
+        worst =
+            std::max(worst, std::abs(total_shear_over_tau_w[i] - (1.0 - wall_distance[i] / delta)));
+    }
+    return worst;
+}
+
+/** True when the identity holds to `tolerance` (relative to tau_w). */
+[[nodiscard]] inline bool
+check_total_shear_identity(const std::vector<double>& wall_distance,
+                           const std::vector<double>& total_shear_over_tau_w, double delta,
+                           double tolerance) {
+    return total_shear_max_relative_deviation(wall_distance, total_shear_over_tau_w, delta) <=
+           tolerance;
+}
+
 }  // namespace dgfem::channel
