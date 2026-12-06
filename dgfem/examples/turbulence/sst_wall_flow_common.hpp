@@ -721,6 +721,14 @@ inline int run(int argc, char** argv, const WallFlowCase& wf) {
         op->set_k_clip_smoothing(config.get<double>("sst", "k_clip_smoothing", 0.0));
         // sst.switch_smoothing (W14c): relative width of the smoothed closure max/min; 0 = exact.
         op->set_switch_smoothing(config.get<double>("sst", "switch_smoothing", 0.0));
+        // sst.omega_wall_treatment: dirichlet (default, D6 weak omega_wall) | projected |
+        // projected_weak (L2 projection of omega = 6 nu_w/(beta1 (d + y0)^2) in wall elements).
+        const double nu_wall_initial = mu / rho_wall_initial;
+        op->set_omega_wall_treatment(parse_sst_omega_wall_treatment(config.get<std::string>(
+                                         "sst", "omega_wall_treatment", "dirichlet")),
+                                     *mesh, [omega_wall, nu_wall_initial](const Vec2&, double d) {
+                                         return sst_near_wall_omega(nu_wall_initial, omega_wall, d);
+                                     });
         SSTCoupledSolver solver(mesh, op);
 
         const std::string method = config.get<std::string>("solver", "method", "implicit");

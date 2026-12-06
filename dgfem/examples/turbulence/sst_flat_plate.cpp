@@ -587,6 +587,13 @@ int main(int argc, char** argv) {
             config.get<std::string>("sst", "model_velocity_gradient", "lifted")));
         op->set_k_clip_smoothing(config.get<double>("sst", "k_clip_smoothing", 0.0));
         op->set_switch_smoothing(config.get<double>("sst", "switch_smoothing", 0.0));
+        // sst.omega_wall_treatment: dirichlet (default, D6 weak omega_wall) | projected |
+        // projected_weak (L2 projection of omega = 6 nu/(beta1 (d + y0)^2), same omega_wall(x)).
+        op->set_omega_wall_treatment(parse_sst_omega_wall_treatment(config.get<std::string>(
+                                         "sst", "omega_wall_treatment", "dirichlet")),
+                                     *mesh, [omega_wall, nu_wall](const Vec2& x, double d) {
+                                         return sst_near_wall_omega(nu_wall, omega_wall(x), d);
+                                     });
         SSTCoupledSolver solver(mesh, op);
 
         // --- initial state: free stream, optional linear no-slip ramp, or restart ---
