@@ -225,7 +225,12 @@ public:
               },
               // rho*omega state (six() below stores omega0 rho), mean-flow rows only.
               1.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor,
-              SSTOmegaVariable::RHO_OMEGA) {}
+              SSTOmegaVariable::RHO_OMEGA) {
+        // This four-state form has no prepare_residual hook (no neighbour data for the lifted
+        // model velocity gradient), and mu_t = mu_t0 does not depend on the strain here (F2 = 0
+        // at d = 1e3), so the broken model gradient gives the same residual.
+        sst_.set_model_velocity_gradient(SSTModelVelocityGradient::BROKEN);
+    }
 
     [[nodiscard]] std::string get_type() const override { return "NSManufacturedFrozenSST"; }
     [[nodiscard]] bool has_viscous_terms() const noexcept override { return false; }

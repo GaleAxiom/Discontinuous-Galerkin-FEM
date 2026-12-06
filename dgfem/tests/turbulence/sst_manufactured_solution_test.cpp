@@ -204,6 +204,43 @@ TEST(SSTManufacturedSolutionTest, DISABLED_Gate3LogOmegaAloneP2RateIsOptimal) {
                  0.0);
 }
 
+// W9: the production lifted model velocity gradient (sst.model_velocity_gradient = lifted, the
+// default, recomputed in every prepare_residual; far-field boundary state U_Gamma) gives the
+// W7c diagnostic-override error and the exact-gradient error to < 1% (k alone, log, p = 2,
+// n = 4: lifted 1.6091e-5, W7c lift 1.6162e-5, exact gradient 1.6033e-5). The W7c lift is not
+// bit-identical because it used DGResidualAssembler::assemble_mass_inverse_blocks, whose
+// invert_dense is inexact on distorted elements (see sst_lifted_model_gradient_test.cpp, where
+// the production lift matches an independent lifting to round-off). BROKEN reproduces the
+// pre-W9 error (6.5x larger).
+TEST(SSTManufacturedSolutionTest, LiftedModelGradientMatchesTheW7cDiagnosticAndTheExactGradient) {
+    SSTManufacturedSteadyOptions options;
+    options.solution.which = SSTManufacturedCase::K_ONLY;
+    options.solution.omega_variable = SSTOmegaVariable::RHO_LOG_OMEGA;
+    options.solution.wall_offset = 0.3;
+    options.cells_per_side = 4;
+    options.order = 2;
+    options.distortion = 0.08;
+    options.check_interval = 25;
+    options.iteration_error_fraction = 1.0e-6;
+    options.max_wall_seconds = 300.0;
+    const auto lifted = run_sst_manufactured_steady(options);
+    options.model_velocity_gradient = SSTModelVelocityGradient::BROKEN;
+    const auto broken = run_sst_manufactured_steady(options);
+    options.grad_override = SSTManufacturedGradOverride::LIFTED;
+    const auto diagnostic = run_sst_manufactured_steady(options);
+    options.grad_override = SSTManufacturedGradOverride::EXACT;
+    const auto exact = run_sst_manufactured_steady(options);
+    std::printf("k-only log p=2 n=4: err_k lifted %.6e, W7c diagnostic lift %.6e, exact gradient "
+                "%.6e, broken %.6e\n",
+                lifted.errors.l2_error_k, diagnostic.errors.l2_error_k, exact.errors.l2_error_k,
+                broken.errors.l2_error_k);
+    EXPECT_NEAR(lifted.errors.l2_error_k, diagnostic.errors.l2_error_k,
+                0.01 * diagnostic.errors.l2_error_k);
+    EXPECT_NEAR(lifted.errors.l2_error_k, exact.errors.l2_error_k, 0.01 * exact.errors.l2_error_k);
+    EXPECT_NEAR(broken.errors.l2_error_k, 1.043535e-04, 0.02 * 1.043535e-04);
+    EXPECT_GT(broken.errors.l2_error_k, 5.0 * lifted.errors.l2_error_k);
+}
+
 // Negative control: a manufactured source built from a model WITHOUT Gamma_omega |grad lw|^2 (the
 // term the W7 audit worried about) is detected: the error stops converging (floor ~1.0e-3).
 // The term is only ~0.5% of the omega source for this solution, so at p = 1 the floor is hidden

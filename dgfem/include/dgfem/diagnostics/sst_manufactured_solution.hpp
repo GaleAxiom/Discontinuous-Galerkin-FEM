@@ -192,6 +192,8 @@ struct SSTManufacturedOptions {
     int order = 1;
     double distortion = 0.0;  ///< make_unit_square_quad_mesh interior-vertex distortion
     double penalty_prefactor = 5.0;
+    /// sst.model_velocity_gradient of the coupled operator (W9; default lifted).
+    SSTModelVelocityGradient model_velocity_gradient = SSTModelVelocityGradient::LIFTED;
     double t_final = 0.5;
     /// dt = cfl * SSTCoupledSolver::max_stable_dt (of the projected initial state), additionally
     /// capped by max_dt (<= 0: no cap), rounded down to hit t_final exactly.
@@ -275,6 +277,8 @@ struct SSTManufacturedSteadyOptions {
     int order = 1;
     double distortion = 0.0;
     double penalty_prefactor = 5.0;
+    /// sst.model_velocity_gradient of the coupled operator (W9; default lifted).
+    SSTModelVelocityGradient model_velocity_gradient = SSTModelVelocityGradient::LIFTED;
     double cfl = 0.8;
     double residual_tolerance = 1.0e-10;
     int max_steps = 200000;

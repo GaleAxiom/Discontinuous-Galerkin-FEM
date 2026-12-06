@@ -10,7 +10,7 @@
  *                 [tol=1e-10] [iter_frac=0] [penalty=5] [rho_amp=0.1] [vel_amp=0.1]
  * [linear_velocity=0|1] [omit_grad=0] [max_steps=..] [max_seconds=540] [vtk=0|1] [tag=name]
  * [grad_override=none|exact|lifted] (DIAGNOSTIC ONLY, frozen mean: velocity gradient fed to the
- * SST strain/vorticity)
+ * SST strain/vorticity) [model_grad=lifted|broken] (sst.model_velocity_gradient, W9)
  *
  * mode=unsteady [t_final=0.02] [max_dt=0] reproduces the W7 time-accurate gate
  * (run_sst_manufactured, wall_offset default 0.45) and writes err vs projection error per mesh.
@@ -99,6 +99,9 @@ int run(int argc, char** argv) {
     options.order = std::stoi(get("order", "1"));
     options.iteration_error_fraction = std::stod(get("iter_frac", "0"));
     options.penalty_prefactor = std::stod(get("penalty", "5"));
+    // sst.model_velocity_gradient (W9): lifted (default) | broken (behaviour before W9).
+    options.model_velocity_gradient =
+        dgfem::parse_sst_model_velocity_gradient(get("model_grad", "lifted"));
     // DIAGNOSTIC ONLY (W7c even-p study): model velocity gradient override (frozen mean only).
     const std::string grad_override = get("grad_override", "none");
     if (grad_override == "exact") {
@@ -121,6 +124,7 @@ int run(int argc, char** argv) {
         u.solution.wall_offset = std::stod(get("wall_offset", "0.45"));
         u.order = options.order;
         u.distortion = options.distortion;
+        u.model_velocity_gradient = options.model_velocity_gradient;
         u.t_final = std::stod(get("t_final", "0.02"));
         u.cfl = std::stod(get("cfl", "0.2"));
         u.max_dt = std::stod(get("max_dt", "0"));

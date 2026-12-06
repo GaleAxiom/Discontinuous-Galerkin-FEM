@@ -232,21 +232,6 @@ DynVec interpolate_state(const DView2& coefficients, const DView2& phi, int q) {
     return state;
 }
 
-GradUDyn gradient_state(const DView2& coefficients, const DView2& dphi_dx, int q) {
-    const int n_basis = static_cast<int>(coefficients.extent(0));
-    const int n_variables = static_cast<int>(coefficients.extent(1));
-    const int gradient_offset = q * n_basis;
-    GradUDyn gradient(n_variables, Vec2{0.0, 0.0});
-    for (int i = 0; i < n_basis; ++i) {
-        const Vec2 grad_phi = row2(dphi_dx, gradient_offset + i);
-        for (int variable = 0; variable < n_variables; ++variable) {
-            gradient[variable][0] += coefficients(i, variable) * grad_phi[0];
-            gradient[variable][1] += coefficients(i, variable) * grad_phi[1];
-        }
-    }
-    return gradient;
-}
-
 struct ResidualMetrics {
     std::array<double, SSTStateLayout::N_VARIABLES> normalized{};
     double max = 0.0;
@@ -308,6 +293,7 @@ double write_profile(const std::string& path, const SSTCoupledSolver::State& sta
     };
     std::vector<Point> points;
     points.reserve(static_cast<std::size_t>(mesh->get_n_elements()));
+    op->prepare_residual(state, *mesh);  // liftings for channel_point_data
     const auto space = mesh->get_dg_space();
     const DView1& weights = space->get_volume_quad()->weights;
     const DView2& phi = space->get_volume_basis_values();
@@ -319,9 +305,9 @@ double write_profile(const std::string& path, const SSTCoupledSolver::State& sta
         for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
             const double weight = weights[q] * std::abs(element.J_det_vol(q, 0));
             const DynVec state_q = interpolate_state(state[element_id], phi, q);
-            const auto point = op->channel_point_data(
-                state_q, gradient_state(state[element_id], element.dphi_dx_vol, q),
-                row2(element.quad_points_vol, q));
+            // Same model velocity gradient (lifted or broken) as the residual's volume terms.
+            const auto point =
+                op->channel_point_data(element_id, state[element_id], element, space, q);
             const double pressure = state_pressure(state_q, gamma);
             const double temperature = pressure / point.density;
             const double wall_y = std::min(row2(element.quad_points_vol, q)[1],
@@ -589,6 +575,9 @@ int main(int argc, char** argv) {
             std::move(turbulence_boundaries), 1.0,
             SSTCoupledResidualOperator::kDefaultWallDistanceFloor, SSTOmegaVariable::RHO_LOG_OMEGA,
             omega_ref, body_force);
+        // sst.model_velocity_gradient (W9): lifted (default) | broken.
+        op->set_model_velocity_gradient(parse_sst_model_velocity_gradient(
+            config.get<std::string>("sst", "model_velocity_gradient", "lifted")));
         SSTCoupledSolver solver(mesh, op);
 
         SSTCoupledSolver::State state;
