@@ -1,0 +1,60 @@
+config:
+  # NASA TMR 2D zero-pressure-gradient flat plate, k-omega SST-Vm (sst_flat_plate.cpp).
+  # Non-dimensionalisation: rho_inf = 1, a_inf = 1, R = 1 (p = rho T), L_ref = 1 (Re per unit
+  # length), so U_inf = mach, p_inf = T_inf = 1/gamma, mu_inf = U_inf/Re = 4e-8 (constant, no
+  # Sutherland law; T_inf = 540 R only enters through mu in TMR). TMR SST freestream turbulence:
+  # k_inf = 9e-9 a_inf^2 = 9e-9, omega_inf = 1e-6 rho_inf a_inf^2/mu_inf = 25 (mu_t/mu = 0.009).
+  #
+  # reference: TMR SST-Vm targets (approximate, verify against TMR data files before acceptance)
+  #   cf(x = 0.97) ~ 0.00271
+  #   C_D          ~ 0.00286   (C_D = (1/2) int_0^2 cf dx, drag over q_inf times plate length)
+  mesh:
+    order: 2
+    # Coarse default: (8 + 28) x 25 = 900 quads. Finer setting (not run):
+    #   nx_upstream: 16, nx_plate: 56, ny: 48, x_growth_plate: 1.07
+    nx_upstream: 8
+    nx_plate: 28
+    ny: 25
+    # Plate-cell growth from the leading edge (gmsh progression); the upstream block's ratio is
+    # solved so its cell at x = 0 matches the first plate cell.
+    x_growth_plate: 1.15
+    # First wall-normal cell in wall units at x = 1 (cf = 0.0027): dy1 = y+ / (Re sqrt(cf/2)).
+    target_first_y_plus: 1.0
+  physics:
+    gamma: 1.4
+    mach: 0.2
+    reynolds_per_length: 5000000.0
+    prandtl: 0.72
+    turbulent_prandtl: 0.9
+    penalty_prefactor: 5.0
+    k_inf_over_a2: 0.000000009
+    omega_inf_mu_over_rho_a2: 0.000001
+    omega_ref: 1.0
+    # D6 wall omega: Delta_d1+ = 0.1 with u_tau(x) from cf = 0.0592 Re_x^-0.2 at max(x, x_min).
+    delta_d1_plus: 0.1
+    wall_omega_x_min: 0.01
+  sst:
+    # Velocity gradient of the SST model state: lifted (default) | broken.
+    model_velocity_gradient: lifted
+    k_clip_smoothing: 0.0
+    switch_smoothing: 0.0
+  initial:
+    # Free stream everywhere; > 0 adds a linear no-slip ramp u = U_inf min(1, y/h) over the plate.
+    wall_ramp_height: 0.0
+  solver:
+    method: ptc
+    ptc_cfl0: 1.0
+    ptc_max_steps: 50
+    ptc_rel_tol: 0.0000000001
+    ptc_jacobian_max_age: 1
+    ptc_time_limit: 0.0
+    ptc_verbose: true
+    live_wall_every: 1
+    # Restart (optional): restart_out writes the final state (+ .ptc continuation data),
+    # restart_in continues from such a file instead of the free-stream start.
+    #   restart_out: output/verification/sst_flat_plate/restart.dat
+    #   restart_in: output/verification/sst_flat_plate/restart.dat
+  output:
+    dir: output/verification/sst_flat_plate
+    profile_x: 0.97
+    profile_points_per_element: 5
