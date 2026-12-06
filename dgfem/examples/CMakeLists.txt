@@ -82,3 +82,5 @@ dgfem_add_example(sst_mms_study verification/sst_mms_study.cpp)
 dgfem_add_example(sst_decaying_turbulence turbulence/sst_decaying_turbulence.cpp)
 # W6: body-forced periodic compressible SST channel, initialized from the 1D reference.
 dgfem_add_example(sst_channel turbulence/sst_channel.cpp)
+# W16: NASA TMR 2D bump-in-channel (M 0.2, Re 3e6), steady PTC SST with wall cf/cp and profiles.
+dgfem_add_example(sst_bump_channel turbulence/sst_bump_channel.cpp)

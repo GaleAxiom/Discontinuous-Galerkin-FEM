@@ -1,0 +1,77 @@
+config:
+  # NASA TMR 2D bump-in-channel, k-omega SST (https://tmbwg.github.io/turbmodels/bump.html).
+  # Nondimensionalisation: rho_inf = 1, a_inf = 1, L = 1 (the unit length of Re), R = 1, so
+  #   p_inf = 1/gamma, T_inf = 1/gamma, U_inf = mach, mu = rho_inf U_inf L / reynolds_per_unit_length
+  #   (constant viscosity; temperature_rankine = 540 R is recorded only -- it would enter through
+  #   Sutherland's law, which the code does not have; < 1 % mu variation at M = 0.2).
+  # Freestream turbulence (TMR SST practice): k_inf = freestream_k_factor * a_inf^2,
+  #   omega_inf = freestream_omega_factor * rho_inf a_inf^2 / mu_inf (mu_t/mu_inf = 0.009).
+  # BCs: Left FAR_FIELD (Riemann far field with the freestream; TMR uses total p/T inflow),
+  #   Right OUTFLOW (p_inf), Top + lower symmetry SLIP_WALL, Wall (0 <= x <= 1.5) adiabatic
+  #   no-slip. Turbulence: Dirichlet freestream at Left, zero-gradient at Right/symmetry,
+  #   wall k = 0 and D6 omega_wall with u_tau from cf = 0.0576 Re_x^-0.2 at x = wall_omega_x_ref.
+  # reference: SST quantities to compare later -- TO BE FILLED FROM TMR DATA FILES BEFORE
+  #   ACCEPTANCE (do not invent numbers):
+  #   - C_D,p and C_D,f of the bump wall (TMR SST grid-convergence table)       : TBD
+  #   - cf at x = 0.63, 0.75, 0.87                                              : TBD
+  #   - wall cp(x) and cf(x) curves (TMR SST cp/cf data files)                  : TBD
+  #   - u/U_inf, mu_t/mu profiles at x = 0.63, 0.75, 0.87 (TMR SST profiles)     : TBD
+  mesh:
+    order: 2
+    # COARSE default: 16 + 6 + 16 + 6 + 16 = 60 streamwise x 25 wall-normal elements.
+    # Finer setting (uncomment): 32 + 12 + 32 + 12 + 32 = 120 x 49, first_cell_height 5.0e-6,
+    #   dx_edge 0.025.
+    # x in [-25, 0], geometric stretching away from x = 0
+    n_upstream: 16
+    # x in [0, 0.3], uniform (wall)
+    n_lead: 6
+    # x in [0.3, 1.2], uniform (bump)
+    n_bump: 16
+    # x in [1.2, 1.5], uniform (wall)
+    n_trail: 6
+    # x in [1.5, 26.5], geometric stretching away from x = 1.5
+    n_downstream: 16
+    # y in [wall, 5], geometric growth from first_cell_height
+    n_normal: 25
+    # y+ ~ 1 at x ~ 0.75 for Re = 3e6
+    first_cell_height: 1.0e-5
+    # first symmetry-block cell at x = 0 and x = 1.5
+    dx_edge: 0.05
+    bump_spline_points: 101
+    # n_upstream: 32
+    # n_lead: 12
+    # n_bump: 32
+    # n_trail: 12
+    # n_downstream: 32
+    # n_normal: 49
+    # first_cell_height: 5.0e-6
+    # dx_edge: 0.025
+  physics:
+    gamma: 1.4
+    mach: 0.2
+    reynolds_per_unit_length: 3000000.0
+    temperature_rankine: 540.0
+    prandtl: 0.72
+    turbulent_prandtl: 0.9
+    penalty_prefactor: 5.0
+    omega_ref: 1.0
+    delta_d1_plus: 0.1
+    wall_omega_x_ref: 0.75
+    freestream_k_factor: 9.0e-9
+    freestream_omega_factor: 1.0e-6
+  sst:
+    # Velocity gradient of the SST model state: lifted (default) | broken.
+    model_velocity_gradient: lifted
+  solver:
+    method: ptc
+    ptc_cfl0: 1.0
+    ptc_max_steps: 50
+    ptc_rel_tol: 1.0e-10
+    ptc_jacobian_max_age: 1
+    ptc_time_limit: 0.0
+    ptc_verbose: true
+    live_output_every: 1
+    # Restart (optional): restart_out: <file> writes state + <file>.ptc; restart_in: <file> continues.
+  output:
+    dir: output/verification/sst_bump_channel
+    vtk_resolution_factor: 3
