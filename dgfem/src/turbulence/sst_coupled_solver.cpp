@@ -302,6 +302,67 @@ std::vector<double> floor_turbulent_kinetic_energy_scale(std::vector<double> sca
     return scales;
 }
 
+SSTKPositivityReport
+limit_turbulent_kinetic_energy_positivity(std::vector<DView2>& state, const DGSpace& space,
+                                          const std::vector<DView2>& mass,
+                                          const SSTKPositivityOptions& options) {
+    if (!(options.absolute_floor > 0.0) || options.floor_fraction < 0.0 ||
+        options.floor_fraction >= 1.0 || mass.size() != state.size()) {
+        throw std::invalid_argument("limit_turbulent_kinetic_energy_positivity: bad input");
+    }
+    constexpr int K = SSTStateLayout::DENSITY_K;
+    const DView2& phi = space.get_volume_basis_values();
+    const auto& faces = space.get_face_basis_values();
+    const double phi0 = phi(0, 0);  // basis function 0 is the constant
+    SSTKPositivityReport report;
+    report.min_before = std::numeric_limits<double>::infinity();
+    for (size_t e = 0; e < state.size(); ++e) {
+        DView2& c = state[e];
+        const int nb = static_cast<int>(c.extent(0));
+        auto point_min = [&](const DView2& table) {
+            double m = std::numeric_limits<double>::infinity();
+            for (int q = 0; q < static_cast<int>(table.extent(0)); ++q) {
+                double v = 0.0;
+                for (int b = 0; b < nb; ++b) {
+                    v += table(q, b) * c(b, K);
+                }
+                m = std::min(m, v);
+            }
+            return m;
+        };
+        double min_k = point_min(phi);
+        for (const DView2& table : faces) {
+            min_k = std::min(min_k, point_min(table));
+        }
+        report.min_before = std::min(report.min_before, min_k);
+        // mean = (e1^T M c)/(e1^T M e1), e1 = (1/phi0, 0, ...) the coefficients of 1.
+        double num = 0.0;
+        for (int b = 0; b < nb; ++b) {
+            num += mass[e](0, b) * c(b, K);
+        }
+        const double mean = num / (phi0 * mass[e](0, 0));
+        const double floor = std::max(options.floor_fraction * mean, options.absolute_floor);
+        if (min_k >= floor) {
+            continue;
+        }
+        if (mean <= options.absolute_floor) {
+            for (int b = 0; b < nb; ++b) {
+                c(b, K) = 0.0;
+            }
+            c(0, K) = options.absolute_floor / phi0;
+            ++report.reset_elements;
+            continue;
+        }
+        const double theta = std::clamp((mean - floor) / (mean - min_k), 0.0, 1.0);
+        for (int b = 0; b < nb; ++b) {
+            c(b, K) *= theta;
+        }
+        c(0, K) += (1.0 - theta) * mean / phi0;
+        ++report.limited_elements;
+    }
+    return report;
+}
+
 PseudoTransientProblem SSTCoupledSolver::make_pseudo_transient_problem() const {
     PseudoTransientProblem problem;
     problem.rhs = [this](const State& current) { return compute_rhs(current); };
@@ -324,6 +385,13 @@ PseudoTransientProblem SSTCoupledSolver::make_pseudo_transient_problem() const {
     // Physical L2 residual norms; conserved-variable scales with shared momentum scale and, on
     // the log path, ||rho|| for rho ln(omega/omega_ref) (pseudo_transient_newton.hpp).
     problem.mass_matrices = mass_matrices_from_inverse(mass_inverse_blocks_);
+    if (k_limiter_enabled_) {
+        problem.post_step_projection = [this, mass = problem.mass_matrices](State& u) {
+            k_limiter_last_ = limit_turbulent_kinetic_energy_positivity(u, *mesh_->get_dg_space(),
+                                                                        mass, k_limiter_options_);
+            return k_limiter_last_.limited_elements + k_limiter_last_.reset_elements;
+        };
+    }
     const bool log_path = residual_operator_->omega_variable() == SSTOmegaVariable::RHO_LOG_OMEGA;
     problem.equation_scales = [mass = problem.mass_matrices, log_path](const State& u) {
         std::vector<double> scales = conserved_equation_scales(

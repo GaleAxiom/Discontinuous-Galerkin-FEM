@@ -34,6 +34,32 @@ namespace dgfem {
 [[nodiscard]] std::vector<double> floor_turbulent_kinetic_energy_scale(std::vector<double> scales,
                                                                        double fraction = 1.0e-3);
 
+class DGSpace;
+
+/** Zhang--Shu positivity limiter for the rho k column (W20). */
+struct SSTKPositivityOptions {
+    /// Relative floor: limit when min rho k < max(fraction * mean, absolute_floor).
+    double floor_fraction = 1.0e-3;
+    /// Absolute rho k floor (> 0); also the constant of an element whose mean is <= it.
+    double absolute_floor = 1.0e-14;
+};
+struct SSTKPositivityReport {
+    int limited_elements = 0;  ///< scaled toward the (preserved) element mean
+    int reset_elements =
+        0;  ///< mean <= absolute_floor: set to the constant floor (not conservative)
+    double min_before = 0.0;  ///< min rho k over all volume + face quadrature points
+};
+/**
+ * Per element, if min over volume and face quadrature points of rho k < floor = max(fraction
+ * mean, absolute_floor), rho k <- mean + theta (rho k - mean), theta = (mean - floor)/(mean -
+ * min): every point then has rho k >= floor and the mass-weighted mean is unchanged. The mean is
+ * the exact element average (mass matrices `mass`, basis function 0 constant).
+ */
+SSTKPositivityReport
+limit_turbulent_kinetic_energy_positivity(std::vector<DView2>& state, const DGSpace& space,
+                                          const std::vector<DView2>& mass,
+                                          const SSTKPositivityOptions& options);
+
 class SSTCoupledSolver {
 public:
     using State = std::vector<DView2>;
@@ -74,6 +100,15 @@ public:
     solve_steady(const State& initial, const PseudoTransientConfig& config = {}) const;
     /** The PseudoTransientProblem solve_steady() uses (for custom drivers/tests). */
     [[nodiscard]] PseudoTransientProblem make_pseudo_transient_problem() const;
+    /// W20: enable the rho k positivity limiter as PseudoTransientProblem::post_step_projection
+    /// (default off: the PTC solve is unchanged). Counts accumulate in k_limiter_report().
+    void set_k_positivity_limiter(bool enabled, SSTKPositivityOptions options = {}) {
+        k_limiter_enabled_ = enabled;
+        k_limiter_options_ = options;
+    }
+    [[nodiscard]] const SSTKPositivityReport& k_limiter_last() const noexcept {
+        return k_limiter_last_;
+    }
     /** Per-element max_newton_admissible_step (trust region included on the log path). */
     [[nodiscard]] std::vector<double> element_newton_admissible_steps(const State& state,
                                                                       const State& delta) const;
@@ -118,6 +153,9 @@ private:
     std::vector<DView2> mass_inverse_blocks_;
     std::vector<std::vector<int>> element_adjacency_;
     mutable SSTStepControlStats stats_;
+    bool k_limiter_enabled_ = false;
+    SSTKPositivityOptions k_limiter_options_;
+    mutable SSTKPositivityReport k_limiter_last_;
 };
 
 }  // namespace dgfem

@@ -2,6 +2,7 @@
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
 #include <dgfem/turbulence/sst_admissibility.hpp>
+#include <dgfem/turbulence/sst_coupled_solver.hpp>
 #include <dgfem/utils/mesh_creation.hpp>
 
 #include <algorithm>
@@ -266,4 +267,92 @@ TEST(SSTAdmissibilityTest, NewtonLogOmegaTrustRegionLimitsOneDecade) {
 
     options.log_omega_step_limit = std::numeric_limits<double>::infinity();
     EXPECT_DOUBLE_EQ(SSTAdmissibility::max_admissible_step(base, delta, space, options), 1.0);
+}
+
+// W20: rho k positivity limiter (sst_coupled_solver.hpp).
+namespace {
+std::vector<double> rho_k_points(const DView2& c, const DGSpace& space) {
+    std::vector<double> values;
+    auto add = [&](const DView2& table) {
+        for (int q = 0; q < static_cast<int>(table.extent(0)); ++q) {
+            double v = 0.0;
+            for (int b = 0; b < static_cast<int>(c.extent(0)); ++b) {
+                v += table(q, b) * c(b, SSTStateLayout::DENSITY_K);
+            }
+            values.push_back(v);
+        }
+    };
+    add(space.get_volume_basis_values());
+    for (const DView2& table : space.get_face_basis_values()) {
+        add(table);
+    }
+    return values;
+}
+double rho_k_mean(const DView2& c, const DView2& mass, const DGSpace& space) {
+    double num = 0.0;
+    for (int b = 0; b < static_cast<int>(c.extent(0)); ++b) {
+        num += mass(0, b) * c(b, SSTStateLayout::DENSITY_K);
+    }
+    return num / (space.get_volume_basis_values()(0, 0) * mass(0, 0));
+}
+}  // namespace
+
+TEST(SSTKPositivityLimiterTest, PreservesMeanAndLiftsQuadraturePointsToFloor) {
+    auto mesh = make_mesh(2);
+    const auto space = mesh->get_dg_space();
+    const int n_basis = space->get_basis()->get_n_basis();
+    std::vector<DView2> state;
+    std::vector<DView2> mass;
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        DView2 c = constant_state(mesh)[0];
+        for (int b = 1; b < n_basis; ++b) {
+            c(b, SSTStateLayout::DENSITY_K) = 0.5 * (b % 2 == 0 ? 1.0 : -1.0);  // negative dip
+        }
+        state.push_back(c);
+        DView2 m("mass", n_basis, n_basis);
+        for (int b = 0; b < n_basis; ++b) {
+            m(b, b) = 0.25 * (1.0 + b);  // any SPD with m(0, b>0) = 0 for an orthogonal basis
+        }
+        mass.push_back(m);
+    }
+    std::vector<double> mean_before;
+    double min_before = 1.0;
+    for (size_t e = 0; e < state.size(); ++e) {
+        mean_before.push_back(rho_k_mean(state[e], mass[e], *space));
+        for (double v : rho_k_points(state[e], *space)) {
+            min_before = std::min(min_before, v);
+        }
+    }
+    ASSERT_LT(min_before, 0.0);
+    SSTKPositivityOptions options;
+    options.floor_fraction = 1.0e-3;
+    const auto report = limit_turbulent_kinetic_energy_positivity(state, *space, mass, options);
+    EXPECT_EQ(report.limited_elements, static_cast<int>(state.size()));
+    EXPECT_EQ(report.reset_elements, 0);
+    for (size_t e = 0; e < state.size(); ++e) {
+        const double mean = rho_k_mean(state[e], mass[e], *space);
+        EXPECT_NEAR(mean, mean_before[e], 1e-15);
+        for (double v : rho_k_points(state[e], *space)) {
+            EXPECT_GE(v, 1.0e-3 * mean * (1.0 - 1e-12));
+        }
+    }
+    // Already positive: no-op, bit-identical.
+    const std::vector<DView2> copy = [&] {
+        std::vector<DView2> out;
+        for (const DView2& c : state) {
+            DView2 d("copy", c.extent(0), c.extent(1));
+            Kokkos::deep_copy(d, c);
+            out.push_back(d);
+        }
+        return out;
+    }();
+    options.floor_fraction = 1.0e-4;
+    const auto again = limit_turbulent_kinetic_energy_positivity(state, *space, mass, options);
+    EXPECT_EQ(again.limited_elements, 0);
+    for (size_t e = 0; e < state.size(); ++e) {
+        for (int b = 0; b < n_basis; ++b) {
+            EXPECT_EQ(state[e](b, SSTStateLayout::DENSITY_K),
+                      copy[e](b, SSTStateLayout::DENSITY_K));
+        }
+    }
 }
