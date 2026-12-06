@@ -43,6 +43,12 @@ config:
     wall_ramp_height: 0.0
   solver:
     method: ptc
+    # Linear solver (W22-W28 benchmark, 900 el): jfnk + block_ilu is the default (p=1 ~9x, p=2 ~21x
+    # faster than klu, same trajectory); jfnk + line suits strongly stretched BL meshes; klu is the
+    # exact reference. Keys: ptc_linear_solver klu|gmres_ilu|gmres_block_ilu|gmres_line|jfnk,
+    # ptc_jfnk_preconditioner klu|block_ilu|line, ptc_jfnk_precond_age (5), ptc_gmres_*.
+    ptc_linear_solver: jfnk
+    ptc_jfnk_preconditioner: block_ilu
     ptc_cfl0: 1.0
     ptc_max_steps: 50
     ptc_rel_tol: 0.0000000001

@@ -677,7 +677,7 @@ int main(int argc, char** argv) {
                 // ptc_line_coupling_ratio) | jfnk (matrix-free GMRES, lagged coloured-FD
                 // preconditioner, ptc_jfnk_* keys). The gmres_* options share ptc_gmres_*.
                 const std::string linear =
-                    config.get<std::string>("solver", "ptc_linear_solver", "klu");
+                    config.get<std::string>("solver", "ptc_linear_solver", "jfnk");
                 if (linear == "klu") {
                     ptc.linear_solver = PTCLinearSolver::KLU2;
                 } else if (linear == "gmres_ilu") {
@@ -711,7 +711,7 @@ int main(int argc, char** argv) {
                 // klu (default) | block_ilu (element-block ILU(0)) | line (line block Jacobi,
                 // ptc_line_coupling_ratio).
                 const std::string jfnk_prec =
-                    config.get<std::string>("solver", "ptc_jfnk_preconditioner", "klu");
+                    config.get<std::string>("solver", "ptc_jfnk_preconditioner", "block_ilu");
                 if (jfnk_prec == "klu") {
                     ptc.jfnk_preconditioner = PTCJfnkPreconditioner::KLU2;
                 } else if (jfnk_prec == "block_ilu") {
