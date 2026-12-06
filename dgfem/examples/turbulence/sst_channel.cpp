@@ -394,6 +394,8 @@ struct WallSummary {
     double top_turbulent = 0.0;
     int bottom_faces = 0;
     int top_faces = 0;
+    double bottom_length = 0.0;  // total wall length, the weight of the face averages
+    double top_length = 0.0;
 };
 
 WallSummary wall_summary(const SSTCoupledSolver::State& state, const std::shared_ptr<DGMesh>& mesh,
@@ -408,29 +410,33 @@ WallSummary wall_summary(const SSTCoupledSolver::State& state, const std::shared
             face.elem_L, state[face.elem_L], face_data,
             mesh->get_boundary_condition_euler(face.elem_L, face.face_L), mesh->get_dg_space());
         const double signed_flux = diagnostic.total();
+        // Each diagnostic is a per-face average; weight by the face length (length-weighted mean).
+        const double length = face_data.length(0, 0);
+        const double laminar = diagnostic.laminar_consistency + diagnostic.laminar_penalty;
+        const double turbulent = diagnostic.turbulent_consistency + diagnostic.turbulent_penalty;
         if (face.bc_tag == "Bottom") {
-            summary.bottom_tau_w -= signed_flux;
-            summary.bottom_laminar -= diagnostic.laminar_consistency + diagnostic.laminar_penalty;
-            summary.bottom_turbulent -=
-                diagnostic.turbulent_consistency + diagnostic.turbulent_penalty;
+            summary.bottom_tau_w -= length * signed_flux;
+            summary.bottom_laminar -= length * laminar;
+            summary.bottom_turbulent -= length * turbulent;
+            summary.bottom_length += length;
             ++summary.bottom_faces;
         } else {
-            summary.top_tau_w -= signed_flux;
-            summary.top_laminar -= diagnostic.laminar_consistency + diagnostic.laminar_penalty;
-            summary.top_turbulent -=
-                diagnostic.turbulent_consistency + diagnostic.turbulent_penalty;
+            summary.top_tau_w -= length * signed_flux;
+            summary.top_laminar -= length * laminar;
+            summary.top_turbulent -= length * turbulent;
+            summary.top_length += length;
             ++summary.top_faces;
         }
     }
-    if (summary.bottom_faces > 0) {
-        summary.bottom_tau_w /= summary.bottom_faces;
-        summary.bottom_laminar /= summary.bottom_faces;
-        summary.bottom_turbulent /= summary.bottom_faces;
+    if (summary.bottom_length > 0.0) {
+        summary.bottom_tau_w /= summary.bottom_length;
+        summary.bottom_laminar /= summary.bottom_length;
+        summary.bottom_turbulent /= summary.bottom_length;
     }
-    if (summary.top_faces > 0) {
-        summary.top_tau_w /= summary.top_faces;
-        summary.top_laminar /= summary.top_faces;
-        summary.top_turbulent /= summary.top_faces;
+    if (summary.top_length > 0.0) {
+        summary.top_tau_w /= summary.top_length;
+        summary.top_laminar /= summary.top_length;
+        summary.top_turbulent /= summary.top_length;
     }
     const int n_walls = (summary.bottom_faces > 0) + (summary.top_faces > 0);
     if (n_walls > 0) {
