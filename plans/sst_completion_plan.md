@@ -53,6 +53,8 @@ Last updated: 2026-12-06 status audit, `SA` @ `deb537a` (working tree: uncommitt
 
 - 2026-12-06 (user OK on steps 1+2): uncommitted W6-A diagnostics committed to branch `w6a/channel-validation` @ `e4fb346` (WIP, unreviewed; SA working tree now clean). The W7b independent review had finished (`dgfem-orchestrator-files/w7b_review_status.md`). Verdict: production defect, ~75% confidence. Mechanism: the broken velocity gradient has an O(h^p) element-mean error at even p, and that gradient feeds strain and vorticity in the SST sources and closure. No blocking issue for the W7b deliverable. **W7c** launched: decisive A/B experiment (exact vs fully-lifted velocity gradient override, diagnostic-only) on branch `w7c/even-p-diagnostic` (dgfem-wt-B-steady). Output → output/verification/sst_mms/even_p_diag/.
 
+- 2026-12-06 (user: start more subagents while W7c runs): launched (a) an independent read-only review of W5b round 2 (2b3bafa..55ef6b8, items A–J, negative-k near the wall) in dgfem-wt-A-transient; (b) **W6-A fixes** on `w6a/channel-validation` in the new worktree `dgfem-wt-D-channel` (Sonnet): cf with ρ_b, ν for the D6 wall ω, total-shear identity assertion + test, SST variant and clip counts in outputs. Zero-step channel check only.
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
