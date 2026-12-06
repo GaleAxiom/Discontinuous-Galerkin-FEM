@@ -103,6 +103,15 @@ enum class PTCJfnkPreconditioner {
     LINE,
 };
 
+/// Element ordering of the block ILU(0) (GMRES_BLOCK_ILU, JFNK with BLOCK_ILU): natural mesh
+/// order (default) or greedy Minimum Discarded Fill (Persson & Peraire, SIAM J. Sci. Comput.
+/// 30(6), 2008, Sec. 4.2), which eliminates strongly coupled chains (e.g. wall-normal lines of
+/// anisotropic boundary-layer cells) consecutively.
+enum class PTCBlockIluOrdering {
+    NATURAL,
+    MDF,
+};
+
 struct PseudoTransientConfig {
     int max_steps = 200;
     double cfl_initial = 1.0;
@@ -182,6 +191,12 @@ struct PseudoTransientConfig {
     int jfnk_max_iters = 60;
     int jfnk_refresh_iters = 25;
     PTCJfnkPreconditioner jfnk_preconditioner = PTCJfnkPreconditioner::KLU2;
+    /// Block ILU(0) element ordering (see PTCBlockIluOrdering). NATURAL is bit-identical to the
+    /// pre-MDF factorisation.
+    PTCBlockIluOrdering block_ilu_ordering = PTCBlockIluOrdering::NATURAL;
+    /// MDF: recompute the ordering every this many block-ILU factorisations (1 = every Jacobian
+    /// refresh); 0 = compute it once (first factorisation) and keep it.
+    int block_ilu_reorder_age = 1;
     /// Default: every equation's normalised residual 10 orders below its initial value.
     SteadyConvergenceCriterion criterion = [] {
         SteadyConvergenceCriterion c;

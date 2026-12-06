@@ -757,6 +757,18 @@ int main(int argc, char** argv) {
                     throw std::invalid_argument(
                         "solver.ptc_jfnk_preconditioner must be klu | block_ilu | line");
                 }
+                const std::string ilu_order =
+                    config.get<std::string>("solver", "ptc_block_ilu_ordering", "natural");
+                if (ilu_order == "natural") {
+                    ptc.block_ilu_ordering = PTCBlockIluOrdering::NATURAL;
+                } else if (ilu_order == "mdf") {
+                    ptc.block_ilu_ordering = PTCBlockIluOrdering::MDF;
+                } else {
+                    throw std::invalid_argument(
+                        "solver.ptc_block_ilu_ordering must be natural | mdf");
+                }
+                ptc.block_ilu_reorder_age = config.get<int>("solver", "ptc_block_ilu_reorder_age",
+                                                            ptc.block_ilu_reorder_age);
             }
             if (!restart_in.empty() && std::filesystem::exists(restart_in + ".ptc")) {
                 const sst_io::PTCContinuation previous =

@@ -182,6 +182,75 @@ TEST(PseudoTransientNewtonTest, JfnkWithLaggedBlockIluOrLinePreconditionerConver
     }
 }
 
+TEST(PseudoTransientNewtonTest, MdfOrderedBlockIluIsExactOnAShuffledStronglyCoupledChain) {
+    // Open chain whose element numbering is shuffled (as on an unstructured mesh), with strong
+    // neighbour coupling c >> a (an anisotropic boundary-layer line). Natural-order block ILU(0)
+    // eliminates interior chain elements with two live neighbours and discards O(c) fill; the
+    // MDF order (Persson & Peraire 2008) eliminates from the chain ends, discards nothing, so
+    // the ILU is the exact LU and every GMRES solve takes one iteration.
+    const int n_elem = 12;
+    const std::vector<int> loc = {7, 2, 10, 0, 5, 11, 3, 8, 1, 6, 9, 4};  // chain position
+    std::vector<int> at(n_elem);
+    for (int e = 0; e < n_elem; ++e) {
+        at[loc[e]] = e;
+    }
+    const double a = 1.0;
+    const double c = 1.0e3;
+    PseudoTransientProblem problem;
+    problem.rhs = [n_elem, loc, at, a, c](const State& u) {
+        State out = make_state(n_elem, 2, [](int, int) { return 0.0; });
+        for (int e = 0; e < n_elem; ++e) {
+            for (int v = 0; v < 2; ++v) {
+                double r = -a * (u[e](0, v) - 1.0);
+                for (int d : {-1, 1}) {
+                    const int q = loc[e] + d;
+                    if (q >= 0 && q < n_elem) {
+                        r += c * (u[at[q]](0, v) - u[e](0, v));
+                    }
+                }
+                out[e](0, v) = r;
+            }
+        }
+        return out;
+    };
+    problem.stability_rates = [n_elem](const State&) { return std::vector<double>(n_elem, 1.0); };
+    problem.adjacency.resize(n_elem);
+    for (int e = 0; e < n_elem; ++e) {
+        for (int d : {-1, 1}) {
+            const int q = loc[e] + d;
+            if (q >= 0 && q < n_elem) {
+                problem.adjacency[e].push_back(at[q]);
+            }
+        }
+    }
+    const State u0 = make_state(n_elem, 2, [](int e, int v) { return std::sin(e + 2.0 * v); });
+    auto run = [&](PTCLinearSolver solver, PTCBlockIluOrdering ordering, int age) {
+        PseudoTransientConfig config;
+        config.linear_solver = solver;
+        config.block_ilu_ordering = ordering;
+        config.block_ilu_reorder_age = age;
+        config.cfl_initial = 1.0e3;
+        config.max_steps = 100;
+        config.criterion.relative_tol = 1.0e-11;
+        return PseudoTransientNewtonSolver(config).solve(problem, u0);
+    };
+    const auto klu = run(PTCLinearSolver::KLU2, PTCBlockIluOrdering::NATURAL, 1);
+    const auto natural = run(PTCLinearSolver::GMRES_BLOCK_ILU, PTCBlockIluOrdering::NATURAL, 1);
+    const auto mdf = run(PTCLinearSolver::GMRES_BLOCK_ILU, PTCBlockIluOrdering::MDF, 1);
+    const auto mdf_once = run(PTCLinearSolver::GMRES_BLOCK_ILU, PTCBlockIluOrdering::MDF, 0);
+    for (const auto* r : {&klu, &natural, &mdf, &mdf_once}) {
+        ASSERT_TRUE(r->converged) << r->stop_reason;
+        for (int e = 0; e < n_elem; ++e) {
+            for (int v = 0; v < 2; ++v) {
+                EXPECT_NEAR(r->state[e](0, v), klu.state[e](0, v), 1.0e-9);
+            }
+        }
+    }
+    EXPECT_LT(mdf.linear_iterations, natural.linear_iterations);
+    EXPECT_LE(mdf.linear_iterations, 2 * (mdf.steps + mdf.rejected_steps));
+    EXPECT_EQ(mdf_once.linear_iterations, mdf.linear_iterations);
+}
+
 TEST(PseudoTransientNewtonTest, LocalTrustRegionCutsOnlyTheOffendingElement) {
     // Element 0 starts 50 away from the steady state, the others 1e-2 away. The admissible
     // update is |alpha delta| <= 1 per element. With only the global bound every update is

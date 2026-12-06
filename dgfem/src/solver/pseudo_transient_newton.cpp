@@ -29,6 +29,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -347,68 +348,43 @@ private:
 
 /**
  * Element-block ILU(0) of A = diag(shift) - J on the element adjacency pattern (Persson & Peraire
- * 2008): dense n_local x n_local blocks, no fill outside the block pattern, natural element order.
- * Factor stored in place: strictly lower blocks hold L_ik = A_ik U_kk^{-1}, the diagonal blocks
- * hold U_kk^{-1} (explicit inverse), the strictly upper blocks hold U_ij.
+ * 2008): dense n_local x n_local blocks, no fill outside the block pattern. Elements are
+ * eliminated in natural order or, with PTCBlockIluOrdering::MDF, in a greedy Minimum Discarded
+ * Fill order (see mdf_order()). All factor storage is indexed by elimination position p
+ * (element perm_[p]); natural order is the identity permutation and bit-identical to the
+ * unpermuted factorisation. Factor stored in place: strictly lower blocks hold
+ * L_ik = A_ik U_kk^{-1}, the diagonal blocks hold U_kk^{-1} (explicit inverse), the strictly
+ * upper blocks hold U_ij.
  */
 class BlockILU0 final : public TpetraOperator {
 public:
-    BlockILU0(const ElementBlockJacobian& pattern, Teuchos::RCP<const TpetraMap> map)
-        : map_(std::move(map)), n_(pattern.n_local()) {
-        const int n_elem = pattern.n_elements();
-        row_.resize(n_elem);
-        offsets_.resize(n_elem + 1, 0);
-        for (int e = 0; e < n_elem; ++e) {
-            offsets_[e + 1] = offsets_[e] + static_cast<int>(pattern.column_elements(e).size());
+    BlockILU0(const ElementBlockJacobian& pattern, Teuchos::RCP<const TpetraMap> map,
+              PTCBlockIluOrdering ordering = PTCBlockIluOrdering::NATURAL, int reorder_age = 1)
+        : map_(std::move(map)), n_(pattern.n_local()), ordering_(ordering),
+          reorder_age_(reorder_age) {
+        std::vector<int> identity(pattern.n_elements());
+        for (int e = 0; e < pattern.n_elements(); ++e) {
+            identity[e] = e;
         }
-        blocks_.assign(static_cast<size_t>(offsets_[n_elem]) * n_ * n_, 0.0);
-        updates_.resize(n_elem);
-        for (int i = 0; i < n_elem; ++i) {
-            const auto& cols = pattern.column_elements(i);
-            for (int s = 0; s < static_cast<int>(cols.size()); ++s) {
-                row_[i].push_back({cols[s], s});
-            }
-            std::sort(row_[i].begin(), row_[i].end(),
-                      [](const Entry& a, const Entry& b) { return a.col < b.col; });
-            for (const Entry& ik : row_[i]) {
-                if (ik.col >= i) {
-                    continue;
-                }
-                const int k = ik.col;
-                for (const Entry& ij : row_[i]) {
-                    if (ij.col <= k) {
-                        continue;
-                    }
-                    const int kj = pattern.slot(k, ij.col);
-                    if (kj >= 0) {
-                        updates_[i].push_back({ik.slot, ij.slot, kj});
-                    }
-                }
-            }
-        }
+        build(pattern, identity);
         work_.resize(n_);
         tmp_.resize(static_cast<size_t>(n_) * n_);
     }
 
-    /** Copy A = diag(shift) - J and factor it. */
+    /** Copy A = diag(shift) - J and factor it (MDF: reorder first when due). */
     void compute(const ElementBlockJacobian& jacobian, const std::vector<double>& shift) {
         DGFEM_SCOPED_TIMER("ptc_block_ilu_compute");
+        if (ordering_ == PTCBlockIluOrdering::MDF &&
+            (computes_ == 0 || (reorder_age_ > 0 && computes_ % reorder_age_ == 0))) {
+            DGFEM_SCOPED_TIMER("ptc_block_ilu_mdf_order");
+            build(jacobian, mdf_order(jacobian, shift));
+        }
+        ++computes_;
         const int n_elem = static_cast<int>(row_.size());
         const size_t bs = static_cast<size_t>(n_) * n_;
-        for (int e = 0; e < n_elem; ++e) {
-            for (int s = 0; s < offsets_[e + 1] - offsets_[e]; ++s) {
-                double* b = block(e, s);
-                for (int r = 0; r < n_; ++r) {
-                    for (int c = 0; c < n_; ++c) {
-                        b[static_cast<size_t>(r) * n_ + c] = -jacobian.at(e, s, r, c);
-                    }
-                }
-                if (s == 0) {
-                    for (int r = 0; r < n_; ++r) {
-                        b[static_cast<size_t>(r) * n_ + r] +=
-                            shift[static_cast<size_t>(e) * n_ + r];
-                    }
-                }
+        for (int p = 0; p < n_elem; ++p) {
+            for (int s = 0; s < offsets_[p + 1] - offsets_[p]; ++s) {
+                load_shifted(jacobian, shift, perm_[p], s, block(p, s));
             }
         }
         std::size_t u = 0;
@@ -433,6 +409,9 @@ public:
         }
     }
 
+    /** Elimination order: position p eliminates element permutation()[p]. */
+    [[nodiscard]] const std::vector<int>& permutation() const noexcept { return perm_; }
+
     void apply(const TpetraMultiVector& X, TpetraMultiVector& Y, Teuchos::ETransp mode,
                TpetraScalar alpha, TpetraScalar beta) const override {
         if (mode != Teuchos::NO_TRANS) {
@@ -444,11 +423,12 @@ public:
         auto y = Y.getLocalViewHost(Tpetra::Access::ReadWrite);
         z_.resize(static_cast<size_t>(n_elem) * n_);
         for (size_t col = 0; col < X.getNumVectors(); ++col) {
-            // Forward: z_i = x_i - sum_{k<i} L_ik z_k.
+            // Forward (positions): z_i = x_{perm(i)} - sum_{k<i} L_ik z_k.
             for (int i = 0; i < n_elem; ++i) {
                 double* zi = &z_[static_cast<size_t>(i) * n_];
+                const size_t gi = static_cast<size_t>(perm_[i]) * n_;
                 for (int r = 0; r < n_; ++r) {
-                    zi[r] = x(static_cast<size_t>(i) * n_ + r, col);
+                    zi[r] = x(gi + r, col);
                 }
                 for (const Entry& ik : row_[i]) {
                     if (ik.col < i) {
@@ -474,8 +454,13 @@ public:
                 }
                 std::copy(work_.begin(), work_.end(), zi);
             }
-            for (size_t g = 0; g < z_.size(); ++g) {
-                y(g, col) = beta == 0.0 ? alpha * z_[g] : alpha * z_[g] + beta * y(g, col);
+            for (int i = 0; i < n_elem; ++i) {
+                const size_t gi = static_cast<size_t>(perm_[i]) * n_;
+                const double* zi = &z_[static_cast<size_t>(i) * n_];
+                for (int r = 0; r < n_; ++r) {
+                    y(gi + r, col) =
+                        beta == 0.0 ? alpha * zi[r] : alpha * zi[r] + beta * y(gi + r, col);
+                }
             }
         }
     }
@@ -493,6 +478,148 @@ private:
         int ij;
         int kj;
     };
+
+    /** Symbolic structure for elimination order perm (perm[p] = element at position p). */
+    void build(const ElementBlockJacobian& pattern, std::vector<int> perm) {
+        const int n_elem = pattern.n_elements();
+        perm_ = std::move(perm);
+        std::vector<int> pos(n_elem);
+        for (int p = 0; p < n_elem; ++p) {
+            pos[perm_[p]] = p;
+        }
+        row_.assign(n_elem, {});
+        offsets_.assign(n_elem + 1, 0);
+        for (int p = 0; p < n_elem; ++p) {
+            offsets_[p + 1] =
+                offsets_[p] + static_cast<int>(pattern.column_elements(perm_[p]).size());
+        }
+        blocks_.assign(static_cast<size_t>(offsets_[n_elem]) * n_ * n_, 0.0);
+        updates_.assign(n_elem, {});
+        for (int i = 0; i < n_elem; ++i) {
+            const auto& cols = pattern.column_elements(perm_[i]);
+            for (int s = 0; s < static_cast<int>(cols.size()); ++s) {
+                row_[i].push_back({pos[cols[s]], s});
+            }
+            std::sort(row_[i].begin(), row_[i].end(),
+                      [](const Entry& a, const Entry& b) { return a.col < b.col; });
+            for (const Entry& ik : row_[i]) {
+                if (ik.col >= i) {
+                    continue;
+                }
+                const int k = ik.col;
+                for (const Entry& ij : row_[i]) {
+                    if (ij.col <= k) {
+                        continue;
+                    }
+                    const int kj = pattern.slot(perm_[k], perm_[ij.col]);
+                    if (kj >= 0) {
+                        updates_[i].push_back({ik.slot, ij.slot, kj});
+                    }
+                }
+            }
+        }
+    }
+
+    /** dst = A(e, slot s) = (s == 0 ? diag(shift_e) : 0) - J(e, s), row-major. */
+    void load_shifted(const ElementBlockJacobian& jacobian, const std::vector<double>& shift, int e,
+                      int s, double* dst) const {
+        for (int r = 0; r < n_; ++r) {
+            for (int c = 0; c < n_; ++c) {
+                dst[static_cast<size_t>(r) * n_ + c] = -jacobian.at(e, s, r, c);
+            }
+        }
+        if (s == 0) {
+            for (int r = 0; r < n_; ++r) {
+                dst[static_cast<size_t>(r) * n_ + r] += shift[static_cast<size_t>(e) * n_ + r];
+            }
+        }
+    }
+
+    /**
+     * Greedy Minimum Discarded Fill ordering (Persson & Peraire 2008, Sec. 4.2). Coupling weights
+     * C_ij = ||A_ii^{-1} A_ij||_F (scale-free, relative to the receiving diagonal block).
+     * Eliminating element m would create fill A_jm A_mm^{-1} A_mk in block (j,k); relative to
+     * A_jj this is A_jj^{-1} A_jm A_mm^{-1} A_mk, bounded by C_jm C_mk. The discarded fill of m
+     * is d_m = sqrt( sum over ordered pairs j != k of not-yet-eliminated neighbours of m with
+     * (j,k) outside the block pattern of (C_jm C_mk)^2 ). Repeatedly eliminate the remaining
+     * element with the smallest d (ties: smallest index) and recompute d of its remaining
+     * neighbours. The weights use the unfactored A (no Schur-complement update), as in the
+     * paper's practical variant. Cost: one n x n inverse + one n x n GEMM per block (~ one ILU
+     * factorisation) plus O(N deg^3 log N) for the greedy pass.
+     */
+    std::vector<int> mdf_order(const ElementBlockJacobian& jacobian,
+                               const std::vector<double>& shift) {
+        const int n_elem = jacobian.n_elements();
+        const size_t bs = static_cast<size_t>(n_) * n_;
+        std::vector<double> dinv(bs);
+        std::vector<double> aij(bs);
+        std::vector<double> prod(bs);
+        // weight[e][s] = C_{e, col(e,s)} (s > 0).
+        std::vector<std::vector<double>> weight(n_elem);
+        for (int e = 0; e < n_elem; ++e) {
+            const int ns = static_cast<int>(jacobian.column_elements(e).size());
+            weight[e].assign(ns, 0.0);
+            load_shifted(jacobian, shift, e, 0, dinv.data());
+            invert(dinv.data());
+            for (int s = 1; s < ns; ++s) {
+                load_shifted(jacobian, shift, e, s, aij.data());
+                gemm_set(dinv.data(), aij.data(), prod.data());
+                double f = 0.0;
+                for (double v : prod) {
+                    f += v * v;
+                }
+                weight[e][s] = std::sqrt(f);
+            }
+        }
+        std::vector<char> done(n_elem, 0);
+        auto fill_of = [&](int m) {
+            const auto& cols = jacobian.column_elements(m);
+            double sum = 0.0;
+            for (size_t a = 1; a < cols.size(); ++a) {
+                const int j = cols[a];
+                if (done[j] != 0) {
+                    continue;
+                }
+                const int jm = jacobian.slot(j, m);
+                const double c_jm = jm > 0 ? weight[j][jm] : 0.0;
+                if (c_jm == 0.0) {
+                    continue;
+                }
+                for (size_t b = 1; b < cols.size(); ++b) {
+                    const int k = cols[b];
+                    if (k == j || done[k] != 0 || jacobian.slot(j, k) >= 0) {
+                        continue;
+                    }
+                    const double f = c_jm * weight[m][b];
+                    sum += f * f;
+                }
+            }
+            return std::sqrt(sum);
+        };
+        std::vector<double> d(n_elem);
+        std::set<std::pair<double, int>> queue;
+        for (int e = 0; e < n_elem; ++e) {
+            d[e] = fill_of(e);
+            queue.insert(std::make_pair(d[e], e));
+        }
+        std::vector<int> perm;
+        perm.reserve(n_elem);
+        while (!queue.empty()) {
+            const int m = queue.begin()->second;
+            queue.erase(queue.begin());
+            done[m] = 1;
+            perm.push_back(m);
+            for (const int j : jacobian.column_elements(m)) {
+                if (done[j] != 0) {
+                    continue;
+                }
+                queue.erase(std::make_pair(d[j], j));
+                d[j] = fill_of(j);
+                queue.insert(std::make_pair(d[j], j));
+            }
+        }
+        return perm;
+    }
 
     double* block(int e, int s) { return &blocks_[static_cast<size_t>(offsets_[e] + s) * n_ * n_]; }
     [[nodiscard]] const double* block(int e, int s) const {
@@ -585,6 +712,10 @@ private:
 
     Teuchos::RCP<const TpetraMap> map_;
     int n_;
+    PTCBlockIluOrdering ordering_;
+    int reorder_age_;
+    int computes_ = 0;
+    std::vector<int> perm_;  ///< perm_[p] = element eliminated at position p
     std::vector<std::vector<Entry>> row_;
     std::vector<int> offsets_;
     std::vector<std::vector<Update>> updates_;
@@ -630,7 +761,8 @@ public:
             klu_->numericFactorization();
         } else if (kind_ == PrecKind::BLOCK_ILU) {
             if (block_ilu_.is_null()) {
-                block_ilu_ = Teuchos::rcp(new BlockILU0(jacobian, map_));
+                block_ilu_ = Teuchos::rcp(new BlockILU0(jacobian, map_, config_.block_ilu_ordering,
+                                                        config_.block_ilu_reorder_age));
                 ++symbolic_;
             }
             block_ilu_->compute(jacobian, shift);
