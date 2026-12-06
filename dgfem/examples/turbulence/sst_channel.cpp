@@ -520,8 +520,10 @@ int main(int argc, char** argv) {
             throw std::invalid_argument(
                 "sst_channel reference coordinates require mesh.height=2 (delta=1)");
         }
-        const double delta_d1 = delta_d1_plus * mu;
-        const double omega_wall = sst_wall_omega(mu, delta_d1);
+        // D6 needs the KINEMATIC viscosity at the wall density (identical to mu only if rho_w = 1).
+        const double rho_wall_initial = pressure / wall_temperature;
+        const double omega_wall =
+            channel::wall_omega(mu, rho_wall_initial, body_force * delta, delta_d1_plus);
         const int max_steps = config.get<int>("solver", "max_steps", 4);
         const double dt = config.get<double>("solver", "dt", 1.0e-4);
         const double residual_tolerance = config.get<double>("solver", "residual_tol", 0.0);

@@ -25,4 +25,18 @@ namespace dgfem::channel {
     return 2.0 * tau_w / (bulk_density * bulk_velocity * bulk_velocity);
 }
 
+/**
+ * D6 wall omega for a channel with wall density rho_w and wall shear tau_w: nu = mu/rho_w
+ * (kinematic viscosity, NOT mu), u_tau = sqrt(tau_w/rho_w), Delta_d1 = Delta_d1+ nu/u_tau.
+ */
+[[nodiscard]] inline double wall_omega(double mu, double rho_wall, double tau_w,
+                                       double delta_d1_plus) {
+    if (!(mu > 0.0) || !(rho_wall > 0.0) || !(tau_w > 0.0)) {
+        throw std::invalid_argument("wall_omega requires positive mu, rho_wall and tau_w");
+    }
+    const double nu = mu / rho_wall;
+    const double u_tau = std::sqrt(tau_w / rho_wall);
+    return sst_wall_omega(nu, sst_wall_first_distance(nu, u_tau, delta_d1_plus));
+}
+
 }  // namespace dgfem::channel
