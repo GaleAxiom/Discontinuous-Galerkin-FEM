@@ -445,6 +445,16 @@ Consequences:
   `DGResidualOperator` gained a `prepare_residual(state, mesh)` pre-pass (called by
   `DGResidualAssembler::assemble`; the operator throws if `volume_residual` is called for a state
   that was not prepared). Test `O1BrokenGradientLosesAnOrderAtP2AndBR2RecoversIt`.
+- **[W9] Model velocity gradient lifted.** The velocity gradient of the model state (strain,
+  vorticity, divergence, hence lambda_max(S*), the F2/mu_t limiter S and the production limiter)
+  is \(\nabla u=(G(\rho u)-u\,G(\rho))/\rho\), \(G=\nabla_h+r\), r the global lifting of the
+  trace jumps of \(\rho,\rho u,\rho v\) (trace average on interior/periodic faces, the viscous
+  boundary state \(U_\Gamma\) on boundary faces), computed in `prepare_residual`. It is used at every
+  element model evaluation (volume residual, `source_jacobian_diag`, stability rate,
+  `channel_point_data`) on both omega paths; SIPG stress/heat flux and face-point closures keep
+  the broken gradient (face-neighbour stencil). With the broken gradient (O(h^p) element-mean
+  error, not cancelled at even p) Gate 3 p=2 converged at 2; lifted: 2.90-3.34. Switch
+  `sst.model_velocity_gradient: lifted|broken` (default lifted; `SSTModelVelocityGradient`).
 - (Original text) **[OPEN] O1:** if L9 shows sub-optimal rates, switch to the lifted gradient
   \(\nabla_h\tilde\omega+\sum_f r_f([\tilde\omega])\) (Bassi–Rebay BR2). I could not confirm from
   the abstract-level sources available here which gradient Bassi et al. (2005) use in the

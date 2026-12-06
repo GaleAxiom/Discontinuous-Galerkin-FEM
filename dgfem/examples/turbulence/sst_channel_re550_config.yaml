@@ -22,6 +22,9 @@ config:
     body_force_x: 1.0
     omega_ref: 1.0
     delta_d1_plus: 0.1
+  sst:
+    # Velocity gradient of the SST model state: lifted (default) | broken (before W9).
+    model_velocity_gradient: lifted
   reference:
     csv: output/verification/sst_channel_1d/sst_channel_1d_Re550_compressible_M0.1.csv
   solver:

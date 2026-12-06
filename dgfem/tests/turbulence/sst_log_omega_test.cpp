@@ -423,6 +423,7 @@ TEST(SSTLogOmegaTest, PointImplicitDiagonalMatchesFiniteDifferenceOfTheLogOmegaS
     const double d = 0.1;
     auto op = make_log_operator(d);
     const DView2 state = constant_log_state(mesh, rho, k, omega);
+    op->prepare_residual({state}, *mesh);  // lifted gradients (W9: model velocity gradient)
     const DynVec diag =
         op->source_jacobian_diag(0, state, mesh->get_element_data(0), mesh->get_dg_space());
 
@@ -474,6 +475,7 @@ TEST(SSTLogOmegaTest, PointImplicitDiagonalMatchesFiniteDifferenceOfTheLogOmegaS
     // derivative of the clipped destruction is 0 as well.
     DView2 sheared = constant_log_state(mesh, rho, k, 1.0e-3);
     sheared(2, SSTStateLayout::MOMENTUM_X) = 0.2;
+    op->prepare_residual({sheared}, *mesh);
     const DynVec diag_clipped =
         op->source_jacobian_diag(0, sheared, mesh->get_element_data(0), mesh->get_dg_space());
     EXPECT_EQ(diag_clipped[SSTStateLayout::DENSITY_LOG_OMEGA], 0.0);
@@ -495,6 +497,7 @@ TEST(SSTLogOmegaTest, PointImplicitDiagonalMatchesFiniteDifferenceOfTheLogOmegaS
     EXPECT_EQ(clipped_destruction(lw0 + h) - clipped_destruction(lw0 - h), 0.0);
     // Negative k: the exact k derivative of -beta* rho k_bar omega_r is 0.
     const DView2 negative = constant_log_state(mesh, rho, -1.0e-6, omega);
+    op->prepare_residual({negative}, *mesh);
     EXPECT_EQ(op->source_jacobian_diag(0, negative, mesh->get_element_data(0),
                                        mesh->get_dg_space())[SSTStateLayout::DENSITY_K],
               0.0);
@@ -521,6 +524,7 @@ TEST(SSTLogOmegaTest, BR2LiftedGradientRequiresPrepareAndVanishesWithoutJumps) {
         static_cast<void>(lifted->volume_residual(0, state[0], mesh->get_element_data(0), space)),
         std::logic_error);
     lifted->prepare_residual(state, *mesh);
+    broken->prepare_residual(state, *mesh);  // W9: the model velocity gradient is lifted too
     const DView2 a = lifted->volume_residual(0, state[0], mesh->get_element_data(0), space);
     const DView2 b = broken->volume_residual(0, state[0], mesh->get_element_data(0), space);
     for (int i = 0; i < static_cast<int>(a.extent(0)); ++i) {

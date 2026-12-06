@@ -74,6 +74,16 @@ SSTBoundaryProvider matching_turbulence_boundary() {
     };
 }
 
+/**
+ * W9: with the default lifted model velocity gradient, per-element model evaluations
+ * (volume_residual, source_jacobian_diag, local_stability_rate) need prepare_residual with the
+ * same state. These tests evaluate one element; every element of the mesh gets that state.
+ */
+void prepare_uniform(const SSTCoupledResidualOperator& op, const std::shared_ptr<DGMesh>& mesh,
+                     const DView2& state) {
+    op.prepare_residual(std::vector<DView2>(mesh->get_n_elements(), state), *mesh);
+}
+
 std::shared_ptr<SSTCoupledResidualOperator> make_operator(double body_force_x = 0.0) {
     return std::make_shared<SSTCoupledResidualOperator>(
         1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return 0.1; },
@@ -87,6 +97,7 @@ TEST(SSTCoupledResidualTest, KeepsTheMeanResidualOnTheExistingFourStatePath) {
     auto mesh = make_mesh();
     auto state = constant_state(mesh);
     auto op = make_operator();
+    prepare_uniform(*op, mesh, state);
     const DView2 coupled =
         op->volume_residual(0, state, mesh->get_element_data(0), mesh->get_dg_space());
 
@@ -119,10 +130,14 @@ TEST(SSTCoupledResidualTest, BodyForceAddsMomentumAndItsWorkToTheMeanEquationsOn
         pressure / (1.4 - 1.0) + 0.5 * rho * velocity_x * velocity_x;
 
     constexpr double force_x = 2.5;
+    const auto plain = make_operator();
+    const auto forced = make_operator(force_x);
+    prepare_uniform(*plain, mesh, state);
+    prepare_uniform(*forced, mesh, state);
     const auto without_force =
-        make_operator()->volume_residual(0, state, mesh->get_element_data(0), mesh->get_dg_space());
-    const auto with_force = make_operator(force_x)->volume_residual(
-        0, state, mesh->get_element_data(0), mesh->get_dg_space());
+        plain->volume_residual(0, state, mesh->get_element_data(0), mesh->get_dg_space());
+    const auto with_force =
+        forced->volume_residual(0, state, mesh->get_element_data(0), mesh->get_dg_space());
     const auto& weights = mesh->get_dg_space()->get_volume_quad()->weights;
     const auto& phi = mesh->get_dg_space()->get_volume_basis_values();
     const auto& element = mesh->get_element_data(0);
@@ -157,6 +172,7 @@ TEST(SSTCoupledResidualTest, NonuniformMeanFlowActivatesTurbulentStressAndHeatFl
     // leaving density, mean energy, k, and omega positive at every quadrature point.
     state(2, SSTStateLayout::MOMENTUM_X) = 0.2;
     auto op = make_operator();
+    prepare_uniform(*op, mesh, state);
     const DView2 coupled =
         op->volume_residual(0, state, mesh->get_element_data(0), mesh->get_dg_space());
 
@@ -191,6 +207,7 @@ TEST(SSTCoupledResidualTest, ZeroTurbulentFluxScaleRecoversTheLaminarMeanResidua
         1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return 0.1; },
         matching_turbulence_boundary(), 0.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor,
         SSTOmegaVariable::RHO_OMEGA);
+    prepare_uniform(*op, mesh, state);
     const DView2 coupled =
         op->volume_residual(0, state, mesh->get_element_data(0), mesh->get_dg_space());
 
@@ -256,6 +273,7 @@ TEST(SSTCoupledResidualTest, SourceUsesTheEvaluatorConservativeUnitsWithoutAnExt
         matching_turbulence_boundary(), 1.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor,
         SSTOmegaVariable::RHO_OMEGA);
     const DView2 state = constant_state(mesh, 2.0);
+    prepare_uniform(*op, mesh, state);
     const DView2 residual =
         op->volume_residual(0, state, mesh->get_element_data(0), mesh->get_dg_space());
 
@@ -300,6 +318,7 @@ TEST(SSTCoupledResidualTest, RejectsAnInadmissibleReconstructedState) {
     auto state = constant_state(mesh);
     state(0, SSTStateLayout::DENSITY_OMEGA) = -1.0;
     auto op = make_operator();
+    prepare_uniform(*op, mesh, state);
     EXPECT_THROW(static_cast<void>(op->volume_residual(0, state, mesh->get_element_data(0),
                                                        mesh->get_dg_space())),
                  std::invalid_argument);
@@ -316,6 +335,7 @@ TEST(SSTCoupledResidualTest, D7SlightlyNegativeKGivesAFiniteResidual) {
     DView2 state = constant_state(mesh, 1.0, -1.0e-6, 2.0);
     state(2, SSTStateLayout::MOMENTUM_X) = 0.05;  // some shear, so production terms are exercised
     const auto space = mesh->get_dg_space();
+    prepare_uniform(*op, mesh, state);
     const auto expect_finite = [](const DView2& residual) {
         for (int i = 0; i < static_cast<int>(residual.extent(0)); ++i) {
             for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
@@ -363,6 +383,7 @@ TEST(SSTCoupledResidualTest, PointImplicitDiagonalMatchesFiniteDifferenceDestruc
     const double d = 0.1;
     const DView2 state = constant_state(mesh, rho, k, omega);
     auto op = make_operator();
+    prepare_uniform(*op, mesh, state);
     const DynVec diag =
         op->source_jacobian_diag(0, state, mesh->get_element_data(0), mesh->get_dg_space());
 
@@ -445,6 +466,7 @@ TEST(SSTCoupledResidualTest, WallFaceWithZeroDistanceEvaluatesWithTheDocumentedF
         1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return -1.0; },
         matching_turbulence_boundary(), 1.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor,
         SSTOmegaVariable::RHO_OMEGA);
+    prepare_uniform(*negative, mesh, state);
     EXPECT_THROW(static_cast<void>(negative->volume_residual(0, state, mesh->get_element_data(0),
                                                              mesh->get_dg_space())),
                  std::invalid_argument);
@@ -463,6 +485,7 @@ TEST(SSTCoupledResidualTest, ProductionFormSwitchAndDilatationReachTheResidual) 
     EXPECT_STREQ(op->model().variant_name(), "SST");
     const auto& element = mesh->get_element_data(0);
     const auto space = mesh->get_dg_space();
+    prepare_uniform(*op, mesh, state);
     const DView2 residual_sst = op->volume_residual(0, state, element, space);
     op->set_model(SSTFrozenMeanModel(SSTProductionForm::VORTICITY));
     EXPECT_STREQ(op->model().variant_name(), "SST-Vm");
@@ -886,6 +909,7 @@ TEST(SSTCoupledResidualTest, FrozenUniformEddyViscosityMatchesLaminarWithEffecti
         gamma, mu, prandtl, turbulent_prandtl, sigma0, [](const Vec2&) { return 1.0e3; }, provider,
         1.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor, SSTOmegaVariable::RHO_OMEGA);
     const NavierStokesWeakFormulation laminar(gamma, mu_eff, prandtl_eff, sigma0);
+    sst.prepare_residual(state, *mesh);  // lifted model velocity gradient (mu_t frozen here)
 
     double volume_difference = 0.0, volume_entry = 0.0;
     for (int e = 0; e < mesh->get_n_elements(); ++e) {
@@ -998,4 +1022,19 @@ TEST(SSTCoupledResidualTest, FrozenEddyViscositySteadySolveMatchesLaminarOnGrade
     EXPECT_NEAR(sst.l2_error_temperature, laminar.l2_error_temperature,
                 1.0e-6 * laminar.l2_error_temperature);
     EXPECT_NEAR(sst.l2_error_total, laminar.l2_error_total, 1.0e-6 * laminar.l2_error_total);
+}
+
+// W9 item 6: channel_point_data's total shear is the residual's shear stress
+// (mu + mu_t)(du/dy + dv/dx); the laminar part used to omit mu dv/dx (zero in a 1D channel).
+TEST(SSTCoupledResidualTest, ChannelPointDataShearIncludesTheLaminarCrossDerivative) {
+    auto op = make_operator();
+    const double rho = 1.0;
+    const Vec4 mean = mean_state(rho);
+    const DynVec state{mean[0], mean[1], mean[2], mean[3], rho * 0.04, rho * 2.0};
+    GradUDyn gradient(SSTStateLayout::N_VARIABLES, Vec2{0.0, 0.0});
+    gradient[SSTStateLayout::MOMENTUM_X] = Vec2{0.0, 0.3};  // du/dy = 0.3 (u = 0 at the point)
+    gradient[SSTStateLayout::MOMENTUM_Y] = Vec2{0.2, 0.0};  // dv/dx = 0.2
+    const auto point = op->channel_point_data(state, gradient, Vec2{0.5, 0.5});
+    EXPECT_DOUBLE_EQ(point.du_dy, 0.3);
+    EXPECT_NEAR(point.total_shear_xy, (1.0e-3 + point.turbulent_viscosity) * (0.3 + 0.2), 1e-15);
 }

@@ -72,6 +72,8 @@ SSTCoupledSolver::State SSTCoupledSolver::compute_rhs(const State& state) const 
 
 std::vector<DynVec> SSTCoupledSolver::source_jacobian_diag(const State& state) const {
     validate_state(state, "state");
+    // The model velocity gradient (and the log-omega BR2 gradient) are lifted: prepare them.
+    residual_operator_->prepare_residual(state, *mesh_);
     std::vector<DynVec> jacobian;
     jacobian.reserve(state.size());
     for (int elem_id = 0; elem_id < mesh_->get_n_elements(); ++elem_id) {
@@ -110,6 +112,7 @@ double SSTCoupledSolver::max_newton_admissible_step(const State& state, const St
 
 std::vector<double> SSTCoupledSolver::local_stability_rates(const State& state) const {
     validate_state(state, "state");
+    residual_operator_->prepare_residual(state, *mesh_);  // lifted model velocity gradient
     const auto dg_space = mesh_->get_dg_space();
     std::vector<double> rates(state.size());
     for (int elem_id = 0; elem_id < mesh_->get_n_elements(); ++elem_id) {

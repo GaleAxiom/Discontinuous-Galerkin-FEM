@@ -701,6 +701,7 @@ SSTManufacturedResult run_sst_manufactured(const SSTManufacturedOptions& opts) {
 
     MmsSetup setup = make_setup(solution, opts.cells_per_side, opts.order, opts.distortion,
                                 opts.penalty_prefactor);
+    setup.base->set_model_velocity_gradient(opts.model_velocity_gradient);
     auto mesh = setup.mesh;
     auto time = setup.time;
     auto base = setup.base;
@@ -970,6 +971,7 @@ SSTManufacturedSteadyResult run_sst_manufactured_steady(const SSTManufacturedSte
     auto solution = std::make_shared<const SSTManufacturedSolution>(prm);
     MmsSetup setup = make_setup(solution, opts.cells_per_side, opts.order, opts.distortion,
                                 opts.penalty_prefactor);
+    setup.base->set_model_velocity_gradient(opts.model_velocity_gradient);
     const auto& mesh = setup.mesh;
     DGResidualAssembler assembler(mesh, setup.op);
     const std::vector<DView2> mass_inverse = assembler.assemble_mass_inverse_blocks();

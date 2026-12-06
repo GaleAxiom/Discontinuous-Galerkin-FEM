@@ -33,7 +33,8 @@ namespace {
  * wall at y = -0.3 (F1 spans ~0.01..1), mu = 1e-3, k0 = 0.04, omega0 = 5 (mu_t/mu ~ 7-9), mesh
  * distortion 0.08, cfl 0.8, residual tolerance 1e-10 or estimated iteration error <= 1e-5 of the
  * discretisation error (check every 25 steps). The references below are the sweep values of
- * output/verification/sst_mms (same configuration).
+ * output/verification/sst_mms (same configuration); since W9 (lifted model velocity gradient,
+ * the default) those of output/verification/sst_mms/w9/after.
  */
 struct MmsVariant {
     double omit_gradient_term = 0.0;  ///< negative control: forcing without Gamma_w |grad lw|^2
@@ -158,22 +159,22 @@ std::shared_ptr<SSTCoupledResidualOperator> make_periodic_operator(SSTOmegaVaria
 // coarsest pairs whose rates match the sweep's asymptotic ones.
 TEST(SSTManufacturedSolutionTest, Gate3KAloneLogOmegaP1) {
     expect_gate3(SSTManufacturedCase::K_ONLY, SSTOmegaVariable::RHO_LOG_OMEGA, 1, 4, 8,
-                 5.162053e-04, 1.140608e-04);
+                 2.417489e-04, 4.563307e-05);
 }
 
 TEST(SSTManufacturedSolutionTest, Gate3LogOmegaAloneP1) {
     expect_gate3(SSTManufacturedCase::OMEGA_ONLY, SSTOmegaVariable::RHO_LOG_OMEGA, 1, 4, 8,
-                 9.202328e-03, 1.948348e-03);
+                 7.287082e-03, 1.424738e-03);
 }
 
 TEST(SSTManufacturedSolutionTest, Gate3KAloneRhoOmegaP3) {
-    expect_gate3(SSTManufacturedCase::K_ONLY, SSTOmegaVariable::RHO_OMEGA, 3, 3, 4, 1.003588e-05,
-                 3.260586e-06);
+    expect_gate3(SSTManufacturedCase::K_ONLY, SSTOmegaVariable::RHO_OMEGA, 3, 3, 4, 2.674115e-06,
+                 7.974755e-07);
 }
 
 TEST(SSTManufacturedSolutionTest, Gate3OmegaAloneRhoOmegaP3) {
     expect_gate3(SSTManufacturedCase::OMEGA_ONLY, SSTOmegaVariable::RHO_OMEGA, 3, 3, 4,
-                 5.937858e-04, 1.906982e-04);
+                 3.628924e-04, 1.134766e-04);
 }
 
 // Control for the even-p finding below: with a LINEAR frozen mean velocity (reproduced exactly by
@@ -182,26 +183,59 @@ TEST(SSTManufacturedSolutionTest, Gate3KAloneP2IsOptimalWithAnExactlyProjectedVe
     MmsVariant variant;
     variant.linear_velocity = true;
     expect_gate3(SSTManufacturedCase::K_ONLY, SSTOmegaVariable::RHO_LOG_OMEGA, 2, 3, 6,
-                 3.223060e-05, 4.477440e-06, variant);
+                 3.205625e-05, 4.401427e-06, variant);
 }
 
-// KNOWN FAILURE (W7b finding, production code not changed): at EVEN p the k-alone and omega-alone
-// errors converge at ~p, not p + 1 (p = 2: 1.89, 1.98, 2.00 on n = 4, 8, 12, 16 for both omega
-// formulations; p = 4: 3.3-3.7 on n = 2, 3, 4), while p = 1 and p = 3 are optimal and the frozen
-// mean columns converge at p + 1. The error disappears when the frozen velocity is uniform or
-// linear (Gate3KAloneP2IsOptimalWithAnExactlyProjectedVelocity), is insensitive to mu, the SIPG
-// penalty, the mesh distortion, the wall offset and a uniform density, and peaks on element
-// interfaces. Suspected cause: the closure/source terms use the BROKEN gradient of the velocity
-// (strain in P_k, the SST limiter): for the projected velocity its interface jumps are O(h^(p+1))
-// and, unlike odd p, do not cancel between neighbours at even p, i.e. an O(h^p) consistency error
-// of the source (a lifted/BR2 gradient would not have it). Enable when that is resolved.
-TEST(SSTManufacturedSolutionTest, DISABLED_Gate3KAloneLogOmegaP2RateIsOptimal) {
-    expect_gate3(SSTManufacturedCase::K_ONLY, SSTOmegaVariable::RHO_LOG_OMEGA, 2, 4, 8, 0.0, 0.0);
+// W7b/W7c finding, fixed in W9: at EVEN p the k-alone and omega-alone errors converged at ~p
+// (p = 2: 1.89, 1.98, 2.00 on n = 4, 8, 12, 16) because the SST model state used the BROKEN
+// gradient of the projected velocity (O(h^p) element-mean error, not cancelled at even p). With
+// the lifted model velocity gradient (default) the n = 4 -> 8 rates are 2.90 (k) and 3.14
+// (ln omega); errors pinned at 2%.
+TEST(SSTManufacturedSolutionTest, Gate3KAloneLogOmegaP2RateIsOptimal) {
+    expect_gate3(SSTManufacturedCase::K_ONLY, SSTOmegaVariable::RHO_LOG_OMEGA, 2, 4, 8,
+                 1.609126e-05, 2.162362e-06);
 }
 
-TEST(SSTManufacturedSolutionTest, DISABLED_Gate3LogOmegaAloneP2RateIsOptimal) {
-    expect_gate3(SSTManufacturedCase::OMEGA_ONLY, SSTOmegaVariable::RHO_LOG_OMEGA, 2, 4, 8, 0.0,
-                 0.0);
+TEST(SSTManufacturedSolutionTest, Gate3LogOmegaAloneP2RateIsOptimal) {
+    expect_gate3(SSTManufacturedCase::OMEGA_ONLY, SSTOmegaVariable::RHO_LOG_OMEGA, 2, 4, 8,
+                 4.039261e-04, 4.592226e-05);
+}
+
+// W9: the production lifted model velocity gradient (sst.model_velocity_gradient = lifted, the
+// default, recomputed in every prepare_residual; far-field boundary state U_Gamma) gives the
+// W7c diagnostic-override error and the exact-gradient error to < 1% (k alone, log, p = 2,
+// n = 4: lifted 1.6091e-5, W7c lift 1.6162e-5, exact gradient 1.6033e-5). The W7c lift is not
+// bit-identical because it used DGResidualAssembler::assemble_mass_inverse_blocks, whose
+// invert_dense is inexact on distorted elements (see sst_lifted_model_gradient_test.cpp, where
+// the production lift matches an independent lifting to round-off). BROKEN reproduces the
+// pre-W9 error (6.5x larger).
+TEST(SSTManufacturedSolutionTest, LiftedModelGradientMatchesTheW7cDiagnosticAndTheExactGradient) {
+    SSTManufacturedSteadyOptions options;
+    options.solution.which = SSTManufacturedCase::K_ONLY;
+    options.solution.omega_variable = SSTOmegaVariable::RHO_LOG_OMEGA;
+    options.solution.wall_offset = 0.3;
+    options.cells_per_side = 4;
+    options.order = 2;
+    options.distortion = 0.08;
+    options.check_interval = 25;
+    options.iteration_error_fraction = 1.0e-6;
+    options.max_wall_seconds = 300.0;
+    const auto lifted = run_sst_manufactured_steady(options);
+    options.model_velocity_gradient = SSTModelVelocityGradient::BROKEN;
+    const auto broken = run_sst_manufactured_steady(options);
+    options.grad_override = SSTManufacturedGradOverride::LIFTED;
+    const auto diagnostic = run_sst_manufactured_steady(options);
+    options.grad_override = SSTManufacturedGradOverride::EXACT;
+    const auto exact = run_sst_manufactured_steady(options);
+    std::printf("k-only log p=2 n=4: err_k lifted %.6e, W7c diagnostic lift %.6e, exact gradient "
+                "%.6e, broken %.6e\n",
+                lifted.errors.l2_error_k, diagnostic.errors.l2_error_k, exact.errors.l2_error_k,
+                broken.errors.l2_error_k);
+    EXPECT_NEAR(lifted.errors.l2_error_k, diagnostic.errors.l2_error_k,
+                0.01 * diagnostic.errors.l2_error_k);
+    EXPECT_NEAR(lifted.errors.l2_error_k, exact.errors.l2_error_k, 0.01 * exact.errors.l2_error_k);
+    EXPECT_NEAR(broken.errors.l2_error_k, 1.043535e-04, 0.02 * 1.043535e-04);
+    EXPECT_GT(broken.errors.l2_error_k, 5.0 * lifted.errors.l2_error_k);
 }
 
 // Negative control: a manufactured source built from a model WITHOUT Gamma_omega |grad lw|^2 (the
@@ -230,19 +264,21 @@ TEST(SSTManufacturedSolutionTest, Gate3DetectsAManufacturedSourceWithAMissingTer
 TEST(SSTManufacturedSolutionTest, Gate5AllSixVariablesLogOmegaP1) {
     expect_gate5(
         SSTOmegaVariable::RHO_LOG_OMEGA, 1, 4, 8,
-        {8.775232e-04, 7.720872e-04, 6.041601e-04, 2.757229e-03, 9.180210e-05, 2.032989e-03});
+        {8.767521e-04, 7.716389e-04, 6.037939e-04, 2.758251e-03, 6.059798e-05, 1.864959e-03});
 }
 
 TEST(SSTManufacturedSolutionTest, Gate5AllSixVariablesRhoOmegaP1) {
     expect_gate5(
         SSTOmegaVariable::RHO_OMEGA, 1, 4, 8,
-        {8.775535e-04, 7.720581e-04, 6.042765e-04, 2.756553e-03, 9.212726e-05, 7.879386e-03});
+        {8.766992e-04, 7.715754e-04, 6.038219e-04, 2.757852e-03, 5.992871e-05, 7.539570e-03});
 }
 
-// KNOWN FAILURE (W7b finding): coupled p = 2 rates are ~2 (n = 4 -> 8: rho 2.09, rho u 2.34,
-// rho E 2.31, rho k 2.16, rho phi5 2.28), and the p = 1 rates of rho and rho E fall with h
-// (1.98, 1.75, 1.58 on n = 4..16). With a uniform mean velocity the p = 2 rates are 2.7-3.3.
-// See DISABLED_Gate3KAloneLogOmegaP2RateIsOptimal for the suspected cause.
+// KNOWN FAILURE (W7b finding; NOT fixed by the W9 lifted model velocity gradient): coupled p = 2
+// rates are ~2 (n = 4 -> 8, W9 lifted: rho 2.09, rho u 2.34, rho v 2.76, rho E 2.31, rho k 2.39,
+// rho phi5 2.24; broken: rho k 2.16, rho phi5 2.28, mean columns unchanged to 0.1%), and the
+// p = 1 rates of rho and rho E fall with h (1.98, 1.75, 1.58 on n = 4..16, unchanged by W9).
+// With a uniform mean velocity the p = 2 rates are 2.7-3.3. The Gate 3 even-p cause (model
+// velocity gradient) is fixed; the coupled mean-flow loss has another cause, not yet identified.
 TEST(SSTManufacturedSolutionTest, DISABLED_Gate5AllSixVariablesLogOmegaP2RateIsOptimal) {
     expect_gate5(SSTOmegaVariable::RHO_LOG_OMEGA, 2, 4, 8, {});
 }

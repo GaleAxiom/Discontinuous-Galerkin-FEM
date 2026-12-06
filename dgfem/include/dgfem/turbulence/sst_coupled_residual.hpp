@@ -15,6 +15,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <string>
 
 namespace dgfem {
 
@@ -25,6 +26,28 @@ namespace dgfem {
  * The lifted form needs neighbour traces, so it is computed in prepare_residual().
  */
 enum class SSTLogOmegaGradientSource { BROKEN, BR2_LIFTED };
+
+/**
+ * Velocity gradient in the SST model state (config key sst.model_velocity_gradient, W9): the
+ * strain, vorticity, divergence, realizability lambda_max(S*), F2/mu_t limiter S and production
+ * limiter of the closure and sources.
+ *  - LIFTED (default): grad u = (G(rho u) - u G(rho)) / rho with G(w) = grad_h w + r(w), r the
+ *    global lifting of the trace jumps of rho, rho u, rho v (trace average on interior and
+ *    periodic faces, the viscous boundary state U_Gamma of
+ *    NavierStokesWeakFormulation::viscous_boundary_state on boundary faces). The broken gradient
+ *    of the projected velocity has an O(h^p) element-mean error that is not cancelled at even p
+ *    (rate p instead of p+1 for k and omega, W7c); the lifted one does not.
+ *  - BROKEN: the element gradient (behaviour before W9).
+ * The SIPG turbulent stress and heat flux always use the broken gradient (standard SIPG), and
+ * face-point closure evaluations (mu_t and the diffusivities at traces) keep it too: a lifted
+ * gradient at a face would couple the face residual to the neighbours of both sides, beyond the
+ * face-adjacency stencil of the coloured FD Jacobian.
+ */
+enum class SSTModelVelocityGradient { LIFTED, BROKEN };
+
+/** "lifted" | "broken" (throws std::invalid_argument otherwise). */
+[[nodiscard]] SSTModelVelocityGradient parse_sst_model_velocity_gradient(const std::string& text);
+[[nodiscard]] std::string to_string(SSTModelVelocityGradient mode);
 
 /**
  * @brief U6 residual operator that keeps the existing four-state path independent.
@@ -101,10 +124,16 @@ public:
     [[nodiscard]] int get_n_vars() const noexcept override { return 6; }
 
     /**
-     * Log path with BR2_LIFTED: computes the per-element lifting of the log_omega trace jumps for
-     * the Gamma_omega |grad log_omega|^2 source (DGResidualAssembler calls this before every
-     * assembly). volume_residual then requires a prepared, matching state and throws otherwise.
-     * No-op on the rho*omega path and for BROKEN.
+     * Computes the per-element liftings needed by the volume terms (DGResidualAssembler calls
+     * this before every assembly):
+     *  - model velocity gradient LIFTED (both omega paths): the liftings of rho, rho u, rho v;
+     *  - log path with BR2_LIFTED: the lifting of the log_omega trace jumps for the
+     *    Gamma_omega |grad log_omega|^2 source.
+     * Cost per call: one pass over the faces (traces of 3-4 columns) and one n_basis^2 x 8
+     * mass-inverse product per element (the mass inverses are cached), well below one residual.
+     * volume_residual, source_jacobian_diag, local_stability_rate and the element overload of
+     * channel_point_data then require a prepared state matching the element's coefficients and
+     * throw std::logic_error otherwise. No-op (cache cleared) when neither lifting is used.
      */
     void prepare_residual(const std::vector<DView2>& state, const DGMesh& mesh) const override;
 
@@ -116,12 +145,22 @@ public:
         lift_.clear();
     }
 
+    /** Velocity gradient of the SST model state (sst.model_velocity_gradient, default LIFTED). */
+    [[nodiscard]] SSTModelVelocityGradient model_velocity_gradient() const noexcept {
+        return model_velocity_gradient_;
+    }
+    void set_model_velocity_gradient(SSTModelVelocityGradient mode) {
+        model_velocity_gradient_ = mode;
+        lift_.clear();
+    }
+
     /**
      * DIAGNOSTIC ONLY (W7c even-p study; not used by any production path). Per element e and
      * volume quadrature point q, {grad u, grad v} used for the SST model state only (strain and
-     * vorticity in the closure and sources of volume_residual). The turbulent stress, heat flux
-     * and grad k keep the broken element gradient; faces, source_jacobian_diag and the stability
-     * rate are unaffected. Empty (default) = off, bit-identical to the operator without it.
+     * vorticity in the closure and sources of volume_residual); takes precedence over
+     * model_velocity_gradient() there. The turbulent stress, heat flux and grad k keep the broken
+     * element gradient; faces, source_jacobian_diag and the stability rate are unaffected (they
+     * follow model_velocity_gradient()). Empty (default) = off.
      */
     using DiagnosticVelocityGradientTable = std::vector<std::vector<std::array<Vec2, 2>>>;
     void set_diagnostic_model_velocity_gradient(DiagnosticVelocityGradientTable table) {
@@ -159,9 +198,23 @@ public:
     [[nodiscard]] double omega_ref() const noexcept { return omega_ref_; }
     /** Constant streamwise body force per unit volume; its work term is f_x u in energy. */
     [[nodiscard]] double body_force_x() const noexcept { return body_force_x_; }
-    /** Evaluate channel quantities from one reconstructed U6 state and physical gradient. */
-    [[nodiscard]] ChannelPointData channel_point_data(const DynVec& state, const GradUDyn& gradient,
-                                                      const Vec2& x) const;
+    /**
+     * Evaluate channel quantities from one reconstructed U6 state and physical (broken) gradient.
+     * The model (mu_t) uses model_grad_uv = {grad u, grad v} if given, else the broken gradient;
+     * du_dy and the stress use the broken gradient, as the residual's SIPG volume term does.
+     */
+    [[nodiscard]] ChannelPointData
+    channel_point_data(const DynVec& state, const GradUDyn& gradient, const Vec2& x,
+                       const std::array<Vec2, 2>* model_grad_uv = nullptr) const;
+    /**
+     * Channel quantities at volume quadrature point q of element elem_id, with the same model
+     * velocity gradient as volume_residual (requires prepare_residual with this state when
+     * model_velocity_gradient() is LIFTED).
+     */
+    [[nodiscard]] ChannelPointData channel_point_data(int elem_id, const DView2& state,
+                                                      const ElementData& elem_data,
+                                                      const std::shared_ptr<DGSpace>& dg_space,
+                                                      int q) const;
     /** Diagnostic wall traction for a NO_SLIP_WALL face, including turbulent stress terms. */
     [[nodiscard]] WallMomentumFluxDiagnostic
     compute_wall_momentum_flux_diagnostic(int elem_id, const DView2& state,
@@ -223,6 +276,18 @@ private:
                    const Vec2* lifted_grad_phi5 = nullptr,
                    const std::array<Vec2, 2>* model_grad_uv = nullptr) const;
     [[nodiscard]] bool uses_lifted_gradient() const noexcept;
+    [[nodiscard]] bool uses_lifted_velocity_gradient() const noexcept {
+        return model_velocity_gradient_ == SSTModelVelocityGradient::LIFTED;
+    }
+    struct LiftCache;
+    /** The prepared liftings of elem_id if any lifting is in use (nullptr otherwise); throws
+     *  std::logic_error if they are missing or were computed from other coefficients. */
+    [[nodiscard]] const LiftCache* prepared_lift(int elem_id, const DView2& state,
+                                                 const char* caller) const;
+    /** Model {grad u, grad v} at volume point q (lifted if the cache holds a velocity lift). */
+    [[nodiscard]] std::array<Vec2, 2>
+    model_velocity_gradient_at(const LiftCache* cache, const DView2& state, const DView2& phi,
+                               const DView2& dphi_dx, int q) const;
     [[nodiscard]] double floored_wall_distance(const Vec2& x) const;
     [[nodiscard]] TurbulentFlux turbulent_flux(const PointData& point) const;
     /** Turbulent stress/heat flux with mu_t frozen at `point` and the given mean-flow velocity
@@ -255,10 +320,13 @@ private:
     NavierStokesWeakFormulation laminar_form_;
     SSTFrozenMeanModel model_;
     SSTLogOmegaGradientSource gradient_source_ = SSTLogOmegaGradientSource::BR2_LIFTED;
-    /// prepare_residual cache: per element the lifting coefficients (n_basis x 2) and the
-    /// (rho, rho lw) coefficients they were computed from (n_basis x 2), and mass inverses.
+    SSTModelVelocityGradient model_velocity_gradient_ = SSTModelVelocityGradient::LIFTED;
+    /// prepare_residual cache, per element: lifting coefficients of log_omega (n_basis x 2, log
+    /// path BR2 only) and of rho, rho u, rho v (n_basis x 6, columns 2c + d; LIFTED only), and
+    /// the element coefficients they were computed from (n_basis x 6). Mass inverses separately.
     struct LiftCache {
         DView2 lift;
+        DView2 velocity_lift;
         DView2 snapshot;
     };
     mutable std::vector<LiftCache> lift_;
