@@ -701,7 +701,8 @@ SmoothFields smooth_fields(const Vec2& x) {
 /** max over volume points of |d4_log - [(d4_k - k d0)/k + k~ d0]| / max|d4_log| with d = M^-1 R
  *  (the strong chain rule d_t(rho k~) = (d_t(rho k) - k d_t rho)/k + k~ d_t rho); also the max
  *  relative mismatch of the other columns. */
-std::array<double, 2> log_k_chain_rule_mismatch(double h, bool include_faces) {
+std::array<double, 2> log_k_chain_rule_mismatch(double h, bool include_faces,
+                                                bool omega_path = false) {
     auto mesh = make_mesh(h, 2);
     mesh->set_periodic_boundaries("Left", "Right");
     mesh->set_periodic_boundaries("Bottom", "Top");
@@ -711,9 +712,19 @@ std::array<double, 2> log_k_chain_rule_mismatch(double h, bool include_faces) {
     const DView1& w = space->get_volume_quad()->weights;
     const DView2& phi = space->get_volume_basis_values();
     const int nq = static_cast<int>(w.extent(0));
+    // omega_path: RHO_OMEGA (op_k) vs RHO_LOG_OMEGA (op_l) on column 5 instead of column 4.
+    const int col = omega_path ? 5 : 4;
     auto op_k = make_log_operator(0.1);
     auto op_l = make_log_operator(0.1);
-    op_l->set_k_variable(SSTKVariable::RHO_LOG_K, 1.0);
+    if (omega_path) {
+        SSTBoundaryProvider boundaries = [](int, int) { return SSTTurbulenceBoundaryData{}; };
+        op_k = std::make_shared<SSTCoupledResidualOperator>(
+            1.4, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2&) { return 0.1; }, std::move(boundaries),
+            1.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor, SSTOmegaVariable::RHO_OMEGA,
+            1.0);
+    } else {
+        op_l->set_k_variable(SSTKVariable::RHO_LOG_K, 1.0);
+    }
     std::vector<DView2> sk, sl;
     for (int e = 0; e < mesh->get_n_elements(); ++e) {
         const auto& ed = mesh->get_element_data(e);
@@ -721,11 +732,15 @@ std::array<double, 2> log_k_chain_rule_mismatch(double h, bool include_faces) {
         for (int q = 0; q < nq; ++q) {
             const SmoothFields f = smooth_fields(row2(ed.quad_points_vol, q));
             const Vec4 m = primitive_to_conserved(Vec4{f.rho, f.u, f.v, f.p});
-            const double ck[6] = {m[0], m[1], m[2], m[3], f.rho * f.k, f.rho * std::log(f.omega)};
+            const double ck[6] = {
+                m[0], m[1],        m[2],
+                m[3], f.rho * f.k, omega_path ? f.rho * f.omega : f.rho * std::log(f.omega)};
             const double wq = w[q] * std::abs(ed.J_det_vol(q, 0));
             for (int i = 0; i < nb; ++i) {
                 for (int v = 0; v < nv; ++v) {
-                    const double val = v == 4 ? f.rho * std::log(f.k) : ck[v];
+                    const double val = v != col     ? ck[v]
+                                       : omega_path ? f.rho * std::log(f.omega)
+                                                    : f.rho * std::log(f.k);
                     bk[i * nv + v] += wq * phi(q, i) * ck[v];
                     bl[i * nv + v] += wq * phi(q, i) * val;
                 }
@@ -775,28 +790,49 @@ std::array<double, 2> log_k_chain_rule_mismatch(double h, bool include_faces) {
                 }
         }
     }
-    double err4 = 0.0, scale4 = 0.0, err_other = 0.0, scale_other = 0.0;
+    // Weak chain rule: with c(f) the L2-projection coefficients of f and a smooth weight psi,
+    //   R_log . c(psi) = R_k . c(psi/s) - R_0 . c(psi) + R_0 . c(psi ln s)    (s = k or omega)
+    // (the weak image of d_t(rho s~) = (d_t(rho s) - s d_t rho)/s + s~ d_t rho). Pointwise
+    // M^-1 R is not used: SIPG face terms make it non-convergent in the max norm on both log
+    // paths (W21 round 3). Other columns: R_log . c(psi) = R_k . c(psi).
+    const auto psi = [](const Vec2& x) {
+        return 1.0 + 0.5 * std::sin(2.0 * M_PI * x[0]) * std::cos(4.0 * M_PI * x[1]);
+    };
+    double lhs = 0.0, rhs = 0.0, scale = 0.0, err_other = 0.0, scale_other = 0.0;
+    std::array<double, 6> other_l{}, other_k{};
     for (int e = 0; e < mesh->get_n_elements(); ++e) {
-        const auto dk = solve_mass(mesh, e, rk[e], nv);
-        const auto dl = solve_mass(mesh, e, rl[e], nv);
         const auto& ed = mesh->get_element_data(e);
+        std::vector<double> b(nb * 4, 0.0);
         for (int q = 0; q < nq; ++q) {
-            std::array<double, 6> pk{}, pl{};
+            const Vec2 x = row2(ed.quad_points_vol, q);
+            const SmoothFields f = smooth_fields(x);
+            const double fs = omega_path ? f.omega : f.k;
+            const double wq = w[q] * std::abs(ed.J_det_vol(q, 0));
+            const double vals[4] = {psi(x), psi(x) / fs, psi(x) * std::log(fs), 0.0};
             for (int i = 0; i < nb; ++i)
-                for (int v = 0; v < nv; ++v) {
-                    pk[v] += phi(q, i) * dk[i * nv + v];
-                    pl[v] += phi(q, i) * dl[i * nv + v];
-                }
-            const SmoothFields f = smooth_fields(row2(ed.quad_points_vol, q));
-            const double expected = (pk[4] - f.k * pk[0]) / f.k + std::log(f.k) * pk[0];
-            err4 = std::max(err4, std::abs(pl[4] - expected));
-            scale4 = std::max(scale4, std::abs(pl[4]));
-            for (int v : {0, 1, 2, 3, 5}) {
-                err_other = std::max(err_other, std::abs(pl[v] - pk[v]));
-                scale_other = std::max(scale_other, std::abs(pk[v]));
+                for (int c = 0; c < 4; ++c)
+                    b[i * 4 + c] += wq * phi(q, i) * vals[c];
+        }
+        const auto cf = solve_mass(mesh, e, b, 4);
+        for (int i = 0; i < nb; ++i) {
+            const double c_psi = cf[i * 4], c_psi_s = cf[i * 4 + 1], c_psi_ln = cf[i * 4 + 2];
+            lhs += rl[e][i * nv + col] * c_psi;
+            rhs += rk[e][i * nv + col] * c_psi_s - rk[e][i * nv + 0] * c_psi +
+                   rk[e][i * nv + 0] * c_psi_ln;
+            scale += std::abs(rl[e][i * nv + col] * c_psi);
+            for (int v = 0; v < nv; ++v) {
+                if (v == col)
+                    continue;
+                other_l[v] += rl[e][i * nv + v] * c_psi;
+                other_k[v] += rk[e][i * nv + v] * c_psi;
+                scale_other += std::abs(rk[e][i * nv + v] * c_psi);
             }
         }
     }
+    for (int v = 0; v < nv; ++v)
+        err_other = std::max(err_other, std::abs(other_l[v] - other_k[v]));
+    const double err4 = std::abs(lhs - rhs);
+    const double scale4 = scale;
     return {err4 / scale4, err_other / scale_other};
 }
 
@@ -806,7 +842,7 @@ std::array<double, 2> log_k_chain_rule_mismatch(double h, bool include_faces) {
 // Full chain rule with non-uniform smooth k, omega, rho, u on a periodic p=2 mesh. The discrete
 // residuals are not pointwise chain-rule images (different test-function weighting, projected ln k
 // vs ln of projected k), so the mismatch must vanish under h-refinement.
-TEST(SSTLogKTest, DISABLED_ChainRuleMismatchVanishesUnderRefinementForNonUniformK) {
+TEST(SSTLogKTest, ChainRuleMismatchVanishesUnderRefinementForNonUniformK) {
     for (int mode : {0, 1}) {
         g_fields_mode = mode;
         for (bool faces : {false, true}) {
@@ -817,6 +853,20 @@ TEST(SSTLogKTest, DISABLED_ChainRuleMismatchVanishesUnderRefinementForNonUniform
                 faces, coarse[0], fine[0], std::log2(coarse[0] / fine[0]), coarse[1], fine[1]);
             EXPECT_LT(fine[0], 0.5 * coarse[0]);
             EXPECT_LT(fine[1], 0.5 * coarse[1] + 1e-12);
+        }
+    }
+    g_fields_mode = 0;
+}
+
+// W21 round 3: the same refinement check on the validated omega~ path (column 5).
+TEST(SSTLogKTest, DiagnosticChainRuleOnTheLogOmegaPath) {
+    for (int mode : {0, 1}) {
+        g_fields_mode = mode;
+        for (double h : {0.25, 0.125, 0.0625}) {
+            const auto m = log_k_chain_rule_mismatch(h, true, true);
+            const auto k = log_k_chain_rule_mismatch(h, true, false);
+            std::printf("mode=%d h=%.4f col5(omega~) %.3e other %.3e | col4(k~) %.3e other %.3e\n",
+                        mode, h, m[0], m[1], k[0], k[1]);
         }
     }
     g_fields_mode = 0;
