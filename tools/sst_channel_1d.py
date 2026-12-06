@@ -58,6 +58,18 @@ so the solution does not depend on the choice of omega variable. Newton with an 
 complex-step Jacobian (coloured, block-tridiagonal) and pseudo-transient continuation.
 The discrete face fluxes satisfy the total-shear identity (mu+mu_t) du/dy = tau_w (1 - y/delta)
 exactly (to solver tolerance).
+
+Couette mode (W15, entry point tools/sst_couette_1d.py; solve_channel(case="couette")): turbulent plane Couette flow, walls at y = 0 (at rest) and y = 2 delta
+(moving at U_w), no body force, no pressure gradient. The solution is antisymmetric about the
+centreline (u - U_w/2 odd; k, omega, rho, T even), so the same half domain 0 <= y <= delta is
+solved with u(delta) = U_w/2 FREE and the prescribed centreline shear flux (mu+mu_t) du/dy = tau_w
+(antisymmetric ghost for the nodal du/dy at the centre node, du/dy != 0 there); k, omega and T
+keep their symmetry conditions. Units as for the channel (u_tau = 1, tau_w = 1, mu = 1/Re_tau):
+U_w = 2 u(delta) is an OUTPUT, and --mach is the wall Mach number U_w/sqrt(gamma T_w). The
+discrete face fluxes satisfy the Couette identity (mu+mu_t) du/dy = tau_w (constant) exactly.
+The energy equation is unchanged (div q = -d/dy(u tau) = -(mu+mu_t)(du/dy)^2 since tau is
+constant). The CSV keeps the channel columns (half domain); the full-gap fields follow from
+u(2 delta - y) = U_w - u(y), k, omega, rho, T mirrored.
 """
 
 from __future__ import annotations
@@ -194,8 +206,9 @@ def face_flux(y, gamma_nodal, a):
     return gf * (a[1:] - a[:-1]) / (y[1:] - y[:-1])
 
 
-def divergence(y, flux, vol):
-    right = np.concatenate([flux[1:], np.zeros(1, dtype=flux.dtype)])  # zero flux at symmetry
+def divergence(y, flux, vol, centre_flux=0.0):
+    # zero flux at symmetry (centre_flux = tau_w for the antisymmetric Couette u)
+    right = np.concatenate([flux[1:], centre_flux + np.zeros(1, dtype=flux.dtype)])
     return (right - flux) / vol
 
 
@@ -211,6 +224,8 @@ class Problem:
     compressible: bool = False
     t_wall: float = 1.0  # used only if compressible (T_w, with p = rho_w T_w, rho_w = 1)
     source: Optional[np.ndarray] = None  # (n, nv) manufactured sources, added to the RHS
+    couette: bool = False  # W15: centreline shear flux tau_w instead of symmetry (force = 0)
+    tau_w: float = 1.0  # Couette only: prescribed constant total shear
 
     @property
     def nv(self) -> int:
@@ -242,6 +257,8 @@ def evaluate(problem: Problem, x):
     omega = np.exp(w)
     rho = 1.0 / theta  # p = rho_w T_w with rho_w = 1  ->  rho = T_w/T = 1/theta
     dudy = nodal_gradient(y, u)
+    if problem.couette:  # antisymmetric ghost u(delta+h) = 2 u(delta) - u(delta-h)
+        dudy[-1] = (u[-1] - u[-2]) / (y[-1] - y[-2])
     dkdy = nodal_gradient(y, k)
     dwdy = nodal_gradient(y, omega)
     c = sst_closure(rho[1:], k[1:], omega[1:], mu, y[1:], dudy[1:], dkdy[1:], dwdy[1:])
@@ -254,7 +271,7 @@ def evaluate(problem: Problem, x):
     fk = face_flux(y, mu + sk * mut, k)
     fw = face_flux(y, mu + sw * mut, omega)
     res = [
-        divergence(y, fu, vol) + problem.force,
+        divergence(y, fu, vol, problem.tau_w if problem.couette else 0.0) + problem.force,
         divergence(y, fk, vol) + c["P_k"] - c["D_k"],
         divergence(y, fw, vol) + c["P_w"] - c["D_w"] + c["CD_w"],
     ]
@@ -490,8 +507,13 @@ class ChannelSolution:
     limiter_fraction: float  # fraction of nodes with Omega F2 > a1 omega
     production_limited_count: int
     k_clipped_count: int
+    couette: bool = False
+    u_wall: float = 0.0  # Couette: top-wall velocity / u_tau (= 2 u(delta))
+    limiter_ratio: Optional[np.ndarray] = None  # Omega F2 / (a1 omega), nodal (wall node 0)
 
     def header_lines(self) -> list:
+        if self.couette:
+            return self._couette_header_lines()
         lines = [
             "sst_channel_1d: fully developed channel, exact 1D reference (tools/sst_channel_1d.py)",
             f"variant = {self.variant}",
@@ -522,6 +544,38 @@ class ChannelSolution:
             lines.append(f"mach_bulk = {self.mach_bulk}   (U_b / sqrt(gamma R T_w)); T_w = {self.t_wall:.12g}")
         return lines
 
+    def _couette_header_lines(self) -> list:
+        lines = [
+            "sst_couette_1d: turbulent plane Couette, exact 1D reference (tools/sst_couette_1d.py)",
+            "case = couette",
+            f"variant = {self.variant}",
+            "closure = TMR constants, computed gamma, P_k = min(P, 20 beta* rho omega k),"
+            " unlimited P in omega, CDkw floor 1e-20, D7 k_bar = max(k,0)",
+            f"formulation = {'compressible (ideal gas, isothermal walls, constant mu, Pr 0.72, Pr_t 0.9)' if self.compressible else 'constant property (incompressible)'}",
+            "domain = half gap 0 <= y <= delta (wall at rest at 0, gap centre at delta); full gap"
+            " [0, 2 delta] by u(2delta-y) = U_w - u(y), k/omega/rho/T mirrored; wall distance d = y",
+            "units = delta = 1, u_tau = 1, rho_wall = 1, nu_wall = 1/Re_tau, no body force,"
+            " (mu+mu_t) du/dy = tau_w = 1 (constant)",
+            f"Re_tau = {self.re_tau:.10g}",
+            f"U_w_plus = {self.u_wall:.12g}   (top-wall velocity / u_tau, bottom wall at rest)",
+            f"Re_w = {self.u_wall * 2.0 / self.nu_wall:.10g}   (U_w 2 delta / nu_w)",
+            f"cf_w = {self.tau_w / (0.5 * self.u_wall ** 2):.12g}   (tau_w / (0.5 rho_w U_w^2))",
+            f"tau_w = {self.tau_w:.12g}   (prescribed; wall-gradient estimate {self.tau_w_wall_gradient:.10g})",
+            f"u_centre_plus = {self.u_centre_plus:.12g}   (= U_w/2)",
+            f"omega_wall_mode = {self.omega_wall_mode}",
+            f"delta_d1 = {self.delta_d1 if self.delta_d1 is not None else 'n/a'}   (y/delta)",
+            f"delta_d1_plus = {self.delta_d1 * self.re_tau if self.delta_d1 is not None else 'n/a'}",
+            f"omega_wall = {self.omega_wall:.12g}   (outer units u_tau/delta); omega_wall_plus = {self.omega_wall_plus:.12g}",
+            f"grid = {self.n} intervals, tanh stretching {self.stretch}, first y+ = {self.y_plus[1]:.4g}",
+            f"newton = {self.newton.iterations} iterations, converged = {self.newton.converged}, last update {self.newton.final_update:.3g}",
+            f"limiter_fraction = {self.limiter_fraction:.4f}   (nodes with Omega F2 > a1 omega)",
+            f"production_limited_nodes = {self.production_limited_count}; k_clipped_nodes = {self.k_clipped_count}",
+            f"face_shear_max_dev = {float(np.max(np.abs(self.face_shear - 1.0))):.3e}   (Couette identity, discrete)",
+        ]
+        if self.compressible:
+            lines.append(f"mach_wall = {self.mach_bulk}   (U_w / sqrt(gamma R T_w)); T_w = {self.t_wall:.12g}")
+        return lines
+
 
 def omega_wall_from_delta_d1(delta_d1: float, nu: float) -> float:
     """TMR: omega_wall = 10 * 6 nu / (beta1 Delta_d1^2)."""
@@ -542,7 +596,7 @@ def _package(problem, x, info, re_tau, mach, delta_d1, mode, stretch):
     theta = dg["theta"]
     rho_b = _bulk(y, rho)
     ub = _bulk(y, rho * u) / rho_b
-    tau_w = problem.force * 1.0
+    tau_w = problem.tau_w if problem.couette else problem.force * 1.0
     # one-sided second-order wall gradient (check only)
     h1, h2 = y[1], y[2]
     dudy0 = (-(h2**2) * 0.0 + h2**2 * u[1] - h1**2 * u[2]) / (h1 * h2 * (h2 - h1))
@@ -566,14 +620,20 @@ def _package(problem, x, info, re_tau, mach, delta_d1, mode, stretch):
         limiter_fraction=float(np.mean(c["limiter_active"])),
         production_limited_count=int(np.sum(c["production_limited"])),
         k_clipped_count=int(np.sum(c["k_clipped"])),
+        couette=problem.couette, u_wall=2.0 * float(u[-1]) if problem.couette else 0.0,
+        limiter_ratio=np.concatenate([[0.0], np.real(cabs(dg["dudy"][1:]) * c["F2"] / (A1 * omega_nodes(dg)))]),
     )
+
+
+def omega_nodes(dg):
+    return dg["omega"][1:]
 
 
 def solve_channel(re_tau: float = 550.0, *, n: int = 4000, stretch: float = 3.5,
                   delta_d1_plus: Optional[float] = DEFAULT_DELTA_D1_PLUS, delta_d1: Optional[float] = None,
                   omega_wall: Optional[float] = None, omega_wall_menter: bool = False,
                   compressible: bool = False, mach: float = 0.1, verbose: bool = False,
-                  x0: Optional[np.ndarray] = None) -> ChannelSolution:
+                  x0: Optional[np.ndarray] = None, case: str = "channel") -> ChannelSolution:
     """Solve the fully developed channel. Returns a ChannelSolution (half channel).
 
     Wall omega, in priority order: omega_wall (outer units u_tau/delta); omega_wall_menter
@@ -591,13 +651,17 @@ def solve_channel(re_tau: float = 550.0, *, n: int = 4000, stretch: float = 3.5,
     else:
         dd1 = float(delta_d1) if delta_d1 is not None else float(delta_d1_plus) / re_tau
         ow, mode = omega_wall_from_delta_d1(dd1, mu), "TMR 10*6nu/(beta1 Delta_d1^2), fixed mesh-independent Delta_d1 (D6)"
-    base = Problem(y=y, mu=mu, omega_wall=ow)
+    if case not in ("channel", "couette"):
+        raise ValueError("case must be channel or couette")
+    couette = case == "couette"
+    force = 0.0 if couette else 1.0
+    base = Problem(y=y, mu=mu, omega_wall=ow, force=force, couette=couette)
     xi = initial_guess(y, re_tau, ow, 3) if x0 is None else x0[:, :3].copy()
     x, info = newton_solve(base, xi, verbose=verbose)
     if not compressible:
         return _package(base, x, info, re_tau, None, dd1, mode, stretch)
     # compressible: iterate T_w so that U_b / sqrt(gamma T_w) = mach
-    ub = _bulk(y, x_full_u(x))
+    ub = 2.0 * float(x[-1, 0]) if couette else _bulk(y, x_full_u(x))
     xc = np.concatenate([x, np.ones((n, 1))], axis=1)
     prob = None
     t_w = None
@@ -607,7 +671,8 @@ def solve_channel(re_tau: float = 550.0, *, n: int = 4000, stretch: float = 3.5,
         if t_w is not None and abs(t_new / t_w - 1.0) < 1e-13:
             break
         t_w = t_new
-        prob = Problem(y=y, mu=mu, omega_wall=ow, compressible=True, t_wall=t_w)
+        prob = Problem(y=y, mu=mu, omega_wall=ow, compressible=True, t_wall=t_w, force=force,
+                       couette=couette)
         # first solve ramps from CFL 10; later T_w updates are tiny -> pure Newton warm start
         xc, info = newton_solve(prob, xc, cfl0=10.0 if outer == 0 else np.inf, verbose=verbose)
         if not info.converged:
@@ -615,7 +680,7 @@ def solve_channel(re_tau: float = 550.0, *, n: int = 4000, stretch: float = 3.5,
         total_it += info.iterations
         _, dg = evaluate(prob, xc)
         rho = dg["rho"]
-        ub = _bulk(y, rho * dg["u"]) / _bulk(y, rho)
+        ub = 2.0 * float(np.real(dg["u"][-1])) if couette else _bulk(y, rho * dg["u"]) / _bulk(y, rho)
     info = dataclasses.replace(info, iterations=total_it)  # incompressible start + all T_w updates
     return _package(prob, xc, info, re_tau, mach, dd1, mode, stretch)
 
