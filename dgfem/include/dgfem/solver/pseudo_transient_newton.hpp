@@ -338,6 +338,16 @@ private:
     bool log_ = false;  ///< config.verbose, or the DGFEM_PTC_VERBOSE env switch (logging only)
 };
 
+/**
+ * Diagnostics (Jacobian consistency checks): the coloured finite-difference Jacobian J = dL/du at
+ * u, assembled exactly as PseudoTransientNewtonSolver's KLU / GMRES-ILU paths do (same distance-2
+ * colouring of problem.adjacency, same feasibility predicate fd_feasibility / max_step, same
+ * fd_eps_rel), returned as a flat matvec y = J x (DOF order (e * n_basis + i) * n_vars + v).
+ */
+[[nodiscard]] std::function<void(const std::vector<double>&, std::vector<double>&)>
+ptc_fd_jacobian_matvec(const PseudoTransientProblem& problem, const std::vector<DView2>& u,
+                       double fd_eps_rel);
+
 /** Element mass matrices (n_basis x n_basis) from the inverse blocks a solver already holds. */
 [[nodiscard]] std::vector<DView2> mass_matrices_from_inverse(const std::vector<DView2>& inverse);
 

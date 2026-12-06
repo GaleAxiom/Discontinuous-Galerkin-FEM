@@ -67,6 +67,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -588,6 +589,232 @@ void write_ptc_history_row(std::ostream& out, long long global_step, const Pseud
         << scan.min_nu_tilde << '\n';
 }
 
+/**
+ * solver.jacobian_check: consistency of the PTC coloured FD Jacobian J with L at `state`. For
+ * seeded random v (per-DOF scale max(|u_j|, rms_v(u)), so u + eps v is a relative perturbation),
+ * per perturbed variable column c (all, or v restricted to variable c) and eps:
+ * D+ = (L(u + eps v) - L(u)) / eps, D- = (L(u) - L(u - eps v)) / eps, and
+ * rel_err_J = ||Jv - D+|| / ||D+||, kink = ||D+ - D-|| / ||D+|| (max over the vectors).
+ * Smooth + consistent: both -> 0 with eps; kink: kink stays large; inconsistent J (colouring /
+ * stencil aliasing): rel_err_J stays large while kink -> 0. Element-wise ||.||_e per output
+ * variable (column "all", RMS over the vectors) at the eps with the smallest rel_err_J:
+ * output_dir/jacobian_check.csv.
+ */
+void run_jacobian_check(const PseudoTransientProblem& problem, const State& state,
+                        const std::shared_ptr<DGMesh>& mesh, const std::string& output_dir,
+                        double fd_eps_rel, unsigned seed, int n_vectors) {
+    const int n_elem = static_cast<int>(state.size());
+    const int n_basis = static_cast<int>(state[0].extent(0));
+    const int n_vars = static_cast<int>(state[0].extent(1));
+    const std::size_t n_dofs = static_cast<std::size_t>(n_elem) * n_basis * n_vars;
+    auto dof = [&](int e, int i, int v) {
+        return (static_cast<std::size_t>(e) * n_basis + i) * n_vars + v;
+    };
+    auto flatten_state = [&](const State& s) {
+        std::vector<double> f(n_dofs);
+        for (int e = 0; e < n_elem; ++e) {
+            for (int i = 0; i < n_basis; ++i) {
+                for (int v = 0; v < n_vars; ++v) {
+                    f[dof(e, i, v)] = s[e](i, v);
+                }
+            }
+        }
+        return f;
+    };
+    State probe(static_cast<std::size_t>(n_elem));
+    for (int e = 0; e < n_elem; ++e) {
+        probe[e] = DView2("jacobian_check_probe", n_basis, n_vars);
+    }
+    auto residual = [&](const std::vector<double>& f) {
+        for (int e = 0; e < n_elem; ++e) {
+            for (int i = 0; i < n_basis; ++i) {
+                for (int v = 0; v < n_vars; ++v) {
+                    probe[e](i, v) = f[dof(e, i, v)];
+                }
+            }
+        }
+        return flatten_state(problem.rhs(probe));
+    };
+
+    const std::vector<double> u = flatten_state(state);
+    const std::vector<double> L0 = residual(u);
+    std::vector<double> rms(n_vars, 0.0);
+    for (std::size_t j = 0; j < n_dofs; ++j) {
+        rms[j % n_vars] += u[j] * u[j];
+    }
+    for (int v = 0; v < n_vars; ++v) {
+        rms[v] = std::sqrt(rms[v] / (static_cast<double>(n_dofs) / n_vars));
+        if (!(rms[v] > 0.0)) {
+            rms[v] = 1.0;
+        }
+    }
+    std::cout << "jacobian_check: assembling coloured FD Jacobian (fd_eps_rel=" << fd_eps_rel
+              << ")\n";
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto jmatvec = ptc_fd_jacobian_matvec(problem, state, fd_eps_rel);
+    std::cout << "jacobian_check: Jacobian assembled in "
+              << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()
+              << " s\n";
+
+    const std::vector<double> eps_list{1.0e-3, 1.0e-5, 1.0e-7};
+    const int n_eps = static_cast<int>(eps_list.size());
+    const int n_cols = n_vars + 1;  // column 0 = all variables, 1 + c = variable c only
+    const std::array<const char*, kNVars> names{"rho", "rho_u", "rho_v", "rho_E", "rho_nu_t"};
+    // [eps][col] max over vectors; [eps][col][out var] per output variable.
+    std::vector<std::vector<double>> err_max(n_eps, std::vector<double>(n_cols, 0.0));
+    std::vector<std::vector<double>> kink_max(n_eps, std::vector<double>(n_cols, 0.0));
+    std::vector<std::vector<std::vector<double>>> err_var(
+        n_eps, std::vector<std::vector<double>>(n_cols, std::vector<double>(n_vars, 0.0)));
+    std::vector<std::vector<std::vector<double>>> kink_var = err_var;
+    std::vector<int> infeasible(n_eps, 0);
+    // Element-wise (column "all") sums of squares over vectors: [eps][(e * n_vars + v)].
+    const std::size_t n_ev = static_cast<std::size_t>(n_elem) * n_vars;
+    std::vector<std::vector<double>> el_err(n_eps, std::vector<double>(n_ev, 0.0));
+    std::vector<std::vector<double>> el_kink = el_err;
+    std::vector<std::vector<double>> el_dplus = el_err;
+
+    std::mt19937_64 rng(seed);
+    std::uniform_real_distribution<double> uni(-1.0, 1.0);
+    std::vector<double> jv;
+    std::vector<double> up(n_dofs);
+    std::vector<double> um(n_dofs);
+    for (int k = 0; k < n_vectors; ++k) {
+        std::vector<double> vfull(n_dofs);
+        for (std::size_t j = 0; j < n_dofs; ++j) {
+            vfull[j] = uni(rng) * std::max(std::abs(u[j]), rms[j % n_vars]);
+        }
+        for (int col = 0; col < n_cols; ++col) {
+            std::vector<double> vec = vfull;
+            if (col > 0) {
+                for (std::size_t j = 0; j < n_dofs; ++j) {
+                    if (static_cast<int>(j % n_vars) != col - 1) {
+                        vec[j] = 0.0;
+                    }
+                }
+            }
+            jmatvec(vec, jv);
+            for (int ie = 0; ie < n_eps; ++ie) {
+                const double eps = eps_list[ie];
+                if (problem.max_step) {
+                    State delta(static_cast<std::size_t>(n_elem));
+                    for (int e = 0; e < n_elem; ++e) {
+                        delta[e] = DView2("jacobian_check_delta", n_basis, n_vars);
+                        for (int i = 0; i < n_basis; ++i) {
+                            for (int v = 0; v < n_vars; ++v) {
+                                delta[e](i, v) = -eps * vec[dof(e, i, v)];
+                            }
+                        }
+                    }
+                    // Both directions must be admissible (rho, p > 0 at volume points).
+                    double a = problem.max_step(state, delta);
+                    for (auto& d : delta) {
+                        for (int i = 0; i < n_basis; ++i) {
+                            for (int v = 0; v < n_vars; ++v) {
+                                d(i, v) = -d(i, v);
+                            }
+                        }
+                    }
+                    a = std::min(a, problem.max_step(state, delta));
+                    if (a < 1.0) {
+                        ++infeasible[ie];
+                    }
+                }
+                for (std::size_t j = 0; j < n_dofs; ++j) {
+                    up[j] = u[j] + eps * vec[j];
+                    um[j] = u[j] - eps * vec[j];
+                }
+                const std::vector<double> Lp = residual(up);
+                const std::vector<double> Lm = residual(um);
+                std::vector<double> e2(n_vars, 0.0), k2(n_vars, 0.0), d2(n_vars, 0.0);
+                for (std::size_t j = 0; j < n_dofs; ++j) {
+                    const int var = static_cast<int>(j % n_vars);
+                    const double dp = (Lp[j] - L0[j]) / eps;
+                    const double dm = (L0[j] - Lm[j]) / eps;
+                    const double ej = jv[j] - dp;
+                    const double kj = dp - dm;
+                    e2[var] += ej * ej;
+                    k2[var] += kj * kj;
+                    d2[var] += dp * dp;
+                    if (col == 0) {
+                        const std::size_t ev =
+                            (j / (static_cast<std::size_t>(n_basis) * n_vars)) * n_vars + var;
+                        el_err[ie][ev] += ej * ej;
+                        el_kink[ie][ev] += kj * kj;
+                        el_dplus[ie][ev] += dp * dp;
+                    }
+                }
+                double se = 0.0, sk = 0.0, sd = 0.0;
+                for (int v = 0; v < n_vars; ++v) {
+                    se += e2[v];
+                    sk += k2[v];
+                    sd += d2[v];
+                    const double dn = d2[v] > 0.0 ? std::sqrt(d2[v]) : 1.0;
+                    err_var[ie][col][v] = std::max(err_var[ie][col][v], std::sqrt(e2[v]) / dn);
+                    kink_var[ie][col][v] = std::max(kink_var[ie][col][v], std::sqrt(k2[v]) / dn);
+                }
+                const double dn = sd > 0.0 ? std::sqrt(sd) : 1.0;
+                err_max[ie][col] = std::max(err_max[ie][col], std::sqrt(se) / dn);
+                kink_max[ie][col] = std::max(kink_max[ie][col], std::sqrt(sk) / dn);
+            }
+        }
+    }
+
+    std::cout << std::scientific << std::setprecision(3);
+    std::cout << "jacobian_check: " << n_vectors << " random vectors (seed " << seed
+              << "), max over vectors; rows = perturbed column, per-output-variable "
+                 "rel_err_J|kink in brackets\n";
+    for (int ie = 0; ie < n_eps; ++ie) {
+        for (int col = 0; col < n_cols; ++col) {
+            std::cout << "  eps=" << eps_list[ie] << " col=" << std::setw(8)
+                      << (col == 0 ? "all" : names[col - 1]) << " rel_err_J=" << err_max[ie][col]
+                      << " kink=" << kink_max[ie][col] << "  [";
+            for (int v = 0; v < n_vars; ++v) {
+                std::cout << (v ? " " : "") << names[v] << ':' << err_var[ie][col][v] << '|'
+                          << kink_var[ie][col][v];
+            }
+            std::cout << "]\n";
+        }
+    }
+    int best = 0;
+    for (int ie = 0; ie < n_eps; ++ie) {
+        std::cout << "jacobian_check summary: eps=" << eps_list[ie]
+                  << " rel_err_J(all)=" << err_max[ie][0] << " kink(all)=" << kink_max[ie][0]
+                  << " infeasible_probes=" << infeasible[ie] << '\n';
+        if (err_max[ie][0] < err_max[best][0]) {
+            best = ie;
+        }
+    }
+
+    const auto space = mesh->get_dg_space();
+    const int n_q = static_cast<int>(space->get_volume_quad()->weights.extent(0));
+    const std::string path = output_dir + "/jacobian_check.csv";
+    std::ofstream out(path);
+    out << std::setprecision(10) << "elem,x,y";
+    for (const char* tag : {"jerr_", "kink_", "dplus_"}) {
+        for (int v = 0; v < n_vars; ++v) {
+            out << ',' << tag << names[v];
+        }
+    }
+    out << '\n';
+    for (int e = 0; e < n_elem; ++e) {
+        const auto& element = mesh->get_element_data(e);
+        double xc = 0.0, yc = 0.0;
+        for (int q = 0; q < n_q; ++q) {
+            xc += element.quad_points_vol(q, 0) / n_q;
+            yc += element.quad_points_vol(q, 1) / n_q;
+        }
+        out << e << ',' << xc << ',' << yc;
+        for (const auto* arr : {&el_err[best], &el_kink[best], &el_dplus[best]}) {
+            for (int v = 0; v < n_vars; ++v) {
+                out << ',' << std::sqrt((*arr)[static_cast<std::size_t>(e) * n_vars + v]);
+            }
+        }
+        out << '\n';
+    }
+    std::cout << "jacobian_check: element-wise norms at eps=" << eps_list[best] << " -> " << path
+              << '\n';
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -894,6 +1121,18 @@ int main(int argc, char** argv) {
         problem.equation_scales = [mass = problem.mass_matrices](const State& u) {
             return conserved_equation_scales(u, mass, {Layout::MOMENTUM_X, Layout::MOMENTUM_Y});
         };
+
+        // Diagnostic mode: Jacobian / residual-consistency check at the initial (restart) state,
+        // no PTC (run_jacobian_check).
+        if (config.get<bool>("solver", "jacobian_check", false)) {
+            run_jacobian_check(
+                problem, state, mesh, output_dir,
+                config.get<double>("solver", "ptc_fd_eps_rel", ptc.fd_eps_rel),
+                static_cast<unsigned>(config.get<int>("solver", "jacobian_check_seed", 12345)),
+                config.get<int>("solver", "jacobian_check_vectors", 3));
+            gmsh::finalize();
+            return 0;
+        }
 
         struct StepExtras {
             double rhs_inf = 0.0;

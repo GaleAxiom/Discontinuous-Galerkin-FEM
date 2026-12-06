@@ -1465,6 +1465,36 @@ double relative_change_fraction(const std::vector<DView2>& u, const std::vector<
     return a;
 }
 
+std::function<void(const std::vector<double>&, std::vector<double>&)>
+ptc_fd_jacobian_matvec(const PseudoTransientProblem& problem, const std::vector<DView2>& u,
+                       double fd_eps_rel) {
+    if (!problem.rhs || u.empty() ||
+        static_cast<int>(problem.adjacency.size()) != static_cast<int>(u.size())) {
+        throw std::invalid_argument("ptc_fd_jacobian_matvec: rhs/state/adjacency mismatch");
+    }
+    const int n_elem = static_cast<int>(u.size());
+    const int n_basis = static_cast<int>(u[0].extent(0));
+    const int n_vars = static_cast<int>(u[0].extent(1));
+    const auto feasibility = problem.fd_feasibility ? problem.fd_feasibility : problem.max_step;
+    StateVector u_state = u;
+    const std::vector<double> u_flat = flatten(u, n_basis, n_vars);
+    StateVector pert_state;
+    StateVector delta_state_scratch;
+    int last_delta_dof = -1;
+    NewtonScratch scratch{pert_state, delta_state_scratch, last_delta_dof};
+    const FlatResidualFunction residual = [&](const std::vector<double>& flat) {
+        unflatten_into(flat, n_elem, n_basis, n_vars, scratch.pert_state);
+        return flatten(problem.rhs(scratch.pert_state), n_basis, n_vars);
+    };
+    const std::vector<double> F0 = residual(u_flat);
+    const ElementColoring coloring = make_distance2_coloring(problem.adjacency);
+    auto jacobian = std::make_shared<ElementBlockJacobian>(problem.adjacency, n_basis, n_vars);
+    assemble_colored_fd_jacobian(u_flat, u_state, F0, residual, coloring, problem.adjacency,
+                                 feasibility, FDJacobianOptions{fd_eps_rel}, scratch, *jacobian);
+    return
+        [jacobian](const std::vector<double>& x, std::vector<double>& y) { jacobian->apply(x, y); };
+}
+
 std::vector<DView2> mass_matrices_from_inverse(const std::vector<DView2>& inverse) {
     std::vector<DView2> mass;
     mass.reserve(inverse.size());
