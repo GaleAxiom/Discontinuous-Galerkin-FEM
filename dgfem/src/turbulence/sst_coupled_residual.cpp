@@ -390,6 +390,73 @@ SSTTurbulenceBoundaryData SSTCoupledResidualOperator::boundary_data(int elem_id,
     return data;
 }
 
+SSTCoupledResidualOperator::ChannelPointData
+SSTCoupledResidualOperator::channel_point_data(const DynVec& state, const GradUDyn& gradient,
+                                               const Vec2& x) const {
+    const PointData point = evaluate_point(state, gradient, x);
+    const double mu_t = turbulent_flux_scale_ * point.evaluation.coefficients.turbulent_viscosity;
+    return ChannelPointData{point.density,
+                            point.velocity[0],
+                            point.k,
+                            point.omega,
+                            mu_t,
+                            point.grad_u[1],
+                            molecular_viscosity_ * point.grad_u[1] +
+                                mu_t * (point.grad_u[1] + point.grad_v[0])};
+}
+
+SSTCoupledResidualOperator::WallMomentumFluxDiagnostic
+SSTCoupledResidualOperator::compute_wall_momentum_flux_diagnostic(
+    int elem_id, const DView2& state, const FaceData& face_data,
+    std::shared_ptr<BoundaryConditionEuler> mean_boundary,
+    std::shared_ptr<DGSpace> dg_space) const {
+    validate_state_shape(state);
+    if (!mean_boundary || mean_boundary->get_type() != BCTypeEuler::NO_SLIP_WALL) {
+        return {};
+    }
+
+    const DView2 mean = extract_mean(state);
+    const auto [laminar_consistency, laminar_penalty] =
+        laminar_form_.compute_wall_momentum_flux_diagnostic(elem_id, mean, face_data, mean_boundary,
+                                                            dg_space);
+    const int p = dg_space->get_order();
+    const Vec2 normal = to_vec2(face_data.normal);
+    const double face_length = scalar_of(face_data.length);
+    const double h_mean =
+        std::max(NavierStokesWeakFormulation::penalty_length_scale(face_data), kMeshSizeFloor);
+    const DView1& weights = dg_space->get_face_quad()->weights;
+    double turbulent_consistency = 0.0;
+    double turbulent_penalty = 0.0;
+    double sum_weight = 0.0;
+    for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+        const Vec2 x = row2(face_data.quad_points, q);
+        const DynVec state_q = interpolate(state, face_data.phi, q);
+        const GradUDyn gradient_q = gradient(state, face_data.dphi_dx_face, q);
+        const PointData point = evaluate_point(state_q, gradient_q, x);
+        const NavierStokesWeakFormulation::ViscousBoundaryState boundary =
+            laminar_form_.viscous_boundary_state(first_four(state_q), x, mean_boundary);
+        const MeanGradients boundary_gradients = mean_gradients(boundary.state, gradient_q, gamma_);
+        const TurbulentFlux physical = turbulent_flux(
+            point, boundary_gradients.velocity, boundary_gradients.grad_u,
+            boundary_gradients.grad_v, boundary_gradients.grad_temperature, boundary.heat_flux);
+        const GradUDyn jump_n = jump_gradient(first_four(state_q) - boundary.state, normal);
+        const MeanGradients jump = mean_gradients(boundary.state, jump_n, gamma_);
+        const TurbulentFlux GJ = turbulent_flux(point, jump.velocity, jump.grad_u, jump.grad_v,
+                                                jump.grad_temperature, boundary.heat_flux);
+        const DynVec penalty = (-penalty_prefactor_ * (p + 1) * (p + 1) / h_mean) *
+                               (GJ.F * normal[0] + GJ.G * normal[1]);
+        const double weight = weights[q] * face_length * 0.5;
+        turbulent_consistency += weight * (physical.F[1] * normal[0] + physical.G[1] * normal[1]);
+        turbulent_penalty += weight * penalty[1];
+        sum_weight += weight;
+    }
+    if (sum_weight <= 0.0) {
+        return {laminar_consistency, laminar_penalty, 0.0, 0.0};
+    }
+    return {laminar_consistency, laminar_penalty, turbulent_consistency / sum_weight,
+            turbulent_penalty / sum_weight};
+}
+
 bool SSTCoupledResidualOperator::uses_lifted_gradient() const noexcept {
     return omega_variable_ == SSTOmegaVariable::RHO_LOG_OMEGA &&
            gradient_source_ == SSTLogOmegaGradientSource::BR2_LIFTED;

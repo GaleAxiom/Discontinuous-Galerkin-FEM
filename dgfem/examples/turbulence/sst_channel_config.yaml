@@ -10,8 +10,10 @@ config:
     re_tau: 180
     gamma: 1.4
     molecular_viscosity: 0.005555555555555556
-    pressure: 1.0
-    wall_temperature: 1.0
+    # The compressible reference uses rho_wall=1, hence p_wall=T_wall for R=1.
+    pressure: 16321.1118409
+    wall_temperature: 16321.1118409
+    mach: 0.1
     prandtl: 0.72
     turbulent_prandtl: 0.9
     penalty_prefactor: 5.0
@@ -19,7 +21,7 @@ config:
     omega_ref: 1.0
     delta_d1_plus: 0.1
   reference:
-    csv: output/sst_channel_1d_180.csv
+    csv: output/verification/sst_channel_1d/sst_channel_1d_Re180_compressible_M0.1.csv
   solver:
     # Keep the checked-in smoke run bounded. Increase only for a planned validation sweep.
     dt: 0.0001
