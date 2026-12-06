@@ -13,11 +13,15 @@
 #include "dgfem/weak_forms/sipg_adjoint.hpp"
 
 #include <cmath>
+#include <numbers>
 
 #include <algorithm>
+#include <array>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace dgfem {
 namespace {
@@ -522,6 +526,9 @@ bool SSTCoupledResidualOperator::uses_lifted_gradient() const noexcept {
 
 void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& state,
                                                   const DGMesh& mesh) const {
+    if (k_av_enabled_) {
+        compute_k_artificial_viscosity(state, mesh);
+    }
     const bool lift_log_omega = uses_lifted_gradient();
     const bool lift_velocity = uses_lifted_velocity_gradient();
     if (!lift_log_omega && !lift_velocity) {
@@ -705,6 +712,200 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
     }
 }
 
+void SSTCoupledResidualOperator::set_k_artificial_viscosity(bool enabled, double coefficient,
+                                                            double kappa, double k_reference) {
+    if (!is_finite_strict(coefficient) || coefficient < 0.0) {
+        throw std::invalid_argument("sst.k_av_coefficient must be finite and >= 0");
+    }
+    if (!is_finite_strict(kappa) || kappa <= 0.0) {
+        throw std::invalid_argument("sst.k_av_kappa must be finite and > 0");
+    }
+    if (!is_finite_strict(k_reference) || k_reference < 0.0) {
+        throw std::invalid_argument("k artificial viscosity reference k must be finite and >= 0");
+    }
+    k_av_enabled_ = enabled;
+    k_av_coefficient_ = coefficient;
+    k_av_kappa_ = kappa;
+    k_av_k_reference_ = k_reference;
+    k_av_epsilon_.clear();
+    k_av_sensor_.clear();
+    k_av_stats_ = KArtificialViscosityStats{};
+}
+
+double SSTCoupledResidualOperator::k_av_ramp(double sensor, double s0, double kappa) {
+    if (!(sensor >= s0 - kappa)) {  // also catches sensor = -inf / NaN
+        return 0.0;
+    }
+    if (sensor > s0 + kappa) {
+        return 1.0;
+    }
+    return 0.5 * (1.0 + std::sin(std::numbers::pi * (sensor - s0) / (2.0 * kappa)));
+}
+
+double SSTCoupledResidualOperator::k_av_epsilon_at(int elem_id) const {
+    if (!k_av_enabled_) {
+        return 0.0;
+    }
+    if (elem_id < 0 || elem_id >= static_cast<int>(k_av_epsilon_.size())) {
+        throw std::logic_error("SST k artificial viscosity: call prepare_residual(state, mesh) "
+                               "before evaluating the residual");
+    }
+    return k_av_epsilon_[static_cast<size_t>(elem_id)];
+}
+
+void SSTCoupledResidualOperator::compute_k_artificial_viscosity(const std::vector<DView2>& state,
+                                                                const DGMesh& mesh) const {
+    const auto space = mesh.get_dg_space();
+    const int n_elem = mesh.get_n_elements();
+    if (static_cast<int>(state.size()) != n_elem) {
+        throw std::invalid_argument("SST prepare_residual: state element count mismatch");
+    }
+    k_av_epsilon_.assign(static_cast<size_t>(n_elem), 0.0);
+    k_av_sensor_.assign(static_cast<size_t>(n_elem), -std::numeric_limits<double>::infinity());
+    k_av_stats_ = KArtificialViscosityStats{};
+    const int p = space->get_order();
+    if (p < 1) {
+        return;  // no P_{p-1} to compare with
+    }
+    const int n_basis = space->get_basis()->get_n_basis();
+    const DView1& weights = space->get_volume_quad()->weights;
+    const DView2& ref_points = space->get_volume_quad()->points;
+    const DView2& phi = space->get_volume_basis_values();
+    const int n_quad = static_cast<int>(weights.extent(0));
+    // P_{p-1} (or Q_{p-1} for a tensor (p+1)^2 basis) monomials in reference coordinates.
+    const bool tensor =
+        n_basis == (p + 1) * (p + 1) && p > 0 && space->get_element_type() == std::string("quad");
+    std::vector<std::array<int, 2>> exponents;
+    for (int a = 0; a <= p - 1; ++a) {
+        for (int b = 0; b <= p - 1; ++b) {
+            if (tensor || a + b <= p - 1) {
+                exponents.push_back({a, b});
+            }
+        }
+    }
+    const int m = static_cast<int>(exponents.size());
+    std::vector<double> psi(static_cast<size_t>(n_quad * m));
+    for (int q = 0; q < n_quad; ++q) {
+        const double xi = ref_points(q, 0);
+        const double eta = ref_points(q, 1);
+        for (int j = 0; j < m; ++j) {
+            psi[static_cast<size_t>(q * m + j)] =
+                std::pow(xi, exponents[j][0]) * std::pow(eta, exponents[j][1]);
+        }
+    }
+    const double s0 = std::log10(1.0 / std::pow(static_cast<double>(p), 4));
+    const double mu = molecular_viscosity_;
+    std::vector<double> k_q(static_cast<size_t>(n_quad));
+    std::vector<double> w_q(static_cast<size_t>(n_quad));
+    std::vector<double> a(static_cast<size_t>(m * m));
+    std::vector<double> b(static_cast<size_t>(m));
+    for (int e = 0; e < n_elem; ++e) {
+        const auto& elem = mesh.get_element_data(e);
+        const DView2& u = state[static_cast<size_t>(e)];
+        double area = 0.0;
+        double lambda_max = 0.0;
+        double rho_min = std::numeric_limits<double>::infinity();
+        for (int q = 0; q < n_quad; ++q) {
+            double rho = 0.0;
+            double rho_u = 0.0;
+            double rho_v = 0.0;
+            double rho_e = 0.0;
+            double rho_k = 0.0;
+            for (int i = 0; i < n_basis; ++i) {
+                rho += phi(q, i) * u(i, SSTStateLayout::DENSITY);
+                rho_u += phi(q, i) * u(i, 1);
+                rho_v += phi(q, i) * u(i, 2);
+                rho_e += phi(q, i) * u(i, 3);
+                rho_k += phi(q, i) * u(i, SSTStateLayout::DENSITY_K);
+            }
+            const double w = weights[q] * std::abs(elem.J_det_vol(q, 0));
+            w_q[static_cast<size_t>(q)] = w;
+            area += w;
+            k_q[static_cast<size_t>(q)] = rho_k / rho;
+            const double speed2 = (rho_u * rho_u + rho_v * rho_v) / (rho * rho);
+            const double pressure = std::max((gamma_ - 1.0) * (rho_e - 0.5 * rho * speed2), 0.0);
+            lambda_max =
+                std::max(lambda_max, std::sqrt(speed2) + std::sqrt(gamma_ * pressure / rho));
+            rho_min = std::min(rho_min, rho);
+        }
+        // L2 projection onto span(psi): normal equations (m <= p(p+1)/2 or p^2, small).
+        std::fill(a.begin(), a.end(), 0.0);
+        std::fill(b.begin(), b.end(), 0.0);
+        for (int q = 0; q < n_quad; ++q) {
+            const double w = w_q[static_cast<size_t>(q)];
+            for (int i = 0; i < m; ++i) {
+                const double pi_q = psi[static_cast<size_t>(q * m + i)];
+                b[static_cast<size_t>(i)] += w * pi_q * k_q[static_cast<size_t>(q)];
+                for (int j = 0; j < m; ++j) {
+                    a[static_cast<size_t>(i * m + j)] +=
+                        w * pi_q * psi[static_cast<size_t>(q * m + j)];
+                }
+            }
+        }
+        // Gaussian elimination with partial pivoting (solution in b).
+        for (int c = 0; c < m; ++c) {
+            int pivot = c;
+            for (int r = c + 1; r < m; ++r) {
+                if (std::abs(a[static_cast<size_t>(r * m + c)]) >
+                    std::abs(a[static_cast<size_t>(pivot * m + c)])) {
+                    pivot = r;
+                }
+            }
+            if (pivot != c) {
+                for (int k = 0; k < m; ++k) {
+                    std::swap(a[static_cast<size_t>(c * m + k)],
+                              a[static_cast<size_t>(pivot * m + k)]);
+                }
+                std::swap(b[static_cast<size_t>(c)], b[static_cast<size_t>(pivot)]);
+            }
+            const double diag = a[static_cast<size_t>(c * m + c)];
+            for (int r = c + 1; r < m; ++r) {
+                const double factor = a[static_cast<size_t>(r * m + c)] / diag;
+                for (int k = c; k < m; ++k) {
+                    a[static_cast<size_t>(r * m + k)] -= factor * a[static_cast<size_t>(c * m + k)];
+                }
+                b[static_cast<size_t>(r)] -= factor * b[static_cast<size_t>(c)];
+            }
+        }
+        for (int c = m - 1; c >= 0; --c) {
+            double value = b[static_cast<size_t>(c)];
+            for (int k = c + 1; k < m; ++k) {
+                value -= a[static_cast<size_t>(c * m + k)] * b[static_cast<size_t>(k)];
+            }
+            b[static_cast<size_t>(c)] = value / a[static_cast<size_t>(c * m + c)];
+        }
+        double norm_k2 = 0.0;
+        double norm_d2 = 0.0;
+        for (int q = 0; q < n_quad; ++q) {
+            double projected = 0.0;
+            for (int j = 0; j < m; ++j) {
+                projected += b[static_cast<size_t>(j)] * psi[static_cast<size_t>(q * m + j)];
+            }
+            const double kq = k_q[static_cast<size_t>(q)];
+            const double w = w_q[static_cast<size_t>(q)];
+            norm_k2 += w * kq * kq;
+            norm_d2 += w * (kq - projected) * (kq - projected);
+        }
+        const double floor2 = std::max(k_av_k_reference_ * k_av_k_reference_ * area,
+                                       std::numeric_limits<double>::min());
+        const double ratio = norm_d2 / std::max(norm_k2, floor2);
+        const double sensor =
+            ratio > 0.0 ? std::log10(ratio) : -std::numeric_limits<double>::infinity();
+        const double h_e = std::sqrt(area);
+        const double eps0 = k_av_coefficient_ * lambda_max * h_e / p;
+        const double epsilon = eps0 * k_av_ramp(sensor, s0, k_av_kappa_);
+        k_av_sensor_[static_cast<size_t>(e)] = sensor;
+        k_av_epsilon_[static_cast<size_t>(e)] = epsilon;
+        k_av_stats_.max_sensor = std::max(k_av_stats_.max_sensor, sensor);
+        if (epsilon > 0.0) {
+            ++k_av_stats_.active_elements;
+            k_av_stats_.max_epsilon = std::max(k_av_stats_.max_epsilon, epsilon);
+            k_av_stats_.max_rho_epsilon_over_mu =
+                std::max(k_av_stats_.max_rho_epsilon_over_mu, epsilon * rho_min / mu);
+        }
+    }
+}
+
 const SSTCoupledResidualOperator::LiftCache*
 SSTCoupledResidualOperator::prepared_lift(int elem_id, const DView2& state,
                                           const char* caller) const {
@@ -779,6 +980,7 @@ DView2 SSTCoupledResidualOperator::volume_residual(int elem_id, const DView2& st
     const DView2& phi = dg_space->get_volume_basis_values();
     const LiftCache* cache = prepared_lift(elem_id, state, "volume_residual");
     const DView2* lift = uses_lifted_gradient() ? &cache->lift : nullptr;
+    const double elem_k_av_epsilon = k_av_epsilon_at(elem_id);
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
         const Vec2 x = row2(elem_data.quad_points_vol, q);
         const DynVec state_q = interpolate(state, phi, q);
@@ -800,8 +1002,11 @@ DView2 SSTCoupledResidualOperator::volume_residual(int elem_id, const DView2& st
         } else {
             model_grad_uv = model_velocity_gradient_at(cache, state, phi, elem_data.dphi_dx_vol, q);
         }
-        const PointData point = evaluate_point(
-            state_q, gradient_q, x, lift != nullptr ? &lifted_grad : nullptr, &model_grad_uv);
+        PointData point = evaluate_point(state_q, gradient_q, x,
+                                         lift != nullptr ? &lifted_grad : nullptr, &model_grad_uv);
+        if (k_av_enabled_) {
+            point.evaluation.coefficients.diffusion_k += point.density * elem_k_av_epsilon;
+        }
         const TurbulentFlux turbulent = turbulent_flux(point);
         const double weight = weights[q] * std::abs(elem_data.J_det_vol(q, 0));
         for (int i = 0; i < n_basis; ++i) {
@@ -860,6 +1065,9 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
     const DView2& phi_R = face_data_R.phi;
     const int p = dg_space->get_order();
     const double theta = laminar_form_.get_symmetry_parameter();
+    // k artificial viscosity: face average {eps} (0 when disabled).
+    const double k_av_face_epsilon =
+        k_av_enabled_ ? 0.5 * (k_av_epsilon_at(elem_L) + k_av_epsilon_at(elem_R)) : 0.0;
 
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
         const int q_R = permutation.extent(0) > 0 ? permutation(q) : q;
@@ -867,11 +1075,14 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
         const DynVec U_R = interpolate(state_R, phi_R, q_R);
         // Face-point closures keep the broken model velocity gradient (see
         // SSTModelVelocityGradient: a lifted one would widen the stencil beyond face neighbours).
-        const PointData point_L = evaluate_point(
-            U_L, gradient(state_L, face_data_L.dphi_dx_face, q), row2(face_data_L.quad_points, q));
-        const PointData point_R =
-            evaluate_point(U_R, gradient(state_R, face_data_R.dphi_dx_face, q_R, 1),
-                           row2(face_data_R.quad_points, q_R));
+        PointData point_L = evaluate_point(U_L, gradient(state_L, face_data_L.dphi_dx_face, q),
+                                           row2(face_data_L.quad_points, q));
+        PointData point_R = evaluate_point(U_R, gradient(state_R, face_data_R.dphi_dx_face, q_R, 1),
+                                           row2(face_data_R.quad_points, q_R));
+        if (k_av_enabled_) {
+            point_L.evaluation.coefficients.diffusion_k += point_L.density * k_av_face_epsilon;
+            point_R.evaluation.coefficients.diffusion_k += point_R.density * k_av_face_epsilon;
+        }
         const TurbulentFlux turbulent_L = turbulent_flux(point_L);
         const TurbulentFlux turbulent_R = turbulent_flux(point_R);
         // R1 (spec L12): the rho k / rho omega advective fluxes are the discrete continuity
@@ -1004,12 +1215,16 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
         std::max(NavierStokesWeakFormulation::penalty_length_scale(face_data), kMeshSizeFloor);
     const int p = dg_space->get_order();
     const double theta = laminar_form_.get_symmetry_parameter();
+    const double k_av_boundary_epsilon = k_av_epsilon_at(elem_id);
     const DView1& weights = dg_space->get_face_quad()->weights;
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
         const Vec2 x = row2(face_data.quad_points, q);
         const DynVec U_L = interpolate(state, face_data.phi, q);
         const GradUDyn& gradient_L = gradient(state, face_data.dphi_dx_face, q);
-        const PointData point = evaluate_point(U_L, gradient_L, x);
+        PointData point = evaluate_point(U_L, gradient_L, x);
+        if (k_av_enabled_) {
+            point.evaluation.coefficients.diffusion_k += point.density * k_av_boundary_epsilon;
+        }
         // Turbulent stress/heat flux boundary terms use the laminar viscous boundary state U_b
         // (wall velocity and interior density at a no-slip wall, T_wall at an isothermal one,
         // the prescribed state at a far field, the interior trace at slip walls and outflows),
@@ -1202,7 +1417,7 @@ double SSTCoupledResidualOperator::local_stability_rate(int elem_id, const DView
         const double mu_t = turbulent_flux_scale_ * coefficients.turbulent_viscosity;
         const double nu_momentum = (4.0 / 3.0) * (mu + mu_t) / rho;
         const double nu_energy = gamma_ * (mu / prandtl_ + mu_t / turbulent_prandtl_) / rho;
-        const double nu_k = coefficients.diffusion_k / rho;
+        const double nu_k = coefficients.diffusion_k / rho + k_av_epsilon_at(elem_id);
         const double nu_omega = coefficients.diffusion_omega / rho;
         max_nu = std::max({max_nu, nu_momentum, nu_energy, nu_k, nu_omega});
 

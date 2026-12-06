@@ -16,8 +16,10 @@
 #include <array>
 #include <atomic>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace dgfem {
 
@@ -158,6 +160,40 @@ public:
     }
     /// D7 smooth k clip width (W14), forwarded to the model; 0 = hard clip.
     void set_k_clip_smoothing(double eps) { model_.set_k_clip_smoothing(eps); }
+    /**
+     * Sensor-based artificial viscosity in the k equation (W29; Schoenawa & Hartmann 2014,
+     * Persson & Peraire 2006 sensor). Computed in prepare_residual from the state being evaluated
+     * and frozen for that residual evaluation, element-wise constant:
+     *   s_e   = log10( ||k - Pi_{p-1} k||^2_{L2(e)} / max(||k||^2_{L2(e)}, k_ref^2 |e|) ),
+     *           k = rho k / rho at the volume quadrature points, Pi_{p-1} the L2 projection
+     *           onto P_{p-1} (Q_{p-1} on tensor quads) in reference coordinates;
+     *   s0    = log10(1/p^4);
+     *   eps_e = eps0 * ramp(s_e), ramp = 0 for s < s0-kappa, 1 for s > s0+kappa,
+     *           1/2 (1 + sin(pi (s - s0) / (2 kappa))) in between;
+     *   eps0  = coefficient * lambda_max * h_e / p, lambda_max = max_q (|u| + a),
+     *           h_e = sqrt(|e|).
+     * rho * eps_e is added to diffusion_k (column 4 only) in the volume term, on interior faces
+     * (with the face average {eps} = (eps_L + eps_R)/2 times each side's rho) and on boundary
+     * faces. Disabled (default): bit-identical to the operator without the feature.
+     */
+    struct KArtificialViscosityStats {
+        int active_elements = 0;
+        double max_epsilon = 0.0;
+        /// max_e rho_min,e eps_e / mu (artificial over molecular dynamic viscosity).
+        double max_rho_epsilon_over_mu = 0.0;
+        double max_sensor = -std::numeric_limits<double>::infinity();
+    };
+    void set_k_artificial_viscosity(bool enabled, double coefficient = 1.0, double kappa = 1.0,
+                                    double k_reference = 0.0);
+    [[nodiscard]] bool k_artificial_viscosity() const noexcept { return k_av_enabled_; }
+    /// Per-element eps_e and s_e of the last prepare_residual (empty when disabled).
+    [[nodiscard]] const std::vector<double>& k_av_epsilon() const noexcept { return k_av_epsilon_; }
+    [[nodiscard]] const std::vector<double>& k_av_sensor() const noexcept { return k_av_sensor_; }
+    [[nodiscard]] const KArtificialViscosityStats& k_av_stats() const noexcept {
+        return k_av_stats_;
+    }
+    /// Smooth ramp in [0, 1] of the sensor (see set_k_artificial_viscosity).
+    [[nodiscard]] static double k_av_ramp(double sensor, double s0, double kappa);
     /// Closure max/min switch smoothing (W14c), forwarded to the model; 0 = exact TMR.
     void set_switch_smoothing(double delta) { model_.set_switch_smoothing(delta); }
     void set_model_velocity_gradient(SSTModelVelocityGradient mode) {
@@ -315,6 +351,9 @@ private:
     [[nodiscard]] SSTTurbulenceBoundaryData boundary_data(int elem_id, int face_id) const;
 
     static void validate_state_shape(const DView2& state);
+    /// eps_e of elem_id (0 when disabled); throws std::logic_error if not prepared.
+    [[nodiscard]] double k_av_epsilon_at(int elem_id) const;
+    void compute_k_artificial_viscosity(const std::vector<DView2>& state, const DGMesh& mesh) const;
 
     double gamma_;
     double molecular_viscosity_;
@@ -345,6 +384,13 @@ private:
     mutable std::vector<LiftCache> lift_;
     mutable std::vector<DView2> mass_inverse_;
     mutable std::array<DView2, 2> mean_scratch_;
+    bool k_av_enabled_ = false;
+    double k_av_coefficient_ = 1.0;
+    double k_av_kappa_ = 1.0;
+    double k_av_k_reference_ = 0.0;
+    mutable std::vector<double> k_av_epsilon_;
+    mutable std::vector<double> k_av_sensor_;
+    mutable KArtificialViscosityStats k_av_stats_;
     /// DIAGNOSTIC ONLY: see set_diagnostic_model_velocity_gradient.
     DiagnosticVelocityGradientTable diagnostic_model_grad_uv_;
 };
