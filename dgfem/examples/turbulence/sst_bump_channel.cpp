@@ -44,8 +44,9 @@
  * streamwise spacing over the wall blocks, geometric stretching away from x = 0 and x = 1.5 in the
  * symmetry blocks (first cell mesh.dx_edge at the wall ends).
  *
- * Solver: PseudoTransientNewtonSolver (solver.method must be ptc), restart (solver.restart_in /
- * restart_out + <file>.ptc), live output flushed after every accepted step:
+ * Solver: PseudoTransientNewtonSolver (solver.method must be ptc; linear solver and PTC keys as in
+ * sst_flat_plate, default ptc_linear_solver jfnk + ptc_jfnk_preconditioner block_ilu), restart
+ * (solver.restart_in / restart_out + <file>.ptc), live output flushed after every accepted step:
  *   live/history.csv   global_step + PTC history columns + cf at x = 0.63/0.75/0.87, C_D,p, C_D,f
  *   live/switches.csv  closure switch counts/flips per accepted step (W14b)
  *   live/wall.csv      global_step + wall.csv columns, every solver.live_output_every steps
@@ -616,12 +617,66 @@ int main(int argc, char** argv) {
         ptc.cfl_initial = config.get<double>("solver", "ptc_cfl0", 1.0);
         ptc.cfl_growth_max = config.get<double>("solver", "ptc_cfl_growth_max", ptc.cfl_growth_max);
         ptc.max_steps = config.get<int>("solver", "ptc_max_steps", 50);
+        ptc.slow_growth_tolerance = config.get<double>("solver", "ptc_slow_growth_tolerance", 0.0);
+        ptc.slow_growth_factor = config.get<double>("solver", "ptc_slow_growth_factor", 1.2);
         ptc.criterion.relative_tol = config.get<double>("solver", "ptc_rel_tol", 1.0e-10);
         ptc.jacobian_max_age = config.get<int>("solver", "ptc_jacobian_max_age", 1);
         ptc.time_limit_seconds = config.get<double>("solver", "ptc_time_limit", 0.0);
         ptc.max_residual_growth =
             config.get<double>("solver", "ptc_max_residual_growth", ptc.max_residual_growth);
         ptc.verbose = config.get<bool>("solver", "ptc_verbose", true);
+        {
+            // Linear solver of the PTC step: klu (Amesos2 KLU2) | gmres_ilu (Belos
+            // GMRES + Ifpack2 RILUK, level ptc_iluk_level) | gmres_block_ilu (Belos GMRES +
+            // element-block ILU(0)) | gmres_line (Belos GMRES + line-implicit block Jacobi,
+            // ptc_line_coupling_ratio) | jfnk (default; matrix-free GMRES, lagged coloured-FD
+            // preconditioner, ptc_jfnk_* keys). The gmres_* options share ptc_gmres_*.
+            const std::string linear =
+                config.get<std::string>("solver", "ptc_linear_solver", "jfnk");
+            if (linear == "klu") {
+                ptc.linear_solver = PTCLinearSolver::KLU2;
+            } else if (linear == "gmres_ilu") {
+                ptc.linear_solver = PTCLinearSolver::GMRES_ILU;
+            } else if (linear == "gmres_block_ilu") {
+                ptc.linear_solver = PTCLinearSolver::GMRES_BLOCK_ILU;
+            } else if (linear == "gmres_line") {
+                ptc.linear_solver = PTCLinearSolver::GMRES_LINE;
+            } else if (linear == "jfnk") {
+                ptc.linear_solver = PTCLinearSolver::JFNK;
+            } else {
+                throw std::invalid_argument("solver.ptc_linear_solver must be klu | gmres_ilu "
+                                            "| gmres_block_ilu | gmres_line | jfnk");
+            }
+            ptc.iluk_level = config.get<int>("solver", "ptc_iluk_level", ptc.iluk_level);
+            ptc.gmres_tol = config.get<double>("solver", "ptc_gmres_tol", ptc.gmres_tol);
+            ptc.gmres_max_iters =
+                config.get<int>("solver", "ptc_gmres_max_iters", ptc.gmres_max_iters);
+            ptc.gmres_restart = config.get<int>("solver", "ptc_gmres_restart", ptc.gmres_restart);
+            ptc.line_coupling_ratio =
+                config.get<double>("solver", "ptc_line_coupling_ratio", ptc.line_coupling_ratio);
+            ptc.jfnk_precond_age =
+                config.get<int>("solver", "ptc_jfnk_precond_age", ptc.jfnk_precond_age);
+            ptc.jfnk_tol = config.get<double>("solver", "ptc_jfnk_tol", ptc.jfnk_tol);
+            ptc.jfnk_max_iters =
+                config.get<int>("solver", "ptc_jfnk_max_iters", ptc.jfnk_max_iters);
+            ptc.jfnk_refresh_iters =
+                config.get<int>("solver", "ptc_jfnk_refresh_iters", ptc.jfnk_refresh_iters);
+            // Factorisation of the lagged JFNK preconditioner (same coloured-FD Jacobian):
+            // klu | block_ilu (default; element-block ILU(0)) | line (line block Jacobi,
+            // ptc_line_coupling_ratio).
+            const std::string jfnk_prec =
+                config.get<std::string>("solver", "ptc_jfnk_preconditioner", "block_ilu");
+            if (jfnk_prec == "klu") {
+                ptc.jfnk_preconditioner = PTCJfnkPreconditioner::KLU2;
+            } else if (jfnk_prec == "block_ilu") {
+                ptc.jfnk_preconditioner = PTCJfnkPreconditioner::BLOCK_ILU;
+            } else if (jfnk_prec == "line") {
+                ptc.jfnk_preconditioner = PTCJfnkPreconditioner::LINE;
+            } else {
+                throw std::invalid_argument(
+                    "solver.ptc_jfnk_preconditioner must be klu | block_ilu | line");
+            }
+        }
         if (!restart_in.empty() && std::filesystem::exists(restart_in + ".ptc")) {
             const sst_io::PTCContinuation previous = sst_io::read_continuation(restart_in + ".ptc");
             ptc.cfl_initial = previous.next_cfl;

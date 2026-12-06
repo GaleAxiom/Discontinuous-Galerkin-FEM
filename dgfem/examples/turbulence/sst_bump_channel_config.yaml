@@ -64,7 +64,21 @@ config:
     model_velocity_gradient: lifted
   solver:
     method: ptc
+    # Linear solver (as sst_flat_plate): jfnk + block_ilu default; jfnk + line suits strongly
+    # stretched BL meshes; klu is the exact reference. Keys: ptc_linear_solver
+    # klu|gmres_ilu|gmres_block_ilu|gmres_line|jfnk, ptc_jfnk_preconditioner klu|block_ilu|line,
+    # ptc_jfnk_precond_age / _tol / _max_iters / _refresh_iters, ptc_iluk_level,
+    # ptc_gmres_tol / _max_iters / _restart, ptc_line_coupling_ratio (solver defaults if absent).
+    ptc_linear_solver: jfnk
+    ptc_jfnk_preconditioner: block_ilu
     ptc_cfl0: 1.0
+    # CFL growth cap per accepted step; steps whose ||L(u)|| grows above ptc_max_residual_growth
+    # are rejected (both = the PseudoTransientConfig defaults).
+    ptc_cfl_growth_max: 10.0
+    ptc_max_residual_growth: 100.0
+    # Slow-growth CFL damping: off for tolerance 0.0; factor applies when it triggers.
+    ptc_slow_growth_tolerance: 0.0
+    ptc_slow_growth_factor: 1.2
     ptc_max_steps: 50
     ptc_rel_tol: 1.0e-10
     ptc_jacobian_max_age: 1
