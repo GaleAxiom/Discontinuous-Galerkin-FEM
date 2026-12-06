@@ -37,7 +37,8 @@ namespace dgfem {
 namespace {
 /// Per-variable RMS of the flat coefficient vector (DOF order (e*n_basis+i)*n_vars+v), floored
 /// at 1e-300; used as the FD probe floor when PTCConfig::fd_variable_floor is set.
-std::vector<double> fd_variable_floor_of(const std::vector<double>& u, int n_vars) {
+std::vector<double> fd_variable_floor_of(const std::vector<double>& u, int n_vars,
+                                         double floor_min) {
     std::vector<double> sum(static_cast<size_t>(n_vars), 0.0);
     std::vector<double> count(static_cast<size_t>(n_vars), 0.0);
     for (size_t j = 0; j < u.size(); ++j) {
@@ -46,7 +47,7 @@ std::vector<double> fd_variable_floor_of(const std::vector<double>& u, int n_var
         count[v] += 1.0;
     }
     for (size_t v = 0; v < sum.size(); ++v) {
-        sum[v] = std::max(std::sqrt(sum[v] / std::max(count[v], 1.0)), 1.0e-300);
+        sum[v] = std::max(std::sqrt(sum[v] / std::max(count[v], 1.0)), floor_min);
     }
     return sum;
 }
@@ -1057,7 +1058,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         };
         FDJacobianOptions fd_options{config_.fd_eps_rel};
         if (config_.fd_variable_floor) {
-            fd_options.variable_floor = fd_variable_floor_of(u, n_vars);
+            fd_options.variable_floor = fd_variable_floor_of(u, n_vars, config_.fd_floor_min);
         }
         assemble_colored_fd_jacobian(u, u_state, F, residual, coloring, problem.adjacency,
                                      feasibility, fd_options, scratch, jacobian);
@@ -1512,7 +1513,7 @@ ptc_fd_jacobian_matvec(const PseudoTransientProblem& problem, const std::vector<
     auto jacobian = std::make_shared<ElementBlockJacobian>(problem.adjacency, n_basis, n_vars);
     FDJacobianOptions fd_options{fd_eps_rel};
     if (variable_floor) {
-        fd_options.variable_floor = fd_variable_floor_of(u_flat, n_vars);
+        fd_options.variable_floor = fd_variable_floor_of(u_flat, n_vars, 1.0e-4);
     }
     assemble_colored_fd_jacobian(u_flat, u_state, F0, residual, coloring, problem.adjacency,
                                  feasibility, fd_options, scratch, *jacobian);

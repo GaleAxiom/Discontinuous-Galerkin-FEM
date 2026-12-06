@@ -163,6 +163,9 @@ struct PseudoTransientConfig {
     /// RMS of variable v's coefficients), so small-magnitude variables (rho nu_tilde, rho k)
     /// get a relative probe (W32 jacobian_check).
     bool fd_variable_floor = false;
+    /// Lower bound of the per-variable floor: probe >= fd_eps_rel*fd_floor_min, so the FD
+    /// difference stays above residual round-off when the residual is large (impulsive start).
+    double fd_floor_min = 1.0e-4;
     PTCLinearSolver linear_solver = PTCLinearSolver::KLU2;
     int iluk_level = 1;
     double gmres_tol = 1.0e-10;

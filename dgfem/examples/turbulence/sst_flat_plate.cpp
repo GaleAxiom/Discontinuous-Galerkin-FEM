@@ -677,6 +677,8 @@ int main(int argc, char** argv) {
             ptc.slow_growth_tolerance =
                 config.get<double>("solver", "ptc_slow_growth_tolerance", 0.0);
             ptc.slow_growth_factor = config.get<double>("solver", "ptc_slow_growth_factor", 1.2);
+            ptc.fd_variable_floor = config.get<bool>("solver", "ptc_fd_variable_floor", true);
+            ptc.fd_floor_min = config.get<double>("solver", "ptc_fd_floor_min", ptc.fd_floor_min);
             ptc.criterion.relative_tol = config.get<double>("solver", "ptc_rel_tol", 1.0e-10);
             ptc.jacobian_max_age = config.get<int>("solver", "ptc_jacobian_max_age", 1);
             ptc.time_limit_seconds = config.get<double>("solver", "ptc_time_limit", 0.0);
