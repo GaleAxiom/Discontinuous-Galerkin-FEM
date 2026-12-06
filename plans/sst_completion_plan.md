@@ -5,6 +5,23 @@ review, which checked the plan against the TMR pages. Those pages now live at
 tmbwg.github.io/turbmodels/ (sst.html and flatplate_sst.html). Changes from rev. 1 are marked
 **[rev2]**.
 
+## SST status at handover (2026-12-06, SST paused; work moves to SA-neg)
+
+User decision: pause k-ω SST and implement SA-neg (W32), which suits high-order DG better (linear ν̃ near the wall, a defined negative branch, no hard switches). SST stays in the code, unchanged and usable at p=1.
+
+**Works (verified):**
+- MMS gates, decaying turbulence, Couette (p=1), channel Re_τ 180.
+- **TMR flat plate at p=1:** converged to ≤5e-9 on 900/2000/4500 el. cf(0.97) −10.7/−3.7/−0.5%, C_D −9.6/−2.9/+0.04% vs TMR; observed order ≈2.
+- Flat-plate defaults: realizability off, k_clip_smoothing 1e-10, jfnk + block_ilu.
+- Laminar Blasius p=1 correct.
+
+**Does not work / open:**
+- **p≥2 turbulent:** stalls at max_rel 1e-1..1e-2. With standard quadrature, cf drifts −15%. With p+2 over-integration (branch w31/quadrature-test, an experiment) the drift is gone (cf −4%) but it still does not converge.
+- **Root cause (evidence-based):** a non-smooth residual. 1000–3000 negative-k quadrature points and switch flips change the active set every step, so Newton cannot settle. At p=1 it settles eventually; at p=2 it never does.
+- **p=1 robustness is mesh dependent:** strict family L1 (1944 el) stalled at 1.4e-3 in the first segment.
+- **Literature fixes not done:** a smooth Bassi realizability lower bound in μt and the sources, residual-based AV on k (Schoenawa & Hartmann 2014), constrained PTC (W32b, in progress, model-independent).
+- **Branches kept, pushed, not merged:** w16/bump-channel (bump, unbuilt), w21/log-k (paused, diverges), w20/w29/w30 (negative results), w31/quadrature-test (experiment), inlet_outlet_bc.
+
 ## Progress tracker (single source of truth; update on every merge, agent result or decision)
 Last updated: 2026-12-06 ~14:50, `SA` @ `6a8b4f9` (W28 chain merged: flat plate, fast steady solvers JFNK+block-ILU/line, sequencing, guard, k-scale floor, W27; ctest 645/645, 1 disabled). Open branches: w15/couette, w16/bump-channel, w21/log-k (paused), w20 (negative result). Not pushed.
 
