@@ -110,6 +110,8 @@ Last updated: 2026-12-06 ~10:50, `SA` @ f056583+ (W5b, W7b/c, W6-A, W6-A2, W9, W
 
 - 2026-12-06 **Linear-solver benchmark, p=2, 900 el, 3 PTC steps, quiet machine (orchestrator):** KLU 37–39 s/step (53 first); GMRES+ILU0 (W22) 10.2; GMRES+block-ILU0 (W24) 8.4; GMRES+line (W25) 8.3. All three follow KLU's residual exactly (0.888). JFNK with lagged KLU (W26): 0.66 s/step between rebuilds (30.7 s at a rebuild), residual 0.80 (a different, exact-Jacobian path). Line statistics: 150 lines, 793/900 elements, mean length 18. Next: the 15-step p=1 convergence comparison (running); **W28** merges W22/24/25/26/27 into w28/fast-steady-solver and adds `ptc_jfnk_preconditioner: klu|block_ilu|line` (implementation only).
 
+- 2026-12-06 **15-step p=1 comparison (quiet machine):** KLU 88.7 s; GMRES+ILU0 40.5; GMRES+block-ILU 36.8; GMRES+line 41.0. The three GMRES runs reproduce KLU (rms 43.50, cf 7.429e-2, CFL 76). **JFNK (lagged KLU) 16.5 s, 5.4× faster, and further converged** (rms 22.4, cf 6.25e-2, CFL 156): the exact Jacobian action gives better Newton steps. **W28** w28/fast-steady-solver (dgfem-wt-D-channel): W27+W22+W24+W25+W26 merged, plus ptc_jfnk_preconditioner klu|block_ilu|line (cf54200). Built by the orchestrator, ctest 645/645 (1 disabled). Benchmarking the JFNK preconditioners.
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
