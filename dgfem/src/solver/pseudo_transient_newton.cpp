@@ -585,7 +585,7 @@ class ShiftedJacobianLinearSolver {
 public:
     ShiftedJacobianLinearSolver(const ElementBlockJacobian& pattern,
                                 const PseudoTransientConfig& config)
-        : config_(config) {
+        : config_(config), kind_(preconditioner_kind(config)) {
         matrix_ = pattern.make_crs_pattern();
         map_ = matrix_->getRowMap();
         rhs_ = Teuchos::rcp(new TpetraMultiVector(map_, 1));
@@ -594,13 +594,14 @@ public:
 
     /** New values A = diag(shift) - J, then numeric factorisation (symbolic reused). */
     void refactor(const ElementBlockJacobian& jacobian, const std::vector<double>& shift) {
-        {
+        // The CRS matrix is needed by KLU2 / RILUK and as the GMRES operator; JFNK with a
+        // block-ILU or line preconditioner works on the ElementBlockJacobian blocks only.
+        if (config_.linear_solver != PTCLinearSolver::JFNK || kind_ == PrecKind::KLU) {
             DGFEM_SCOPED_TIMER("ptc_fill_matrix");
             jacobian.fill_shifted_negative(*matrix_, shift);
         }
         DGFEM_SCOPED_TIMER("ptc_factorization");
-        if (config_.linear_solver == PTCLinearSolver::KLU2 ||
-            config_.linear_solver == PTCLinearSolver::JFNK) {
+        if (kind_ == PrecKind::KLU) {
             if (klu_.is_null()) {
                 klu_ = Amesos2::create<TpetraCrsMatrix, TpetraMultiVector>("klu2", matrix_, sol_,
                                                                            rhs_);
@@ -608,13 +609,13 @@ public:
                 ++symbolic_;
             }
             klu_->numericFactorization();
-        } else if (config_.linear_solver == PTCLinearSolver::GMRES_BLOCK_ILU) {
+        } else if (kind_ == PrecKind::BLOCK_ILU) {
             if (block_ilu_.is_null()) {
                 block_ilu_ = Teuchos::rcp(new BlockILU0(jacobian, map_));
                 ++symbolic_;
             }
             block_ilu_->compute(jacobian, shift);
-        } else if (config_.linear_solver == PTCLinearSolver::GMRES_LINE) {
+        } else if (kind_ == PrecKind::LINE) {
             if (line_.is_null()) {
                 auto lines = build_lines(jacobian, config_.line_coupling_ratio);
                 size_t longest = 0;
@@ -664,8 +665,7 @@ public:
         }
         sol_->putScalar(0.0);
         int iterations = 0;
-        if (config_.linear_solver == PTCLinearSolver::KLU2 ||
-            config_.linear_solver == PTCLinearSolver::JFNK) {
+        if (kind_ == PrecKind::KLU) {
             klu_->solve();
         } else {
             using LinearProblem =
@@ -674,9 +674,9 @@ public:
                 Belos::PseudoBlockGmresSolMgr<TpetraScalar, TpetraMultiVector, TpetraOperator>;
             auto problem = Teuchos::rcp(new LinearProblem(
                 Teuchos::rcp_implicit_cast<const TpetraOperator>(matrix_), sol_, rhs_));
-            if (config_.linear_solver == PTCLinearSolver::GMRES_BLOCK_ILU) {
+            if (kind_ == PrecKind::BLOCK_ILU) {
                 problem->setRightPrec(block_ilu_);
-            } else if (config_.linear_solver == PTCLinearSolver::GMRES_LINE) {
+            } else if (kind_ == PrecKind::LINE) {
                 problem->setRightPrec(line_);
             } else {
                 problem->setRightPrec(ilu_);
@@ -710,7 +710,8 @@ public:
 
     /**
      * JFNK: x ~ A^{-1} b by GMRES on the matrix-free operator `matvec` (y = A v), right-
-     * preconditioned by the last KLU2 factorisation (lagged). Returns the iteration count.
+     * preconditioned by the last factorisation (lagged): KLU2, element-block ILU(0) or line
+     * block Jacobi (config.jfnk_preconditioner). Returns the iteration count.
      */
     int solve_jfnk(const std::vector<double>& b, std::vector<double>& x,
                    const FlatFunctionOperator::Function& matvec) {
@@ -723,33 +724,21 @@ public:
             }
         }
         sol_->putScalar(0.0);
-        if (prec_rhs_.is_null()) {
-            prec_rhs_ = Teuchos::rcp(new TpetraMultiVector(map_, 1));
-            prec_sol_ = Teuchos::rcp(new TpetraMultiVector(map_, 1));
+        Teuchos::RCP<const TpetraOperator> prec;
+        if (kind_ == PrecKind::BLOCK_ILU) {
+            prec = Teuchos::rcp_implicit_cast<const TpetraOperator>(block_ilu_);
+        } else if (kind_ == PrecKind::LINE) {
+            prec = Teuchos::rcp_implicit_cast<const TpetraOperator>(line_);
+        } else {
+            prec = Teuchos::rcp_implicit_cast<const TpetraOperator>(make_klu_preconditioner());
         }
-        auto prec = Teuchos::rcp(new FlatFunctionOperator(
-            map_, [this](const std::vector<double>& in, std::vector<double>& out) {
-                DGFEM_SCOPED_TIMER("ptc_jfnk_precond");
-                {
-                    auto view = prec_rhs_->getLocalViewHost(Tpetra::Access::OverwriteAll);
-                    for (size_t i = 0; i < in.size(); ++i) {
-                        view(i, 0) = in[i];
-                    }
-                }
-                klu_->solve(prec_sol_.get(), prec_rhs_.get());
-                auto view = prec_sol_->getLocalViewHost(Tpetra::Access::ReadOnly);
-                out.resize(in.size());
-                for (size_t i = 0; i < in.size(); ++i) {
-                    out[i] = view(i, 0);
-                }
-            }));
         auto op = Teuchos::rcp(new FlatFunctionOperator(map_, matvec));
         using LinearProblem = Belos::LinearProblem<TpetraScalar, TpetraMultiVector, TpetraOperator>;
         using SolverManager =
             Belos::PseudoBlockGmresSolMgr<TpetraScalar, TpetraMultiVector, TpetraOperator>;
         auto problem = Teuchos::rcp(
             new LinearProblem(Teuchos::rcp_implicit_cast<const TpetraOperator>(op), sol_, rhs_));
-        problem->setRightPrec(Teuchos::rcp_implicit_cast<const TpetraOperator>(prec));
+        problem->setRightPrec(prec);
         if (!problem->setProblem()) {
             throw std::runtime_error("PTC: Belos setProblem failed");
         }
@@ -781,7 +770,59 @@ public:
     [[nodiscard]] int symbolic_factorizations() const noexcept { return symbolic_; }
 
 private:
+    /** Which factorisation backs refactor(): the direct solve or a GMRES / JFNK preconditioner. */
+    enum class PrecKind { KLU, RILUK, BLOCK_ILU, LINE };
+
+    static PrecKind preconditioner_kind(const PseudoTransientConfig& config) {
+        switch (config.linear_solver) {
+        case PTCLinearSolver::KLU2:
+            return PrecKind::KLU;
+        case PTCLinearSolver::GMRES_ILU:
+            return PrecKind::RILUK;
+        case PTCLinearSolver::GMRES_BLOCK_ILU:
+            return PrecKind::BLOCK_ILU;
+        case PTCLinearSolver::GMRES_LINE:
+            return PrecKind::LINE;
+        case PTCLinearSolver::JFNK:
+            switch (config.jfnk_preconditioner) {
+            case PTCJfnkPreconditioner::KLU2:
+                return PrecKind::KLU;
+            case PTCJfnkPreconditioner::BLOCK_ILU:
+                return PrecKind::BLOCK_ILU;
+            case PTCJfnkPreconditioner::LINE:
+                return PrecKind::LINE;
+            }
+            break;
+        }
+        throw std::invalid_argument("PTC: unknown linear solver / JFNK preconditioner");
+    }
+
+    /** Lagged KLU2 back-solve wrapped as a Tpetra operator (JFNK, jfnk_preconditioner = KLU2). */
+    Teuchos::RCP<FlatFunctionOperator> make_klu_preconditioner() {
+        if (prec_rhs_.is_null()) {
+            prec_rhs_ = Teuchos::rcp(new TpetraMultiVector(map_, 1));
+            prec_sol_ = Teuchos::rcp(new TpetraMultiVector(map_, 1));
+        }
+        return Teuchos::rcp(new FlatFunctionOperator(
+            map_, [this](const std::vector<double>& in, std::vector<double>& out) {
+                DGFEM_SCOPED_TIMER("ptc_jfnk_precond");
+                {
+                    auto view = prec_rhs_->getLocalViewHost(Tpetra::Access::OverwriteAll);
+                    for (size_t i = 0; i < in.size(); ++i) {
+                        view(i, 0) = in[i];
+                    }
+                }
+                klu_->solve(prec_sol_.get(), prec_rhs_.get());
+                auto view = prec_sol_->getLocalViewHost(Tpetra::Access::ReadOnly);
+                out.resize(in.size());
+                for (size_t i = 0; i < in.size(); ++i) {
+                    out[i] = view(i, 0);
+                }
+            }));
+    }
+
     PseudoTransientConfig config_;
+    PrecKind kind_;
     Teuchos::RCP<TpetraCrsMatrix> matrix_;
     Teuchos::RCP<const TpetraMap> map_;
     Teuchos::RCP<TpetraMultiVector> rhs_;

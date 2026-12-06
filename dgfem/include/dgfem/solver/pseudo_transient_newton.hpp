@@ -94,6 +94,15 @@ enum class PTCLinearSolver {
     JFNK,
 };
 
+/// Factorisation of the lagged JFNK preconditioner diag(shift) - J_FD (coloured-FD Jacobian,
+/// rebuilt at the JFNK refresh steps): exact KLU2 (W26 default), element-block ILU(0) (as
+/// GMRES_BLOCK_ILU) or line-implicit block Jacobi (as GMRES_LINE, ptc line_coupling_ratio).
+enum class PTCJfnkPreconditioner {
+    KLU2,
+    BLOCK_ILU,
+    LINE,
+};
+
 struct PseudoTransientConfig {
     int max_steps = 200;
     double cfl_initial = 1.0;
@@ -165,6 +174,7 @@ struct PseudoTransientConfig {
     double jfnk_tol = 1.0e-2;  ///< GMRES relative tolerance (inexact Newton)
     int jfnk_max_iters = 60;
     int jfnk_refresh_iters = 25;
+    PTCJfnkPreconditioner jfnk_preconditioner = PTCJfnkPreconditioner::KLU2;
     /// Default: every equation's normalised residual 10 orders below its initial value.
     SteadyConvergenceCriterion criterion = [] {
         SteadyConvergenceCriterion c;

@@ -707,6 +707,21 @@ int main(int argc, char** argv) {
                     config.get<int>("solver", "ptc_jfnk_max_iters", ptc.jfnk_max_iters);
                 ptc.jfnk_refresh_iters =
                     config.get<int>("solver", "ptc_jfnk_refresh_iters", ptc.jfnk_refresh_iters);
+                // Factorisation of the lagged JFNK preconditioner (same coloured-FD Jacobian):
+                // klu (default) | block_ilu (element-block ILU(0)) | line (line block Jacobi,
+                // ptc_line_coupling_ratio).
+                const std::string jfnk_prec =
+                    config.get<std::string>("solver", "ptc_jfnk_preconditioner", "klu");
+                if (jfnk_prec == "klu") {
+                    ptc.jfnk_preconditioner = PTCJfnkPreconditioner::KLU2;
+                } else if (jfnk_prec == "block_ilu") {
+                    ptc.jfnk_preconditioner = PTCJfnkPreconditioner::BLOCK_ILU;
+                } else if (jfnk_prec == "line") {
+                    ptc.jfnk_preconditioner = PTCJfnkPreconditioner::LINE;
+                } else {
+                    throw std::invalid_argument(
+                        "solver.ptc_jfnk_preconditioner must be klu | block_ilu | line");
+                }
             }
             if (!restart_in.empty() && std::filesystem::exists(restart_in + ".ptc")) {
                 const sst_io::PTCContinuation previous =
