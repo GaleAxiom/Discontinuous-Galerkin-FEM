@@ -27,10 +27,11 @@
  * Turbulence BCs: Dirichlet (k_inf, omega_inf) at the inflow; zero-gradient (Neumann 0) at the
  * outflow and the symmetry boundaries (advective inflow data = freestream there, used only if
  * the mass flux enters); wall k = 0 and the D6 wall omega (sst_wall_omega with the fixed
- * Delta_d1+ = 0.1). D6 needs u_tau: the driver uses ONE constant estimate,
- * u_tau = U_inf sqrt(cf/2) with the turbulent flat-plate correlation cf = 0.0576 Re_x^(-1/5) at
- * x = physics.wall_omega_x_ref (default 0.75, the bump crest) and nu_w = mu/rho_inf. A factor-2
- * error in u_tau moves c_f by < 0.15 % (tools/sst_channel_1d.py), so a constant estimate suffices.
+ * Delta_d1+ = 0.1). D6 needs u_tau: as in sst_flat_plate, the driver uses the x-dependent
+ * estimate u_tau(x) = U_inf sqrt(cf(x)/2) with the turbulent flat-plate correlation
+ * cf = 0.0592 Re_x^(-1/5) evaluated at max(x, physics.wall_omega_x_min) (default 0.01; the wall
+ * starts at x = 0) and nu_w = mu/rho_inf -- fixed data, independent of mesh and solution. A
+ * factor-2 error in u_tau moves c_f by < 0.15 % (tools/sst_channel_1d.py).
  *
  * Wall distance: the existing pointwise facility (make_wall_distance_field) -- the exact
  * Euclidean distance to the straight wall FACES of the mesh, i.e. to the polyline of the discrete
@@ -506,12 +507,12 @@ int main(int argc, char** argv) {
         const double penalty = config.get<double>("physics", "penalty_prefactor", 5.0);
         const double omega_ref = config.get<double>("physics", "omega_ref", 1.0);
         const double delta_d1_plus = config.get<double>("physics", "delta_d1_plus", 0.1);
-        const double wall_omega_x_ref = config.get<double>("physics", "wall_omega_x_ref", 0.75);
+        const double wall_omega_x_min = config.get<double>("physics", "wall_omega_x_min", 0.01);
         const double k_factor = config.require<double>("physics", "freestream_k_factor");
         const double omega_factor = config.require<double>("physics", "freestream_omega_factor");
-        if (!(mach > 0.0) || !(reynolds > 0.0) || !(wall_omega_x_ref > 0.0)) {
+        if (!(mach > 0.0) || !(reynolds > 0.0) || !(wall_omega_x_min > 0.0)) {
             throw std::invalid_argument("physics.mach, reynolds_per_unit_length and "
-                                        "wall_omega_x_ref must be positive");
+                                        "wall_omega_x_min must be positive");
         }
         Freestream fs;
         fs.rho = 1.0;
@@ -520,13 +521,16 @@ int main(int argc, char** argv) {
         fs.mu = fs.rho * fs.u * 1.0 / reynolds;
         fs.k = k_factor * 1.0;                     // a_inf^2 = 1
         fs.omega = omega_factor * fs.rho / fs.mu;  // rho a^2/mu
-        // D6 wall omega from one u_tau estimate (see the file comment).
-        const double re_x_ref = reynolds * wall_omega_x_ref;
-        const double cf_estimate = 0.0576 * std::pow(re_x_ref, -0.2);
-        const double u_tau_estimate = fs.u * std::sqrt(0.5 * cf_estimate);
+        // D6 wall omega from the x-dependent u_tau estimate (see the file comment).
         const double nu_wall = fs.mu / fs.rho;
-        const double omega_wall = sst_wall_omega(
-            nu_wall, sst_wall_first_distance(nu_wall, u_tau_estimate, delta_d1_plus));
+        const double u_inf = fs.u;
+        const auto omega_wall = [=](const Vec2& x) {
+            const double x_eff = std::max(x[0], wall_omega_x_min);
+            const double cf_x = 0.0592 * std::pow(reynolds * x_eff, -0.2);
+            const double u_tau = u_inf * std::sqrt(0.5 * cf_x);
+            return sst_wall_omega(nu_wall, sst_wall_first_distance(nu_wall, u_tau, delta_d1_plus));
+        };
+        const double omega_wall_crest = omega_wall(Vec2{0.75, 0.0});  // summary only
 
         // --- mesh ---
         const int order = config.require<int>("mesh", "order");
@@ -569,7 +573,7 @@ int main(int argc, char** argv) {
             const double omega_inf = fs.omega;
             if (tag == "Wall") {
                 data.k_value = [](const Vec2&) { return 0.0; };
-                data.omega_value = [omega_wall](const Vec2&) { return omega_wall; };
+                data.omega_value = omega_wall;
             } else if (tag == "Left") {
                 data.k_value = [k_inf](const Vec2&) { return k_inf; };
                 data.omega_value = [omega_inf](const Vec2&) { return omega_inf; };
@@ -904,19 +908,19 @@ int main(int argc, char** argv) {
                     << "# nondim: rho_inf=1 a_inf=1 L=1 p_inf=" << fs.p << " U_inf=" << fs.u
                     << " mu=" << fs.mu << " T_inf_rankine=" << temperature_rankine
                     << " (constant mu, no Sutherland)\n"
-                    << "# wall omega: u_tau_estimate=" << u_tau_estimate
-                    << " cf_estimate=" << cf_estimate << " x_ref=" << wall_omega_x_ref
+                    << "# wall omega: u_tau(x) from cf = 0.0592 Re_x^-0.2 at max(x, x_min="
+                    << wall_omega_x_min << "), omega_wall(x=0.75)=" << omega_wall_crest
                     << " delta_d1_plus=" << delta_d1_plus << "\n"
                     << "# negative_k_closure_points=" << k_scan.negative << " of " << k_scan.points
                     << " min_k=" << k_scan.min_k << "\n";
             summary << "n_elements,order,steps,converged,wall_s,cd_p,cd_f,cf_x0p63,cf_x0p75,"
-                       "cf_x0p87,y_plus_1_max,k_inf,omega_inf,omega_wall,mu_t_over_mu_inf\n";
+                       "cf_x0p87,y_plus_1_max,k_inf,omega_inf,omega_wall_x0p75,mu_t_over_mu_inf\n";
             summary << mesh->get_n_elements() << ',' << order << ',' << r.steps << ','
                     << (r.converged ? 1 : 0) << ',' << seconds << ',' << integrals.cd_p << ','
                     << integrals.cd_f << ',' << cf_at(faces, kStations[0]) << ','
                     << cf_at(faces, kStations[1]) << ',' << cf_at(faces, kStations[2]) << ','
-                    << y_plus_max << ',' << fs.k << ',' << fs.omega << ',' << omega_wall << ','
-                    << fs.rho * fs.k / fs.omega / fs.mu << '\n';
+                    << y_plus_max << ',' << fs.k << ',' << fs.omega << ',' << omega_wall_crest
+                    << ',' << fs.rho * fs.k / fs.omega / fs.mu << '\n';
         }
         std::cout << "SST bump channel elements=" << mesh->get_n_elements()
                   << " PTC status=" << r.stop_reason << " steps=" << r.steps

@@ -9,7 +9,8 @@ config:
   # BCs: Left FAR_FIELD (Riemann far field with the freestream; TMR uses total p/T inflow),
   #   Right OUTFLOW (p_inf), Top + lower symmetry SLIP_WALL, Wall (0 <= x <= 1.5) adiabatic
   #   no-slip. Turbulence: Dirichlet freestream at Left, zero-gradient at Right/symmetry,
-  #   wall k = 0 and D6 omega_wall with u_tau from cf = 0.0576 Re_x^-0.2 at x = wall_omega_x_ref.
+  #   wall k = 0 and D6 omega_wall(x) with u_tau(x) from cf = 0.0592 Re_x^-0.2 at
+  #   max(x, wall_omega_x_min) (as sst_flat_plate).
   # reference: SST quantities to compare later -- TO BE FILLED FROM TMR DATA FILES BEFORE
   #   ACCEPTANCE (do not invent numbers):
   #   - C_D,p and C_D,f of the bump wall (TMR SST grid-convergence table)       : TBD
@@ -58,7 +59,8 @@ config:
     penalty_prefactor: 5.0
     omega_ref: 1.0
     delta_d1_plus: 0.1
-    wall_omega_x_ref: 0.75
+    # D6 wall omega: Delta_d1+ = 0.1 with u_tau(x) from cf = 0.0592 Re_x^-0.2 at max(x, x_min).
+    wall_omega_x_min: 0.01
     freestream_k_factor: 9.0e-9
     freestream_omega_factor: 1.0e-6
   sst:
