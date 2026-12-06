@@ -179,3 +179,49 @@ TEST(ChannelDiagnosticsTest, TotalShearIdentityHoldsForExactPoiseuilleOnASmallMe
     EXPECT_LT(channel::total_shear_max_relative_deviation(wall_distance, shear, delta), 1e-9);
     EXPECT_TRUE(channel::check_total_shear_identity(wall_distance, shear, delta, 1e-9));
 }
+
+TEST(ChannelDiagnosticsTest, WallMomentumFluxEqualsBodyForceBalanceForExactPoiseuille) {
+    try {
+        gmsh::clear();
+        gmsh::finalize();
+    } catch (...) {}
+    gmsh::initialize();
+    gmsh::option::setNumber("General.Terminal", 0);
+    const double delta = 1.0, height = 2.0, mu = 0.05, force = 1.0, gamma = 1.4, pressure = 1.0;
+    auto mesh = MeshCreator::create_rectangular_mesh(0.5, false, 0.0, 0.5, 0.0, height);
+    mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 2), SSTStateLayout::N_VARIABLES);
+    // rho = 1, p = 1, R = 1 -> isothermal wall temperature T_w = p/rho = 1.
+    auto wall = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
+                                                         Vec4{1.0, 0.0, 0.0, pressure});
+    wall->set_isothermal_wall_temperature(pressure);
+    mesh->set_boundary_condition_euler("Bottom", wall);
+    mesh->set_boundary_condition_euler("Top", wall);
+    SSTBoundaryProvider unused;
+    auto op = std::make_shared<SSTCoupledResidualOperator>(
+        gamma, mu, 0.72, 0.9, 5.0, [](const Vec2& x) { return std::min(x[1], 2.0 - x[1]) + 1e-3; },
+        unused, 1.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor,
+        SSTOmegaVariable::RHO_LOG_OMEGA, 1.0, force);
+
+    const double tau_w = force * delta;
+    int bottom = 0, top = 0;
+    for (const auto& face : mesh->get_boundary_face_data()) {
+        if (face.bc_tag != "Bottom" && face.bc_tag != "Top") {
+            continue;
+        }
+        const DView2 coeff =
+            poiseuille_element(mesh, face.elem_L, force, mu, delta, pressure, gamma);
+        const auto& face_data = mesh->get_element_face_data(face.elem_L, face.face_L);
+        const auto d = op->compute_wall_momentum_flux_diagnostic(
+            face.elem_L, coeff, face_data,
+            mesh->get_boundary_condition_euler(face.elem_L, face.face_L), mesh->get_dg_space());
+        // Outward-normal flux; the wall shear on the fluid is its negative on both walls.
+        EXPECT_NEAR(-d.total() / tau_w, 1.0, 1e-9) << face.bc_tag;
+        EXPECT_NEAR(-(d.laminar_consistency + d.laminar_penalty) / tau_w, 1.0, 1e-9);
+        EXPECT_LT(std::abs(d.laminar_penalty), 1e-9 * tau_w) << "penalty contribution";
+        EXPECT_EQ(d.turbulent_consistency, 0.0);
+        EXPECT_EQ(d.turbulent_penalty, 0.0);
+        (face.bc_tag == "Bottom" ? bottom : top)++;
+    }
+    EXPECT_GT(bottom, 0);
+    EXPECT_GT(top, 0);
+}
