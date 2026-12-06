@@ -256,8 +256,21 @@ struct SSTManufacturedResult {
  * factor plateau_factor over the last plateau_checks checks; the error has then stopped changing
  * and is reported with plateau = true), or at max_steps / max_wall_seconds (not converged).
  */
+/**
+ * DIAGNOSTIC ONLY (W7c even-p study): gradient of the frozen mean velocity fed to the SST model
+ * state (strain, vorticity) through SSTCoupledResidualOperator::
+ * set_diagnostic_model_velocity_gradient. NONE: the production broken gradient. EXACT: analytic
+ * grad u, grad v. LIFTED: full lifting of the projected rho, rho u, rho v (trace average on
+ * interior faces, exact value on boundary faces, element mass-inverse solve), then
+ * grad u = (G_rho_u - u G_rho) / rho. Computed once from the initial projection, so only valid
+ * when the mean columns are frozen (Gate 3: k_only / omega_only).
+ */
+enum class SSTManufacturedGradOverride { NONE, EXACT, LIFTED };
+
 struct SSTManufacturedSteadyOptions {
     SSTManufacturedParameters solution;
+    /// DIAGNOSTIC ONLY; see SSTManufacturedGradOverride. Requires a frozen mean when not NONE.
+    SSTManufacturedGradOverride grad_override = SSTManufacturedGradOverride::NONE;
     int cells_per_side = 4;
     int order = 1;
     double distortion = 0.0;

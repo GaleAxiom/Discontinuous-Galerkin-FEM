@@ -821,6 +821,140 @@ std::array<double, 6> l2_norms(const DGMesh& mesh, const State& field) {
 
 }  // namespace
 
+namespace {
+
+/** DIAGNOSTIC ONLY (W7c): per (element, volume point) {grad u, grad v} of the frozen mean for
+ *  SSTManufacturedGradOverride::EXACT / LIFTED (see the header). */
+SSTCoupledResidualOperator::DiagnosticVelocityGradientTable
+diagnostic_velocity_gradients(const DGMesh& mesh, const SSTManufacturedSolution& solution,
+                              const State& state, const std::vector<DView2>& mass_inverse,
+                              SSTManufacturedGradOverride mode) {
+    const auto space = mesh.get_dg_space();
+    const int n_elem = mesh.get_n_elements();
+    const int n_basis = space->get_basis()->get_n_basis();
+    const DView2& phi = space->get_volume_basis_values();
+    const int n_q = static_cast<int>(phi.extent(0));
+    SSTCoupledResidualOperator::DiagnosticVelocityGradientTable table(
+        n_elem, std::vector<std::array<Vec2, 2>>(n_q));
+    if (mode == SSTManufacturedGradOverride::EXACT) {
+        // 4th-order central differences of the analytic u, v (step 1e-3: error ~1e-12).
+        const double h = 1.0e-3;
+        const auto uv = [&solution](double x, double y) {
+            const auto q = solution.primitive(Vec2{x, y}, 0.0);
+            return std::array<double, 2>{q[1], q[2]};
+        };
+        for (int e = 0; e < n_elem; ++e) {
+            const auto& elem = mesh.get_element_data(e);
+            for (int q = 0; q < n_q; ++q) {
+                const Vec2 x = row2(elem.quad_points_vol, q);
+                for (int d = 0; d < 2; ++d) {
+                    const double dx = d == 0 ? h : 0.0;
+                    const double dy = d == 1 ? h : 0.0;
+                    const auto p1 = uv(x[0] + dx, x[1] + dy);
+                    const auto m1 = uv(x[0] - dx, x[1] - dy);
+                    const auto p2 = uv(x[0] + 2 * dx, x[1] + 2 * dy);
+                    const auto m2 = uv(x[0] - 2 * dx, x[1] - 2 * dy);
+                    for (int c = 0; c < 2; ++c) {
+                        table[e][q][c][d] = (8.0 * (p1[c] - m1[c]) - (p2[c] - m2[c])) / (12.0 * h);
+                    }
+                }
+            }
+        }
+        return table;
+    }
+    // LIFTED: lifting r_c of columns c = rho, rho u, rho v with b_i = -sum_f int_f (U_K - U_hat)
+    // phi_i n_K, U_hat = trace average (interior) / exact value (boundary); same face measure as
+    // SSTCoupledResidualOperator::prepare_residual.
+    constexpr int kLiftVars = 3;  // DENSITY, MOMENTUM_X, MOMENTUM_Y
+    std::vector<DView2> rhs(n_elem);
+    for (int e = 0; e < n_elem; ++e) {
+        rhs[e] = DView2("sst_mms_diag_lift_rhs", n_basis, 2 * kLiftVars);
+        Kokkos::deep_copy(rhs[e], 0.0);
+    }
+    const DView1& face_weights = space->get_face_quad()->weights;
+    const auto trace = [n_basis](const DView2& coefficients, const DView2& fphi, int q) {
+        std::array<double, kLiftVars> value{};
+        for (int i = 0; i < n_basis; ++i) {
+            for (int c = 0; c < kLiftVars; ++c) {
+                value[c] += fphi(q, i) * coefficients(i, c);
+            }
+        }
+        return value;
+    };
+    const auto add_face = [&](int elem, const FaceData& fd, int q,
+                              const std::array<double, kLiftVars>& jump, double weight) {
+        const Vec2 normal = to_vec2(fd.normal);
+        for (int i = 0; i < n_basis; ++i) {
+            for (int c = 0; c < kLiftVars; ++c) {
+                const double value = -weight * jump[c] * fd.phi(q, i);
+                rhs[elem](i, 2 * c) += value * normal[0];
+                rhs[elem](i, 2 * c + 1) += value * normal[1];
+            }
+        }
+    };
+    for (const auto& face : mesh.get_interior_faces()) {
+        const FaceData& fL = mesh.get_element_face_data(face.elem_L, face.face_L);
+        const FaceData& fR = mesh.get_element_face_data(face.elem_R, face.face_R);
+        const double length = scalar_of(fL.length);
+        for (int q = 0; q < static_cast<int>(face_weights.extent(0)); ++q) {
+            const int q_R = face.permutation.extent(0) > 0 ? face.permutation(q) : q;
+            const auto uL = trace(state[face.elem_L], fL.phi, q);
+            const auto uR = trace(state[face.elem_R], fR.phi, q_R);
+            std::array<double, kLiftVars> jL{};
+            std::array<double, kLiftVars> jR{};
+            for (int c = 0; c < kLiftVars; ++c) {
+                jL[c] = 0.5 * (uL[c] - uR[c]);
+                jR[c] = -jL[c];
+            }
+            const double weight = face_weights[q] * length * 0.5;
+            add_face(face.elem_L, fL, q, jL, weight);
+            add_face(face.elem_R, fR, q_R, jR, weight);
+        }
+    }
+    for (const auto& [elem_id, face_id] : mesh.get_boundary_faces()) {
+        const FaceData& fd = mesh.get_element_face_data(elem_id, face_id);
+        const double length = scalar_of(fd.length);
+        for (int q = 0; q < static_cast<int>(face_weights.extent(0)); ++q) {
+            const auto exact = solution.conserved(row2(fd.quad_points, q), 0.0);
+            const auto u = trace(state[elem_id], fd.phi, q);
+            std::array<double, kLiftVars> jump{};
+            for (int c = 0; c < kLiftVars; ++c) {
+                jump[c] = u[c] - exact[c];
+            }
+            add_face(elem_id, fd, q, jump, face_weights[q] * length * 0.5);
+        }
+    }
+    for (int e = 0; e < n_elem; ++e) {
+        const auto& elem = mesh.get_element_data(e);
+        DView2 lift("sst_mms_diag_lift", n_basis, 2 * kLiftVars);
+        gemm('N', 'N', 1.0, mass_inverse[e], rhs[e], 0.0, lift);
+        for (int q = 0; q < n_q; ++q) {
+            std::array<double, kLiftVars> value{};
+            std::array<Vec2, kLiftVars> grad{};
+            for (int i = 0; i < n_basis; ++i) {
+                const Vec2 grad_phi = row2(elem.dphi_dx_vol, q * n_basis + i);
+                for (int c = 0; c < kLiftVars; ++c) {
+                    value[c] += phi(q, i) * state[e](i, c);
+                    // Componentwise: the local AD operator* hides dgfem's Vec2 operators here.
+                    for (int d = 0; d < 2; ++d) {
+                        grad[c][d] += state[e](i, c) * grad_phi[d] + phi(q, i) * lift(i, 2 * c + d);
+                    }
+                }
+            }
+            const double rho = value[0];
+            for (int c = 0; c < 2; ++c) {
+                const double velocity = value[c + 1] / rho;
+                for (int d = 0; d < 2; ++d) {
+                    table[e][q][c][d] = (grad[c + 1][d] - velocity * grad[0][d]) / rho;
+                }
+            }
+        }
+    }
+    return table;
+}
+
+}  // namespace
+
 SSTManufacturedSteadyResult run_sst_manufactured_steady(const SSTManufacturedSteadyOptions& opts) {
     if (opts.cells_per_side < 1 || opts.order < 1 || !(opts.cfl > 0.0) || opts.check_interval < 1 ||
         opts.max_steps < 1 || !(opts.residual_tolerance > 0.0)) {
@@ -843,6 +977,17 @@ SSTManufacturedSteadyResult run_sst_manufactured_steady(const SSTManufacturedSte
     const int n_basis = mesh->get_dg_space()->get_basis()->get_n_basis();
 
     State state = project_exact(*mesh, *solution, 0.0);
+    if (opts.grad_override != SSTManufacturedGradOverride::NONE) {
+        // DIAGNOSTIC ONLY (W7c): the mean columns are frozen, so the table stays valid.
+        for (int v = 0; v < 4; ++v) {
+            if (solution->evolves(v)) {
+                throw std::invalid_argument(
+                    "run_sst_manufactured_steady: grad_override needs a frozen mean");
+            }
+        }
+        setup.base->set_diagnostic_model_velocity_gradient(diagnostic_velocity_gradients(
+            *mesh, *solution, state, mass_inverse, opts.grad_override));
+    }
     std::vector<double> dt;
     {
         SSTCoupledSolver stability(mesh, setup.base);
