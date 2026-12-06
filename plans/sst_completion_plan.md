@@ -100,6 +100,8 @@ Last updated: 2026-12-06 ~10:50, `SA` @ f056583+ (W5b, W7b/c, W6-A, W6-A2, W9, W
 
 - 2026-12-06 **W21 round 4:** BR2 lift for k̃ (4307970; the weak chain-rule test now converges ~4th order), exact source diagonal = 0 (4cac79e), ρk→log-k converter (6a362ba), spec (39be366). **All 4 coarse-channel log-k runs still diverge** (k blows up near the wall, τ_w −27 to −985), from either the 1D or the converged-ρk start, so neither the start nor the lift/diag is the cause. Hypothesis: the steep k̃ jump to the wall value in the first p=1 cell makes the positive lifted Γk|∇k̃|² source dominate; the asymptotic wall value tracks the cell's mean k (no anchor). Also: PTC accepted steps while the residual grew ~1e4× cumulatively (per-step growth < max_residual_growth), which needs a cumulative guard. Next options: a 1D near-wall log-k test, a finer first cell / p=2, a cap on Γk|∇k̃|². Decision pending.
 
+- 2026-12-06 User: **pause log-k** (kept on w21/log-k, off by default). **W23** cumulative residual-growth guard committed 5064691 on w23/ptc-cumulative-guard (default ×1e3 of the best accepted residual; 643/643). W22 round 1: KLU2 factorisation is 58% of step time at p=1 and ~100% at p=2 (7.3 s/step p=1, ~73 s/step p=2); compiler flags already -O3 native. Bit-identical relaxed for the linear solver only (history ≤1e-8 vs KLU). Round 2 measures ILU-GMRES as an inexact Newton (relTol 1e-1/1e-2, OpenFOAM-style per the user) and Accelerate's sparse solvers.
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
