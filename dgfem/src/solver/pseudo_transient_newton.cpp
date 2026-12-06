@@ -511,7 +511,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                       << " cfl=" << cfl_used << " rel=" << rec->max_relative << " rms=" << rhat_new
                       << " alpha=" << alpha << " rej=" << rejections << " loc=" << local_limited
                       << " jac=" << refreshed_this_step << " evals=" << result.residual_evaluations
-                      << " t=" << row.wall_seconds << std::endl;
+                      << " lin=" << linear_iters << " t=" << row.wall_seconds << std::endl;
         }
         if (problem.on_accepted_step) {
             problem.on_accepted_step(step, u_state);

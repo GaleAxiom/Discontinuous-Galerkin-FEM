@@ -670,6 +670,20 @@ int main(int argc, char** argv) {
             ptc.max_residual_growth =
                 config.get<double>("solver", "ptc_max_residual_growth", ptc.max_residual_growth);
             ptc.verbose = config.get<bool>("solver", "ptc_verbose", true);
+            // Linear solver of the PTC step: klu (Amesos2 KLU2, default) | gmres_ilu (Belos
+            // GMRES + Ifpack2 RILUK, level ptc_iluk_level, tolerance ptc_gmres_tol).
+            const std::string linear_solver =
+                config.get<std::string>("solver", "ptc_linear_solver", "klu");
+            if (linear_solver == "gmres_ilu") {
+                ptc.linear_solver = PTCLinearSolver::GMRES_ILU;
+            } else if (linear_solver != "klu") {
+                throw std::invalid_argument("solver.ptc_linear_solver must be klu | gmres_ilu");
+            }
+            ptc.iluk_level = config.get<int>("solver", "ptc_iluk_level", ptc.iluk_level);
+            ptc.gmres_tol = config.get<double>("solver", "ptc_gmres_tol", ptc.gmres_tol);
+            ptc.gmres_max_iters =
+                config.get<int>("solver", "ptc_gmres_max_iters", ptc.gmres_max_iters);
+            ptc.gmres_restart = config.get<int>("solver", "ptc_gmres_restart", ptc.gmres_restart);
             if (!restart_in.empty() && std::filesystem::exists(restart_in + ".ptc")) {
                 const sst_io::PTCContinuation previous =
                     sst_io::read_continuation(restart_in + ".ptc");
