@@ -157,6 +157,8 @@ Last updated: 2026-12-06 ~14:50, `SA` @ `6a8b4f9` (W28 chain merged: flat plate,
 
 - 2026-12-06 **W32 SA-neg (branch w32/sa-neg):** pointwise model, coupled residual, constrained PTC (Ceze–Fidkowski), driver, jacobian_check. **Key finding:** the coloured FD Jacobian probed every DOF with 1e-8·max(|u|,1), i.e. ~10% of ρν̃ (and ~100% of ρk for SST). jacobian_check showed a 4.6% ν̃-column error that did not decrease with ε, in the stalled cells; exact-KLU Newton steps then failed the line search (the 1e-5 floor). Fix: per-variable floor max(|u|, max(RMS_v, 1e-4)) (fd_variable_floor, fd_floor_min). Result: SA-neg coarse p=1 from free stream **converged in 93 steps / 91 s** (SST: 259 / 230 s); cf −3.2%, C_D −3.7% vs TMR SA (2.7056e-3 / 2.8599e-3). SST fine p=2 with the fix: still fails (ln ω bursts, cf → 2.271e-3). Running: strict families p=1 for SA and SST (fixed J): family_sa/, family_sst/.
 
+- 2026-12-06 **Strict families p=1 with the fixed Jacobian.** SA-neg: L0/L1/L2 converged in 91/35/77 steps; cf(0.97) 2.612/2.654/2.683e-3 (−3.5/−1.9/−0.8% vs TMR SA); C_D 2.749/2.790/2.823e-3 (−3.9/−2.4/−1.3%); observed cf order 1.5 → 2.0. **SST:** L0 converged (275 steps); L1 and L2 FAIL (chaotic ln ω residual, rejection lockout). The fixed Jacobian does not rescue SST p=1 on finer meshes, and SA converges on the same meshes, so the cause is in the SST closure, not the shared discretisation. Next: SA p-sequence on L0 (p=2, 3).
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
