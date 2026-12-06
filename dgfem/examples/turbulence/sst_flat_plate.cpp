@@ -670,6 +670,26 @@ int main(int argc, char** argv) {
             ptc.max_residual_growth =
                 config.get<double>("solver", "ptc_max_residual_growth", ptc.max_residual_growth);
             ptc.verbose = config.get<bool>("solver", "ptc_verbose", true);
+            {
+                // Linear solver of the PTC step: klu (default) | gmres_ilu | gmres_block_ilu.
+                const std::string linear =
+                    config.get<std::string>("solver", "ptc_linear_solver", "klu");
+                if (linear == "klu") {
+                    ptc.linear_solver = PTCLinearSolver::KLU2;
+                } else if (linear == "gmres_ilu") {
+                    ptc.linear_solver = PTCLinearSolver::GMRES_ILU;
+                } else if (linear == "gmres_block_ilu") {
+                    ptc.linear_solver = PTCLinearSolver::GMRES_BLOCK_ILU;
+                } else {
+                    throw std::invalid_argument("solver.ptc_linear_solver: unknown value " +
+                                                linear);
+                }
+                ptc.gmres_tol = config.get<double>("solver", "ptc_gmres_tol", ptc.gmres_tol);
+                ptc.gmres_restart =
+                    config.get<int>("solver", "ptc_gmres_restart", ptc.gmres_restart);
+                ptc.gmres_max_iters =
+                    config.get<int>("solver", "ptc_gmres_max_iters", ptc.gmres_max_iters);
+            }
             if (!restart_in.empty() && std::filesystem::exists(restart_in + ".ptc")) {
                 const sst_io::PTCContinuation previous =
                     sst_io::read_continuation(restart_in + ".ptc");

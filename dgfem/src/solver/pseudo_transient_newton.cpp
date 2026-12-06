@@ -35,6 +35,256 @@ using namespace newton_detail;
 namespace {
 
 /**
+ * Element-block ILU(0) of A = diag(shift) - J on the element adjacency pattern (Persson & Peraire
+ * 2008): dense n_local x n_local blocks, no fill outside the block pattern, natural element order.
+ * Factor stored in place: strictly lower blocks hold L_ik = A_ik U_kk^{-1}, the diagonal blocks
+ * hold U_kk^{-1} (explicit inverse), the strictly upper blocks hold U_ij.
+ */
+class BlockILU0 final : public TpetraOperator {
+public:
+    BlockILU0(const ElementBlockJacobian& pattern, Teuchos::RCP<const TpetraMap> map)
+        : map_(std::move(map)), n_(pattern.n_local()) {
+        const int n_elem = pattern.n_elements();
+        row_.resize(n_elem);
+        offsets_.resize(n_elem + 1, 0);
+        for (int e = 0; e < n_elem; ++e) {
+            offsets_[e + 1] = offsets_[e] + static_cast<int>(pattern.column_elements(e).size());
+        }
+        blocks_.assign(static_cast<size_t>(offsets_[n_elem]) * n_ * n_, 0.0);
+        updates_.resize(n_elem);
+        for (int i = 0; i < n_elem; ++i) {
+            const auto& cols = pattern.column_elements(i);
+            for (int s = 0; s < static_cast<int>(cols.size()); ++s) {
+                row_[i].push_back({cols[s], s});
+            }
+            std::sort(row_[i].begin(), row_[i].end(),
+                      [](const Entry& a, const Entry& b) { return a.col < b.col; });
+            for (const Entry& ik : row_[i]) {
+                if (ik.col >= i) {
+                    continue;
+                }
+                const int k = ik.col;
+                for (const Entry& ij : row_[i]) {
+                    if (ij.col <= k) {
+                        continue;
+                    }
+                    const int kj = pattern.slot(k, ij.col);
+                    if (kj >= 0) {
+                        updates_[i].push_back({ik.slot, ij.slot, kj});
+                    }
+                }
+            }
+        }
+        work_.resize(n_);
+        tmp_.resize(static_cast<size_t>(n_) * n_);
+    }
+
+    /** Copy A = diag(shift) - J and factor it. */
+    void compute(const ElementBlockJacobian& jacobian, const std::vector<double>& shift) {
+        DGFEM_SCOPED_TIMER("ptc_block_ilu_compute");
+        const int n_elem = static_cast<int>(row_.size());
+        const size_t bs = static_cast<size_t>(n_) * n_;
+        for (int e = 0; e < n_elem; ++e) {
+            for (int s = 0; s < offsets_[e + 1] - offsets_[e]; ++s) {
+                double* b = block(e, s);
+                for (int r = 0; r < n_; ++r) {
+                    for (int c = 0; c < n_; ++c) {
+                        b[static_cast<size_t>(r) * n_ + c] = -jacobian.at(e, s, r, c);
+                    }
+                }
+                if (s == 0) {
+                    for (int r = 0; r < n_; ++r) {
+                        b[static_cast<size_t>(r) * n_ + r] +=
+                            shift[static_cast<size_t>(e) * n_ + r];
+                    }
+                }
+            }
+        }
+        std::size_t u = 0;
+        for (int i = 0; i < n_elem; ++i) {
+            u = 0;
+            for (const Entry& ik : row_[i]) {
+                if (ik.col >= i) {
+                    continue;
+                }
+                // L_ik = A_ik inv(U_kk)
+                double* a_ik = block(i, ik.slot);
+                std::copy(a_ik, a_ik + bs, tmp_.begin());
+                gemm_set(tmp_.data(), block(ik.col, 0), a_ik);
+                // A_ij -= L_ik U_kj for j > k in both patterns (precomputed list, in k order).
+                while (u < updates_[i].size() && updates_[i][u].ik == ik.slot) {
+                    const Update& up = updates_[i][u];
+                    gemm_sub(a_ik, block(ik.col, up.kj), block(i, up.ij));
+                    ++u;
+                }
+            }
+            invert(block(i, 0));
+        }
+    }
+
+    void apply(const TpetraMultiVector& X, TpetraMultiVector& Y, Teuchos::ETransp mode,
+               TpetraScalar alpha, TpetraScalar beta) const override {
+        if (mode != Teuchos::NO_TRANS) {
+            throw std::logic_error("BlockILU0: transpose apply not supported");
+        }
+        DGFEM_SCOPED_TIMER("ptc_block_ilu_apply");
+        const int n_elem = static_cast<int>(row_.size());
+        auto x = X.getLocalViewHost(Tpetra::Access::ReadOnly);
+        auto y = Y.getLocalViewHost(Tpetra::Access::ReadWrite);
+        z_.resize(static_cast<size_t>(n_elem) * n_);
+        for (size_t col = 0; col < X.getNumVectors(); ++col) {
+            // Forward: z_i = x_i - sum_{k<i} L_ik z_k.
+            for (int i = 0; i < n_elem; ++i) {
+                double* zi = &z_[static_cast<size_t>(i) * n_];
+                for (int r = 0; r < n_; ++r) {
+                    zi[r] = x(static_cast<size_t>(i) * n_ + r, col);
+                }
+                for (const Entry& ik : row_[i]) {
+                    if (ik.col < i) {
+                        gemv_sub(block(i, ik.slot), &z_[static_cast<size_t>(ik.col) * n_], zi);
+                    }
+                }
+            }
+            // Backward: z_i = inv(U_ii) (z_i - sum_{j>i} U_ij z_j).
+            for (int i = n_elem - 1; i >= 0; --i) {
+                double* zi = &z_[static_cast<size_t>(i) * n_];
+                for (const Entry& ij : row_[i]) {
+                    if (ij.col > i) {
+                        gemv_sub(block(i, ij.slot), &z_[static_cast<size_t>(ij.col) * n_], zi);
+                    }
+                }
+                const double* d = block(i, 0);
+                for (int r = 0; r < n_; ++r) {
+                    double acc = 0.0;
+                    for (int c = 0; c < n_; ++c) {
+                        acc += d[static_cast<size_t>(r) * n_ + c] * zi[c];
+                    }
+                    work_[r] = acc;
+                }
+                std::copy(work_.begin(), work_.end(), zi);
+            }
+            for (size_t g = 0; g < z_.size(); ++g) {
+                y(g, col) = beta == 0.0 ? alpha * z_[g] : alpha * z_[g] + beta * y(g, col);
+            }
+        }
+    }
+
+    [[nodiscard]] Teuchos::RCP<const TpetraMap> getDomainMap() const override { return map_; }
+    [[nodiscard]] Teuchos::RCP<const TpetraMap> getRangeMap() const override { return map_; }
+
+private:
+    struct Entry {
+        int col;
+        int slot;
+    };
+    struct Update {
+        int ik;
+        int ij;
+        int kj;
+    };
+
+    double* block(int e, int s) { return &blocks_[static_cast<size_t>(offsets_[e] + s) * n_ * n_]; }
+    [[nodiscard]] const double* block(int e, int s) const {
+        return &blocks_[static_cast<size_t>(offsets_[e] + s) * n_ * n_];
+    }
+    /** C = A B (row-major n x n). */
+    void gemm_set(const double* a, const double* b, double* c) const {
+        std::fill(c, c + static_cast<size_t>(n_) * n_, 0.0);
+        gemm_acc(a, b, c, 1.0);
+    }
+    /** C -= A B. */
+    void gemm_sub(const double* a, const double* b, double* c) const { gemm_acc(a, b, c, -1.0); }
+    void gemm_acc(const double* a, const double* b, double* c, double sign) const {
+        const int n = n_;
+        for (int r = 0; r < n; ++r) {
+            double* cr = c + static_cast<size_t>(r) * n;
+            for (int k = 0; k < n; ++k) {
+                const double ark = sign * a[static_cast<size_t>(r) * n + k];
+                const double* bk = b + static_cast<size_t>(k) * n;
+                for (int j = 0; j < n; ++j) {
+                    cr[j] += ark * bk[j];
+                }
+            }
+        }
+    }
+    /** y -= A x. */
+    void gemv_sub(const double* a, const double* x, double* y) const {
+        for (int r = 0; r < n_; ++r) {
+            double acc = 0.0;
+            const double* ar = a + static_cast<size_t>(r) * n_;
+            for (int c = 0; c < n_; ++c) {
+                acc += ar[c] * x[c];
+            }
+            y[r] -= acc;
+        }
+    }
+    /** In-place Gauss-Jordan inverse with partial pivoting. */
+    void invert(double* a) {
+        const int n = n_;
+        std::vector<int>& piv = piv_;
+        piv.resize(n);
+        for (int c = 0; c < n; ++c) {
+            int p = c;
+            double best = std::abs(a[static_cast<size_t>(c) * n + c]);
+            for (int r = c + 1; r < n; ++r) {
+                const double v = std::abs(a[static_cast<size_t>(r) * n + c]);
+                if (v > best) {
+                    best = v;
+                    p = r;
+                }
+            }
+            if (!(best > 0.0)) {
+                throw std::runtime_error("BlockILU0: singular diagonal block");
+            }
+            piv[c] = p;
+            if (p != c) {
+                std::swap_ranges(a + static_cast<size_t>(c) * n, a + static_cast<size_t>(c + 1) * n,
+                                 a + static_cast<size_t>(p) * n);
+            }
+            double* ac = a + static_cast<size_t>(c) * n;
+            const double inv = 1.0 / ac[c];
+            ac[c] = 1.0;
+            for (int j = 0; j < n; ++j) {
+                ac[j] *= inv;
+            }
+            for (int r = 0; r < n; ++r) {
+                if (r == c) {
+                    continue;
+                }
+                double* ar = a + static_cast<size_t>(r) * n;
+                const double f = ar[c];
+                if (f == 0.0) {
+                    continue;
+                }
+                ar[c] = 0.0;
+                for (int j = 0; j < n; ++j) {
+                    ar[j] -= f * ac[j];
+                }
+            }
+        }
+        for (int c = n - 1; c >= 0; --c) {
+            if (piv[c] != c) {
+                for (int r = 0; r < n; ++r) {
+                    std::swap(a[static_cast<size_t>(r) * n + c],
+                              a[static_cast<size_t>(r) * n + piv[c]]);
+                }
+            }
+        }
+    }
+
+    Teuchos::RCP<const TpetraMap> map_;
+    int n_;
+    std::vector<std::vector<Entry>> row_;
+    std::vector<int> offsets_;
+    std::vector<std::vector<Update>> updates_;
+    std::vector<double> blocks_;
+    std::vector<double> tmp_;
+    std::vector<int> piv_;
+    mutable std::vector<double> work_;
+    mutable std::vector<double> z_;
+};
+
+/**
  * Persistent linear solver for (diag(shift) - J) x = b on a fixed ElementBlockJacobian pattern:
  * the CRS matrix, the KLU2 solver object (symbolic factorisation computed once) or the RILUK
  * preconditioner (initialize() = symbolic phase, computed once) live across refreshes.
@@ -65,6 +315,12 @@ public:
                 ++symbolic_;
             }
             klu_->numericFactorization();
+        } else if (config_.linear_solver == PTCLinearSolver::GMRES_BLOCK_ILU) {
+            if (block_ilu_.is_null()) {
+                block_ilu_ = Teuchos::rcp(new BlockILU0(jacobian, map_));
+                ++symbolic_;
+            }
+            block_ilu_->compute(jacobian, shift);
         } else {
             if (ilu_.is_null()) {
                 ilu_ = Teuchos::rcp(new Ifpack2::RILUK<TpetraRowMatrix>(
@@ -101,7 +357,11 @@ public:
                 Belos::PseudoBlockGmresSolMgr<TpetraScalar, TpetraMultiVector, TpetraOperator>;
             auto problem = Teuchos::rcp(new LinearProblem(
                 Teuchos::rcp_implicit_cast<const TpetraOperator>(matrix_), sol_, rhs_));
-            problem->setRightPrec(ilu_);
+            if (config_.linear_solver == PTCLinearSolver::GMRES_BLOCK_ILU) {
+                problem->setRightPrec(block_ilu_);
+            } else {
+                problem->setRightPrec(ilu_);
+            }
             if (!problem->setProblem()) {
                 throw std::runtime_error("PTC: Belos setProblem failed");
             }
@@ -140,6 +400,7 @@ private:
     Teuchos::RCP<TpetraMultiVector> sol_;
     Teuchos::RCP<Amesos2::Solver<TpetraCrsMatrix, TpetraMultiVector>> klu_;
     Teuchos::RCP<Ifpack2::RILUK<TpetraRowMatrix>> ilu_;
+    Teuchos::RCP<BlockILU0> block_ilu_;
     int numeric_ = 0;
     int symbolic_ = 0;
 };

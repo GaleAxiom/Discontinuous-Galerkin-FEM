@@ -98,7 +98,8 @@ TEST(PseudoTransientNewtonTest, ReusesTheSymbolicFactorizationAcrossJacobianRefr
     const int n_elem = 8;
     const auto problem = linear_problem(n_elem, 1.0, 0.5);
     const State u0 = make_state(n_elem, 3, [](int e, int v) { return std::sin(e + 2.0 * v); });
-    for (PTCLinearSolver method : {PTCLinearSolver::KLU2, PTCLinearSolver::GMRES_ILU}) {
+    for (PTCLinearSolver method :
+         {PTCLinearSolver::KLU2, PTCLinearSolver::GMRES_ILU, PTCLinearSolver::GMRES_BLOCK_ILU}) {
         PseudoTransientConfig config;
         config.linear_solver = method;
         config.jacobian_max_age = 2;
@@ -112,7 +113,7 @@ TEST(PseudoTransientNewtonTest, ReusesTheSymbolicFactorizationAcrossJacobianRefr
         // Jacobian age 2: refreshes on steps 1, 3, 5, ... (the problem is linear, so a stale J
         // is exact and never triggers the ratio-based refresh).
         EXPECT_EQ(r.jacobian_refreshes, (r.steps + 1) / 2);
-        if (method == PTCLinearSolver::GMRES_ILU) {
+        if (method != PTCLinearSolver::KLU2) {
             EXPECT_GT(r.linear_iterations, 0);
         }
         for (int e = 0; e < n_elem; ++e) {
