@@ -79,6 +79,8 @@ Last updated: 2026-12-06 ~10:50, `SA` @ f056583+ (W5b, W7b/c, W6-A, W6-A2, W9, W
 
 - 2026-12-06 **W11 closed.** Laminar ns_sipg_mms p=1 at μ=9e-3: ρ rate 1.56, 1.48, **1.47**, 1.52, 1.60 for n 12→64; ρE 1.62→1.59→1.69. It bottoms at about p+½ and recovers. The μ=1e-3 control's ρE starts sliding at n≥32 (1.94→1.83). Conclusion: the textbook p+½ behaviour of upwind DG in the mixed convection/diffusion regime, not a defect, and not SST. Gate 5 (μ_eff about 9e-3) sits in it. Next: (a) enable the Gate 5 p=2 test with a p+½ threshold, or move the Gate 5 MMS to μ about 0.1; (b) optional: a less dissipative flux (Roe/HLLC) instead of Rusanov; (c) a small residual doubt on ρE (control slides at fine n).
 
+- 2026-12-06 **W13 near-wall study** (current SA: W9+W12; Re_τ 180; bulk-velocity error vs the 1D reference). p=1: y⁺₁ 3 → −16.0% (converged); 1 → −2.9% (converged); 0.3 → about −0.1% (residual cycling at 1e-4). p=2: y⁺₁ 3 → +12.8% (converged; W9 did not change it); 1 → +0.6% (STAGNATED at max_rel 9e-2); 0.3 → about 0.0% (cycling 5e-5–7e-4). At y⁺₁ ≤ 1 the profiles overlay the reference. **New blocker: Newton limit cycles** from the D7 hard clip k̄ = max(k,0) toggling at a few near-wall points: clip counts flicker (292↔296, 0↔1636) and the ln ω residual freezes. Options for the user: (a) smooth max (changes D7), (b) damping on flipping elements, (c) accept. Plots: dgfem-wt-D-channel/output/verification/sst_channel/w13_compare_p{1,2}.png.
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
