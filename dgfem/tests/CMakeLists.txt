@@ -58,6 +58,7 @@ add_executable(dgfem_tests
     time_integration/time_stepping_test.cpp
     diagnostics/convergence_analysis_test.cpp
     diagnostics/wall_distance_test.cpp
+    diagnostics/flat_plate_diagnostics_test.cpp
     boundary/boundary_conditions_test.cpp
     utils/kokkos_math_test.cpp
     utils/mesh_creation_test.cpp
