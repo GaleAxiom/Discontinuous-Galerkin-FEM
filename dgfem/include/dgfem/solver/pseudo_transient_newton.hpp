@@ -86,6 +86,12 @@ enum class PTCLinearSolver {
     /// coupled elements (Mavriplis-style, built from the Jacobian block norms) solved exactly
     /// with a block Thomas algorithm, couplings between lines ignored.
     GMRES_LINE,
+    /// W26: Jacobian-free Newton-Krylov. Belos GMRES on the matrix-free operator
+    /// (diag(1/dt) - J) v ~ v/dt - [L(u + eps v) - L(u)]/eps (one residual evaluation per
+    /// Krylov iteration, eps = sqrt(eps_mach) (1 + ||u||) / ||v||, shrunk to stay feasible),
+    /// right-preconditioned by the KLU2 factorisation of diag(1/dt) - J_FD with the coloured-FD
+    /// Jacobian J_FD and its factorisation LAGGED (rebuilt every jfnk_precond_age steps).
+    JFNK,
 };
 
 struct PseudoTransientConfig {
@@ -152,6 +158,13 @@ struct PseudoTransientConfig {
     /// GMRES_LINE: a neighbour c joins the line of e only if ||J_ec|| >= line_coupling_ratio
     /// times the next-strongest coupling of e (and e is among c's two strongest couplings).
     double line_coupling_ratio = 2.0;
+    /// JFNK (linear_solver = JFNK): rebuild the coloured-FD preconditioner Jacobian (and its
+    /// KLU2 factorisation, which then also keeps the shift of that step) every this many
+    /// accepted steps, after a rejection, or when GMRES needed more than jfnk_refresh_iters.
+    int jfnk_precond_age = 5;
+    double jfnk_tol = 1.0e-2;  ///< GMRES relative tolerance (inexact Newton)
+    int jfnk_max_iters = 60;
+    int jfnk_refresh_iters = 25;
     /// Default: every equation's normalised residual 10 orders below its initial value.
     SteadyConvergenceCriterion criterion = [] {
         SteadyConvergenceCriterion c;

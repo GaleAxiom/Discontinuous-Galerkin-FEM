@@ -124,6 +124,34 @@ TEST(PseudoTransientNewtonTest, ReusesTheSymbolicFactorizationAcrossJacobianRefr
     }
 }
 
+TEST(PseudoTransientNewtonTest, JfnkWithLaggedKluPreconditionerConverges) {
+    // W26: matrix-free GMRES, preconditioner (coloured-FD J + KLU2) lagged 3 steps. The problem
+    // is linear, so the lagged preconditioner is exact up to its frozen shift and GMRES needs
+    // few iterations; inexact Newton (tol 1e-2) still drops the residual 11 orders.
+    const int n_elem = 8;
+    const auto problem = linear_problem(n_elem, 1.0, 0.5);
+    const State u0 = make_state(n_elem, 3, [](int e, int v) { return std::sin(e + 2.0 * v); });
+    PseudoTransientConfig config;
+    config.linear_solver = PTCLinearSolver::JFNK;
+    config.jfnk_precond_age = 3;
+    config.jfnk_refresh_iters = 1000;
+    config.max_steps = 100;
+    config.criterion.relative_tol = 1.0e-11;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(r.converged) << r.stop_reason;
+    EXPECT_GE(r.orders_dropped, 11.0);
+    EXPECT_GT(r.linear_iterations, 0);
+    EXPECT_EQ(r.symbolic_factorizations, 1);
+    // Lagged: one numeric factorisation per preconditioner refresh, not per step.
+    EXPECT_EQ(r.numeric_factorizations, r.jacobian_refreshes);
+    EXPECT_EQ(r.jacobian_refreshes, (r.steps + 2) / 3);
+    for (int e = 0; e < n_elem; ++e) {
+        for (int v = 0; v < 3; ++v) {
+            EXPECT_NEAR(r.state[e](0, v), 1.0, 1.0e-9);
+        }
+    }
+}
+
 TEST(PseudoTransientNewtonTest, LocalTrustRegionCutsOnlyTheOffendingElement) {
     // Element 0 starts 50 away from the steady state, the others 1e-2 away. The admissible
     // update is |alpha delta| <= 1 per element. With only the global bound every update is

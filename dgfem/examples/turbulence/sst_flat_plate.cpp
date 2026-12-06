@@ -674,7 +674,8 @@ int main(int argc, char** argv) {
                 // Linear solver of the PTC step: klu (Amesos2 KLU2, default) | gmres_ilu (Belos
                 // GMRES + Ifpack2 RILUK, level ptc_iluk_level) | gmres_block_ilu (Belos GMRES +
                 // element-block ILU(0)) | gmres_line (Belos GMRES + line-implicit block Jacobi,
-                // ptc_line_coupling_ratio). All GMRES options share the ptc_gmres_* keys.
+                // ptc_line_coupling_ratio) | jfnk (matrix-free GMRES, lagged coloured-FD
+                // preconditioner, ptc_jfnk_* keys). The gmres_* options share ptc_gmres_*.
                 const std::string linear =
                     config.get<std::string>("solver", "ptc_linear_solver", "klu");
                 if (linear == "klu") {
@@ -685,9 +686,11 @@ int main(int argc, char** argv) {
                     ptc.linear_solver = PTCLinearSolver::GMRES_BLOCK_ILU;
                 } else if (linear == "gmres_line") {
                     ptc.linear_solver = PTCLinearSolver::GMRES_LINE;
+                } else if (linear == "jfnk") {
+                    ptc.linear_solver = PTCLinearSolver::JFNK;
                 } else {
                     throw std::invalid_argument("solver.ptc_linear_solver must be klu | gmres_ilu "
-                                                "| gmres_block_ilu | gmres_line");
+                                                "| gmres_block_ilu | gmres_line | jfnk");
                 }
                 ptc.iluk_level = config.get<int>("solver", "ptc_iluk_level", ptc.iluk_level);
                 ptc.gmres_tol = config.get<double>("solver", "ptc_gmres_tol", ptc.gmres_tol);
@@ -697,6 +700,13 @@ int main(int argc, char** argv) {
                     config.get<int>("solver", "ptc_gmres_restart", ptc.gmres_restart);
                 ptc.line_coupling_ratio = config.get<double>("solver", "ptc_line_coupling_ratio",
                                                              ptc.line_coupling_ratio);
+                ptc.jfnk_precond_age =
+                    config.get<int>("solver", "ptc_jfnk_precond_age", ptc.jfnk_precond_age);
+                ptc.jfnk_tol = config.get<double>("solver", "ptc_jfnk_tol", ptc.jfnk_tol);
+                ptc.jfnk_max_iters =
+                    config.get<int>("solver", "ptc_jfnk_max_iters", ptc.jfnk_max_iters);
+                ptc.jfnk_refresh_iters =
+                    config.get<int>("solver", "ptc_jfnk_refresh_iters", ptc.jfnk_refresh_iters);
             }
             if (!restart_in.empty() && std::filesystem::exists(restart_in + ".ptc")) {
                 const sst_io::PTCContinuation previous =
