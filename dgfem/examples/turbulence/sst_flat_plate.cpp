@@ -607,6 +607,9 @@ int main(int argc, char** argv) {
             ptc.cfl_growth_max =
                 config.get<double>("solver", "ptc_cfl_growth_max", ptc.cfl_growth_max);
             ptc.max_steps = config.get<int>("solver", "ptc_max_steps", 50);
+            ptc.slow_growth_tolerance =
+                config.get<double>("solver", "ptc_slow_growth_tolerance", 0.0);
+            ptc.slow_growth_factor = config.get<double>("solver", "ptc_slow_growth_factor", 1.2);
             ptc.criterion.relative_tol = config.get<double>("solver", "ptc_rel_tol", 1.0e-10);
             ptc.jacobian_max_age = config.get<int>("solver", "ptc_jacobian_max_age", 1);
             ptc.time_limit_seconds = config.get<double>("solver", "ptc_time_limit", 0.0);

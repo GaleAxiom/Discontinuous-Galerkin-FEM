@@ -166,6 +166,14 @@ PseudoTransientNewtonSolver::PseudoTransientNewtonSolver(PseudoTransientConfig c
     if (config_.local_trust_attempts < 0) {
         throw std::invalid_argument("PseudoTransientConfig: local_trust_attempts must be >= 0");
     }
+    if (!(config_.slow_growth_tolerance >= 0.0) ||
+        (config_.slow_growth_tolerance > 0.0 &&
+         (!(config_.slow_growth_factor >= 1.0) ||
+          !(config_.slow_growth_factor <= config_.cfl_growth_max)))) {
+        throw std::invalid_argument(
+            "PseudoTransientConfig: slow_growth_tolerance >= 0 and slow_growth_factor in [1, "
+            "cfl_growth_max] required");
+    }
     if (!(config_.max_residual_growth >= 1.0) || !std::isfinite(config_.max_residual_growth)) {
         throw std::invalid_argument(
             "PseudoTransientConfig: max_residual_growth must be finite and >= 1");
@@ -465,16 +473,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         if (stale && ratio > config_.jacobian_refresh_ratio) {
             force_refresh = true;
         }
-        double growth = std::pow(1.0 / std::max(ratio, 1.0e-300), config_.ser_exponent);
-        growth = std::clamp(growth, 1.0 / config_.cfl_growth_max, config_.cfl_growth_max);
-        if (alpha >= 1.0 && ratio <= 1.0 && local_limited == 0) {
-            // Clean step that did not raise the residual: grow at least geometrically, so a
-            // slowly decaying residual (SER ratio ~ 1) does not freeze the CFL near CFL0.
-            growth = std::max(growth, config_.cfl_min_growth);
-        }
-        if (alpha < 1.0) {
-            growth = std::min(growth, std::max(alpha, 1.0 / config_.cfl_growth_max));
-        }
+        const double growth = pseudo_transient_cfl_growth(config_, ratio, alpha, local_limited);
         cfl = std::clamp(cfl_used * growth, config_.cfl_min, config_.cfl_max);
         for (double& t : trust) {
             t = std::min(1.0, 2.0 * t);
@@ -604,6 +603,26 @@ std::vector<DView2> mass_matrices_from_inverse(const std::vector<DView2>& invers
         mass.push_back(invert_dense(block));
     }
     return mass;
+}
+
+double pseudo_transient_cfl_growth(const PseudoTransientConfig& config, double ratio, double alpha,
+                                   int local_limited) {
+    double growth = std::pow(1.0 / std::max(ratio, 1.0e-300), config.ser_exponent);
+    growth = std::clamp(growth, 1.0 / config.cfl_growth_max, config.cfl_growth_max);
+    const bool clean = alpha >= 1.0 && local_limited == 0;
+    if (clean && ratio <= 1.0) {
+        // Clean step that did not raise the residual: grow at least geometrically, so a
+        // slowly decaying residual (SER ratio ~ 1) does not freeze the CFL near CFL0.
+        growth = std::max(growth, config.cfl_min_growth);
+    } else if (clean && config.slow_growth_tolerance > 0.0 &&
+               ratio <= 1.0 + config.slow_growth_tolerance) {
+        // W18: a clean step with only a slow residual rise (physical transient) keeps growing.
+        growth = std::max(growth, config.slow_growth_factor);
+    }
+    if (alpha < 1.0) {
+        growth = std::min(growth, std::max(alpha, 1.0 / config.cfl_growth_max));
+    }
+    return growth;
 }
 
 std::vector<double> conserved_equation_scales(const std::vector<DView2>& state,

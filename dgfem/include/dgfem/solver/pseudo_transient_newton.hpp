@@ -92,6 +92,14 @@ struct PseudoTransientConfig {
     double cfl_growth_max = 10.0;
     /// Minimum growth after a clean step (alpha = 1, no local limiting, ||L|| not increased).
     double cfl_min_growth = 2.0;
+    /// W18: transient tolerance. A clean step (alpha = 1, no local limiting) whose scaled
+    /// residual rose by at most this fraction still grows the CFL by slow_growth_factor instead
+    /// of the SER cut (for physical transients such as boundary-layer turbulence developing from
+    /// a near-zero free-stream k, where ||L|| creeps up while the solution approaches steady
+    /// state). 0 (default) = off: plain SER. Steps with growth above max_residual_growth are
+    /// still rejected.
+    double slow_growth_tolerance = 0.0;
+    double slow_growth_factor = 1.2;
     double cfl_cut_on_reject = 0.1;
     /// Stagnation / floor detection (see the file comment). stagnation_window accepted steps
     /// (>= 2) at CFL >= stagnation_cfl_fraction * cfl_max ([0, 1]) without the best
@@ -147,6 +155,14 @@ struct PseudoTransientConfig {
     double time_limit_seconds = 0.0;
     bool verbose = false;
 };
+
+/**
+ * CFL growth factor for an accepted pseudo-step (SER law, see the file comment): ratio =
+ * ||L_new|| / ||L_old|| (scaled), alpha = accepted step fraction, local_limited = elements
+ * limited by the local trust region.
+ */
+[[nodiscard]] double pseudo_transient_cfl_growth(const PseudoTransientConfig& config, double ratio,
+                                                 double alpha, int local_limited);
 
 struct PseudoTransientStep;
 

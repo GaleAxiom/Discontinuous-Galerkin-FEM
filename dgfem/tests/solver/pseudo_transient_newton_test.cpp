@@ -588,3 +588,16 @@ TEST(PseudoTransientNewtonTest, ContinuationDataRepeatsTheUninterruptedSolveBitF
         PseudoTransientNewtonSolver(cold).solve(problem, first.state);
     EXPECT_NE(restarted.history[1].cfl, full.history[n + 1].cfl);
 }
+
+// W18: slow-growth tolerance keeps the CFL growing through a slowly rising residual on clean
+// steps only; off by default (plain SER cut).
+TEST(PseudoTransientCflGrowthTest, SlowResidualRiseGrowsTheCflOnlyWhenEnabledAndClean) {
+    PseudoTransientConfig config;
+    EXPECT_NEAR(pseudo_transient_cfl_growth(config, 1.02, 1.0, 0), 1.0 / 1.02, 1e-14);
+    EXPECT_DOUBLE_EQ(pseudo_transient_cfl_growth(config, 0.5, 1.0, 0), 2.0);
+    config.slow_growth_tolerance = 0.05;
+    EXPECT_DOUBLE_EQ(pseudo_transient_cfl_growth(config, 1.02, 1.0, 0), 1.2);
+    EXPECT_NEAR(pseudo_transient_cfl_growth(config, 1.10, 1.0, 0), 1.0 / 1.10, 1e-14);
+    EXPECT_NEAR(pseudo_transient_cfl_growth(config, 1.02, 1.0, 3), 1.0 / 1.02, 1e-14);
+    EXPECT_LE(pseudo_transient_cfl_growth(config, 1.02, 0.5, 0), 0.5);
+}
