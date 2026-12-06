@@ -12,6 +12,8 @@
 #pragma once
 
 #include <KokkosBatched_InverseLU_Decl.hpp>
+#include <KokkosBatched_LU_Decl.hpp>
+#include <KokkosBatched_LU_Serial_Impl.hpp>
 #include <KokkosBlas2_gemv.hpp>
 #include <KokkosBlas3_gemm.hpp>
 #include <KokkosBlas_util.hpp>
@@ -516,6 +518,11 @@ inline void gemv(char trans, double alpha, const DView2& A, const DView1& x, dou
     }
     DView2 A_copy("invert_dense_A", n, n);
     Kokkos::deep_copy(A_copy, A);
+    // SerialInverseLU expects A already LU-factored (it only copies A and runs SolveLU on it), so
+    // factor first. No pivoting: every caller inverts SPD (mass) or diagonally dominant blocks.
+    if (KokkosBatched::SerialLU<KokkosBlas::Algo::LU::Unblocked>::invoke(A_copy) != 0) {
+        throw std::runtime_error("invert_dense: LU factorisation failed");
+    }
     DView1 workspace("invert_dense_ws", n * n);
     KokkosBatched::SerialInverseLU<KokkosBlas::Algo::LU::Unblocked>::invoke(A_copy, workspace);
     return A_copy;

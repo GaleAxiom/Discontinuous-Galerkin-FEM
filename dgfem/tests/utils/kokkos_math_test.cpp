@@ -146,3 +146,51 @@ TEST(DynVecTest, SpillsToHeapPastCapacityAndStaysCorrect) {
         EXPECT_DOUBLE_EQ(sum[i], static_cast<double>(i + 1) + 1.0);
     }
 }
+namespace invert_dense_test {
+
+// A non-diagonal SPD matrix like a mass matrix on a distorted element.
+DView2 spd_matrix(int n) {
+    DView2 A("A", n, n);
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j < n; ++j) {
+            A(i, j) = 1.0 / (1.0 + i + j) + (i == j ? 1.0 : 0.0);  // Hilbert + I
+        }
+    }
+    return A;
+}
+
+double max_abs_A_Ainv_minus_I(const DView2& A, const DView2& Ainv) {
+    const int n = static_cast<int>(A.extent(0));
+    double err = 0.0;
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j < n; ++j) {
+            double s = 0.0;
+            for (int k = 0; k < n; ++k)
+                s += A(i, k) * Ainv(k, j);
+            err = std::max(err, std::abs(s - (i == j ? 1.0 : 0.0)));
+        }
+    }
+    return err;
+}
+
+TEST(KokkosMathTest, InvertDenseInvertsANonDiagonalSPDMatrix) {
+    for (int n : {2, 4, 9, 16}) {
+        const DView2 A = spd_matrix(n);
+        const DView2 Ainv = dgfem::invert_dense(A);
+        EXPECT_LT(max_abs_A_Ainv_minus_I(A, Ainv), 1e-12) << "n=" << n;
+        for (int i = 0; i < n; ++i) {
+            for (int j = 0; j < i; ++j) {
+                EXPECT_NEAR(Ainv(i, j), Ainv(j, i), 1e-12) << "inverse of SPD must be symmetric";
+            }
+        }
+    }
+}
+
+TEST(KokkosMathTest, InvertDenseLeavesTheInputUntouched) {
+    const DView2 A = spd_matrix(5);
+    const double a01 = A(0, 1);
+    (void)dgfem::invert_dense(A);
+    EXPECT_EQ(A(0, 1), a01);
+}
+
+}  // namespace invert_dense_test
