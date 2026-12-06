@@ -1023,3 +1023,18 @@ TEST(SSTCoupledResidualTest, FrozenEddyViscositySteadySolveMatchesLaminarOnGrade
                 1.0e-6 * laminar.l2_error_temperature);
     EXPECT_NEAR(sst.l2_error_total, laminar.l2_error_total, 1.0e-6 * laminar.l2_error_total);
 }
+
+// W9 item 6: channel_point_data's total shear is the residual's shear stress
+// (mu + mu_t)(du/dy + dv/dx); the laminar part used to omit mu dv/dx (zero in a 1D channel).
+TEST(SSTCoupledResidualTest, ChannelPointDataShearIncludesTheLaminarCrossDerivative) {
+    auto op = make_operator();
+    const double rho = 1.0;
+    const Vec4 mean = mean_state(rho);
+    const DynVec state{mean[0], mean[1], mean[2], mean[3], rho * 0.04, rho * 2.0};
+    GradUDyn gradient(SSTStateLayout::N_VARIABLES, Vec2{0.0, 0.0});
+    gradient[SSTStateLayout::MOMENTUM_X] = Vec2{0.0, 0.3};  // du/dy = 0.3 (u = 0 at the point)
+    gradient[SSTStateLayout::MOMENTUM_Y] = Vec2{0.2, 0.0};  // dv/dx = 0.2
+    const auto point = op->channel_point_data(state, gradient, Vec2{0.5, 0.5});
+    EXPECT_DOUBLE_EQ(point.du_dy, 0.3);
+    EXPECT_NEAR(point.total_shear_xy, (1.0e-3 + point.turbulent_viscosity) * (0.3 + 0.2), 1e-15);
+}
