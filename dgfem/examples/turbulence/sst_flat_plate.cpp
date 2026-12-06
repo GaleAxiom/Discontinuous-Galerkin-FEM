@@ -588,6 +588,15 @@ int main(int argc, char** argv) {
         op->set_k_clip_smoothing(config.get<double>("sst", "k_clip_smoothing", 0.0));
         op->set_switch_smoothing(config.get<double>("sst", "switch_smoothing", 0.0));
         SSTCoupledSolver solver(mesh, op);
+        const bool k_limiter = config.get<bool>("sst", "k_positivity_limiter", false);
+        if (k_limiter) {
+            SSTKPositivityOptions limiter;
+            limiter.floor_fraction =
+                config.get<double>("sst", "k_positivity_fraction", limiter.floor_fraction);
+            limiter.absolute_floor =
+                config.get<double>("sst", "k_positivity_floor", 1.0e-2 * inf.rho * inf.k);
+            solver.set_k_positivity_limiter(true, limiter);
+        }
 
         // --- initial state: free stream, optional linear no-slip ramp, or restart ---
         const std::string method = config.get<std::string>("solver", "method", "ptc");
@@ -775,6 +784,13 @@ int main(int argc, char** argv) {
                 row.realizability_clipped =
                     now.omega_realizability_clipped - last.omega_realizability_clipped;
                 const sst_io::KScan k = sst_io::scan_k(*mesh, s);
+                if (k_limiter) {
+                    const auto& lim = solver.k_limiter_last();
+                    std::cout << "k-limiter step " << global << ": limited " << lim.limited_elements
+                              << " reset " << lim.reset_elements << " min_rho_k_before "
+                              << lim.min_before << " neg_k_points " << k.negative << " k_clips "
+                              << row.k_clipped << std::endl;
+                }
                 row.negative_k_points = k.negative;
                 row.min_k = k.min_k;
                 if (static_cast<int>(extras.size()) != step) {
