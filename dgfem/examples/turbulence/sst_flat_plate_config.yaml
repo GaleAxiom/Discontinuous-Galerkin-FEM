@@ -34,9 +34,13 @@ config:
     delta_d1_plus: 0.1
     wall_omega_x_min: 0.01
   sst:
+    # Convergence (2026-12-06): the hard realizability bound (spec L4, not part of TMR SST) and the
+    # hard D7 clip make the k-omega residual non-smooth here (~800 points); with both smooth/off the
+    # coupled solve converges to 1e-9 from a uniform start (coarse p=1, 259 PTC steps).
+    realizability: off
     # Velocity gradient of the SST model state: lifted (default) | broken.
     model_velocity_gradient: lifted
-    k_clip_smoothing: 0.0
+    k_clip_smoothing: 1.0e-10  # ~k_inf/90; smooth D7 clip (k_bar >= 0)
     switch_smoothing: 0.0
   initial:
     # Free stream everywhere; > 0 adds a linear no-slip ramp u = U_inf min(1, y/h) over the plate.
