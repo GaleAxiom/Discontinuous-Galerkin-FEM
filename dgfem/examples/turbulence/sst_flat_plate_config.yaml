@@ -37,6 +37,9 @@ config:
     # Velocity gradient of the SST model state: lifted (default) | broken.
     model_velocity_gradient: lifted
     k_clip_smoothing: 0.0
+    k_artificial_viscosity: false  # W29 sensor-based k-equation AV
+    k_av_coefficient: 1.0
+    k_av_kappa: 1.0
     switch_smoothing: 0.0
   initial:
     # Free stream everywhere; > 0 adds a linear no-slip ramp u = U_inf min(1, y/h) over the plate.

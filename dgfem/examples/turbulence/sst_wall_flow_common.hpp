@@ -721,6 +721,12 @@ inline int run(int argc, char** argv, const WallFlowCase& wf) {
         op->set_k_clip_smoothing(config.get<double>("sst", "k_clip_smoothing", 0.0));
         // sst.switch_smoothing (W14c): relative width of the smoothed closure max/min; 0 = exact.
         op->set_switch_smoothing(config.get<double>("sst", "switch_smoothing", 0.0));
+        // sst.k_artificial_viscosity (W29): sensor-based k-equation artificial viscosity; the
+        // sensor floor sst.k_av_k_reference (k scale, default 0). Default off (bit-identical).
+        op->set_k_artificial_viscosity(config.get<bool>("sst", "k_artificial_viscosity", false),
+                                       config.get<double>("sst", "k_av_coefficient", 1.0),
+                                       config.get<double>("sst", "k_av_kappa", 1.0),
+                                       config.get<double>("sst", "k_av_k_reference", 0.0));
         SSTCoupledSolver solver(mesh, op);
 
         const std::string method = config.get<std::string>("solver", "method", "implicit");

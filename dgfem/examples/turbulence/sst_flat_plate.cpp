@@ -587,6 +587,11 @@ int main(int argc, char** argv) {
             config.get<std::string>("sst", "model_velocity_gradient", "lifted")));
         op->set_k_clip_smoothing(config.get<double>("sst", "k_clip_smoothing", 0.0));
         op->set_switch_smoothing(config.get<double>("sst", "switch_smoothing", 0.0));
+        // sst.k_artificial_viscosity (W29): Persson-Peraire sensor on k, rho eps_e added to the
+        // k diffusion only; sensor floor ||k|| >= k_inf. Default off (bit-identical).
+        op->set_k_artificial_viscosity(config.get<bool>("sst", "k_artificial_viscosity", false),
+                                       config.get<double>("sst", "k_av_coefficient", 1.0),
+                                       config.get<double>("sst", "k_av_kappa", 1.0), inf.k);
         SSTCoupledSolver solver(mesh, op);
 
         // --- initial state: free stream, optional linear no-slip ramp, or restart ---
@@ -957,6 +962,10 @@ int main(int argc, char** argv) {
                 << "\n"
                 << "# negative_k_closure_points=" << k_scan.negative << " of " << k_scan.points
                 << " min_k=" << k_scan.min_k << "\n"
+                << "# k_artificial_viscosity=" << (op->k_artificial_viscosity() ? 1 : 0)
+                << " active_elements=" << op->k_av_stats().active_elements
+                << " max_rho_eps_over_mu=" << op->k_av_stats().max_rho_epsilon_over_mu
+                << " max_sensor=" << op->k_av_stats().max_sensor << " (last residual evaluation)\n"
                 << "# wall_omega: D6, Delta_d1+=" << delta_d1_plus
                 << ", u_tau from cf=0.0592 Re_x^-0.2 at max(x," << wall_omega_x_min << ")\n";
             out << "mach,re_per_length,mu,k_inf,omega_inf,n_elements,order,nx_upstream,nx_plate,"
@@ -978,6 +987,8 @@ int main(int argc, char** argv) {
                   << " C_D=" << metrics.c_d << " max y+_1(x>0.1)=" << max_y_plus_1
                   << " k_clips=" << solver_counts.k_clipped
                   << " realizability_clips=" << solver_counts.omega_realizability_clipped
+                  << " k_av_active=" << op->k_av_stats().active_elements
+                  << " k_av_max_rho_eps/mu=" << op->k_av_stats().max_rho_epsilon_over_mu
                   << " converged=" << (converged ? 1 : 0) << "\n";
     } catch (const std::exception& error) {
         std::cerr << "sst_flat_plate failed: " << error.what() << '\n';
