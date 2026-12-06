@@ -81,6 +81,7 @@ add_executable(dgfem_tests
     turbulence/sst_log_omega_test.cpp
     turbulence/sst_log_omega_verification_test.cpp
     turbulence/sst_manufactured_solution_test.cpp
+    turbulence/channel_diagnostics_test.cpp
 )
 
 # repository root (one above the CMake root dgfem/), for tests that read committed data under tools/

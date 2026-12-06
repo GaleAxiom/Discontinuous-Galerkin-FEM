@@ -19,6 +19,7 @@
 #include <dgfem/boundary/conditions.hpp>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
+#include <dgfem/diagnostics/channel_diagnostics.hpp>
 #include <dgfem/diagnostics/wall_distance.hpp>
 #include <dgfem/turbulence/sst_boundary.hpp>
 #include <dgfem/turbulence/sst_coupled_solver.hpp>
@@ -629,8 +630,8 @@ int main(int argc, char** argv) {
         double bulk_density = 0.0;
         const double bulk = bulk_velocity(state, mesh, bulk_density);
         const double bulk_mach = bulk / std::sqrt(gamma * wall_temperature);
-        const double rho_wall = pressure / wall_temperature;
-        const double cf = 2.0 * wall_diagnostics.tau_w / (rho_wall * bulk * bulk);
+        // 1D reference convention (tools/sst_channel_1d.py): cf = tau_w / (0.5 rho_b U_b^2).
+        const double cf = channel::skin_friction(wall_diagnostics.tau_w, bulk_density, bulk);
         write_summary(output_dir + "/sst_channel_summary.csv", re_tau, mesh->get_n_elements(),
                       first_y_plus, body_force * delta, wall_diagnostics.tau_w, cf, bulk, bulk_mach,
                       target_mach, initial_rhs, residual_history.back().raw, initial_metrics.max,
