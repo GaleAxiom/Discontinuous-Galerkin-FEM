@@ -57,6 +57,8 @@ Last updated: 2026-12-06 status audit, `SA` @ `deb537a` (working tree: uncommitt
 
 - 2026-12-06 W5b round-2 independent review: **MERGE AFTER FIXES** (598/598 ctest on the branch). A stop rule PARTIAL: the floor still scales with n (about n^3 relative), an operator round-off effect; no false 'converged'. B DONE: PTC and explicit converge to the same channel state (difference proportional to the explicit residual, ratio about 23). C DONE: age 3–5 about 2x faster, but age 2 stalls on the channel, so the default stays 1. G PARTIAL. J: negative k at the wall is a discretisation property, the same with PTC and explicit; it shrinks 64x with a finer first cell; D7 is consistent. The two must-fixes were made by the orchestrator: b06713b (pipe keeps legacy residual_tol 1e-12) and 108aee6 (age-2 comment). Dry-run merge into SA is clean. **Waiting on: the user's merge OK.** Follow-ups: truncation-aware tolerance for refinement studies, a test for slow monotone decay, investigate the age-2 stall, a true wall-cell h-refinement.
 
+- 2026-12-06 **User delegated merge decisions to the orchestrator for this session** ('you can all you need to proceed, i believe you'). Acceptance rules are unchanged: an independent review plus tests before every merge. A push still needs the user. W5b merged into SA as `bfa78ff`; full SA build and ctest running.
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
