@@ -82,3 +82,5 @@ dgfem_add_example(sst_mms_study verification/sst_mms_study.cpp)
 dgfem_add_example(sst_decaying_turbulence turbulence/sst_decaying_turbulence.cpp)
 # W6: body-forced periodic compressible SST channel, initialized from the 1D reference.
 dgfem_add_example(sst_channel turbulence/sst_channel.cpp)
+# W15: plane Couette (moving top wall, no forcing), same driver (sst_wall_flow_common.hpp).
+dgfem_add_example(sst_couette turbulence/sst_couette.cpp)
