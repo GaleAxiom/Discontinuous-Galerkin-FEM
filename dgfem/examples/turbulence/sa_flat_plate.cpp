@@ -1230,6 +1230,14 @@ int main(int argc, char** argv) {
                 live_wall_header = false;
                 live_wall.flush();
             }
+            // Live velocity / eddy-viscosity profile (overwritten every live_wall_every steps) so
+            // the dashboard can show profiles during a segment, not only at its end.
+            if (live_wall_every > 0 && (step == 0 || step % live_wall_every == 0)) {
+                write_profile((live_dir / "profile.csv").string(),
+                              config.get<double>("output", "profile_x", 0.97),
+                              config.get<int>("output", "profile_points_per_element", 5), s, mesh,
+                              inf.mu);
+            }
             if (static_cast<int>(extras.size()) != step) {
                 throw std::runtime_error("PTC step observer out of order");
             }
