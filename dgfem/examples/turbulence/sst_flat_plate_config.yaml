@@ -54,6 +54,18 @@ config:
     # restart_in continues from such a file instead of the free-stream start.
     #   restart_out: output/verification/sst_flat_plate/restart.dat
     #   restart_in: output/verification/sst_flat_plate/restart.dat
+    # Mesh/order sequencing (optional, ignored if restart_in is set): L2-project a restart_out
+    # state computed on another mesh and/or order (described by the top-level sequence_mesh
+    # section, all six keys required) onto this mesh/order; PTC starts fresh (ptc_cfl0, new
+    # scales/reference, step 0, no .ptc sidecar) and output.dir must be a new directory.
+    #   sequence_from: output/verification/sst_flat_plate_coarse/restart.dat
+  # sequence_mesh:
+  #   order: 1
+  #   nx_upstream: 8
+  #   nx_plate: 28
+  #   ny: 25
+  #   x_growth_plate: 1.15
+  #   target_first_y_plus: 1.0
   output:
     dir: output/verification/sst_flat_plate
     profile_x: 0.97

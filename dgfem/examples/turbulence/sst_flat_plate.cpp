@@ -36,6 +36,12 @@
  *
  * Solver: solver.method ptc (PseudoTransientNewtonSolver; options as in sst_channel) or implicit
  * (fixed-dt advance_implicit). Restart: solver.restart_in / solver.restart_out (+ .ptc data).
+ * Mesh/order sequencing: solver.sequence_from (a restart_out state of a run on another mesh
+ * and/or order, described by the top-level sequence_mesh section with the mesh keys order,
+ * nx_upstream, nx_plate, ny, x_growth_plate, target_first_y_plus) L2-projects that state onto
+ * this mesh/order (state_transfer.hpp) and starts PTC from it with a fresh CFL (ptc_cfl0) and
+ * fresh equation scales/reference (the source .ptc sidecar is NOT used); global steps restart at
+ * 0 and output.dir must not hold a previous live/history.csv. Ignored when restart_in is set.
  * Live output (PTC), flushed after every accepted step and at step 0: <out>/live/history.csv
  * (residuals, CFL, cf(0.97), cf(1.90), C_D, closure counts), live/switches.csv (W14b closure
  * switch counts and flips), live/wall.csv (global_step + the wall columns, every
@@ -54,6 +60,7 @@
 #include <dgfem/core/space.hpp>
 #include <dgfem/diagnostics/flat_plate_diagnostics.hpp>
 #include <dgfem/diagnostics/sst_steady_state_io.hpp>
+#include <dgfem/diagnostics/state_transfer.hpp>
 #include <dgfem/diagnostics/wall_distance.hpp>
 #include <dgfem/reference/mapping.hpp>
 #include <dgfem/solver/pseudo_transient_newton.hpp>
@@ -474,6 +481,37 @@ int main(int argc, char** argv) {
         mesh_parameters.first_dy =
             flat_plate::first_cell_height_for_y_plus(target_first_y_plus, inf.re, 0.0027);
         const int order = config.get<int>("mesh", "order", 2);
+
+        // --- optional mesh/order sequencing source (built first: gmsh keeps the target model) ---
+        const std::string restart_in = config.get<std::string>("solver", "restart_in", "");
+        const std::string sequence_from = config.get<std::string>("solver", "sequence_from", "");
+        const bool sequencing = !sequence_from.empty() && restart_in.empty();
+        if (!sequence_from.empty() && !restart_in.empty()) {
+            std::cout << "solver.sequence_from ignored: solver.restart_in is set\n";
+        }
+        std::shared_ptr<DGMesh> source_mesh;
+        if (sequencing) {
+            if (std::filesystem::exists(std::filesystem::path(output_dir) / "live" /
+                                        "history.csv")) {
+                throw std::runtime_error("sequencing restarts the step count at 0: output.dir " +
+                                         output_dir + " must not hold a previous live/history.csv");
+            }
+            MeshParameters source_parameters;
+            source_parameters.nx_upstream = config.require<int>("sequence_mesh", "nx_upstream");
+            source_parameters.nx_plate = config.require<int>("sequence_mesh", "nx_plate");
+            source_parameters.ny = config.require<int>("sequence_mesh", "ny");
+            source_parameters.x_growth_plate =
+                config.require<double>("sequence_mesh", "x_growth_plate");
+            source_parameters.first_dy = flat_plate::first_cell_height_for_y_plus(
+                config.require<double>("sequence_mesh", "target_first_y_plus"), inf.re, 0.0027);
+            const int source_order = config.require<int>("sequence_mesh", "order");
+            gmsh::clear();
+            source_mesh = make_flat_plate_mesh(source_parameters);
+            source_mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", source_order),
+                                             SSTStateLayout::N_VARIABLES);
+            std::cout << "sequencing source mesh: elements=" << source_mesh->get_n_elements()
+                      << " order=" << source_order << " state=" << sequence_from << "\n";
+        }
         gmsh::clear();
         auto mesh = make_flat_plate_mesh(mesh_parameters);
         mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", order),
@@ -556,7 +594,6 @@ int main(int argc, char** argv) {
         if (method != "implicit" && method != "ptc") {
             throw std::invalid_argument("solver.method must be implicit or ptc");
         }
-        const std::string restart_in = config.get<std::string>("solver", "restart_in", "");
         const std::string restart_out = config.get<std::string>("solver", "restart_out", "");
         const double ramp_height = config.get<double>("initial", "wall_ramp_height", 0.0);
         SSTCoupledSolver::State state;
@@ -566,6 +603,23 @@ int main(int argc, char** argv) {
             if (static_cast<int>(state.size()) != mesh->get_n_elements()) {
                 throw std::runtime_error("restart_in element count does not match the mesh");
             }
+        } else if (sequencing) {
+            long long source_step = 0;
+            const sst_io::ModalState source_state = sst_io::read_state(sequence_from, &source_step);
+            if (static_cast<int>(source_state.size()) != source_mesh->get_n_elements() ||
+                static_cast<int>(source_state[0].extent(0)) !=
+                    source_mesh->get_dg_space()->get_n_dofs()) {
+                throw std::runtime_error("sequence_from state does not match sequence_mesh");
+            }
+            const auto t_transfer = std::chrono::steady_clock::now();
+            state = state_transfer::transfer_state(*source_mesh, source_state, *mesh);
+            std::cout << "sequenced from " << sequence_from << " (source step " << source_step
+                      << ") in "
+                      << std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                       t_transfer)
+                             .count()
+                      << " s; fresh PTC start, global step 0\n";
+            source_mesh.reset();
         } else {
             const auto initial = [&](const Vec2& x) {
                 double u = inf.u;
@@ -845,6 +899,7 @@ int main(int argc, char** argv) {
                 << "# solver_method=" << method << "\n"
                 << "# ptc_status=" << ptc_status << "\n"
                 << "# restart_in=" << (restart_in.empty() ? "none" : restart_in)
+                << " sequence_from=" << (sequencing ? sequence_from : std::string("none"))
                 << " step_offset=" << step_offset << " global_step=" << step_offset + completed
                 << "\n"
                 << "# negative_k_closure_points=" << k_scan.negative << " of " << k_scan.points
