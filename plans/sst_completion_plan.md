@@ -6,7 +6,7 @@ tmbwg.github.io/turbmodels/ (sst.html and flatplate_sst.html). Changes from rev.
 **[rev2]**.
 
 ## Progress tracker (single source of truth; update on every merge, agent result or decision)
-Last updated: 2026-12-06, `SA` @ `5439478` (W5b, W7b+W7c and W6-A merged; 614/614 tests pass, 3 disabled p=2 MMS tests). Running: W9 (lifted model velocity gradient; dgfem-wt-B-steady, `w9/lifted-velocity-gradient`) and W6-A2 (channel follow-ups; dgfem-wt-D-channel, `w6a2/channel-followups`). Not pushed: origin/SA is behind by about 135 commits.
+Last updated: 2026-12-06, `SA` @ `5439478` (W5b, W7b+W7c and W6-A merged; 614/614 tests pass, 3 disabled p=2 MMS tests). Running: W9 (lifted model velocity gradient; dgfem-wt-B-steady, `w9/lifted-velocity-gradient`) and W6-A2 (channel follow-ups; dgfem-wt-D-channel, `w6a2/channel-followups`). Not pushed: origin/SA is behind by 164 commits.
 
 | Item | Status | Branch / worktree | Commits | Evidence (output/verification/…) | Waiting on |
 |---|---|---|---|---|---|
