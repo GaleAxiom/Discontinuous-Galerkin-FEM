@@ -75,6 +75,8 @@ Last updated: 2026-12-06 ~10:50, `SA` @ f056583+ (W5b, W7b/c, W6-A, W6-A2, W9, W
 
 - 2026-12-06 W11 round 2: laminar ns_sipg_mms p=1 at μ=1e-3 holds ρ/ρE at about 2.0 (1.98 at 12→16), so the decline is **not** a convective p+½ property. Gate 5 at μ=1e-2: ρ 1.65→1.48 (worse); at μ=1e-1: about 2.0–2.1 (n=16 points not fully converged). Verdict: SST-coupling-specific, through the variable velocity. Round 3 splits turbulent-flux terms from closure/source coupling. W13 near-wall study launched by the orchestrator, on current SA (W9+W12): p=1/2 × y⁺₁ 3/1/0.3, segmented restarts. Output → dgfem-wt-D-channel/output/verification/sst_channel/w13_hstudy/.
 
+- 2026-12-06 W11 rounds 3–4: the Gate 5 ρ/ρE decline reproduces in **laminar** ns_sipg_mms p=1 at μ=9e-3 (ρ 1.95/1.86/1.71/1.56, ρE 1.87/1.78/1.69/1.62), and with frozen uniform μt=8μ (same errors to 1%). It is absent at μ=1e-3 and μ=1. So the cause is not SST: it is the laminar scheme at intermediate μ (cell Péclet about 1). Round 5: n=24/32 to decide pre-asymptotic transition vs defect. Orchestrator slip: the W13 study first ran with the pre-W12 binary (main build not rebuilt after the merge). Rebuilt; restarted into w13b/; p1_yp3 kept (results identical, only slower).
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
