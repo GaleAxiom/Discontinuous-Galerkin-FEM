@@ -98,6 +98,8 @@ Last updated: 2026-12-06 ~10:50, `SA` @ f056583+ (W5b, W7b/c, W6-A, W6-A2, W9, W
 
 - 2026-12-06 **Flat plate coarse p=1 from a uniform start reached the TMR level** (seq_coarse_p1, step 219, ~25 min): cf(0.97)=2.630e-3 (TMR ≈2.71e-3, −3%), C_D=2.878e-3 (TMR ≈2.86e-3, +0.6%); cf(x) follows the turbulent correlation for 0.25≤x≤1.25. **But cf rises downstream** (2.93e-3 at x=1.62, 2.98e-3 at 1.87; should keep falling): suspect the outflow BC or the coarse streamwise cells near x=2. The functionals are nearly stationary; the residual ~1 (not converged by the stop rule). W21 round 4 (BR2 k̃, source diag, converter, runs) launched with no time limit at the user's request.
 
+- 2026-12-06 **W21 round 4:** BR2 lift for k̃ (4307970; the weak chain-rule test now converges ~4th order), exact source diagonal = 0 (4cac79e), ρk→log-k converter (6a362ba), spec (39be366). **All 4 coarse-channel log-k runs still diverge** (k blows up near the wall, τ_w −27 to −985), from either the 1D or the converged-ρk start, so neither the start nor the lift/diag is the cause. Hypothesis: the steep k̃ jump to the wall value in the first p=1 cell makes the positive lifted Γk|∇k̃|² source dominate; the asymptotic wall value tracks the cell's mean k (no anchor). Also: PTC accepted steps while the residual grew ~1e4× cumulatively (per-step growth < max_residual_growth), which needs a cumulative guard. Next options: a 1D near-wall log-k test, a finer first cell / p=2, a cap on Γk|∇k̃|². Decision pending.
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
