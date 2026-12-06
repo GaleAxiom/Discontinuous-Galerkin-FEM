@@ -9,6 +9,7 @@ them; the repo `.venv` does not. Run everything from the repository root.
 | `sst_channel_1d_verify.py` | Verification helpers: MMS on the 1D BVP, total-shear identity, log-law fit, near-wall ω, ω_wall sensitivity, and the pointwise cross-check against the C++ closure. |
 | `sst_channel_1d_plots.py` | Writes every plot, CSV and `summary.txt`. |
 | `tests/test_sst_channel_1d.py` | Standalone tests (no pytest needed). |
+| `sst_couette_1d.py` / `tests/test_sst_couette_1d.py` | W15 turbulent plane Couette reference (moving top wall, no forcing, constant total shear) reusing the channel solver (`solve_channel(case="couette")`); wall Mach via `--mach`; standalone tests. |
 | `tests/data/sst_closure_1d_cpp.csv` | Snapshot of the C++ `SSTFrozenMeanModel` on 1D states. |
 
 ## Wall ω (decision D6, revised)
