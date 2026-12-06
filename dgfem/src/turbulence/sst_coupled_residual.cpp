@@ -352,7 +352,7 @@ SSTCoupledResidualOperator::TurbulentFlux SSTCoupledResidualOperator::turbulent_
 
 DView2 SSTCoupledResidualOperator::extract_mean(const DView2& state, int slot) const {
     validate_state_shape(state);
-    DView2& mean = mean_scratch_[slot];
+    DView2& mean = mean_scratch_.local()[slot];
     if (mean.extent(0) != state.extent(0) || mean.extent(1) != 4) {
         mean = DView2("sst_mean_state", state.extent(0), 4);
     }

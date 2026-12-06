@@ -342,14 +342,16 @@ private:
         DView2 velocity_lift;
         DView2 snapshot;
     };
-    // THREADING: lift_/mass_inverse_/mean_scratch_ (and av_epsilon_ where present) are shared,
-    // not per-thread. Safe because prepare_residual and this class's element/face loops are plain
-    // serial for-loops (no Kokkos::parallel_for). Parallelising those loops requires moving
-    // mean_scratch_ into a PerThreadScratch (kokkos_math.hpp); lift_/mass_inverse_ are written
-    // only in prepare_residual and read-only afterwards, so they can stay shared.
+    // THREADING: volume_residual / interior_face_residual / boundary_face_residual are called
+    // concurrently from Kokkos::parallel_for (DGResidualAssembler::assemble). lift_ and
+    // mass_inverse_ are written ONLY in prepare_residual (called serially, once per assembly,
+    // before the loops) and are read-only inside the loops -> safely shared. mean_scratch_ is
+    // written on every kernel call -> per-thread (PerThreadScratch). The floor-activation
+    // counter is a std::atomic. model_ / laminar_form_ evaluation is const (laminar_form_ keeps
+    // its own scratch in PerThreadScratch).
     mutable std::vector<LiftCache> lift_;
     mutable std::vector<DView2> mass_inverse_;
-    mutable std::array<DView2, 2> mean_scratch_;
+    PerThreadScratch<std::array<DView2, 2>> mean_scratch_;
     /// DIAGNOSTIC ONLY: see set_diagnostic_model_velocity_gradient.
     DiagnosticVelocityGradientTable diagnostic_model_grad_uv_;
 };
