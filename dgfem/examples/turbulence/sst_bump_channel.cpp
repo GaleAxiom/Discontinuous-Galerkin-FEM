@@ -50,6 +50,8 @@
  *   live/history.csv   global_step + PTC history columns + cf at x = 0.63/0.75/0.87, C_D,p, C_D,f
  *   live/switches.csv  closure switch counts/flips per accepted step (W14b)
  *   live/wall.csv      global_step + wall.csv columns, every solver.live_output_every steps
+ * Wall shear: cf and y+ use the TANGENTIAL wall shear tau.t, t = (-n_y, n_x) toward +x (not the
+ * x-traction, which is cos(theta) ~2.3 % low on the bump slopes); C_D,f stays the x-force.
  * Final output: sst_bump_channel_ptc_history.csv, wall.csv (per wall face: x, y, cf, cp, y+_1),
  * profiles.csv (x = 0.63, 0.75, 0.87: y, u/U_inf, k, omega, mu_t/mu), summary.csv (SST variant,
  * switch counts), bump_final.vtk.
@@ -286,9 +288,11 @@ struct WallFace {
     double y = 0.0;
     double length = 0.0;
     double normal_x = 0.0;  // outward (fluid -> wall) element normal
+    double normal_y = 0.0;
     double pressure = 0.0;
     double density = 0.0;
     double tau_x = 0.0;  // x-traction of the fluid on the wall (viscous + turbulent)
+    double tau_w = 0.0;  // tangential wall shear tau.t, t = (-n_y, n_x) oriented toward +x
     double cf = 0.0;
     double cp = 0.0;
     double y_plus_1 = 0.0;
@@ -301,9 +305,15 @@ struct WallIntegrals {
 
 /**
  * Per-face wall data. tau_x = -(viscous x-momentum flux along the element's outward normal), the
- * sst_channel sign convention (positive for attached flow); cf = tau_x/q_inf, cp = (p -
- * p_inf)/q_inf with the face-averaged interior trace; y+_1 = u_tau h_1/nu_w with u_tau =
- * sqrt(|tau_x|/rho_w), nu_w = mu/rho_w and h_1 = element area / face length (cell-based, p-blind).
+ * sst_channel sign convention (positive for attached flow). The TANGENTIAL wall shear is
+ * tau_w = tau.t with t = (-n_y, n_x) (n = outward, fluid -> wall, so t points toward +x): the
+ * residual's wall diagnostic supplies only the x-component of the traction, so tau_w = tau_x/t_x,
+ * exact when the traction is tangential (the wall-normal viscous stress 4/3 mu du_n/dn vanishes
+ * with the wall divergence; O(M^2) small here). Using tau_x itself would under-read cf by the
+ * factor cos(theta) (~2.3 % on the bump slopes). cf = tau_w/q_inf, cp = (p - p_inf)/q_inf with
+ * the face-averaged interior trace; y+_1 = u_tau h_1/nu_w with u_tau = sqrt(|tau_w|/rho_w),
+ * nu_w = mu/rho_w and h_1 = element area / face length (cell-based, p-blind). cd_f stays the
+ * x-force int tau_x ds.
  */
 std::vector<WallFace> wall_data(const SSTCoupledSolver::State& state,
                                 const std::shared_ptr<DGMesh>& mesh,
@@ -326,6 +336,7 @@ std::vector<WallFace> wall_data(const SSTCoupledSolver::State& state,
         WallFace row;
         row.length = face_data.length(0, 0);
         row.normal_x = face_data.normal(0, 0);
+        row.normal_y = face_data.normal(0, 1);
         double weight_sum = 0.0;
         for (int q = 0; q < static_cast<int>(face_weights.extent(0)); ++q) {
             const DynVec s = interpolate_state(state[face.elem_L], face_data.phi, q);
@@ -341,7 +352,9 @@ std::vector<WallFace> wall_data(const SSTCoupledSolver::State& state,
         row.pressure /= weight_sum;
         row.density /= weight_sum;
         row.tau_x = -diagnostic.total();
-        row.cf = row.tau_x / q_inf;
+        const double t_x = -row.normal_y;  // t = (-n_y, n_x), t_x > 0 on the lower wall
+        row.tau_w = row.tau_x / t_x;
+        row.cf = row.tau_w / q_inf;
         row.cp = (row.pressure - fs.p) / q_inf;
         const auto& element = mesh->get_element_data(face.elem_L);
         double area = 0.0;
@@ -349,7 +362,7 @@ std::vector<WallFace> wall_data(const SSTCoupledSolver::State& state,
             area += volume_weights[q] * std::abs(element.J_det_vol(q, 0));
         }
         const double h1 = area / row.length;
-        const double u_tau = std::sqrt(std::abs(row.tau_x) / row.density);
+        const double u_tau = std::sqrt(std::abs(row.tau_w) / row.density);
         row.y_plus_1 = u_tau * h1 * row.density / fs.mu;
         sums.cd_p += (row.pressure - fs.p) * row.normal_x * row.length / q_inf;
         sums.cd_f += row.tau_x * row.length / q_inf;
@@ -380,13 +393,14 @@ double cf_at(const std::vector<WallFace>& faces, double x) {
     return faces.back().cf;
 }
 
-constexpr const char* kWallHeader = "x,y,cf,cp,y_plus_1,tau_x,pressure,density,length";
+constexpr const char* kWallHeader = "x,y,cf,cp,y_plus_1,tau_x,pressure,density,length,tau_w";
 
 void write_wall_rows(std::ostream& out, const std::string& prefix,
                      const std::vector<WallFace>& faces) {
     for (const WallFace& f : faces) {
         out << prefix << f.x << ',' << f.y << ',' << f.cf << ',' << f.cp << ',' << f.y_plus_1 << ','
-            << f.tau_x << ',' << f.pressure << ',' << f.density << ',' << f.length << '\n';
+            << f.tau_x << ',' << f.pressure << ',' << f.density << ',' << f.length << ',' << f.tau_w
+            << '\n';
     }
 }
 
