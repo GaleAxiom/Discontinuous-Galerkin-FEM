@@ -15,6 +15,7 @@
 #include <dgfem/kokkos_math.hpp>
 #include <dgfem/solver/dg_solver.hpp>
 
+#include <algorithm>
 #include <stdexcept>
 #include <vector>
 
@@ -79,18 +80,27 @@ TEST(SolveToSteadyStateTest, ConvergesToMatchingFarFieldStateWithoutDiverging) {
            "far-field-matched uniform flow";
     EXPECT_LT(residual_history.back(), residual_tol)
         << "The loop's own stopping criterion should hold at the last recorded step";
-    EXPECT_LT(residual_history.back(), residual_history.front())
-        << "Residual should have net-decreased over the run";
+    // With an exact mass inverse (W10: invert_dense now LU-factors before inverting) the L2
+    // projection of the uniform state is exact for this non-diagonal monomial mass matrix, so the
+    // free stream is preserved from step 0: the residual starts at round-off and never grows.
+    // (Previously the wrong inverse perturbed the projection, and the test only checked that this
+    // artificial residual decreased.)
+    EXPECT_LT(residual_history.front(), residual_tol)
+        << "free-stream preservation: the projected uniform state must already be steady";
+    for (double r : residual_history) {
+        EXPECT_LE(r, std::max(residual_history.front(), residual_tol))
+            << "residual must not grow for an exactly preserved free stream";
+    }
 
     const DView2& final_state = frames.back();
     int n_basis = space->get_basis()->get_n_basis();
     for (int elem = 0; elem < mesh->get_n_elements(); ++elem) {
         for (int v = 0; v < 4; ++v) {
-            EXPECT_NEAR(final_state(elem, v), uniform_conserved[v], 1e-4)
+            EXPECT_NEAR(final_state(elem, v), uniform_conserved[v], 1e-12)
                 << "mode-0 coefficient should converge to the far-field state (elem=" << elem
                 << ", var=" << v << ")";
             for (int i = 1; i < n_basis; ++i) {
-                EXPECT_NEAR(final_state(elem, i * 4 + v), 0.0, 1e-4)
+                EXPECT_NEAR(final_state(elem, i * 4 + v), 0.0, 1e-12)
                     << "higher modes should converge to zero for a uniform equilibrium state";
             }
         }
