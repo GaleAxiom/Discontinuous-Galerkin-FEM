@@ -205,6 +205,19 @@ struct PseudoTransientConfig {
     /// -1 = off (default, bit-identical), 0 = constant mode only (p = 0),
     /// 1 = tensor-degree <= 1 modes {1, x, y, xy} (Q1; tensor-Legendre quad basis only).
     int block_ilu_coarse_level = -1;
+    /// Linear p-multigrid preconditioner (Fidkowski et al. JCP 2005; Diosady & Darmofal JCP
+    /// 2009) for gmres_block_ilu and JFNK + block_ilu: V-cycle over the tensor orders
+    /// q = p, ..., 0 (modes P_i(x) P_j(y), i, j <= q; tensor-Legendre quad basis), Galerkin
+    /// level operators R_q A P_q by sub-block extraction, block-ILU(0) Richardson smoothers.
+    /// Coarsest level q = 0: pmg_coarse_gmres_iters > 0 => block-ILU-preconditioned GMRES to
+    /// pmg_coarse_tol (nonlinear => the outer solver switches to flexible GMRES);
+    /// pmg_coarse_gmres_iters = 0 => 10 block-ILU Richardson sweeps (linear, plain GMRES).
+    /// Off by default (bit-identical). Overrides block_ilu_coarse_level.
+    bool pmg = false;
+    int pmg_pre_smooth = 1;
+    int pmg_post_smooth = 1;
+    int pmg_coarse_gmres_iters = 50;
+    double pmg_coarse_tol = 1.0e-2;
     /// Default: every equation's normalised residual 10 orders below its initial value.
     SteadyConvergenceCriterion criterion = [] {
         SteadyConvergenceCriterion c;

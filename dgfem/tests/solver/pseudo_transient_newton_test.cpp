@@ -326,6 +326,83 @@ TEST(PseudoTransientNewtonTest, TwoLevelCoarseCorrectionMatchesKluWithFewerItera
     EXPECT_GT(jfnk0.linear_iterations, 0);
 }
 
+TEST(PseudoTransientNewtonTest, PMultigridMatchesKluWithNoMoreIterationsThanBlockIlu) {
+    // Periodic ring, p = 2 tensor element (9 modes) x 2 variables. The constant mode (m = 0) is
+    // strongly coupled between neighbours; natural block ILU(0) on the ring discards the
+    // wrap-around fill. The p-multigrid V-cycle (q = 2, 1, 0) resolves the stiff mean coupling
+    // on the q = 0 level (GMRES coarse solve => flexible outer GMRES). The fixed-sweep coarse
+    // variant (linear, plain GMRES) and JFNK + p-multigrid must converge to the KLU2 solution.
+    const int n_elem = 16;
+    const int n_basis = 9;
+    const int n_vars = 2;
+    const double a = 1.0;
+    const double b = 0.3;
+    const std::vector<double> cm = {1.0e3, 2.0, 1.0, 0.5, 2.0, 1.0, 0.5, 0.25, 0.1};
+    auto state = [&](const std::function<double(int, int, int)>& f) {
+        State s(n_elem);
+        for (int e = 0; e < n_elem; ++e) {
+            s[e] = DView2("ptc_state", n_basis, n_vars);
+            for (int m = 0; m < n_basis; ++m) {
+                for (int v = 0; v < n_vars; ++v) {
+                    s[e](m, v) = f(e, m, v);
+                }
+            }
+        }
+        return s;
+    };
+    PseudoTransientProblem problem;
+    problem.rhs = [&, state](const State& u) {
+        State out = state([](int, int, int) { return 0.0; });
+        for (int e = 0; e < n_elem; ++e) {
+            const int l = (e + n_elem - 1) % n_elem;
+            const int r = (e + 1) % n_elem;
+            for (int m = 0; m < n_basis; ++m) {
+                for (int v = 0; v < n_vars; ++v) {
+                    out[e](m, v) = -a * (u[e](m, v) - 1.0) +
+                                   b * (u[e]((m + 1) % n_basis, (v + 1) % n_vars) - 1.0) +
+                                   cm[m] * (u[l](m, v) + u[r](m, v) - 2.0 * u[e](m, v));
+                }
+            }
+        }
+        return out;
+    };
+    problem.stability_rates = [n_elem](const State&) { return std::vector<double>(n_elem, 1.0); };
+    problem.adjacency = chain(n_elem);
+    const State u0 = state([](int e, int m, int v) { return std::sin(e + 2.0 * v + 0.7 * m); });
+    auto run = [&](PTCLinearSolver solver, bool pmg, int coarse_iters) {
+        PseudoTransientConfig config;
+        config.linear_solver = solver;
+        config.jfnk_preconditioner = PTCJfnkPreconditioner::BLOCK_ILU;
+        config.block_ilu_ordering = PTCBlockIluOrdering::MDF;
+        config.pmg = pmg;
+        config.pmg_coarse_gmres_iters = coarse_iters;
+        config.pmg_coarse_tol = 1.0e-6;
+        config.cfl_initial = 1.0e3;
+        config.max_steps = 100;
+        config.criterion.relative_tol = 1.0e-11;
+        return PseudoTransientNewtonSolver(config).solve(problem, u0);
+    };
+    const auto klu = run(PTCLinearSolver::KLU2, false, 0);
+    const auto ilu = run(PTCLinearSolver::GMRES_BLOCK_ILU, false, 0);
+    const auto pmg = run(PTCLinearSolver::GMRES_BLOCK_ILU, true, 50);
+    const auto pmg_sweeps = run(PTCLinearSolver::GMRES_BLOCK_ILU, true, 0);
+    const auto jfnk_pmg = run(PTCLinearSolver::JFNK, true, 50);
+    for (const auto* r : {&klu, &ilu, &pmg, &pmg_sweeps, &jfnk_pmg}) {
+        ASSERT_TRUE(r->converged) << r->stop_reason;
+        for (int e = 0; e < n_elem; ++e) {
+            for (int m = 0; m < n_basis; ++m) {
+                for (int v = 0; v < n_vars; ++v) {
+                    EXPECT_NEAR(r->state[e](m, v), klu.state[e](m, v), 1.0e-9);
+                }
+            }
+        }
+    }
+    EXPECT_GT(ilu.linear_iterations, 0);
+    EXPECT_GT(pmg.linear_iterations, 0);
+    EXPECT_LE(pmg.linear_iterations, ilu.linear_iterations);
+    EXPECT_GT(jfnk_pmg.linear_iterations, 0);
+}
+
 TEST(PseudoTransientNewtonTest, LocalTrustRegionCutsOnlyTheOffendingElement) {
     // Element 0 starts 50 away from the steady state, the others 1e-2 away. The admissible
     // update is |alpha delta| <= 1 per element. With only the global bound every update is
@@ -687,6 +764,13 @@ TEST(PseudoTransientNewtonTest, ConfigValidationRejectsInvalidParameters) {
     invalid([](auto& c) { c.stagnation_cfl_fraction = 1.5; });
     invalid([](auto& c) { c.floor_max_relative = 0.0; });
     invalid([](auto& c) { c.block_ilu_coarse_level = 2; });
+    invalid([](auto& c) { c.pmg_pre_smooth = -1; });
+    invalid([](auto& c) {
+        c.pmg_pre_smooth = 0;
+        c.pmg_post_smooth = 0;
+    });
+    invalid([](auto& c) { c.pmg_coarse_gmres_iters = -1; });
+    invalid([](auto& c) { c.pmg_coarse_tol = 0.0; });
     PseudoTransientConfig ok;
     ok.stagnation_window = 0;  // disabled
     EXPECT_NO_THROW(PseudoTransientNewtonSolver{ok});

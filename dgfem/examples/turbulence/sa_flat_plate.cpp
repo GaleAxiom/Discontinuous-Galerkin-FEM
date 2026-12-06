@@ -1127,6 +1127,15 @@ int main(int argc, char** argv) {
                 config.get<int>("solver", "ptc_block_ilu_reorder_age", ptc.block_ilu_reorder_age);
             ptc.block_ilu_coarse_level =
                 config.get<int>("solver", "ptc_block_ilu_coarse_level", ptc.block_ilu_coarse_level);
+            ptc.pmg = config.get<bool>("solver", "ptc_pmg", ptc.pmg);
+            ptc.pmg_pre_smooth =
+                config.get<int>("solver", "ptc_pmg_pre_smooth", ptc.pmg_pre_smooth);
+            ptc.pmg_post_smooth =
+                config.get<int>("solver", "ptc_pmg_post_smooth", ptc.pmg_post_smooth);
+            ptc.pmg_coarse_gmres_iters =
+                config.get<int>("solver", "ptc_pmg_coarse_gmres_iters", ptc.pmg_coarse_gmres_iters);
+            ptc.pmg_coarse_tol =
+                config.get<double>("solver", "ptc_pmg_coarse_tol", ptc.pmg_coarse_tol);
         }
         if (!restart_in.empty() && std::filesystem::exists(restart_in + ".ptc")) {
             const sst_io::PTCContinuation previous = sst_io::read_continuation(restart_in + ".ptc");

@@ -11,6 +11,7 @@
 #include "dgfem/trilinos_types.hpp"
 
 #include <Amesos2.hpp>
+#include <BelosBlockGmresSolMgr.hpp>
 #include <BelosLinearProblem.hpp>
 #include <BelosPseudoBlockGmresSolMgr.hpp>
 #include <BelosTpetraAdapter.hpp>
@@ -884,6 +885,299 @@ private:
 };
 
 /**
+ * Modal indices (within an element) of the tensor order-q subspace Q_q of the tensor-Legendre
+ * quad basis with n_basis = (p + 1)^2 modes: P_i(x) P_j(y), i, j <= q, mode j * (p + 1) + i.
+ * q = p returns the identity ordering.
+ */
+std::vector<int> tensor_order_modes(int n_basis, int q) {
+    const int np1 = static_cast<int>(std::lround(std::sqrt(static_cast<double>(n_basis))));
+    if (np1 * np1 != n_basis || q < 0 || q >= np1) {
+        throw std::invalid_argument("PTC: pmg needs a tensor-Legendre quad basis");
+    }
+    std::vector<int> modes;
+    for (int j = 0; j <= q; ++j) {
+        for (int i = 0; i <= q; ++i) {
+            modes.push_back(j * np1 + i);
+        }
+    }
+    return modes;
+}
+
+/**
+ * Linear p-multigrid V-cycle preconditioner (Fidkowski, Oliver, Lu & Darmofal, JCP 207 (2005);
+ * Diosady & Darmofal, JCP 228 (2009)) for A = diag(shift) - J. Levels l = 0..p hold the tensor
+ * orders q = p - l. The orthonormal hierarchical basis makes the restriction R_q an injection of
+ * the Q_q modes and the prolongation P_q = R_q^T, so the Galerkin operator R_q A P_q is the
+ * sub-block extraction of the fine element blocks (no triple products). Level 0 reuses the fine
+ * CRS matrix and block ILU(0); each coarser level has its own CRS matrix and block ILU(0) (same
+ * ordering setting). Smoother: block-ILU Richardson x += M_q^{-1} (b - A_q x). Coarsest level
+ * (q = 0): coarse_gmres_iters > 0 => M_0-preconditioned GMRES to coarse_tol (makes the
+ * preconditioner nonlinear: the outer solver must be flexible GMRES); 0 => 10 Richardson sweeps.
+ */
+class PMultigridPreconditioner final : public TpetraOperator {
+public:
+    PMultigridPreconditioner(const ElementBlockJacobian& pattern, Teuchos::RCP<const TpetraMap> map,
+                             Teuchos::RCP<const BlockILU0> fine_ilu,
+                             Teuchos::RCP<const TpetraCrsMatrix> fine_a,
+                             const PseudoTransientConfig& config)
+        : n_vars_(pattern.n_vars()), n_fine_local_(pattern.n_local()), pre_(config.pmg_pre_smooth),
+          post_(config.pmg_post_smooth), coarse_iters_(config.pmg_coarse_gmres_iters),
+          coarse_tol_(config.pmg_coarse_tol) {
+        const int n_basis = pattern.n_basis();
+        const int np1 = static_cast<int>(std::lround(std::sqrt(static_cast<double>(n_basis))));
+        tensor_order_modes(n_basis, 0);  // validates the basis
+        const int p = np1 - 1;
+        const int n_elem = pattern.n_elements();
+        std::vector<std::vector<int>> adjacency(n_elem);
+        for (int e = 0; e < n_elem; ++e) {
+            const auto& cols = pattern.column_elements(e);
+            adjacency[e].assign(cols.begin() + 1, cols.end());
+        }
+        levels_.resize(static_cast<size_t>(p) + 1);
+        for (int l = 0; l <= p; ++l) {
+            Level& lev = levels_[l];
+            const std::vector<int> modes = tensor_order_modes(n_basis, p - l);
+            if (l == 0) {
+                lev.map = map;
+                lev.a = fine_a;
+                lev.ilu = fine_ilu;
+                lev.n_local = n_fine_local_;
+            } else {
+                lev.block =
+                    ElementBlockJacobian(adjacency, static_cast<int>(modes.size()), n_vars_);
+                lev.n_local = lev.block.n_local();
+                lev.a_own = lev.block.make_crs_pattern();
+                lev.a = lev.a_own;
+                lev.map = lev.a_own->getRowMap();
+                lev.ilu_own = Teuchos::rcp(new BlockILU0(
+                    lev.block, lev.map, config.block_ilu_ordering, config.block_ilu_reorder_age));
+                lev.ilu = lev.ilu_own;
+                lev.shift.resize(static_cast<size_t>(lev.block.n_dofs()));
+            }
+            lev.fine_index.resize(lev.n_local);
+            for (int rc = 0; rc < lev.n_local; ++rc) {
+                lev.fine_index[rc] = modes[rc / n_vars_] * n_vars_ + rc % n_vars_;
+            }
+            lev.b = Teuchos::rcp(new TpetraMultiVector(lev.map, 1));
+            lev.x = Teuchos::rcp(new TpetraMultiVector(lev.map, 1));
+            lev.r = Teuchos::rcp(new TpetraMultiVector(lev.map, 1));
+            lev.z = Teuchos::rcp(new TpetraMultiVector(lev.map, 1));
+        }
+        // to_parent[rc]: local index of level-l DOF rc inside level l-1 (both subsets of fine).
+        for (int l = 1; l <= p; ++l) {
+            std::vector<int> fine_to_parent(n_fine_local_, -1);
+            const auto& parent = levels_[l - 1].fine_index;
+            for (int i = 0; i < static_cast<int>(parent.size()); ++i) {
+                fine_to_parent[parent[i]] = i;
+            }
+            Level& lev = levels_[l];
+            lev.to_parent.resize(lev.n_local);
+            for (int rc = 0; rc < lev.n_local; ++rc) {
+                lev.to_parent[rc] = fine_to_parent[lev.fine_index[rc]];
+            }
+        }
+    }
+
+    /** Level operators R_q (diag(shift) - J) P_q and their block ILU(0) (fine level: by caller). */
+    void compute(const ElementBlockJacobian& jacobian, const std::vector<double>& shift) {
+        DGFEM_SCOPED_TIMER("ptc_pmg_compute");
+        for (size_t l = 1; l < levels_.size(); ++l) {
+            Level& lev = levels_[l];
+            const int n_elem = lev.block.n_elements();
+            const int nl = lev.n_local;
+            for (int e = 0; e < n_elem; ++e) {
+                const auto& cols = lev.block.column_elements(e);
+                for (int s = 0; s < static_cast<int>(cols.size()); ++s) {
+                    const int fs = jacobian.slot(e, cols[s]);
+                    for (int r = 0; r < nl; ++r) {
+                        for (int k = 0; k < nl; ++k) {
+                            lev.block.at(e, s, r, k) =
+                                jacobian.at(e, fs, lev.fine_index[r], lev.fine_index[k]);
+                        }
+                    }
+                }
+                for (int r = 0; r < nl; ++r) {
+                    lev.shift[static_cast<size_t>(e) * nl + r] =
+                        shift[static_cast<size_t>(e) * n_fine_local_ + lev.fine_index[r]];
+                }
+            }
+            lev.block.fill_shifted_negative(*lev.a_own, lev.shift);
+            lev.ilu_own->compute(lev.block, lev.shift);
+        }
+    }
+
+    /** True when the coarse solve is a Krylov iteration (outer solver must be flexible). */
+    [[nodiscard]] bool nonlinear() const noexcept { return coarse_iters_ > 0; }
+
+    void apply(const TpetraMultiVector& X, TpetraMultiVector& Y, Teuchos::ETransp mode,
+               TpetraScalar alpha, TpetraScalar beta) const override {
+        if (mode != Teuchos::NO_TRANS) {
+            throw std::logic_error("PMultigridPreconditioner: transpose apply not supported");
+        }
+        DGFEM_SCOPED_TIMER("ptc_pmg_apply");
+        const Level& top = levels_[0];
+        const size_t n = X.getLocalLength();
+        for (size_t col = 0; col < X.getNumVectors(); ++col) {
+            {
+                auto xin = X.getLocalViewHost(Tpetra::Access::ReadOnly);
+                auto b = top.b->getLocalViewHost(Tpetra::Access::OverwriteAll);
+                for (size_t i = 0; i < n; ++i) {
+                    b(i, 0) = xin(i, col);
+                }
+            }
+            vcycle(0);
+            auto x = top.x->getLocalViewHost(Tpetra::Access::ReadOnly);
+            auto y = Y.getLocalViewHost(Tpetra::Access::ReadWrite);
+            for (size_t i = 0; i < n; ++i) {
+                y(i, col) = beta == 0.0 ? alpha * x(i, 0) : alpha * x(i, 0) + beta * y(i, col);
+            }
+        }
+    }
+
+    [[nodiscard]] Teuchos::RCP<const TpetraMap> getDomainMap() const override {
+        return levels_[0].map;
+    }
+    [[nodiscard]] Teuchos::RCP<const TpetraMap> getRangeMap() const override {
+        return levels_[0].map;
+    }
+
+private:
+    struct Level {
+        Teuchos::RCP<const TpetraMap> map;
+        Teuchos::RCP<const TpetraCrsMatrix> a;
+        Teuchos::RCP<const BlockILU0> ilu;
+        Teuchos::RCP<TpetraCrsMatrix> a_own;
+        Teuchos::RCP<BlockILU0> ilu_own;
+        ElementBlockJacobian block;
+        std::vector<double> shift;
+        int n_local = 0;
+        std::vector<int> fine_index;  ///< level local DOF -> fine local DOF (mode * n_vars + v)
+        std::vector<int> to_parent;   ///< level local DOF -> level l-1 local DOF
+        Teuchos::RCP<TpetraMultiVector> b, x, r, z;
+    };
+
+    /** x += M^{-1} (b - A x); with x == 0 on entry (first sweep) x = M^{-1} b. */
+    void smooth(const Level& lev, int sweeps, bool zero_guess) const {
+        for (int s = 0; s < sweeps; ++s) {
+            if (zero_guess && s == 0) {
+                lev.ilu->apply(*lev.b, *lev.x, Teuchos::NO_TRANS, 1.0, 0.0);
+                continue;
+            }
+            lev.r->assign(*lev.b);
+            lev.a->apply(*lev.x, *lev.r, Teuchos::NO_TRANS, -1.0, 1.0);
+            lev.ilu->apply(*lev.r, *lev.z, Teuchos::NO_TRANS, 1.0, 0.0);
+            lev.x->update(1.0, *lev.z, 1.0);
+        }
+    }
+
+    /** Coarsest level: x ~ A_0^{-1} b (GMRES or fixed Richardson sweeps), zero initial guess. */
+    void coarse_solve(const Level& lev) const {
+        lev.x->putScalar(0.0);
+        if (coarse_iters_ <= 0) {
+            smooth(lev, 10, true);
+            return;
+        }
+        Teuchos::Array<double> bn(1);
+        lev.b->norm2(bn());
+        if (!(bn[0] > 0.0)) {
+            return;
+        }
+        using LinearProblem = Belos::LinearProblem<TpetraScalar, TpetraMultiVector, TpetraOperator>;
+        using SolverManager =
+            Belos::PseudoBlockGmresSolMgr<TpetraScalar, TpetraMultiVector, TpetraOperator>;
+        auto problem = Teuchos::rcp(new LinearProblem(
+            Teuchos::rcp_implicit_cast<const TpetraOperator>(lev.a), lev.x, lev.b));
+        problem->setRightPrec(Teuchos::rcp_implicit_cast<const TpetraOperator>(lev.ilu));
+        if (!problem->setProblem()) {
+            throw std::runtime_error("PTC pmg: coarse Belos setProblem failed");
+        }
+        auto params = Teuchos::rcp(new Teuchos::ParameterList());
+        params->set("Maximum Iterations", coarse_iters_);
+        params->set("Num Blocks", coarse_iters_);
+        params->set("Convergence Tolerance", coarse_tol_);
+        SolverManager manager(problem, params);
+        manager.solve();  // inexact by design: any achieved reduction is acceptable
+    }
+
+    void vcycle(size_t l) const {
+        const Level& lev = levels_[l];
+        if (l + 1 == levels_.size()) {
+            coarse_solve(lev);
+            return;
+        }
+        // Pre-smoothing from a zero initial guess.
+        if (pre_ > 0) {
+            smooth(lev, pre_, true);
+        } else {
+            lev.x->putScalar(0.0);
+        }
+        // Restrict the residual: b_c = R (b - A x).
+        lev.r->assign(*lev.b);
+        lev.a->apply(*lev.x, *lev.r, Teuchos::NO_TRANS, -1.0, 1.0);
+        const Level& c = levels_[l + 1];
+        const int n_elem = static_cast<int>(lev.x->getLocalLength()) / lev.n_local;
+        {
+            auto r = lev.r->getLocalViewHost(Tpetra::Access::ReadOnly);
+            auto bc = c.b->getLocalViewHost(Tpetra::Access::OverwriteAll);
+            for (int e = 0; e < n_elem; ++e) {
+                for (int rc = 0; rc < c.n_local; ++rc) {
+                    bc(static_cast<size_t>(e) * c.n_local + rc, 0) =
+                        r(static_cast<size_t>(e) * lev.n_local + c.to_parent[rc], 0);
+                }
+            }
+        }
+        vcycle(l + 1);
+        // Prolongate the correction: x += P x_c.
+        {
+            auto xc = c.x->getLocalViewHost(Tpetra::Access::ReadOnly);
+            auto x = lev.x->getLocalViewHost(Tpetra::Access::ReadWrite);
+            for (int e = 0; e < n_elem; ++e) {
+                for (int rc = 0; rc < c.n_local; ++rc) {
+                    x(static_cast<size_t>(e) * lev.n_local + c.to_parent[rc], 0) +=
+                        xc(static_cast<size_t>(e) * c.n_local + rc, 0);
+                }
+            }
+        }
+        smooth(lev, post_, false);
+    }
+
+    int n_vars_;
+    int n_fine_local_;
+    int pre_;
+    int post_;
+    int coarse_iters_;
+    double coarse_tol_;
+    std::vector<Level> levels_;
+};
+
+/**
+ * Run GMRES on `problem`: flexible block GMRES (variable / nonlinear preconditioner, e.g. the
+ * p-multigrid V-cycle with a Krylov coarse solve) or pseudo-block GMRES. Returns the status;
+ * iterations and the achieved tolerance through the out-parameters.
+ */
+Belos::ReturnType
+run_gmres(const Teuchos::RCP<Belos::LinearProblem<TpetraScalar, TpetraMultiVector, TpetraOperator>>&
+              problem,
+          const Teuchos::RCP<Teuchos::ParameterList>& params, bool flexible, int& iterations,
+          double& achieved) {
+    if (flexible) {
+        params->set("Flexible Gmres", true);
+        Belos::BlockGmresSolMgr<TpetraScalar, TpetraMultiVector, TpetraOperator> manager(problem,
+                                                                                         params);
+        const Belos::ReturnType status = manager.solve();
+        iterations = manager.getNumIters();
+        achieved = manager.achievedTol();
+        return status;
+    }
+    Belos::PseudoBlockGmresSolMgr<TpetraScalar, TpetraMultiVector, TpetraOperator> manager(problem,
+                                                                                           params);
+    const Belos::ReturnType status = manager.solve();
+    iterations = manager.getNumIters();
+    achieved = manager.achievedTol();
+    return status;
+}
+
+/**
  * Persistent linear solver for (diag(shift) - J) x = b on a fixed ElementBlockJacobian pattern:
  * the CRS matrix, the KLU2 solver object (symbolic factorisation computed once) or the RILUK
  * preconditioner (initialize() = symbolic phase, computed once) live across refreshes.
@@ -904,7 +1198,7 @@ public:
         // The CRS matrix is needed by KLU2 / RILUK and as the GMRES operator; JFNK with a
         // block-ILU or line preconditioner works on the ElementBlockJacobian blocks only.
         if (config_.linear_solver != PTCLinearSolver::JFNK || kind_ == PrecKind::KLU ||
-            two_level()) {
+            two_level() || pmg()) {
             DGFEM_SCOPED_TIMER("ptc_fill_matrix");
             jacobian.fill_shifted_negative(*matrix_, shift);
         }
@@ -930,6 +1224,13 @@ public:
                         jacobian, map_, block_ilu_, matrix_, config_.block_ilu_coarse_level));
                 }
                 coarse_->compute(jacobian, shift);
+            }
+            if (pmg()) {
+                if (pmg_.is_null()) {
+                    pmg_ = Teuchos::rcp(
+                        new PMultigridPreconditioner(jacobian, map_, block_ilu_, matrix_, config_));
+                }
+                pmg_->compute(jacobian, shift);
             }
         } else if (kind_ == PrecKind::LINE) {
             if (line_.is_null()) {
@@ -1004,7 +1305,9 @@ public:
                 Belos::PseudoBlockGmresSolMgr<TpetraScalar, TpetraMultiVector, TpetraOperator>;
             auto problem = Teuchos::rcp(new LinearProblem(
                 Teuchos::rcp_implicit_cast<const TpetraOperator>(matrix_), sol_, rhs_));
-            if (kind_ == PrecKind::BLOCK_ILU && two_level()) {
+            if (pmg()) {
+                problem->setRightPrec(pmg_);
+            } else if (kind_ == PrecKind::BLOCK_ILU && two_level()) {
                 problem->setRightPrec(coarse_);
             } else if (kind_ == PrecKind::BLOCK_ILU) {
                 problem->setRightPrec(block_ilu_);
@@ -1020,6 +1323,15 @@ public:
             params->set("Maximum Iterations", config_.gmres_max_iters);
             params->set("Num Blocks", config_.gmres_restart);
             params->set("Convergence Tolerance", config_.gmres_tol);
+            if (pmg()) {
+                double achieved = 0.0;
+                const Belos::ReturnType status =
+                    run_gmres(problem, params, pmg_->nonlinear(), iterations, achieved);
+                if (status != Belos::Converged && achieved > 1.0e-3) {
+                    throw std::runtime_error("PTC: GMRES (p-multigrid) did not converge");
+                }
+                return finish_solve(n, x, iterations);
+            }
             SolverManager manager(problem, params);
             const Belos::ReturnType status = manager.solve();
             iterations = manager.getNumIters();
@@ -1027,6 +1339,11 @@ public:
                 throw std::runtime_error("PTC: GMRES did not converge");
             }
         }
+        return finish_solve(n, x, iterations);
+    }
+
+    /** Copy the solution out, reject non-finite values, return `iterations`. */
+    int finish_solve(size_t n, std::vector<double>& x, int iterations) const {
         x.resize(n);
         auto view = sol_->getLocalViewHost(Tpetra::Access::ReadOnly);
         for (size_t i = 0; i < n; ++i) {
@@ -1057,7 +1374,9 @@ public:
         }
         sol_->putScalar(0.0);
         Teuchos::RCP<const TpetraOperator> prec;
-        if (kind_ == PrecKind::BLOCK_ILU && two_level()) {
+        if (pmg()) {
+            prec = Teuchos::rcp_implicit_cast<const TpetraOperator>(pmg_);
+        } else if (kind_ == PrecKind::BLOCK_ILU && two_level()) {
             prec = Teuchos::rcp_implicit_cast<const TpetraOperator>(coarse_);
         } else if (kind_ == PrecKind::BLOCK_ILU) {
             prec = Teuchos::rcp_implicit_cast<const TpetraOperator>(block_ilu_);
@@ -1080,13 +1399,19 @@ public:
         params->set("Maximum Iterations", config_.jfnk_max_iters);
         params->set("Num Blocks", config_.jfnk_max_iters);
         params->set("Convergence Tolerance", config_.jfnk_tol);
-        SolverManager manager(problem, params);
-        const Belos::ReturnType status = manager.solve();
-        const int iterations = manager.getNumIters();
-        last_achieved_ = manager.achievedTol();
-        if (status != Belos::Converged && !(manager.achievedTol() < 0.5)) {
+        int iterations = 0;
+        Belos::ReturnType status = Belos::Unconverged;
+        if (pmg()) {
+            status = run_gmres(problem, params, pmg_->nonlinear(), iterations, last_achieved_);
+        } else {
+            SolverManager manager(problem, params);
+            status = manager.solve();
+            iterations = manager.getNumIters();
+            last_achieved_ = manager.achievedTol();
+        }
+        if (status != Belos::Converged && !(last_achieved_ < 0.5)) {
             throw std::runtime_error("PTC: JFNK GMRES did not converge (achieved " +
-                                     std::to_string(manager.achievedTol()) + ")");
+                                     std::to_string(last_achieved_) + ")");
         }
         x.resize(n);
         auto view = sol_->getLocalViewHost(Tpetra::Access::ReadOnly);
@@ -1109,8 +1434,11 @@ private:
 
     /** Block ILU(0) with the two-level coarse correction (config.block_ilu_coarse_level >= 0). */
     [[nodiscard]] bool two_level() const noexcept {
-        return kind_ == PrecKind::BLOCK_ILU && config_.block_ilu_coarse_level >= 0;
+        return kind_ == PrecKind::BLOCK_ILU && config_.block_ilu_coarse_level >= 0 && !config_.pmg;
     }
+
+    /** Block ILU(0) smoothers inside the p-multigrid V-cycle (config.pmg); overrides two_level. */
+    [[nodiscard]] bool pmg() const noexcept { return kind_ == PrecKind::BLOCK_ILU && config_.pmg; }
 
     static PrecKind preconditioner_kind(const PseudoTransientConfig& config) {
         switch (config.linear_solver) {
@@ -1170,6 +1498,7 @@ private:
     Teuchos::RCP<Ifpack2::RILUK<TpetraRowMatrix>> ilu_;
     Teuchos::RCP<BlockILU0> block_ilu_;
     Teuchos::RCP<TwoLevelCoarseCorrection> coarse_;
+    Teuchos::RCP<PMultigridPreconditioner> pmg_;
     Teuchos::RCP<LineJacobiOperator> line_;
     Teuchos::RCP<TpetraMultiVector> prec_rhs_;
     Teuchos::RCP<TpetraMultiVector> prec_sol_;
@@ -1201,6 +1530,14 @@ PseudoTransientNewtonSolver::PseudoTransientNewtonSolver(PseudoTransientConfig c
     if (config_.block_ilu_coarse_level < -1 || config_.block_ilu_coarse_level > 1) {
         throw std::invalid_argument(
             "PseudoTransientConfig: block_ilu_coarse_level must be -1, 0, 1");
+    }
+    if (config_.pmg_pre_smooth < 0 || config_.pmg_post_smooth < 0 ||
+        config_.pmg_pre_smooth + config_.pmg_post_smooth < 1 ||
+        config_.pmg_coarse_gmres_iters < 0 ||
+        !(config_.pmg_coarse_tol > 0.0 && config_.pmg_coarse_tol < 1.0)) {
+        throw std::invalid_argument(
+            "PseudoTransientConfig: pmg smoothing counts >= 0 (sum >= 1), coarse_gmres_iters >= 0, "
+            "coarse_tol in (0, 1) required");
     }
     if (config_.local_trust_attempts < 0) {
         throw std::invalid_argument("PseudoTransientConfig: local_trust_attempts must be >= 0");
