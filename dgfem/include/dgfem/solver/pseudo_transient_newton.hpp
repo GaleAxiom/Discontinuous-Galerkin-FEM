@@ -82,6 +82,10 @@ enum class PTCLinearSolver {
     KLU2,             ///< Amesos2 KLU2 direct solve (required path)
     GMRES_ILU,        ///< Belos GMRES, right-preconditioned by Ifpack2 RILUK (ILU(k))
     GMRES_BLOCK_ILU,  ///< Belos GMRES, right-preconditioned by element-block ILU(0) (dense blocks)
+    /// Belos GMRES, right-preconditioned by line-implicit block Jacobi: lines of strongly
+    /// coupled elements (Mavriplis-style, built from the Jacobian block norms) solved exactly
+    /// with a block Thomas algorithm, couplings between lines ignored.
+    GMRES_LINE,
 };
 
 struct PseudoTransientConfig {
@@ -145,6 +149,9 @@ struct PseudoTransientConfig {
     double gmres_tol = 1.0e-10;
     int gmres_max_iters = 400;
     int gmres_restart = 100;
+    /// GMRES_LINE: a neighbour c joins the line of e only if ||J_ec|| >= line_coupling_ratio
+    /// times the next-strongest coupling of e (and e is among c's two strongest couplings).
+    double line_coupling_ratio = 2.0;
     /// Default: every equation's normalised residual 10 orders below its initial value.
     SteadyConvergenceCriterion criterion = [] {
         SteadyConvergenceCriterion c;

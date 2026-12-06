@@ -673,7 +673,8 @@ int main(int argc, char** argv) {
             {
                 // Linear solver of the PTC step: klu (Amesos2 KLU2, default) | gmres_ilu (Belos
                 // GMRES + Ifpack2 RILUK, level ptc_iluk_level) | gmres_block_ilu (Belos GMRES +
-                // element-block ILU(0)). All GMRES options share the ptc_gmres_* keys.
+                // element-block ILU(0)) | gmres_line (Belos GMRES + line-implicit block Jacobi,
+                // ptc_line_coupling_ratio). All GMRES options share the ptc_gmres_* keys.
                 const std::string linear =
                     config.get<std::string>("solver", "ptc_linear_solver", "klu");
                 if (linear == "klu") {
@@ -682,9 +683,11 @@ int main(int argc, char** argv) {
                     ptc.linear_solver = PTCLinearSolver::GMRES_ILU;
                 } else if (linear == "gmres_block_ilu") {
                     ptc.linear_solver = PTCLinearSolver::GMRES_BLOCK_ILU;
+                } else if (linear == "gmres_line") {
+                    ptc.linear_solver = PTCLinearSolver::GMRES_LINE;
                 } else {
-                    throw std::invalid_argument(
-                        "solver.ptc_linear_solver must be klu | gmres_ilu | gmres_block_ilu");
+                    throw std::invalid_argument("solver.ptc_linear_solver must be klu | gmres_ilu "
+                                                "| gmres_block_ilu | gmres_line");
                 }
                 ptc.iluk_level = config.get<int>("solver", "ptc_iluk_level", ptc.iluk_level);
                 ptc.gmres_tol = config.get<double>("solver", "ptc_gmres_tol", ptc.gmres_tol);
@@ -692,6 +695,8 @@ int main(int argc, char** argv) {
                     config.get<int>("solver", "ptc_gmres_max_iters", ptc.gmres_max_iters);
                 ptc.gmres_restart =
                     config.get<int>("solver", "ptc_gmres_restart", ptc.gmres_restart);
+                ptc.line_coupling_ratio = config.get<double>("solver", "ptc_line_coupling_ratio",
+                                                             ptc.line_coupling_ratio);
             }
             if (!restart_in.empty() && std::filesystem::exists(restart_in + ".ptc")) {
                 const sst_io::PTCContinuation previous =

@@ -15,6 +15,8 @@
 #include <BelosPseudoBlockGmresSolMgr.hpp>
 #include <BelosTpetraAdapter.hpp>
 #include <Ifpack2_RILUK.hpp>
+#include <Teuchos_BLAS.hpp>
+#include <Teuchos_LAPACK.hpp>
 #include <cmath>
 #include <cstdlib>
 
@@ -25,6 +27,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 
@@ -33,6 +36,259 @@ namespace dgfem {
 using namespace newton_detail;
 
 namespace {
+
+/** Frobenius norm of block (e, c) of J (0 if (e, c) is not in the pattern). */
+double block_norm(const ElementBlockJacobian& jac, int e, int c) {
+    const int s = jac.slot(e, c);
+    if (s < 0) {
+        return 0.0;
+    }
+    const int n = jac.n_local();
+    double sum = 0.0;
+    for (int r = 0; r < n; ++r) {
+        for (int k = 0; k < n; ++k) {
+            const double v = jac.at(e, s, r, k);
+            sum += v * v;
+        }
+    }
+    return std::sqrt(sum);
+}
+
+/**
+ * Mavriplis-style lines: elements sorted by anisotropy of their couplings (strongest / weakest
+ * face-neighbour block norm, symmetrised) seed lines that are extended in both directions to the
+ * strongest unassigned neighbour c of the current end element while that coupling is at least
+ * `ratio` times the strongest competing coupling (excluding the line's previous element; at the
+ * seed the two strongest are the candidate directions) and the end element is among c's two
+ * strongest couplings. Every element belongs to exactly one line (possibly a singleton).
+ */
+std::vector<std::vector<int>> build_lines(const ElementBlockJacobian& jac, double ratio) {
+    const int n_elem = jac.n_elements();
+    // Sorted neighbour lists (strongest first) with symmetrised weights.
+    std::vector<std::vector<std::pair<double, int>>> nbr(n_elem);
+    std::vector<double> anisotropy(n_elem, 1.0);
+    for (int e = 0; e < n_elem; ++e) {
+        const auto& cols = jac.column_elements(e);
+        for (size_t s = 1; s < cols.size(); ++s) {
+            const int c = cols[s];
+            nbr[e].emplace_back(block_norm(jac, e, c) + block_norm(jac, c, e), c);
+        }
+        std::sort(nbr[e].begin(), nbr[e].end(), [](const auto& a, const auto& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        if (nbr[e].size() >= 2) {
+            anisotropy[e] = nbr[e].front().first / std::max(nbr[e].back().first, 1.0e-300);
+        }
+    }
+    auto weight = [&](int e, int c) {
+        for (const auto& [w, k] : nbr[e]) {
+            if (k == c) {
+                return w;
+            }
+        }
+        return 0.0;
+    };
+    auto in_top2 = [&](int c, int e) {
+        for (size_t i = 0; i < std::min<size_t>(2, nbr[c].size()); ++i) {
+            if (nbr[c][i].second == e) {
+                return true;
+            }
+        }
+        return false;
+    };
+    std::vector<int> order(n_elem);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(),
+                     [&](int a, int b) { return anisotropy[a] > anisotropy[b]; });
+    std::vector<char> assigned(n_elem, 0);
+    std::vector<std::vector<int>> lines;
+    for (int seed : order) {
+        if (assigned[seed]) {
+            continue;
+        }
+        assigned[seed] = 1;
+        std::vector<int> fwd{seed};
+        std::vector<int> bwd;
+        for (int dir = 0; dir < 2; ++dir) {
+            std::vector<int>& chain = dir == 0 ? fwd : bwd;
+            int cur = seed;
+            // Neighbour of the seed already used by the other direction.
+            int prev = dir == 0 ? -1 : (fwd.size() > 1 ? fwd[1] : -1);
+            if (dir == 1 && prev < 0) {
+                break;  // the seed found no partner: singleton line
+            }
+            while (true) {
+                int cand = -1;
+                for (const auto& [w, c] : nbr[cur]) {
+                    if (!assigned[c]) {
+                        cand = c;
+                        break;
+                    }
+                }
+                if (cand < 0) {
+                    break;
+                }
+                double competing = 0.0;
+                int skipped = 0;
+                for (const auto& [w, c] : nbr[cur]) {
+                    if (c == cand || c == prev) {
+                        continue;
+                    }
+                    // At the seed (forward walk) the opposite line direction is not competing.
+                    if (cur == seed && dir == 0 && skipped == 0 && c != cand) {
+                        ++skipped;
+                        continue;
+                    }
+                    competing = w;
+                    break;
+                }
+                if (weight(cur, cand) < ratio * competing || !in_top2(cand, cur)) {
+                    break;
+                }
+                assigned[cand] = 1;
+                chain.push_back(cand);
+                prev = cur;
+                cur = cand;
+            }
+        }
+        std::vector<int> line(bwd.rbegin(), bwd.rend());
+        line.insert(line.end(), fwd.begin(), fwd.end());
+        lines.push_back(std::move(line));
+    }
+    return lines;
+}
+
+/**
+ * Line-implicit block-Jacobi preconditioner for A = diag(shift) - J: each line's block-tridiagonal
+ * system is factorised exactly (block Thomas, dense LU of the Schur-complement diagonal blocks);
+ * couplings between lines (and along non-consecutive line elements) are dropped.
+ */
+class LineJacobiOperator : public TpetraOperator {
+public:
+    LineJacobiOperator(Teuchos::RCP<const TpetraMap> map, std::vector<std::vector<int>> lines,
+                       int n_local)
+        : map_(std::move(map)), lines_(std::move(lines)), n_(n_local) {
+        const size_t nn = static_cast<size_t>(n_) * n_;
+        int n_elem = 0;
+        for (const auto& line : lines_) {
+            n_elem += static_cast<int>(line.size());
+        }
+        dp_.assign(static_cast<size_t>(n_elem), std::vector<double>(nn));
+        lower_.assign(static_cast<size_t>(n_elem), std::vector<double>(nn));
+        w_.assign(static_cast<size_t>(n_elem), std::vector<double>(nn));
+        piv_.assign(static_cast<size_t>(n_elem), std::vector<int>(n_));
+        // Element blocks are stored per line position; offset_[l] = first position of line l.
+        offset_.resize(lines_.size());
+        int pos = 0;
+        for (size_t l = 0; l < lines_.size(); ++l) {
+            offset_[l] = pos;
+            pos += static_cast<int>(lines_[l].size());
+        }
+    }
+
+    /** Factorise the lines of A = diag(shift) - J. */
+    void compute(const ElementBlockJacobian& jac, const std::vector<double>& shift) {
+        Teuchos::LAPACK<int, double> lapack;
+        Teuchos::BLAS<int, double> blas;
+        const int n = n_;
+        // Column-major copy of -J(e, c) (+ shift on the diagonal when e == c).
+        auto load = [&](int e, int c, std::vector<double>& out) {
+            const int s = jac.slot(e, c);
+            for (int r = 0; r < n; ++r) {
+                for (int k = 0; k < n; ++k) {
+                    out[static_cast<size_t>(k) * n + r] = -jac.at(e, s, r, k);
+                }
+            }
+            if (e == c) {
+                for (int r = 0; r < n; ++r) {
+                    out[static_cast<size_t>(r) * n + r] += shift[static_cast<size_t>(e) * n + r];
+                }
+            }
+        };
+        for (size_t l = 0; l < lines_.size(); ++l) {
+            const auto& line = lines_[l];
+            const int m = static_cast<int>(line.size());
+            for (int i = 0; i < m; ++i) {
+                const size_t p = static_cast<size_t>(offset_[l] + i);
+                std::vector<double>& d = dp_[p];
+                load(line[i], line[i], d);
+                if (i > 0) {
+                    load(line[i], line[i - 1], lower_[p]);
+                    // D'_i = D_i - L_i W_{i-1}
+                    blas.GEMM(Teuchos::NO_TRANS, Teuchos::NO_TRANS, n, n, n, -1.0, lower_[p].data(),
+                              n, w_[p - 1].data(), n, 1.0, d.data(), n);
+                }
+                int info = 0;
+                lapack.GETRF(n, n, d.data(), n, piv_[p].data(), &info);
+                if (info != 0) {
+                    throw std::runtime_error("PTC line preconditioner: singular line block");
+                }
+                if (i + 1 < m) {
+                    load(line[i], line[i + 1], w_[p]);
+                    lapack.GETRS('N', n, n, d.data(), n, piv_[p].data(), w_[p].data(), n, &info);
+                }
+            }
+        }
+    }
+
+    [[nodiscard]] Teuchos::RCP<const TpetraMap> getDomainMap() const override { return map_; }
+    [[nodiscard]] Teuchos::RCP<const TpetraMap> getRangeMap() const override { return map_; }
+
+    void apply(const TpetraMultiVector& X, TpetraMultiVector& Y,
+               Teuchos::ETransp mode = Teuchos::NO_TRANS, TpetraScalar alpha = 1.0,
+               TpetraScalar beta = 0.0) const override {
+        if (mode != Teuchos::NO_TRANS) {
+            throw std::logic_error("LineJacobiOperator: transpose apply not supported");
+        }
+        DGFEM_SCOPED_TIMER("ptc_line_prec_apply");
+        Teuchos::LAPACK<int, double> lapack;
+        Teuchos::BLAS<int, double> blas;
+        const int n = n_;
+        auto xv = X.getLocalViewHost(Tpetra::Access::ReadOnly);
+        auto yv = Y.getLocalViewHost(Tpetra::Access::ReadWrite);
+        const size_t n_rows = xv.extent(0);
+        std::vector<double> z(n_rows);
+        for (size_t col = 0; col < X.getNumVectors(); ++col) {
+            for (size_t l = 0; l < lines_.size(); ++l) {
+                const auto& line = lines_[l];
+                const int m = static_cast<int>(line.size());
+                for (int i = 0; i < m; ++i) {
+                    const size_t p = static_cast<size_t>(offset_[l] + i);
+                    double* zi = z.data() + static_cast<size_t>(line[i]) * n;
+                    for (int r = 0; r < n; ++r) {
+                        zi[r] = xv(static_cast<size_t>(line[i]) * n + r, col);
+                    }
+                    if (i > 0) {
+                        const double* zprev = z.data() + static_cast<size_t>(line[i - 1]) * n;
+                        blas.GEMV(Teuchos::NO_TRANS, n, n, -1.0, lower_[p].data(), n, zprev, 1, 1.0,
+                                  zi, 1);
+                    }
+                    int info = 0;
+                    lapack.GETRS('N', n, 1, dp_[p].data(), n, piv_[p].data(), zi, n, &info);
+                }
+                for (int i = m - 2; i >= 0; --i) {
+                    const size_t p = static_cast<size_t>(offset_[l] + i);
+                    double* zi = z.data() + static_cast<size_t>(line[i]) * n;
+                    const double* znext = z.data() + static_cast<size_t>(line[i + 1]) * n;
+                    blas.GEMV(Teuchos::NO_TRANS, n, n, -1.0, w_[p].data(), n, znext, 1, 1.0, zi, 1);
+                }
+            }
+            for (size_t r = 0; r < n_rows; ++r) {
+                yv(r, col) = (beta == 0.0 ? 0.0 : beta * yv(r, col)) + alpha * z[r];
+            }
+        }
+    }
+
+private:
+    Teuchos::RCP<const TpetraMap> map_;
+    std::vector<std::vector<int>> lines_;
+    int n_;
+    std::vector<int> offset_;
+    std::vector<std::vector<double>> dp_;     ///< LU factors of D'_i (column-major)
+    std::vector<std::vector<double>> lower_;  ///< L_i = A(e_i, e_{i-1})
+    std::vector<std::vector<double>> w_;      ///< W_i = D'_i^{-1} A(e_i, e_{i+1})
+    std::vector<std::vector<int>> piv_;
+};
 
 /**
  * Element-block ILU(0) of A = diag(shift) - J on the element adjacency pattern (Persson & Peraire
@@ -321,6 +577,29 @@ public:
                 ++symbolic_;
             }
             block_ilu_->compute(jacobian, shift);
+        } else if (config_.linear_solver == PTCLinearSolver::GMRES_LINE) {
+            if (line_.is_null()) {
+                auto lines = build_lines(jacobian, config_.line_coupling_ratio);
+                size_t longest = 0;
+                size_t in_lines = 0;
+                size_t multi = 0;
+                for (const auto& line : lines) {
+                    longest = std::max(longest, line.size());
+                    if (line.size() > 1) {
+                        ++multi;
+                        in_lines += line.size();
+                    }
+                }
+                std::cout << "PTC line preconditioner: " << lines.size() << " lines (" << multi
+                          << " with >1 element, mean length "
+                          << (multi > 0 ? static_cast<double>(in_lines) / multi : 0.0)
+                          << ", longest " << longest << ", " << in_lines << "/"
+                          << jacobian.n_elements() << " elements on lines)\n";
+                line_ = Teuchos::rcp(
+                    new LineJacobiOperator(map_, std::move(lines), jacobian.n_local()));
+                ++symbolic_;
+            }
+            line_->compute(jacobian, shift);
         } else {
             if (ilu_.is_null()) {
                 ilu_ = Teuchos::rcp(new Ifpack2::RILUK<TpetraRowMatrix>(
@@ -359,6 +638,8 @@ public:
                 Teuchos::rcp_implicit_cast<const TpetraOperator>(matrix_), sol_, rhs_));
             if (config_.linear_solver == PTCLinearSolver::GMRES_BLOCK_ILU) {
                 problem->setRightPrec(block_ilu_);
+            } else if (config_.linear_solver == PTCLinearSolver::GMRES_LINE) {
+                problem->setRightPrec(line_);
             } else {
                 problem->setRightPrec(ilu_);
             }
@@ -401,6 +682,7 @@ private:
     Teuchos::RCP<Amesos2::Solver<TpetraCrsMatrix, TpetraMultiVector>> klu_;
     Teuchos::RCP<Ifpack2::RILUK<TpetraRowMatrix>> ilu_;
     Teuchos::RCP<BlockILU0> block_ilu_;
+    Teuchos::RCP<LineJacobiOperator> line_;
     int numeric_ = 0;
     int symbolic_ = 0;
 };
