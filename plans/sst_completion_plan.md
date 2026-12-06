@@ -136,6 +136,8 @@ Last updated: 2026-12-06 ~14:50, `SA` @ `6a8b4f9` (W28 chain merged: flat plate,
 
 - 2026-12-06 **Convergence study, step 2 (user: continue):** (a) strict nested family r=1.5, every parameter scaled: L0 (8+28)x24 gx 1.15 y+ 1; L1 (12+42)x36 gx 1.15^(2/3) y+ 0.667; L2 (18+63)x54 gx 1.15^(4/9) y+ 0.444; p=1, each level sequenced from the previous. Runner: dgfem-orchestrator-files/tools/fp_family.py; output flat_plate/family/. (b) turbulent p=2 drift test with W31 over-integration (p+2 Gauss) binary, the same setup as fine_p2 → smooth_coupled/fine_p2_oi.
 
+- 2026-12-06 **p=2 over-integration (W31, p+2 Gauss) on fine 2000 el, 74 steps:** no cf drift (cf(0.97) 2.579e-3, C_D 2.736e-3, vs baseline p=2 drifting to 2.271e-3), but it does **not** converge: max_rel 6e-2 → 5e-1, CFL stuck at ~1e3, negative-k points rising 2000 → 2500. Under-integration explains the drift, not the non-convergence. **Diagnosis from the p=1 histories:** the terminal Newton is ~10x/step (Jacobian/linear solve OK); the coarse run limit-cycled at 1e-5 while the negative-k active set changed (888→867→874) and converged in 4 steps once it froze. So the root cause is a non-smooth residual (k clip ε=1e-10 << k∞, closure min/max) vs Newton plus residual-only PTC globalisation. Literature agent launched (globalisation + SA-neg-like regularisation for k-ω).
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
