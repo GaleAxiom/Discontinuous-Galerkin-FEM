@@ -95,6 +95,8 @@ Last updated: 2026-12-06 ~10:50, `SA` @ f056583+ (W5b, W7b/c, W6-A, W6-A2, W9, W
 
 - 2026-12-06 Fine flat-plate field dump at step 147: negative k at only 122/8000 volume points and realizability at 188, **all at the leading edge**; the BL edge is clean on the fine mesh. The BL is ~3e-4 thick and uniform in x (should be ~0.016 at x=1): Stokes-like growth phase. User agrees: progress is good, the bottleneck is slow BL growth. **Log k**: the user thinks it is relevant for complex cases; agreed in principle. Next is a decision document comparing log k (wall-BC options) against a positivity-preserving limiter on k; implement after the bump shows how much clipping matters. Sequencing started: stage 1 = coarse p=1 uniform start (seq_coarse_p1, w19 binary, all PTC settings); then transfer to fine p=1. The fine run was stopped at its last saved state.
 
+- 2026-12-06 **Flat plate coarse p=1 from a uniform start reached the TMR level** (seq_coarse_p1, step 219, ~25 min): cf(0.97)=2.630e-3 (TMR ≈2.71e-3, −3%), C_D=2.878e-3 (TMR ≈2.86e-3, +0.6%); cf(x) follows the turbulent correlation for 0.25≤x≤1.25. **But cf rises downstream** (2.93e-3 at x=1.62, 2.98e-3 at 1.87; should keep falling): suspect the outflow BC or the coarse streamwise cells near x=2. The functionals are nearly stationary; the residual ~1 (not converged by the stop rule). W21 round 4 (BR2 k̃, source diag, converter, runs) launched with no time limit at the user's request.
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
