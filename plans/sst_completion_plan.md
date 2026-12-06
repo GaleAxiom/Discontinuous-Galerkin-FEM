@@ -130,6 +130,8 @@ Last updated: 2026-12-06 ~14:50, `SA` @ `6a8b4f9` (W28 chain merged: flat plate,
 
 - 2026-12-06 Laminar p=2 on the planned p=2 mesh (10/40/40, y⁺₁=3): cf(0.97) +1.7%, C_D +0.8%, so the mesh is OK for laminar p=2. **Turbulent p=2 SST from fine p=1 (same mesh): NOT converging**, cf drifts 2.54e-3 → 2.27e-3 (−15.6%) and the mean-flow residual grows (ρu 7e-3→4e-2) over 82 steps (time limit, 6.8 s/step). p=2 turbulent remains open; a read-only analysis agent is ranking suspects (penalty h_perp on anisotropic faces, quadrature order, G_t penalty, lifts, wall ω at p=2).
 
+- 2026-12-06 **p=2 analysis** (read-only agent): the penalty h_perp is already HH08 |K|/|F| per side with min on interior faces, so it is ruled out. Ranked suspects: (1) under-integration (quads use p+1 Gauss points; rational/exp RANS terms); (2) SIPG consistency/adjoint terms on short faces (try σ0 20, IIPG); (3) Rusanov wall flux; for SST also face/volume closure mismatch (lifted volume gradient vs broken face gradient), D6 wall ω inside a p=2 first cell, and the JFNK ε scaling. **Experiment W31** (branch w31/quadrature-test, not for merge): p+2 points per direction, laminar p=2 stretched mesh cf +22%→+14.6%, C_D +47%→+32%, so it explains part of the error. Next: σ0/IIPG test, wall-flux check, broken-gradient test for SST p=2.
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
