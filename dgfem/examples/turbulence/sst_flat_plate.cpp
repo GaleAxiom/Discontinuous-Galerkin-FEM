@@ -895,6 +895,33 @@ int main(int argc, char** argv) {
         solver_counts.production_limited -= diagnostic.production_limited;
         solver_counts.omega_realizability_clipped -= diagnostic.omega_realizability_clipped;
         const double final_rhs = rhs_inf(solver.compute_rhs(state));
+        {
+            // Diagnostic: per-element steady residual M^-1 R (max |coefficient| per variable)
+            // at the element centroid, to locate where each equation fails to converge.
+            const auto rhs = solver.compute_rhs(state);
+            std::ofstream er(output_dir + "/element_residual.csv");
+            er << std::setprecision(10)
+               << "elem,x,y,r_rho,r_rho_u,r_rho_v,r_rho_E,r_rho_k,r_rho_log_omega\n";
+            const auto space = mesh->get_dg_space();
+            const int n_q = static_cast<int>(space->get_volume_quad()->weights.extent(0));
+            for (int e = 0; e < mesh->get_n_elements(); ++e) {
+                const auto& element = mesh->get_element_data(e);
+                double xc = 0.0, yc = 0.0;
+                for (int q = 0; q < n_q; ++q) {
+                    xc += element.quad_points_vol(q, 0) / n_q;
+                    yc += element.quad_points_vol(q, 1) / n_q;
+                }
+                er << e << ',' << xc << ',' << yc;
+                for (int v = 0; v < static_cast<int>(rhs[e].extent(1)); ++v) {
+                    double m = 0.0;
+                    for (int i = 0; i < static_cast<int>(rhs[e].extent(0)); ++i) {
+                        m = std::max(m, std::abs(rhs[e](i, v)));
+                    }
+                    er << ',' << m;
+                }
+                er << '\n';
+            }
+        }
         const std::vector<WallRow> rows = wall_rows(state, mesh, op, inf);
         const WallMetrics metrics = wall_metrics(rows);
         {
