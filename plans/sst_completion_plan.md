@@ -59,6 +59,8 @@ Last updated: 2026-12-06 status audit, `SA` @ `deb537a` (working tree: uncommitt
 
 - 2026-12-06 **User delegated merge decisions to the orchestrator for this session** ('you can all you need to proceed, i believe you'). Acceptance rules are unchanged: an independent review plus tests before every merge. A push still needs the user. W5b merged into SA as `bfa78ff`; SA rebuilt, ctest **598/598** pass (59 s).
 
+- 2026-12-06 W6-A fixes are done on `w6a/channel-validation`: 8ca39fd (cf uses ρ_b), d3a2be1 (wall ω uses ν=μ/ρ_w, and Δd₁ uses u_τ=√(τ_w/ρ_w)), 3e87189 (total-shear deviation metric and check, Poiseuille test), 1234475 (variant and clip counts in the summary). Branch tests 573/573. Zero-step Re_τ=180: τ_w 0.99538, cf 8.7264e-3, y⁺₁ 3.006, total-shear deviation 4.1e-3, no clips. Output → dgfem-wt-D-channel/output/verification/sst_channel/w6a_fixes/. Open: y⁺ = Re_τ·y in the profile assumes ρ_w = u_τ = 1. Dry-run merge onto SA is clean. Independent review of the whole range (including the WIP commit) launched.
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
