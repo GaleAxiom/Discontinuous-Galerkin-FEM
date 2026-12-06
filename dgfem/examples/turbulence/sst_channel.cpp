@@ -30,6 +30,7 @@
 
 #include <Kokkos_Core.hpp>
 #include <cmath>
+#include <cstdint>
 #include <dgfem/boundary/conditions.hpp>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
@@ -173,7 +174,8 @@ struct ReferenceProfile {
 // startup contains the reference profile inside each p=2 element instead of only at centroids.
 DView2 project_reference(const std::shared_ptr<DGMesh>& mesh, int elem_id,
                          const ReferenceProfile& reference, double height, double gamma,
-                         double pressure, double wall_temperature, double omega_ref) {
+                         double pressure, double wall_temperature, double omega_ref,
+                         double perturbation = 0.0) {
     const auto space = mesh->get_dg_space();
     const int n_basis = space->get_basis()->get_n_basis();
     const auto& element = mesh->get_element_data(elem_id);
@@ -184,9 +186,10 @@ DView2 project_reference(const std::shared_ptr<DGMesh>& mesh, int elem_id,
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
         const double w = weights[q] * std::abs(element.J_det_vol(q, 0));
         const auto primitive = reference.at(element.quad_points_vol(q, 1), height);
-        const double u = primitive[0];
-        const double k = primitive[1];
-        const double omega = primitive[2];
+        // initial.perturbation (W14b): non-equilibrium start, u*(1+p), k*(1-p), omega*(1+p).
+        const double u = primitive[0] * (1.0 + perturbation);
+        const double k = primitive[1] * (1.0 - perturbation);
+        const double omega = primitive[2] * (1.0 + perturbation);
         const double rho = pressure / (wall_temperature * primitive[4]);
         const double rho_e = pressure / (gamma - 1.0) + 0.5 * rho * u * u;
         const std::array<double, SSTStateLayout::N_VARIABLES> values{
@@ -655,6 +658,8 @@ int main(int argc, char** argv) {
             config.get<std::string>("sst", "model_velocity_gradient", "lifted")));
         // sst.k_clip_smoothing (W14): smooth D7 clip width in k units; 0 = hard max(k, 0).
         op->set_k_clip_smoothing(config.get<double>("sst", "k_clip_smoothing", 0.0));
+        // sst.switch_smoothing (W14c): relative width of the smoothed closure max/min; 0 = exact.
+        op->set_switch_smoothing(config.get<double>("sst", "switch_smoothing", 0.0));
         SSTCoupledSolver solver(mesh, op);
 
         const std::string method = config.get<std::string>("solver", "method", "implicit");
@@ -673,8 +678,9 @@ int main(int argc, char** argv) {
         } else {
             state.reserve(static_cast<std::size_t>(mesh->get_n_elements()));
             for (int element_id = 0; element_id < mesh->get_n_elements(); ++element_id) {
-                state.push_back(project_reference(mesh, element_id, reference, height, gamma,
-                                                  pressure, wall_temperature, omega_ref));
+                state.push_back(project_reference(
+                    mesh, element_id, reference, height, gamma, pressure, wall_temperature,
+                    omega_ref, config.get<double>("initial", "perturbation", 0.0)));
             }
         }
         const auto initial_rhs_state = solver.compute_rhs(state);
@@ -756,6 +762,21 @@ int main(int argc, char** argv) {
                 live_history << "global_step," << kPtcHistoryHeader << '\n' << std::flush;
             }
             bool live_profile_header = live_profiles_new;
+            // W14b closure-switch diagnostics: per accepted step, how many volume points take
+            // each branch of every non-smooth switch, how many flipped since the previous step,
+            // and how many sit within 1% of the mu_t / production limiter kinks.
+            const bool live_switches_new = !std::filesystem::exists(live_dir / "switches.csv");
+            std::ofstream live_switches(live_dir / "switches.csv", std::ios::app);
+            static const char* kSwitchNames[8] = {"kclip",   "mut_lim",   "prod_lim", "arg1_visc",
+                                                  "arg1_cd", "arg2_visc", "cd_floor", "realiz"};
+            if (live_switches_new) {
+                live_switches << "global_step,points";
+                for (const char* n : kSwitchNames) {
+                    live_switches << ',' << n << "_on," << n << "_flips";
+                }
+                live_switches << ",mut_near1pct,prod_near1pct\n" << std::flush;
+            }
+            std::vector<std::uint8_t> previous_masks;
             // A continued segment's step 0 is the previous segment's last row: not repeated.
             const bool live_skip_history_step0 = !restart_in.empty() && !live_history_new;
             const bool live_skip_profile_step0 = !restart_in.empty() && !live_profiles_new;
@@ -774,6 +795,38 @@ int main(int argc, char** argv) {
                         height, static_cast<double>(re_tau), gamma, body_force * delta, reference);
                     live_profile_header = false;
                     live_profiles.flush();
+                }
+                {
+                    op->prepare_residual(s, *mesh);
+                    const auto space = mesh->get_dg_space();
+                    const int n_q = static_cast<int>(space->get_volume_quad()->weights.extent(0));
+                    std::vector<std::uint8_t> masks;
+                    masks.reserve(static_cast<size_t>(mesh->get_n_elements() * n_q));
+                    long long mut_near = 0, prod_near = 0;
+                    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+                        const auto& element = mesh->get_element_data(e);
+                        for (int q = 0; q < n_q; ++q) {
+                            const auto p = op->channel_point_data(e, s[e], element, space, q);
+                            masks.push_back(p.switch_mask);
+                            mut_near += std::abs(p.mu_t_limiter_ratio - 1.0) < 1e-2 ? 1 : 0;
+                            prod_near += std::abs(p.production_limiter_ratio - 1.0) < 1e-2 ? 1 : 0;
+                        }
+                    }
+                    live_switches << global << ',' << masks.size();
+                    for (int bit = 0; bit < 8; ++bit) {
+                        long long on = 0, flips = 0;
+                        for (size_t i = 0; i < masks.size(); ++i) {
+                            const bool b = (masks[i] >> bit) & 1u;
+                            on += b ? 1 : 0;
+                            if (previous_masks.size() == masks.size() &&
+                                b != (((previous_masks[i] >> bit) & 1u) != 0)) {
+                                ++flips;
+                            }
+                        }
+                        live_switches << ',' << on << ',' << flips;
+                    }
+                    live_switches << ',' << mut_near << ',' << prod_near << '\n' << std::flush;
+                    previous_masks = std::move(masks);
                 }
                 const SSTModelActivationCounts after = model.activation_counts();
                 diagnostic.evaluations += after.evaluations - now.evaluations;

@@ -135,6 +135,16 @@ struct SSTFrozenMeanEvaluation {
     bool k_clipped = false;
     /** True when min(P, 20 beta* rho omega k_bar) cut the k production. */
     bool production_limited = false;
+    /**
+     * Diagnostics (W14b): which branch every non-smooth switch of the closure takes, and how
+     * close the two branches of the mu_t and production limiters are (ratio 1 = on the kink).
+     * Bits: 0 k clipped, 1 mu_t limiter (Omega F2 > a1 omega), 2 production limited,
+     * 3 arg1 inner max = viscous 500 nu/(d^2 omega) branch, 4 arg1 outer min = CD branch,
+     * 5 arg2 max = viscous branch, 6 CD_kw floor active.
+     */
+    std::uint8_t switch_mask = 0;
+    double mu_t_limiter_ratio = 0.0;        ///< Omega F2 / (a1 omega)
+    double production_limiter_ratio = 0.0;  ///< P_raw / (20 beta* rho omega k_bar)
 };
 
 /**
@@ -226,6 +236,22 @@ public:
         k_clip_smoothing_ = eps;
     }
 
+    /**
+     * Smoothing of the closure's max/min switches (W14c): mu_t denominator max(a1 omega,
+     * Omega F2), arg1 = min(max(.,.), CD term), arg2 = max(.,.) and the production limiter use
+     * smax(a,b) = (a + b + sqrt((a-b)^2 + (delta max(|a|,|b|))^2))/2 (smin likewise). delta = 0
+     * (default) is the exact TMR model; delta > 0 differs only where the two branches are within
+     * about delta of each other and makes the closure differentiable there (removes Newton
+     * limit cycles when many points sit on a switch, e.g. the channel log layer).
+     */
+    [[nodiscard]] double switch_smoothing() const noexcept { return switch_smoothing_; }
+    void set_switch_smoothing(double delta) {
+        if (!(delta >= 0.0) || !std::isfinite(delta)) {
+            throw std::invalid_argument("switch_smoothing must be finite and >= 0");
+        }
+        switch_smoothing_ = delta;
+    }
+
     [[nodiscard]] SSTRealizabilityLimiter realizability() const noexcept { return realizability_; }
     void set_realizability(SSTRealizabilityLimiter realizability) noexcept {
         realizability_ = realizability;
@@ -292,6 +318,7 @@ private:
     SSTProductionForm production_form_ = SSTProductionForm::STRESS;
     SSTRealizabilityLimiter realizability_ = SSTRealizabilityLimiter::ON;
     double k_clip_smoothing_ = 0.0;
+    double switch_smoothing_ = 0.0;
     std::optional<double> blending_override_;
     std::shared_ptr<SSTModelActivationCounters> counters_ =
         std::make_shared<SSTModelActivationCounters>();

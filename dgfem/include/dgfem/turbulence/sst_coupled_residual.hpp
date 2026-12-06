@@ -11,6 +11,8 @@
 #include "dgfem/turbulence/sst_state_layout.hpp"
 #include "dgfem/weak_forms/navier_stokes_weak_formulation.hpp"
 
+#include <cstdint>
+
 #include <array>
 #include <atomic>
 #include <functional>
@@ -81,6 +83,11 @@ public:
         double turbulent_viscosity = 0.0;
         double du_dy = 0.0;
         double total_shear_xy = 0.0;
+        /// Closure switch diagnostics (W14b, see SSTFrozenMeanEvaluation::switch_mask);
+        /// bit 7 = log-omega realizability limiter active.
+        std::uint8_t switch_mask = 0;
+        double mu_t_limiter_ratio = 0.0;
+        double production_limiter_ratio = 0.0;
     };
 
     /** Face-averaged wall momentum flux pieces, in the same sign convention as the residual. */
@@ -151,6 +158,8 @@ public:
     }
     /// D7 smooth k clip width (W14), forwarded to the model; 0 = hard clip.
     void set_k_clip_smoothing(double eps) { model_.set_k_clip_smoothing(eps); }
+    /// Closure max/min switch smoothing (W14c), forwarded to the model; 0 = exact TMR.
+    void set_switch_smoothing(double delta) { model_.set_switch_smoothing(delta); }
     void set_model_velocity_gradient(SSTModelVelocityGradient mode) {
         model_velocity_gradient_ = mode;
         lift_.clear();

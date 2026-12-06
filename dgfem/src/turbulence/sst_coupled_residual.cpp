@@ -416,13 +416,20 @@ SSTCoupledResidualOperator::channel_point_data(const DynVec& state, const GradUD
     // tau_xy = (mu + mu_t)(du/dy + dv/dx): the shear stress of the residual's laminar and
     // turbulent SIPG volume terms (broken gradient). dv/dx = 0 in a 1D channel.
     const double shear_rate = point.grad_u[1] + point.grad_v[0];
-    return ChannelPointData{point.density,
-                            point.velocity[0],
-                            point.k,
-                            point.omega,
-                            mu_t,
-                            point.grad_u[1],
-                            (molecular_viscosity_ + mu_t) * shear_rate};
+    ChannelPointData data{point.density,
+                          point.velocity[0],
+                          point.k,
+                          point.omega,
+                          mu_t,
+                          point.grad_u[1],
+                          (molecular_viscosity_ + mu_t) * shear_rate};
+    data.switch_mask = point.evaluation.switch_mask;
+    if (point.realizability_clipped) {
+        data.switch_mask |= 128u;
+    }
+    data.mu_t_limiter_ratio = point.evaluation.mu_t_limiter_ratio;
+    data.production_limiter_ratio = point.evaluation.production_limiter_ratio;
+    return data;
 }
 
 SSTCoupledResidualOperator::ChannelPointData SSTCoupledResidualOperator::channel_point_data(
