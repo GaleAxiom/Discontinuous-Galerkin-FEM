@@ -452,14 +452,23 @@ void write_summary(const std::string& path, int re_tau, int n_elements, double f
                    double residual_tolerance, bool converged, int completed_steps,
                    double omega_wall, const WallSummary& wall, double total_shear_deviation,
                    const std::string& variant, const SSTModelActivationCounts& counts,
-                   bool realizability_on) {
+                   const SSTModelActivationCounts& total_counts, bool realizability_on) {
     std::ofstream output(path);
-    output << "# sst_variant=" << variant << " (D1)\n"
-           << "# realizability_limiter=" << (realizability_on ? "ON" : "OFF") << "\n"
-           << "# model_evaluations=" << counts.evaluations << "\n"
-           << "# k_clip_activations=" << counts.k_clipped << " (D7)\n"
-           << "# realizability_limiter_activations=" << counts.omega_realizability_clipped << "\n"
-           << "# production_limiter_activations=" << counts.production_limited << "\n";
+    output
+        << "# sst_variant=" << variant << " (D1)\n"
+        << "# realizability_limiter=" << (realizability_on ? "ON" : "OFF") << "\n"
+        << "# counts below are SOLVER-ONLY (snapshot taken before the profile/wall diagnostics,\n"
+        << "# which evaluate the model themselves); *_total_incl_diagnostics adds those\n"
+        << "# model_evaluations=" << counts.evaluations << "\n"
+        << "# k_clip_activations=" << counts.k_clipped << " (D7)\n"
+        << "# realizability_limiter_activations=" << counts.omega_realizability_clipped << "\n"
+        << "# production_limiter_activations=" << counts.production_limited << "\n"
+        << "# model_evaluations_total_incl_diagnostics=" << total_counts.evaluations << "\n"
+        << "# k_clip_activations_total_incl_diagnostics=" << total_counts.k_clipped << "\n"
+        << "# realizability_limiter_activations_total_incl_diagnostics="
+        << total_counts.omega_realizability_clipped << "\n"
+        << "# production_limiter_activations_total_incl_diagnostics="
+        << total_counts.production_limited << "\n";
     output << "re_tau,n_elements,first_y_plus,expected_tau_w,measured_tau_w,wall_tau_rel_error,"
               "cf,bulk_velocity,bulk_mach,target_mach,bulk_mach_rel_error,initial_rhs_inf,"
               "final_rhs_inf,initial_normalized_rhs,final_normalized_rhs,residual_tolerance,"
@@ -627,6 +636,8 @@ int main(int argc, char** argv) {
             ++completed;
             converged = residual_tolerance > 0.0 && current_metrics.max <= residual_tolerance;
         }
+        // Solver-only activation counts: the diagnostics below evaluate the model too.
+        const SSTModelActivationCounts solver_counts = op->model().activation_counts();
         const double total_shear_deviation =
             write_profile(output_dir + "/sst_channel_profile.csv", state, mesh, op, height,
                           static_cast<double>(re_tau), gamma, body_force * delta, reference);
@@ -665,7 +676,7 @@ int main(int argc, char** argv) {
                       target_mach, initial_rhs, residual_history.back().raw, initial_metrics.max,
                       residual_history.back().metrics.max, residual_tolerance, converged, completed,
                       omega_wall, wall_diagnostics, total_shear_deviation,
-                      op->model().variant_name(), op->model().activation_counts(),
+                      op->model().variant_name(), solver_counts, op->model().activation_counts(),
                       op->model().realizability() == SSTRealizabilityLimiter::ON);
         std::cout << "SST channel Re_tau=" << re_tau << " elements=" << mesh->get_n_elements()
                   << " first y+=" << first_y_plus << " steps=" << completed
@@ -674,9 +685,8 @@ int main(int argc, char** argv) {
                   << " tau_w=" << wall_diagnostics.tau_w << " expected tau_w=" << body_force * delta
                   << " total_shear_max_rel_dev=" << total_shear_deviation
                   << " variant=" << op->model().variant_name()
-                  << " k_clips=" << op->model().activation_counts().k_clipped
-                  << " realizability_clips="
-                  << op->model().activation_counts().omega_realizability_clipped
+                  << " k_clips=" << solver_counts.k_clipped
+                  << " realizability_clips=" << solver_counts.omega_realizability_clipped
                   << " bulk_mach=" << bulk_mach << " converged=" << (converged ? 1 : 0) << "\n";
         // Optional assertion of the body-force-balance identity (meaningful at steady state only).
         const double total_shear_tolerance = config.get<double>("solver", "total_shear_tol", 0.0);
