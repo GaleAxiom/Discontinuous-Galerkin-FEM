@@ -7,11 +7,13 @@
 
 #include "dgfem/kokkos_math.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <optional>
 
 #include <atomic>
 #include <memory>
+#include <stdexcept>
 
 namespace dgfem {
 
@@ -133,6 +135,16 @@ struct SSTFrozenMeanEvaluation {
     bool k_clipped = false;
     /** True when min(P, 20 beta* rho omega k_bar) cut the k production. */
     bool production_limited = false;
+    /**
+     * Diagnostics (W14b): which branch every non-smooth switch of the closure takes, and how
+     * close the two branches of the mu_t and production limiters are (ratio 1 = on the kink).
+     * Bits: 0 k clipped, 1 mu_t limiter (Omega F2 > a1 omega), 2 production limited,
+     * 3 arg1 inner max = viscous 500 nu/(d^2 omega) branch, 4 arg1 outer min = CD branch,
+     * 5 arg2 max = viscous branch, 6 CD_kw floor active.
+     */
+    std::uint8_t switch_mask = 0;
+    double mu_t_limiter_ratio = 0.0;        ///< Omega F2 / (a1 omega)
+    double production_limiter_ratio = 0.0;  ///< P_raw / (20 beta* rho omega k_bar)
 };
 
 /**
@@ -209,6 +221,37 @@ public:
      */
     [[nodiscard]] SSTLogOmegaEvaluation evaluate_log_omega(const SSTLogOmegaState& state) const;
 
+    /**
+     * D7 k clip, smoothed (W14): k_bar = (k + sqrt(k^2 + eps^2)) / 2 instead of max(k, 0).
+     * eps = 0 (default) is the hard Bassi clip. eps > 0 keeps k_bar > 0 and makes the closure
+     * differentiable at k = 0, which removes Newton limit cycles caused by near-wall points
+     * toggling across k = 0; for |k| >> eps it equals max(k, 0). Activations (k < 0) are still
+     * counted. Units: those of k.
+     */
+    [[nodiscard]] double k_clip_smoothing() const noexcept { return k_clip_smoothing_; }
+    void set_k_clip_smoothing(double eps) {
+        if (!(eps >= 0.0) || !std::isfinite(eps)) {
+            throw std::invalid_argument("k_clip_smoothing must be finite and >= 0");
+        }
+        k_clip_smoothing_ = eps;
+    }
+
+    /**
+     * Smoothing of the closure's max/min switches (W14c): mu_t denominator max(a1 omega,
+     * Omega F2), arg1 = min(max(.,.), CD term), arg2 = max(.,.) and the production limiter use
+     * smax(a,b) = (a + b + sqrt((a-b)^2 + (delta max(|a|,|b|))^2))/2 (smin likewise). delta = 0
+     * (default) is the exact TMR model; delta > 0 differs only where the two branches are within
+     * about delta of each other and makes the closure differentiable there (removes Newton
+     * limit cycles when many points sit on a switch, e.g. the channel log layer).
+     */
+    [[nodiscard]] double switch_smoothing() const noexcept { return switch_smoothing_; }
+    void set_switch_smoothing(double delta) {
+        if (!(delta >= 0.0) || !std::isfinite(delta)) {
+            throw std::invalid_argument("switch_smoothing must be finite and >= 0");
+        }
+        switch_smoothing_ = delta;
+    }
+
     [[nodiscard]] SSTRealizabilityLimiter realizability() const noexcept { return realizability_; }
     void set_realizability(SSTRealizabilityLimiter realizability) noexcept {
         realizability_ = realizability;
@@ -274,6 +317,8 @@ private:
 
     SSTProductionForm production_form_ = SSTProductionForm::STRESS;
     SSTRealizabilityLimiter realizability_ = SSTRealizabilityLimiter::ON;
+    double k_clip_smoothing_ = 0.0;
+    double switch_smoothing_ = 0.0;
     std::optional<double> blending_override_;
     std::shared_ptr<SSTModelActivationCounters> counters_ =
         std::make_shared<SSTModelActivationCounters>();

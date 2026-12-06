@@ -15,16 +15,20 @@
 #include <BelosPseudoBlockGmresSolMgr.hpp>
 #include <BelosTpetraAdapter.hpp>
 #include <Ifpack2_RILUK.hpp>
+#include <Teuchos_BLAS.hpp>
+#include <Teuchos_LAPACK.hpp>
 #include <cmath>
 #include <cstdlib>
 
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 
@@ -33,6 +37,544 @@ namespace dgfem {
 using namespace newton_detail;
 
 namespace {
+
+/** Frobenius norm of block (e, c) of J (0 if (e, c) is not in the pattern). */
+double block_norm(const ElementBlockJacobian& jac, int e, int c) {
+    const int s = jac.slot(e, c);
+    if (s < 0) {
+        return 0.0;
+    }
+    const int n = jac.n_local();
+    double sum = 0.0;
+    for (int r = 0; r < n; ++r) {
+        for (int k = 0; k < n; ++k) {
+            const double v = jac.at(e, s, r, k);
+            sum += v * v;
+        }
+    }
+    return std::sqrt(sum);
+}
+
+/** y = alpha f(x) + beta y, column by column, for a flat-vector map f (JFNK operators). */
+class FlatFunctionOperator : public TpetraOperator {
+public:
+    using Function = std::function<void(const std::vector<double>&, std::vector<double>&)>;
+    FlatFunctionOperator(Teuchos::RCP<const TpetraMap> map, Function f)
+        : map_(std::move(map)), f_(std::move(f)) {}
+    [[nodiscard]] Teuchos::RCP<const TpetraMap> getDomainMap() const override { return map_; }
+    [[nodiscard]] Teuchos::RCP<const TpetraMap> getRangeMap() const override { return map_; }
+    void apply(const TpetraMultiVector& X, TpetraMultiVector& Y,
+               Teuchos::ETransp /*mode*/ = Teuchos::NO_TRANS,
+               TpetraScalar alpha = Teuchos::ScalarTraits<TpetraScalar>::one(),
+               TpetraScalar beta = Teuchos::ScalarTraits<TpetraScalar>::zero()) const override {
+        const size_t n = X.getLocalLength();
+        std::vector<double> x(n);
+        std::vector<double> y(n);
+        for (size_t col = 0; col < X.getNumVectors(); ++col) {
+            {
+                auto xv = X.getLocalViewHost(Tpetra::Access::ReadOnly);
+                for (size_t i = 0; i < n; ++i) {
+                    x[i] = xv(i, col);
+                }
+            }
+            f_(x, y);
+            auto yv = Y.getLocalViewHost(Tpetra::Access::ReadWrite);
+            for (size_t i = 0; i < n; ++i) {
+                yv(i, col) = alpha * y[i] + (beta == 0.0 ? 0.0 : beta * yv(i, col));
+            }
+        }
+    }
+
+private:
+    Teuchos::RCP<const TpetraMap> map_;
+    Function f_;
+};
+
+/**
+ * Mavriplis-style lines: elements sorted by anisotropy of their couplings (strongest / weakest
+ * face-neighbour block norm, symmetrised) seed lines that are extended in both directions to the
+ * strongest unassigned neighbour c of the current end element while that coupling is at least
+ * `ratio` times the strongest competing coupling (excluding the line's previous element; at the
+ * seed the two strongest are the candidate directions) and the end element is among c's two
+ * strongest couplings. Every element belongs to exactly one line (possibly a singleton).
+ */
+std::vector<std::vector<int>> build_lines(const ElementBlockJacobian& jac, double ratio) {
+    const int n_elem = jac.n_elements();
+    // Sorted neighbour lists (strongest first) with symmetrised weights.
+    std::vector<std::vector<std::pair<double, int>>> nbr(n_elem);
+    std::vector<double> anisotropy(n_elem, 1.0);
+    for (int e = 0; e < n_elem; ++e) {
+        const auto& cols = jac.column_elements(e);
+        for (size_t s = 1; s < cols.size(); ++s) {
+            const int c = cols[s];
+            nbr[e].emplace_back(block_norm(jac, e, c) + block_norm(jac, c, e), c);
+        }
+        std::sort(nbr[e].begin(), nbr[e].end(), [](const auto& a, const auto& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        if (nbr[e].size() >= 2) {
+            anisotropy[e] = nbr[e].front().first / std::max(nbr[e].back().first, 1.0e-300);
+        }
+    }
+    auto weight = [&](int e, int c) {
+        for (const auto& [w, k] : nbr[e]) {
+            if (k == c) {
+                return w;
+            }
+        }
+        return 0.0;
+    };
+    auto in_top2 = [&](int c, int e) {
+        for (size_t i = 0; i < std::min<size_t>(2, nbr[c].size()); ++i) {
+            if (nbr[c][i].second == e) {
+                return true;
+            }
+        }
+        return false;
+    };
+    std::vector<int> order(n_elem);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(),
+                     [&](int a, int b) { return anisotropy[a] > anisotropy[b]; });
+    std::vector<char> assigned(n_elem, 0);
+    std::vector<std::vector<int>> lines;
+    for (int seed : order) {
+        if (assigned[seed]) {
+            continue;
+        }
+        assigned[seed] = 1;
+        std::vector<int> fwd{seed};
+        std::vector<int> bwd;
+        for (int dir = 0; dir < 2; ++dir) {
+            std::vector<int>& chain = dir == 0 ? fwd : bwd;
+            int cur = seed;
+            // Neighbour of the seed already used by the other direction.
+            int prev = dir == 0 ? -1 : (fwd.size() > 1 ? fwd[1] : -1);
+            if (dir == 1 && prev < 0) {
+                break;  // the seed found no partner: singleton line
+            }
+            while (true) {
+                int cand = -1;
+                for (const auto& [w, c] : nbr[cur]) {
+                    if (!assigned[c]) {
+                        cand = c;
+                        break;
+                    }
+                }
+                if (cand < 0) {
+                    break;
+                }
+                double competing = 0.0;
+                int skipped = 0;
+                for (const auto& [w, c] : nbr[cur]) {
+                    if (c == cand || c == prev) {
+                        continue;
+                    }
+                    // At the seed (forward walk) the opposite line direction is not competing.
+                    if (cur == seed && dir == 0 && skipped == 0 && c != cand) {
+                        ++skipped;
+                        continue;
+                    }
+                    competing = w;
+                    break;
+                }
+                if (weight(cur, cand) < ratio * competing || !in_top2(cand, cur)) {
+                    break;
+                }
+                assigned[cand] = 1;
+                chain.push_back(cand);
+                prev = cur;
+                cur = cand;
+            }
+        }
+        std::vector<int> line(bwd.rbegin(), bwd.rend());
+        line.insert(line.end(), fwd.begin(), fwd.end());
+        lines.push_back(std::move(line));
+    }
+    return lines;
+}
+
+/**
+ * Line-implicit block-Jacobi preconditioner for A = diag(shift) - J: each line's block-tridiagonal
+ * system is factorised exactly (block Thomas, dense LU of the Schur-complement diagonal blocks);
+ * couplings between lines (and along non-consecutive line elements) are dropped.
+ */
+class LineJacobiOperator : public TpetraOperator {
+public:
+    LineJacobiOperator(Teuchos::RCP<const TpetraMap> map, std::vector<std::vector<int>> lines,
+                       int n_local)
+        : map_(std::move(map)), lines_(std::move(lines)), n_(n_local) {
+        const size_t nn = static_cast<size_t>(n_) * n_;
+        int n_elem = 0;
+        for (const auto& line : lines_) {
+            n_elem += static_cast<int>(line.size());
+        }
+        dp_.assign(static_cast<size_t>(n_elem), std::vector<double>(nn));
+        lower_.assign(static_cast<size_t>(n_elem), std::vector<double>(nn));
+        w_.assign(static_cast<size_t>(n_elem), std::vector<double>(nn));
+        piv_.assign(static_cast<size_t>(n_elem), std::vector<int>(n_));
+        // Element blocks are stored per line position; offset_[l] = first position of line l.
+        offset_.resize(lines_.size());
+        int pos = 0;
+        for (size_t l = 0; l < lines_.size(); ++l) {
+            offset_[l] = pos;
+            pos += static_cast<int>(lines_[l].size());
+        }
+    }
+
+    /** Factorise the lines of A = diag(shift) - J. */
+    void compute(const ElementBlockJacobian& jac, const std::vector<double>& shift) {
+        Teuchos::LAPACK<int, double> lapack;
+        Teuchos::BLAS<int, double> blas;
+        const int n = n_;
+        // Column-major copy of -J(e, c) (+ shift on the diagonal when e == c).
+        auto load = [&](int e, int c, std::vector<double>& out) {
+            const int s = jac.slot(e, c);
+            for (int r = 0; r < n; ++r) {
+                for (int k = 0; k < n; ++k) {
+                    out[static_cast<size_t>(k) * n + r] = -jac.at(e, s, r, k);
+                }
+            }
+            if (e == c) {
+                for (int r = 0; r < n; ++r) {
+                    out[static_cast<size_t>(r) * n + r] += shift[static_cast<size_t>(e) * n + r];
+                }
+            }
+        };
+        for (size_t l = 0; l < lines_.size(); ++l) {
+            const auto& line = lines_[l];
+            const int m = static_cast<int>(line.size());
+            for (int i = 0; i < m; ++i) {
+                const size_t p = static_cast<size_t>(offset_[l] + i);
+                std::vector<double>& d = dp_[p];
+                load(line[i], line[i], d);
+                if (i > 0) {
+                    load(line[i], line[i - 1], lower_[p]);
+                    // D'_i = D_i - L_i W_{i-1}
+                    blas.GEMM(Teuchos::NO_TRANS, Teuchos::NO_TRANS, n, n, n, -1.0, lower_[p].data(),
+                              n, w_[p - 1].data(), n, 1.0, d.data(), n);
+                }
+                int info = 0;
+                lapack.GETRF(n, n, d.data(), n, piv_[p].data(), &info);
+                if (info != 0) {
+                    throw std::runtime_error("PTC line preconditioner: singular line block");
+                }
+                if (i + 1 < m) {
+                    load(line[i], line[i + 1], w_[p]);
+                    lapack.GETRS('N', n, n, d.data(), n, piv_[p].data(), w_[p].data(), n, &info);
+                }
+            }
+        }
+    }
+
+    [[nodiscard]] Teuchos::RCP<const TpetraMap> getDomainMap() const override { return map_; }
+    [[nodiscard]] Teuchos::RCP<const TpetraMap> getRangeMap() const override { return map_; }
+
+    void apply(const TpetraMultiVector& X, TpetraMultiVector& Y,
+               Teuchos::ETransp mode = Teuchos::NO_TRANS, TpetraScalar alpha = 1.0,
+               TpetraScalar beta = 0.0) const override {
+        if (mode != Teuchos::NO_TRANS) {
+            throw std::logic_error("LineJacobiOperator: transpose apply not supported");
+        }
+        DGFEM_SCOPED_TIMER("ptc_line_prec_apply");
+        Teuchos::LAPACK<int, double> lapack;
+        Teuchos::BLAS<int, double> blas;
+        const int n = n_;
+        auto xv = X.getLocalViewHost(Tpetra::Access::ReadOnly);
+        auto yv = Y.getLocalViewHost(Tpetra::Access::ReadWrite);
+        const size_t n_rows = xv.extent(0);
+        std::vector<double> z(n_rows);
+        for (size_t col = 0; col < X.getNumVectors(); ++col) {
+            for (size_t l = 0; l < lines_.size(); ++l) {
+                const auto& line = lines_[l];
+                const int m = static_cast<int>(line.size());
+                for (int i = 0; i < m; ++i) {
+                    const size_t p = static_cast<size_t>(offset_[l] + i);
+                    double* zi = z.data() + static_cast<size_t>(line[i]) * n;
+                    for (int r = 0; r < n; ++r) {
+                        zi[r] = xv(static_cast<size_t>(line[i]) * n + r, col);
+                    }
+                    if (i > 0) {
+                        const double* zprev = z.data() + static_cast<size_t>(line[i - 1]) * n;
+                        blas.GEMV(Teuchos::NO_TRANS, n, n, -1.0, lower_[p].data(), n, zprev, 1, 1.0,
+                                  zi, 1);
+                    }
+                    int info = 0;
+                    lapack.GETRS('N', n, 1, dp_[p].data(), n, piv_[p].data(), zi, n, &info);
+                }
+                for (int i = m - 2; i >= 0; --i) {
+                    const size_t p = static_cast<size_t>(offset_[l] + i);
+                    double* zi = z.data() + static_cast<size_t>(line[i]) * n;
+                    const double* znext = z.data() + static_cast<size_t>(line[i + 1]) * n;
+                    blas.GEMV(Teuchos::NO_TRANS, n, n, -1.0, w_[p].data(), n, znext, 1, 1.0, zi, 1);
+                }
+            }
+            for (size_t r = 0; r < n_rows; ++r) {
+                yv(r, col) = (beta == 0.0 ? 0.0 : beta * yv(r, col)) + alpha * z[r];
+            }
+        }
+    }
+
+private:
+    Teuchos::RCP<const TpetraMap> map_;
+    std::vector<std::vector<int>> lines_;
+    int n_;
+    std::vector<int> offset_;
+    std::vector<std::vector<double>> dp_;     ///< LU factors of D'_i (column-major)
+    std::vector<std::vector<double>> lower_;  ///< L_i = A(e_i, e_{i-1})
+    std::vector<std::vector<double>> w_;      ///< W_i = D'_i^{-1} A(e_i, e_{i+1})
+    std::vector<std::vector<int>> piv_;
+};
+
+/**
+ * Element-block ILU(0) of A = diag(shift) - J on the element adjacency pattern (Persson & Peraire
+ * 2008): dense n_local x n_local blocks, no fill outside the block pattern, natural element order.
+ * Factor stored in place: strictly lower blocks hold L_ik = A_ik U_kk^{-1}, the diagonal blocks
+ * hold U_kk^{-1} (explicit inverse), the strictly upper blocks hold U_ij.
+ */
+class BlockILU0 final : public TpetraOperator {
+public:
+    BlockILU0(const ElementBlockJacobian& pattern, Teuchos::RCP<const TpetraMap> map)
+        : map_(std::move(map)), n_(pattern.n_local()) {
+        const int n_elem = pattern.n_elements();
+        row_.resize(n_elem);
+        offsets_.resize(n_elem + 1, 0);
+        for (int e = 0; e < n_elem; ++e) {
+            offsets_[e + 1] = offsets_[e] + static_cast<int>(pattern.column_elements(e).size());
+        }
+        blocks_.assign(static_cast<size_t>(offsets_[n_elem]) * n_ * n_, 0.0);
+        updates_.resize(n_elem);
+        for (int i = 0; i < n_elem; ++i) {
+            const auto& cols = pattern.column_elements(i);
+            for (int s = 0; s < static_cast<int>(cols.size()); ++s) {
+                row_[i].push_back({cols[s], s});
+            }
+            std::sort(row_[i].begin(), row_[i].end(),
+                      [](const Entry& a, const Entry& b) { return a.col < b.col; });
+            for (const Entry& ik : row_[i]) {
+                if (ik.col >= i) {
+                    continue;
+                }
+                const int k = ik.col;
+                for (const Entry& ij : row_[i]) {
+                    if (ij.col <= k) {
+                        continue;
+                    }
+                    const int kj = pattern.slot(k, ij.col);
+                    if (kj >= 0) {
+                        updates_[i].push_back({ik.slot, ij.slot, kj});
+                    }
+                }
+            }
+        }
+        work_.resize(n_);
+        tmp_.resize(static_cast<size_t>(n_) * n_);
+    }
+
+    /** Copy A = diag(shift) - J and factor it. */
+    void compute(const ElementBlockJacobian& jacobian, const std::vector<double>& shift) {
+        DGFEM_SCOPED_TIMER("ptc_block_ilu_compute");
+        const int n_elem = static_cast<int>(row_.size());
+        const size_t bs = static_cast<size_t>(n_) * n_;
+        for (int e = 0; e < n_elem; ++e) {
+            for (int s = 0; s < offsets_[e + 1] - offsets_[e]; ++s) {
+                double* b = block(e, s);
+                for (int r = 0; r < n_; ++r) {
+                    for (int c = 0; c < n_; ++c) {
+                        b[static_cast<size_t>(r) * n_ + c] = -jacobian.at(e, s, r, c);
+                    }
+                }
+                if (s == 0) {
+                    for (int r = 0; r < n_; ++r) {
+                        b[static_cast<size_t>(r) * n_ + r] +=
+                            shift[static_cast<size_t>(e) * n_ + r];
+                    }
+                }
+            }
+        }
+        std::size_t u = 0;
+        for (int i = 0; i < n_elem; ++i) {
+            u = 0;
+            for (const Entry& ik : row_[i]) {
+                if (ik.col >= i) {
+                    continue;
+                }
+                // L_ik = A_ik inv(U_kk)
+                double* a_ik = block(i, ik.slot);
+                std::copy(a_ik, a_ik + bs, tmp_.begin());
+                gemm_set(tmp_.data(), block(ik.col, 0), a_ik);
+                // A_ij -= L_ik U_kj for j > k in both patterns (precomputed list, in k order).
+                while (u < updates_[i].size() && updates_[i][u].ik == ik.slot) {
+                    const Update& up = updates_[i][u];
+                    gemm_sub(a_ik, block(ik.col, up.kj), block(i, up.ij));
+                    ++u;
+                }
+            }
+            invert(block(i, 0));
+        }
+    }
+
+    void apply(const TpetraMultiVector& X, TpetraMultiVector& Y, Teuchos::ETransp mode,
+               TpetraScalar alpha, TpetraScalar beta) const override {
+        if (mode != Teuchos::NO_TRANS) {
+            throw std::logic_error("BlockILU0: transpose apply not supported");
+        }
+        DGFEM_SCOPED_TIMER("ptc_block_ilu_apply");
+        const int n_elem = static_cast<int>(row_.size());
+        auto x = X.getLocalViewHost(Tpetra::Access::ReadOnly);
+        auto y = Y.getLocalViewHost(Tpetra::Access::ReadWrite);
+        z_.resize(static_cast<size_t>(n_elem) * n_);
+        for (size_t col = 0; col < X.getNumVectors(); ++col) {
+            // Forward: z_i = x_i - sum_{k<i} L_ik z_k.
+            for (int i = 0; i < n_elem; ++i) {
+                double* zi = &z_[static_cast<size_t>(i) * n_];
+                for (int r = 0; r < n_; ++r) {
+                    zi[r] = x(static_cast<size_t>(i) * n_ + r, col);
+                }
+                for (const Entry& ik : row_[i]) {
+                    if (ik.col < i) {
+                        gemv_sub(block(i, ik.slot), &z_[static_cast<size_t>(ik.col) * n_], zi);
+                    }
+                }
+            }
+            // Backward: z_i = inv(U_ii) (z_i - sum_{j>i} U_ij z_j).
+            for (int i = n_elem - 1; i >= 0; --i) {
+                double* zi = &z_[static_cast<size_t>(i) * n_];
+                for (const Entry& ij : row_[i]) {
+                    if (ij.col > i) {
+                        gemv_sub(block(i, ij.slot), &z_[static_cast<size_t>(ij.col) * n_], zi);
+                    }
+                }
+                const double* d = block(i, 0);
+                for (int r = 0; r < n_; ++r) {
+                    double acc = 0.0;
+                    for (int c = 0; c < n_; ++c) {
+                        acc += d[static_cast<size_t>(r) * n_ + c] * zi[c];
+                    }
+                    work_[r] = acc;
+                }
+                std::copy(work_.begin(), work_.end(), zi);
+            }
+            for (size_t g = 0; g < z_.size(); ++g) {
+                y(g, col) = beta == 0.0 ? alpha * z_[g] : alpha * z_[g] + beta * y(g, col);
+            }
+        }
+    }
+
+    [[nodiscard]] Teuchos::RCP<const TpetraMap> getDomainMap() const override { return map_; }
+    [[nodiscard]] Teuchos::RCP<const TpetraMap> getRangeMap() const override { return map_; }
+
+private:
+    struct Entry {
+        int col;
+        int slot;
+    };
+    struct Update {
+        int ik;
+        int ij;
+        int kj;
+    };
+
+    double* block(int e, int s) { return &blocks_[static_cast<size_t>(offsets_[e] + s) * n_ * n_]; }
+    [[nodiscard]] const double* block(int e, int s) const {
+        return &blocks_[static_cast<size_t>(offsets_[e] + s) * n_ * n_];
+    }
+    /** C = A B (row-major n x n). */
+    void gemm_set(const double* a, const double* b, double* c) const {
+        std::fill(c, c + static_cast<size_t>(n_) * n_, 0.0);
+        gemm_acc(a, b, c, 1.0);
+    }
+    /** C -= A B. */
+    void gemm_sub(const double* a, const double* b, double* c) const { gemm_acc(a, b, c, -1.0); }
+    void gemm_acc(const double* a, const double* b, double* c, double sign) const {
+        const int n = n_;
+        for (int r = 0; r < n; ++r) {
+            double* cr = c + static_cast<size_t>(r) * n;
+            for (int k = 0; k < n; ++k) {
+                const double ark = sign * a[static_cast<size_t>(r) * n + k];
+                const double* bk = b + static_cast<size_t>(k) * n;
+                for (int j = 0; j < n; ++j) {
+                    cr[j] += ark * bk[j];
+                }
+            }
+        }
+    }
+    /** y -= A x. */
+    void gemv_sub(const double* a, const double* x, double* y) const {
+        for (int r = 0; r < n_; ++r) {
+            double acc = 0.0;
+            const double* ar = a + static_cast<size_t>(r) * n_;
+            for (int c = 0; c < n_; ++c) {
+                acc += ar[c] * x[c];
+            }
+            y[r] -= acc;
+        }
+    }
+    /** In-place Gauss-Jordan inverse with partial pivoting. */
+    void invert(double* a) {
+        const int n = n_;
+        std::vector<int>& piv = piv_;
+        piv.resize(n);
+        for (int c = 0; c < n; ++c) {
+            int p = c;
+            double best = std::abs(a[static_cast<size_t>(c) * n + c]);
+            for (int r = c + 1; r < n; ++r) {
+                const double v = std::abs(a[static_cast<size_t>(r) * n + c]);
+                if (v > best) {
+                    best = v;
+                    p = r;
+                }
+            }
+            if (!(best > 0.0)) {
+                throw std::runtime_error("BlockILU0: singular diagonal block");
+            }
+            piv[c] = p;
+            if (p != c) {
+                std::swap_ranges(a + static_cast<size_t>(c) * n, a + static_cast<size_t>(c + 1) * n,
+                                 a + static_cast<size_t>(p) * n);
+            }
+            double* ac = a + static_cast<size_t>(c) * n;
+            const double inv = 1.0 / ac[c];
+            ac[c] = 1.0;
+            for (int j = 0; j < n; ++j) {
+                ac[j] *= inv;
+            }
+            for (int r = 0; r < n; ++r) {
+                if (r == c) {
+                    continue;
+                }
+                double* ar = a + static_cast<size_t>(r) * n;
+                const double f = ar[c];
+                if (f == 0.0) {
+                    continue;
+                }
+                ar[c] = 0.0;
+                for (int j = 0; j < n; ++j) {
+                    ar[j] -= f * ac[j];
+                }
+            }
+        }
+        for (int c = n - 1; c >= 0; --c) {
+            if (piv[c] != c) {
+                for (int r = 0; r < n; ++r) {
+                    std::swap(a[static_cast<size_t>(r) * n + c],
+                              a[static_cast<size_t>(r) * n + piv[c]]);
+                }
+            }
+        }
+    }
+
+    Teuchos::RCP<const TpetraMap> map_;
+    int n_;
+    std::vector<std::vector<Entry>> row_;
+    std::vector<int> offsets_;
+    std::vector<std::vector<Update>> updates_;
+    std::vector<double> blocks_;
+    std::vector<double> tmp_;
+    std::vector<int> piv_;
+    mutable std::vector<double> work_;
+    mutable std::vector<double> z_;
+};
 
 /**
  * Persistent linear solver for (diag(shift) - J) x = b on a fixed ElementBlockJacobian pattern:
@@ -43,7 +585,7 @@ class ShiftedJacobianLinearSolver {
 public:
     ShiftedJacobianLinearSolver(const ElementBlockJacobian& pattern,
                                 const PseudoTransientConfig& config)
-        : config_(config) {
+        : config_(config), kind_(preconditioner_kind(config)) {
         matrix_ = pattern.make_crs_pattern();
         map_ = matrix_->getRowMap();
         rhs_ = Teuchos::rcp(new TpetraMultiVector(map_, 1));
@@ -52,12 +594,14 @@ public:
 
     /** New values A = diag(shift) - J, then numeric factorisation (symbolic reused). */
     void refactor(const ElementBlockJacobian& jacobian, const std::vector<double>& shift) {
-        {
+        // The CRS matrix is needed by KLU2 / RILUK and as the GMRES operator; JFNK with a
+        // block-ILU or line preconditioner works on the ElementBlockJacobian blocks only.
+        if (config_.linear_solver != PTCLinearSolver::JFNK || kind_ == PrecKind::KLU) {
             DGFEM_SCOPED_TIMER("ptc_fill_matrix");
             jacobian.fill_shifted_negative(*matrix_, shift);
         }
         DGFEM_SCOPED_TIMER("ptc_factorization");
-        if (config_.linear_solver == PTCLinearSolver::KLU2) {
+        if (kind_ == PrecKind::KLU) {
             if (klu_.is_null()) {
                 klu_ = Amesos2::create<TpetraCrsMatrix, TpetraMultiVector>("klu2", matrix_, sol_,
                                                                            rhs_);
@@ -65,6 +609,37 @@ public:
                 ++symbolic_;
             }
             klu_->numericFactorization();
+        } else if (kind_ == PrecKind::BLOCK_ILU) {
+            if (block_ilu_.is_null()) {
+                block_ilu_ = Teuchos::rcp(new BlockILU0(jacobian, map_));
+                ++symbolic_;
+            }
+            block_ilu_->compute(jacobian, shift);
+        } else if (kind_ == PrecKind::LINE) {
+            if (line_.is_null()) {
+                auto lines = build_lines(jacobian, config_.line_coupling_ratio);
+                size_t longest = 0;
+                size_t in_lines = 0;
+                size_t multi = 0;
+                for (const auto& line : lines) {
+                    longest = std::max(longest, line.size());
+                    if (line.size() > 1) {
+                        ++multi;
+                        in_lines += line.size();
+                    }
+                }
+                if (config_.verbose || std::getenv("DGFEM_PTC_VERBOSE") != nullptr) {
+                    std::cout << "PTC line preconditioner: " << lines.size() << " lines (" << multi
+                              << " with >1 element, mean length "
+                              << (multi > 0 ? static_cast<double>(in_lines) / multi : 0.0)
+                              << ", longest " << longest << ", " << in_lines << "/"
+                              << jacobian.n_elements() << " elements on lines)\n";
+                }
+                line_ = Teuchos::rcp(
+                    new LineJacobiOperator(map_, std::move(lines), jacobian.n_local()));
+                ++symbolic_;
+            }
+            line_->compute(jacobian, shift);
         } else {
             if (ilu_.is_null()) {
                 ilu_ = Teuchos::rcp(new Ifpack2::RILUK<TpetraRowMatrix>(
@@ -92,7 +667,7 @@ public:
         }
         sol_->putScalar(0.0);
         int iterations = 0;
-        if (config_.linear_solver == PTCLinearSolver::KLU2) {
+        if (kind_ == PrecKind::KLU) {
             klu_->solve();
         } else {
             using LinearProblem =
@@ -101,7 +676,13 @@ public:
                 Belos::PseudoBlockGmresSolMgr<TpetraScalar, TpetraMultiVector, TpetraOperator>;
             auto problem = Teuchos::rcp(new LinearProblem(
                 Teuchos::rcp_implicit_cast<const TpetraOperator>(matrix_), sol_, rhs_));
-            problem->setRightPrec(ilu_);
+            if (kind_ == PrecKind::BLOCK_ILU) {
+                problem->setRightPrec(block_ilu_);
+            } else if (kind_ == PrecKind::LINE) {
+                problem->setRightPrec(line_);
+            } else {
+                problem->setRightPrec(ilu_);
+            }
             if (!problem->setProblem()) {
                 throw std::runtime_error("PTC: Belos setProblem failed");
             }
@@ -129,17 +710,132 @@ public:
         return iterations;
     }
 
+    /**
+     * JFNK: x ~ A^{-1} b by GMRES on the matrix-free operator `matvec` (y = A v), right-
+     * preconditioned by the last factorisation (lagged): KLU2, element-block ILU(0) or line
+     * block Jacobi (config.jfnk_preconditioner). Returns the iteration count.
+     */
+    int solve_jfnk(const std::vector<double>& b, std::vector<double>& x,
+                   const FlatFunctionOperator::Function& matvec) {
+        DGFEM_SCOPED_TIMER("ptc_jfnk_solve");
+        const size_t n = b.size();
+        {
+            auto view = rhs_->getLocalViewHost(Tpetra::Access::OverwriteAll);
+            for (size_t i = 0; i < n; ++i) {
+                view(i, 0) = b[i];
+            }
+        }
+        sol_->putScalar(0.0);
+        Teuchos::RCP<const TpetraOperator> prec;
+        if (kind_ == PrecKind::BLOCK_ILU) {
+            prec = Teuchos::rcp_implicit_cast<const TpetraOperator>(block_ilu_);
+        } else if (kind_ == PrecKind::LINE) {
+            prec = Teuchos::rcp_implicit_cast<const TpetraOperator>(line_);
+        } else {
+            prec = Teuchos::rcp_implicit_cast<const TpetraOperator>(make_klu_preconditioner());
+        }
+        auto op = Teuchos::rcp(new FlatFunctionOperator(map_, matvec));
+        using LinearProblem = Belos::LinearProblem<TpetraScalar, TpetraMultiVector, TpetraOperator>;
+        using SolverManager =
+            Belos::PseudoBlockGmresSolMgr<TpetraScalar, TpetraMultiVector, TpetraOperator>;
+        auto problem = Teuchos::rcp(
+            new LinearProblem(Teuchos::rcp_implicit_cast<const TpetraOperator>(op), sol_, rhs_));
+        problem->setRightPrec(prec);
+        if (!problem->setProblem()) {
+            throw std::runtime_error("PTC: Belos setProblem failed");
+        }
+        auto params = Teuchos::rcp(new Teuchos::ParameterList());
+        params->set("Maximum Iterations", config_.jfnk_max_iters);
+        params->set("Num Blocks", config_.jfnk_max_iters);
+        params->set("Convergence Tolerance", config_.jfnk_tol);
+        SolverManager manager(problem, params);
+        const Belos::ReturnType status = manager.solve();
+        const int iterations = manager.getNumIters();
+        last_achieved_ = manager.achievedTol();
+        if (status != Belos::Converged && !(manager.achievedTol() < 0.5)) {
+            throw std::runtime_error("PTC: JFNK GMRES did not converge (achieved " +
+                                     std::to_string(manager.achievedTol()) + ")");
+        }
+        x.resize(n);
+        auto view = sol_->getLocalViewHost(Tpetra::Access::ReadOnly);
+        for (size_t i = 0; i < n; ++i) {
+            x[i] = view(i, 0);
+            if (!std::isfinite(x[i])) {
+                throw std::runtime_error("PTC: non-finite linear solution");
+            }
+        }
+        return iterations;
+    }
+
+    [[nodiscard]] double last_achieved_tol() const noexcept { return last_achieved_; }
     [[nodiscard]] int numeric_factorizations() const noexcept { return numeric_; }
     [[nodiscard]] int symbolic_factorizations() const noexcept { return symbolic_; }
 
 private:
+    /** Which factorisation backs refactor(): the direct solve or a GMRES / JFNK preconditioner. */
+    enum class PrecKind { KLU, RILUK, BLOCK_ILU, LINE };
+
+    static PrecKind preconditioner_kind(const PseudoTransientConfig& config) {
+        switch (config.linear_solver) {
+        case PTCLinearSolver::KLU2:
+            return PrecKind::KLU;
+        case PTCLinearSolver::GMRES_ILU:
+            return PrecKind::RILUK;
+        case PTCLinearSolver::GMRES_BLOCK_ILU:
+            return PrecKind::BLOCK_ILU;
+        case PTCLinearSolver::GMRES_LINE:
+            return PrecKind::LINE;
+        case PTCLinearSolver::JFNK:
+            switch (config.jfnk_preconditioner) {
+            case PTCJfnkPreconditioner::KLU2:
+                return PrecKind::KLU;
+            case PTCJfnkPreconditioner::BLOCK_ILU:
+                return PrecKind::BLOCK_ILU;
+            case PTCJfnkPreconditioner::LINE:
+                return PrecKind::LINE;
+            }
+            break;
+        }
+        throw std::invalid_argument("PTC: unknown linear solver / JFNK preconditioner");
+    }
+
+    /** Lagged KLU2 back-solve wrapped as a Tpetra operator (JFNK, jfnk_preconditioner = KLU2). */
+    Teuchos::RCP<FlatFunctionOperator> make_klu_preconditioner() {
+        if (prec_rhs_.is_null()) {
+            prec_rhs_ = Teuchos::rcp(new TpetraMultiVector(map_, 1));
+            prec_sol_ = Teuchos::rcp(new TpetraMultiVector(map_, 1));
+        }
+        return Teuchos::rcp(new FlatFunctionOperator(
+            map_, [this](const std::vector<double>& in, std::vector<double>& out) {
+                DGFEM_SCOPED_TIMER("ptc_jfnk_precond");
+                {
+                    auto view = prec_rhs_->getLocalViewHost(Tpetra::Access::OverwriteAll);
+                    for (size_t i = 0; i < in.size(); ++i) {
+                        view(i, 0) = in[i];
+                    }
+                }
+                klu_->solve(prec_sol_.get(), prec_rhs_.get());
+                auto view = prec_sol_->getLocalViewHost(Tpetra::Access::ReadOnly);
+                out.resize(in.size());
+                for (size_t i = 0; i < in.size(); ++i) {
+                    out[i] = view(i, 0);
+                }
+            }));
+    }
+
     PseudoTransientConfig config_;
+    PrecKind kind_;
     Teuchos::RCP<TpetraCrsMatrix> matrix_;
     Teuchos::RCP<const TpetraMap> map_;
     Teuchos::RCP<TpetraMultiVector> rhs_;
     Teuchos::RCP<TpetraMultiVector> sol_;
     Teuchos::RCP<Amesos2::Solver<TpetraCrsMatrix, TpetraMultiVector>> klu_;
     Teuchos::RCP<Ifpack2::RILUK<TpetraRowMatrix>> ilu_;
+    Teuchos::RCP<BlockILU0> block_ilu_;
+    Teuchos::RCP<LineJacobiOperator> line_;
+    Teuchos::RCP<TpetraMultiVector> prec_rhs_;
+    Teuchos::RCP<TpetraMultiVector> prec_sol_;
+    double last_achieved_ = 0.0;
     int numeric_ = 0;
     int symbolic_ = 0;
 };
@@ -156,7 +852,8 @@ PseudoTransientNewtonSolver::PseudoTransientNewtonSolver(PseudoTransientConfig c
         !(config_.cfl_max >= config_.cfl_min) || !(config_.cfl_growth_max >= 1.0) ||
         !(config_.cfl_cut_on_reject > 0.0 && config_.cfl_cut_on_reject < 1.0) ||
         config_.newton_iters_per_step < 1 || config_.jacobian_max_age < 1 ||
-        config_.max_steps < 0) {
+        config_.jfnk_precond_age < 1 || config_.jfnk_max_iters < 1 ||
+        !(config_.jfnk_tol > 0.0 && config_.jfnk_tol < 1.0) || config_.max_steps < 0) {
         throw std::invalid_argument("PseudoTransientConfig: invalid parameters");
     }
     if (!(config_.cfl_min_growth >= 1.0 && config_.cfl_min_growth <= config_.cfl_growth_max)) {
@@ -165,6 +862,19 @@ PseudoTransientNewtonSolver::PseudoTransientNewtonSolver(PseudoTransientConfig c
     }
     if (config_.local_trust_attempts < 0) {
         throw std::invalid_argument("PseudoTransientConfig: local_trust_attempts must be >= 0");
+    }
+    if (!(config_.slow_growth_tolerance >= 0.0) ||
+        (config_.slow_growth_tolerance > 0.0 &&
+         (!(config_.slow_growth_factor >= 1.0) ||
+          !(config_.slow_growth_factor <= config_.cfl_growth_max)))) {
+        throw std::invalid_argument(
+            "PseudoTransientConfig: slow_growth_tolerance >= 0 and slow_growth_factor in [1, "
+            "cfl_growth_max] required");
+    }
+    if (!(config_.max_cumulative_growth >= 0.0) || !std::isfinite(config_.max_cumulative_growth) ||
+        (config_.max_cumulative_growth > 0.0 && config_.max_cumulative_growth < 1.0)) {
+        throw std::invalid_argument(
+            "PseudoTransientConfig: max_cumulative_growth must be 0 (off) or >= 1");
     }
     if (!(config_.max_residual_growth >= 1.0) || !std::isfinite(config_.max_residual_growth)) {
         throw std::invalid_argument(
@@ -277,6 +987,39 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
     }
     std::vector<double> shift(n_dofs, 0.0);
     std::vector<double> delta;
+    const bool jfnk = config_.linear_solver == PTCLinearSolver::JFNK;
+    bool need_factor = true;  // JFNK: the lagged preconditioner must be refactored
+    // JFNK matrix-free operator y = diag(shift) v - [L(u + eps v) - L(u)] / eps at the current
+    // (u, F = L(u)); eps = sqrt(eps_mach) (1 + ||u||) / ||v||, shrunk until u + eps v is an
+    // admissible FD probe (fd_feasibility).
+    std::vector<double> jfnk_probe(n_dofs);
+    const FlatFunctionOperator::Function jfnk_matvec = [&](const std::vector<double>& v,
+                                                           std::vector<double>& y) {
+        y.assign(v.size(), 0.0);
+        const double v_norm = l2_norm(v);
+        if (!(v_norm > 0.0)) {
+            return;
+        }
+        double eps =
+            std::sqrt(std::numeric_limits<double>::epsilon()) * (1.0 + l2_norm(u)) / v_norm;
+        if (feasibility) {
+            for (int j = 0; j < n_dofs; ++j) {
+                jfnk_probe[j] = eps * v[j];
+            }
+            const StateVector probe_view = unflatten(jfnk_probe, n_elem, n_basis, n_vars);
+            const double a = std::clamp(feasibility(u_state, probe_view), 0.0, 1.0);
+            if (a < 1.0) {
+                eps *= std::max(0.5 * a, 1.0e-3);
+            }
+        }
+        for (int j = 0; j < n_dofs; ++j) {
+            jfnk_probe[j] = u[j] + eps * v[j];
+        }
+        const std::vector<double> F_pert = eval_rhs(jfnk_probe);
+        for (int j = 0; j < n_dofs; ++j) {
+            y[j] = shift[j] * v[j] - (F_pert[j] - F[j]) / eps;
+        }
+    };
 
     auto refresh_jacobian = [&]() {
         DGFEM_SCOPED_TIMER("ptc_jacobian");
@@ -290,6 +1033,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
             linear = std::make_unique<ShiftedJacobianLinearSolver>(jacobian, config_);
         }
         jacobian_valid = true;
+        need_factor = true;
         jacobian_age = 0;
         force_refresh = false;
         ++result.jacobian_refreshes;
@@ -301,6 +1045,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         result.stop_reason = "converged";
     }
 
+    double best_rhat = rec->scaled_l2;
     for (int step = 1; step <= config_.max_steps && !result.converged; ++step) {
         if (config_.time_limit_seconds > 0.0 && elapsed() > config_.time_limit_seconds) {
             result.status = PTCStatus::TIME_LIMIT;
@@ -312,7 +1057,8 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
             throw std::runtime_error("PTC: stability_rates size mismatch");
         }
         bool refreshed_this_step = false;
-        if (!jacobian_valid || force_refresh || jacobian_age >= config_.jacobian_max_age) {
+        const int max_age = jfnk ? config_.jfnk_precond_age : config_.jacobian_max_age;
+        if (!jacobian_valid || force_refresh || jacobian_age >= max_age) {
             refresh_jacobian();
             refreshed_this_step = true;
         }
@@ -355,8 +1101,16 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                             shift[static_cast<size_t>(e) * n_local + k] = s;
                         }
                     }
-                    linear->refactor(jacobian, shift);
-                    linear_iters += linear->solve(F, delta);
+                    if (!jfnk) {
+                        linear->refactor(jacobian, shift);
+                        linear_iters += linear->solve(F, delta);
+                    } else {
+                        if (need_factor) {
+                            linear->refactor(jacobian, shift);
+                            need_factor = false;
+                        }
+                        linear_iters += linear->solve_jfnk(F, delta, jfnk_matvec);
+                    }
                     if (!problem.element_max_step || attempt >= config_.local_trust_attempts) {
                         break;
                     }
@@ -396,7 +1150,8 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                         if (l2_norm(G) <= config_.inner_newton_tol_rel * l2_norm(F)) {
                             break;
                         }
-                        linear_iters += linear->solve(minus_G, delta);
+                        linear_iters += jfnk ? linear->solve_jfnk(minus_G, delta, jfnk_matvec)
+                                             : linear->solve(minus_G, delta);
                     }
                     const StateVector base_view = unflatten(u_k, n_elem, n_basis, n_vars);
                     const StateVector delta_view = unflatten(delta, n_elem, n_basis, n_vars);
@@ -424,10 +1179,14 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                 why = error.what();
             }
             if (!failed) {
-                if (monitor.scaled_l2(norms(F_new, n_vars)) >
-                    config_.max_residual_growth * rhat_old) {
+                const double rhat_trial = monitor.scaled_l2(norms(F_new, n_vars));
+                if (rhat_trial > config_.max_residual_growth * rhat_old) {
                     failed = true;
                     why = "residual growth";
+                } else if (config_.max_cumulative_growth > 0.0 &&
+                           rhat_trial > config_.max_cumulative_growth * best_rhat) {
+                    failed = true;
+                    why = "cumulative residual growth";
                 }
             }
             if (failed) {
@@ -438,6 +1197,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                               << std::endl;
                 }
                 cfl = std::max(cfl * config_.cfl_cut_on_reject, config_.cfl_min);
+                need_factor = true;  // JFNK: refactor the preconditioner at the new shift
                 if (jacobian_age > 0) {
                     refresh_jacobian();
                     refreshed_this_step = true;
@@ -456,25 +1216,22 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         F = std::move(F_new);
         u_state = unflatten(u, n_elem, n_basis, n_vars);
         rec = &monitor.record(step, norms(F, n_vars));
+        best_rhat = std::min(best_rhat, rec->scaled_l2);
         const bool stale = !refreshed_this_step;
         ++jacobian_age;
         ++result.steps;
 
         const double rhat_new = rec->scaled_l2;
         const double ratio = rhat_new / rhat_old;
-        if (stale && ratio > config_.jacobian_refresh_ratio) {
+        if (!jfnk && stale && ratio > config_.jacobian_refresh_ratio) {
             force_refresh = true;
         }
-        double growth = std::pow(1.0 / std::max(ratio, 1.0e-300), config_.ser_exponent);
-        growth = std::clamp(growth, 1.0 / config_.cfl_growth_max, config_.cfl_growth_max);
-        if (alpha >= 1.0 && ratio <= 1.0 && local_limited == 0) {
-            // Clean step that did not raise the residual: grow at least geometrically, so a
-            // slowly decaying residual (SER ratio ~ 1) does not freeze the CFL near CFL0.
-            growth = std::max(growth, config_.cfl_min_growth);
+        // JFNK: the Newton direction does not depend on the lagged preconditioner, only the
+        // GMRES iteration count does -- refresh when it degrades.
+        if (jfnk && linear_iters > config_.jfnk_refresh_iters) {
+            force_refresh = true;
         }
-        if (alpha < 1.0) {
-            growth = std::min(growth, std::max(alpha, 1.0 / config_.cfl_growth_max));
-        }
+        const double growth = pseudo_transient_cfl_growth(config_, ratio, alpha, local_limited);
         cfl = std::clamp(cfl_used * growth, config_.cfl_min, config_.cfl_max);
         for (double& t : trust) {
             t = std::min(1.0, 2.0 * t);
@@ -501,7 +1258,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                       << " cfl=" << cfl_used << " rel=" << rec->max_relative << " rms=" << rhat_new
                       << " alpha=" << alpha << " rej=" << rejections << " loc=" << local_limited
                       << " jac=" << refreshed_this_step << " evals=" << result.residual_evaluations
-                      << " t=" << row.wall_seconds << std::endl;
+                      << " lin=" << linear_iters << " t=" << row.wall_seconds << std::endl;
         }
         if (problem.on_accepted_step) {
             problem.on_accepted_step(step, u_state);
@@ -604,6 +1361,26 @@ std::vector<DView2> mass_matrices_from_inverse(const std::vector<DView2>& invers
         mass.push_back(invert_dense(block));
     }
     return mass;
+}
+
+double pseudo_transient_cfl_growth(const PseudoTransientConfig& config, double ratio, double alpha,
+                                   int local_limited) {
+    double growth = std::pow(1.0 / std::max(ratio, 1.0e-300), config.ser_exponent);
+    growth = std::clamp(growth, 1.0 / config.cfl_growth_max, config.cfl_growth_max);
+    const bool clean = alpha >= 1.0 && local_limited == 0;
+    if (clean && ratio <= 1.0) {
+        // Clean step that did not raise the residual: grow at least geometrically, so a
+        // slowly decaying residual (SER ratio ~ 1) does not freeze the CFL near CFL0.
+        growth = std::max(growth, config.cfl_min_growth);
+    } else if (clean && config.slow_growth_tolerance > 0.0 &&
+               ratio <= 1.0 + config.slow_growth_tolerance) {
+        // W18: a clean step with only a slow residual rise (physical transient) keeps growing.
+        growth = std::max(growth, config.slow_growth_factor);
+    }
+    if (alpha < 1.0) {
+        growth = std::min(growth, std::max(alpha, 1.0 / config.cfl_growth_max));
+    }
+    return growth;
 }
 
 std::vector<double> conserved_equation_scales(const std::vector<DView2>& state,

@@ -26,6 +26,14 @@ namespace dgfem {
  * assembler and its reconstruction hooks, whereas the coupled U6 path has its own residual and
  * ordinary (unweighted) six-component mass handling.
  */
+/**
+ * Residual-scale floor for the rho k equation used by the PTC norms (W17): returns `scales`
+ * with scales[DENSITY_K] = max(scales[DENSITY_K], fraction ||rho u||^2/||rho||), where the
+ * momentum and density entries of `scales` are the shared momentum norm and ||rho||.
+ */
+[[nodiscard]] std::vector<double> floor_turbulent_kinetic_energy_scale(std::vector<double> scales,
+                                                                       double fraction = 1.0e-3);
+
 class SSTCoupledSolver {
 public:
     using State = std::vector<DView2>;

@@ -82,3 +82,5 @@ dgfem_add_example(sst_mms_study verification/sst_mms_study.cpp)
 dgfem_add_example(sst_decaying_turbulence turbulence/sst_decaying_turbulence.cpp)
 # W6: body-forced periodic compressible SST channel, initialized from the 1D reference.
 dgfem_add_example(sst_channel turbulence/sst_channel.cpp)
+# W8: TMR zero-pressure-gradient turbulent flat plate (M=0.2, Re=5e6), SST-Vm, steady PTC.
+dgfem_add_example(sst_flat_plate turbulence/sst_flat_plate.cpp)

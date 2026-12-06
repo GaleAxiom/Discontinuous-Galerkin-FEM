@@ -98,7 +98,8 @@ TEST(PseudoTransientNewtonTest, ReusesTheSymbolicFactorizationAcrossJacobianRefr
     const int n_elem = 8;
     const auto problem = linear_problem(n_elem, 1.0, 0.5);
     const State u0 = make_state(n_elem, 3, [](int e, int v) { return std::sin(e + 2.0 * v); });
-    for (PTCLinearSolver method : {PTCLinearSolver::KLU2, PTCLinearSolver::GMRES_ILU}) {
+    for (PTCLinearSolver method :
+         {PTCLinearSolver::KLU2, PTCLinearSolver::GMRES_ILU, PTCLinearSolver::GMRES_BLOCK_ILU}) {
         PseudoTransientConfig config;
         config.linear_solver = method;
         config.jacobian_max_age = 2;
@@ -112,9 +113,67 @@ TEST(PseudoTransientNewtonTest, ReusesTheSymbolicFactorizationAcrossJacobianRefr
         // Jacobian age 2: refreshes on steps 1, 3, 5, ... (the problem is linear, so a stale J
         // is exact and never triggers the ratio-based refresh).
         EXPECT_EQ(r.jacobian_refreshes, (r.steps + 1) / 2);
-        if (method == PTCLinearSolver::GMRES_ILU) {
+        if (method != PTCLinearSolver::KLU2) {
             EXPECT_GT(r.linear_iterations, 0);
         }
+        for (int e = 0; e < n_elem; ++e) {
+            for (int v = 0; v < 3; ++v) {
+                EXPECT_NEAR(r.state[e](0, v), 1.0, 1.0e-9);
+            }
+        }
+    }
+}
+
+TEST(PseudoTransientNewtonTest, JfnkWithLaggedKluPreconditionerConverges) {
+    // W26: matrix-free GMRES, preconditioner (coloured-FD J + KLU2) lagged 3 steps. The problem
+    // is linear, so the lagged preconditioner is exact up to its frozen shift and GMRES needs
+    // few iterations; inexact Newton (tol 1e-2) still drops the residual 11 orders.
+    const int n_elem = 8;
+    const auto problem = linear_problem(n_elem, 1.0, 0.5);
+    const State u0 = make_state(n_elem, 3, [](int e, int v) { return std::sin(e + 2.0 * v); });
+    PseudoTransientConfig config;
+    config.linear_solver = PTCLinearSolver::JFNK;
+    config.jfnk_precond_age = 3;
+    config.jfnk_refresh_iters = 1000;
+    config.max_steps = 100;
+    config.criterion.relative_tol = 1.0e-11;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(r.converged) << r.stop_reason;
+    EXPECT_GE(r.orders_dropped, 11.0);
+    EXPECT_GT(r.linear_iterations, 0);
+    EXPECT_EQ(r.symbolic_factorizations, 1);
+    // Lagged: one numeric factorisation per preconditioner refresh, not per step.
+    EXPECT_EQ(r.numeric_factorizations, r.jacobian_refreshes);
+    EXPECT_EQ(r.jacobian_refreshes, (r.steps + 2) / 3);
+    for (int e = 0; e < n_elem; ++e) {
+        for (int v = 0; v < 3; ++v) {
+            EXPECT_NEAR(r.state[e](0, v), 1.0, 1.0e-9);
+        }
+    }
+}
+
+TEST(PseudoTransientNewtonTest, JfnkWithLaggedBlockIluOrLinePreconditionerConverges) {
+    // W28: same lagged coloured-FD preconditioner as the KLU2 JFNK test, factorised as
+    // element-block ILU(0) or line block Jacobi instead of KLU2 (no KLU2 symbolic phase).
+    const int n_elem = 8;
+    const auto problem = linear_problem(n_elem, 1.0, 0.5);
+    const State u0 = make_state(n_elem, 3, [](int e, int v) { return std::sin(e + 2.0 * v); });
+    for (PTCJfnkPreconditioner prec :
+         {PTCJfnkPreconditioner::BLOCK_ILU, PTCJfnkPreconditioner::LINE}) {
+        PseudoTransientConfig config;
+        config.linear_solver = PTCLinearSolver::JFNK;
+        config.jfnk_preconditioner = prec;
+        config.jfnk_precond_age = 3;
+        config.jfnk_refresh_iters = 1000;
+        config.max_steps = 100;
+        config.criterion.relative_tol = 1.0e-11;
+        const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+        ASSERT_TRUE(r.converged) << r.stop_reason;
+        EXPECT_GE(r.orders_dropped, 11.0);
+        EXPECT_GT(r.linear_iterations, 0);
+        EXPECT_EQ(r.symbolic_factorizations, 1);
+        EXPECT_EQ(r.numeric_factorizations, r.jacobian_refreshes);
+        EXPECT_EQ(r.jacobian_refreshes, (r.steps + 2) / 3);
         for (int e = 0; e < n_elem; ++e) {
             for (int v = 0; v < 3; ++v) {
                 EXPECT_NEAR(r.state[e](0, v), 1.0, 1.0e-9);
@@ -587,4 +646,28 @@ TEST(PseudoTransientNewtonTest, ContinuationDataRepeatsTheUninterruptedSolveBitF
     const PseudoTransientResult restarted =
         PseudoTransientNewtonSolver(cold).solve(problem, first.state);
     EXPECT_NE(restarted.history[1].cfl, full.history[n + 1].cfl);
+}
+
+// W18: slow-growth tolerance keeps the CFL growing through a slowly rising residual on clean
+// steps only; off by default (plain SER cut).
+TEST(PseudoTransientCflGrowthTest, SlowResidualRiseGrowsTheCflOnlyWhenEnabledAndClean) {
+    PseudoTransientConfig config;
+    EXPECT_NEAR(pseudo_transient_cfl_growth(config, 1.02, 1.0, 0), 1.0 / 1.02, 1e-14);
+    EXPECT_DOUBLE_EQ(pseudo_transient_cfl_growth(config, 0.5, 1.0, 0), 2.0);
+    config.slow_growth_tolerance = 0.05;
+    EXPECT_DOUBLE_EQ(pseudo_transient_cfl_growth(config, 1.02, 1.0, 0), 1.2);
+    EXPECT_NEAR(pseudo_transient_cfl_growth(config, 1.10, 1.0, 0), 1.0 / 1.10, 1e-14);
+    EXPECT_NEAR(pseudo_transient_cfl_growth(config, 1.02, 1.0, 3), 1.0 / 1.02, 1e-14);
+    EXPECT_LE(pseudo_transient_cfl_growth(config, 1.02, 0.5, 0), 0.5);
+}
+
+// W23: cumulative residual-growth guard is on by default (x1e3 of the best accepted residual)
+// and validated (0 = off, otherwise >= 1).
+TEST(PseudoTransientCflGrowthTest, CumulativeGrowthGuardDefaultsAndValidation) {
+    PseudoTransientConfig config;
+    EXPECT_DOUBLE_EQ(config.max_cumulative_growth, 1.0e3);
+    config.max_cumulative_growth = 0.5;
+    EXPECT_THROW((void)PseudoTransientNewtonSolver(config), std::invalid_argument);
+    config.max_cumulative_growth = 0.0;
+    EXPECT_NO_THROW((void)PseudoTransientNewtonSolver(config));
 }

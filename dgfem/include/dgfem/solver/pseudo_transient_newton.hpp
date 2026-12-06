@@ -79,8 +79,28 @@
 namespace dgfem {
 
 enum class PTCLinearSolver {
-    KLU2,       ///< Amesos2 KLU2 direct solve (required path)
-    GMRES_ILU,  ///< Belos GMRES, right-preconditioned by Ifpack2 RILUK (ILU(k))
+    KLU2,             ///< Amesos2 KLU2 direct solve (required path)
+    GMRES_ILU,        ///< Belos GMRES, right-preconditioned by Ifpack2 RILUK (ILU(k))
+    GMRES_BLOCK_ILU,  ///< Belos GMRES, right-preconditioned by element-block ILU(0) (dense blocks)
+    /// Belos GMRES, right-preconditioned by line-implicit block Jacobi: lines of strongly
+    /// coupled elements (Mavriplis-style, built from the Jacobian block norms) solved exactly
+    /// with a block Thomas algorithm, couplings between lines ignored.
+    GMRES_LINE,
+    /// W26: Jacobian-free Newton-Krylov. Belos GMRES on the matrix-free operator
+    /// (diag(1/dt) - J) v ~ v/dt - [L(u + eps v) - L(u)]/eps (one residual evaluation per
+    /// Krylov iteration, eps = sqrt(eps_mach) (1 + ||u||) / ||v||, shrunk to stay feasible),
+    /// right-preconditioned by the KLU2 factorisation of diag(1/dt) - J_FD with the coloured-FD
+    /// Jacobian J_FD and its factorisation LAGGED (rebuilt every jfnk_precond_age steps).
+    JFNK,
+};
+
+/// Factorisation of the lagged JFNK preconditioner diag(shift) - J_FD (coloured-FD Jacobian,
+/// rebuilt at the JFNK refresh steps): exact KLU2 (W26 default), element-block ILU(0) (as
+/// GMRES_BLOCK_ILU) or line-implicit block Jacobi (as GMRES_LINE, ptc line_coupling_ratio).
+enum class PTCJfnkPreconditioner {
+    KLU2,
+    BLOCK_ILU,
+    LINE,
 };
 
 struct PseudoTransientConfig {
@@ -92,6 +112,14 @@ struct PseudoTransientConfig {
     double cfl_growth_max = 10.0;
     /// Minimum growth after a clean step (alpha = 1, no local limiting, ||L|| not increased).
     double cfl_min_growth = 2.0;
+    /// W18: transient tolerance. A clean step (alpha = 1, no local limiting) whose scaled
+    /// residual rose by at most this fraction still grows the CFL by slow_growth_factor instead
+    /// of the SER cut (for physical transients such as boundary-layer turbulence developing from
+    /// a near-zero free-stream k, where ||L|| creeps up while the solution approaches steady
+    /// state). 0 (default) = off: plain SER. Steps with growth above max_residual_growth are
+    /// still rejected.
+    double slow_growth_tolerance = 0.0;
+    double slow_growth_factor = 1.2;
     double cfl_cut_on_reject = 0.1;
     /// Stagnation / floor detection (see the file comment). stagnation_window accepted steps
     /// (>= 2) at CFL >= stagnation_cfl_fraction * cfl_max ([0, 1]) without the best
@@ -122,6 +150,11 @@ struct PseudoTransientConfig {
     /// converged in 200 steps (0.56 orders) (output/verification/sst_implicit/r2/
     /// channel_re100_growth*). A genuinely bad step is caught by the CFL cut on the next steps.
     double max_residual_growth = 100.0;
+    /// W23: cumulative guard. Reject a trial step whose scaled residual exceeds this factor times
+    /// the best (smallest) scaled residual accepted so far in this solve (per-step growth below
+    /// max_residual_growth can otherwise compound, e.g. log-k runs accepted x1e4 in total).
+    /// 0 = off. Physical transients seen so far stay below x100 of the best (flat plate ~x65).
+    double max_cumulative_growth = 1.0e3;
     double min_step_fraction = 1.0e-3;
     int max_rejections_per_step = 12;
     int local_trust_attempts = 3;  ///< >= 0
@@ -131,6 +164,17 @@ struct PseudoTransientConfig {
     double gmres_tol = 1.0e-10;
     int gmres_max_iters = 400;
     int gmres_restart = 100;
+    /// GMRES_LINE: a neighbour c joins the line of e only if ||J_ec|| >= line_coupling_ratio
+    /// times the next-strongest coupling of e (and e is among c's two strongest couplings).
+    double line_coupling_ratio = 2.0;
+    /// JFNK (linear_solver = JFNK): rebuild the coloured-FD preconditioner Jacobian (and its
+    /// KLU2 factorisation, which then also keeps the shift of that step) every this many
+    /// accepted steps, after a rejection, or when GMRES needed more than jfnk_refresh_iters.
+    int jfnk_precond_age = 5;
+    double jfnk_tol = 1.0e-2;  ///< GMRES relative tolerance (inexact Newton)
+    int jfnk_max_iters = 60;
+    int jfnk_refresh_iters = 25;
+    PTCJfnkPreconditioner jfnk_preconditioner = PTCJfnkPreconditioner::KLU2;
     /// Default: every equation's normalised residual 10 orders below its initial value.
     SteadyConvergenceCriterion criterion = [] {
         SteadyConvergenceCriterion c;
@@ -147,6 +191,14 @@ struct PseudoTransientConfig {
     double time_limit_seconds = 0.0;
     bool verbose = false;
 };
+
+/**
+ * CFL growth factor for an accepted pseudo-step (SER law, see the file comment): ratio =
+ * ||L_new|| / ||L_old|| (scaled), alpha = accepted step fraction, local_limited = elements
+ * limited by the local trust region.
+ */
+[[nodiscard]] double pseudo_transient_cfl_growth(const PseudoTransientConfig& config, double ratio,
+                                                 double alpha, int local_limited);
 
 struct PseudoTransientStep;
 

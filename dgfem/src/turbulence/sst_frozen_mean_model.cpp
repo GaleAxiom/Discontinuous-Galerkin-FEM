@@ -94,17 +94,36 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate_closure(double rho, double 
                                                              double divergence,
                                                              double cd_kw_raw) const {
     // D7 (Bassi et al.): k_bar = max(k, 0) everywhere in the closure; the conserved rho k is
-    // untouched by the caller, so conservation holds, and every clip is counted.
+    // untouched by the caller, so conservation holds, and every clip is counted. W14: optional
+    // smooth form (k + sqrt(k^2 + eps^2))/2 (differentiable at k = 0; equals max(k,0) for
+    // |k|>>eps).
     const bool k_clipped = k_input < 0.0;
-    const double k = std::max(k_input, 0.0);
+    const double eps = k_clip_smoothing_;
+    const double k = eps > 0.0 ? 0.5 * (k_input + std::sqrt(k_input * k_input + eps * eps))
+                               : std::max(k_input, 0.0);
     const double nu = mu / rho;
 
+    const double delta = switch_smoothing_;
+    const auto smax = [delta](double a, double b) {
+        if (delta <= 0.0) {
+            return std::max(a, b);
+        }
+        const double w = delta * std::max(std::abs(a), std::abs(b));
+        return 0.5 * (a + b + std::sqrt((a - b) * (a - b) + w * w));
+    };
+    const auto smin = [delta](double a, double b) {
+        if (delta <= 0.0) {
+            return std::min(a, b);
+        }
+        const double w = delta * std::max(std::abs(a), std::abs(b));
+        return 0.5 * (a + b - std::sqrt((a - b) * (a - b) + w * w));
+    };
     const double cd_kw = std::max(cd_kw_raw, 1.0e-20);
     const double arg1 =
-        std::min(std::max(std::sqrt(k) / (beta_star() * omega * d), 500.0 * nu / (d * d * omega)),
-                 4.0 * rho * sigma_omega2() * k / (cd_kw * d * d));
+        smin(smax(std::sqrt(k) / (beta_star() * omega * d), 500.0 * nu / (d * d * omega)),
+             4.0 * rho * sigma_omega2() * k / (cd_kw * d * d));
     const double arg2 =
-        std::max(2.0 * std::sqrt(k) / (beta_star() * omega * d), 500.0 * nu / (d * d * omega));
+        smax(2.0 * std::sqrt(k) / (beta_star() * omega * d), 500.0 * nu / (d * d * omega));
 
     SSTFrozenMeanEvaluation evaluation;
     evaluation.k_closure = k;
@@ -120,8 +139,7 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate_closure(double rho, double 
     evaluation.coefficients.beta = blend(beta_inner(), beta_outer(), evaluation.coefficients.F1);
     evaluation.coefficients.gamma = blend(gamma_inner(), gamma_outer(), evaluation.coefficients.F1);
 
-    const double viscosity_denominator =
-        std::max(a1() * omega, vorticity * evaluation.coefficients.F2);
+    const double viscosity_denominator = smax(a1() * omega, vorticity * evaluation.coefficients.F2);
     evaluation.coefficients.turbulent_viscosity = rho * a1() * k / viscosity_denominator;
     evaluation.coefficients.diffusion_k =
         mu + evaluation.coefficients.sigma_k * evaluation.coefficients.turbulent_viscosity;
@@ -142,7 +160,7 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate_closure(double rho, double 
     // TMR SST (Menter 1994): the production limiter min(P, 20 beta* rho omega k) acts in the
     // k equation only; the omega equation uses (gamma/nu_t) P with the UNLIMITED P. (The
     // SST-2003 form, 10 beta* and the limited P in omega, is a different model variant.)
-    evaluation.sources.production_k = std::min(
+    evaluation.sources.production_k = smin(
         evaluation.production_k_raw, production_limiter_factor() * beta_star() * rho * k * omega);
     evaluation.sources.destruction_k = beta_star() * rho * k * omega;
     // P_omega = gamma rho P/mu_t with the unlimited P, written with k cancelled
@@ -159,6 +177,25 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate_closure(double rho, double 
              2.0 / 3.0 * div * viscosity_denominator / a1());
     }
     evaluation.production_limited = evaluation.production_k_raw > evaluation.sources.production_k;
+    {
+        const double sqrt_branch = std::sqrt(k) / (beta_star() * omega * d);
+        const double visc_branch = 500.0 * nu / (d * d * omega);
+        const double inner = std::max(sqrt_branch, visc_branch);
+        const double cd_branch = 4.0 * rho * sigma_omega2() * k / (cd_kw * d * d);
+        const double limiter_cap = production_limiter_factor() * beta_star() * rho * k * omega;
+        std::uint8_t mask = 0;
+        mask |= k_clipped ? 1u : 0u;
+        mask |= (vorticity * evaluation.coefficients.F2 > a1() * omega) ? 2u : 0u;
+        mask |= evaluation.production_limited ? 4u : 0u;
+        mask |= (visc_branch > sqrt_branch) ? 8u : 0u;
+        mask |= (cd_branch < inner) ? 16u : 0u;
+        mask |= (visc_branch > 2.0 * sqrt_branch) ? 32u : 0u;
+        mask |= (cd_kw_raw < 1.0e-20) ? 64u : 0u;
+        evaluation.switch_mask = mask;
+        evaluation.mu_t_limiter_ratio = vorticity * evaluation.coefficients.F2 / (a1() * omega);
+        evaluation.production_limiter_ratio =
+            limiter_cap > 0.0 ? evaluation.production_k_raw / limiter_cap : 0.0;
+    }
     counters_->evaluations.fetch_add(1, std::memory_order_relaxed);
     if (k_clipped) {
         counters_->k_clipped.fetch_add(1, std::memory_order_relaxed);
