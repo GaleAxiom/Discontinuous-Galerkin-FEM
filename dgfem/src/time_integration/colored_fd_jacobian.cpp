@@ -221,7 +221,8 @@ FDJacobianStats assemble_colored_fd_jacobian(
                 for (int e : group) {
                     in_group[e] = 1;
                     const size_t j = (static_cast<size_t>(e) * n_basis + i) * n_vars + v;
-                    const double eps = options.fd_eps_rel * std::max(std::abs(u_flat[j]), 1.0);
+                    const double eps =
+                        options.fd_eps_rel * std::max(std::abs(u_flat[j]), options.floor(v));
                     const FeasibleEps fe =
                         choose_feasible_eps(u_state, n_elem, n_basis, n_vars, static_cast<int>(j),
                                             eps, max_physical_step, scratch);
@@ -292,7 +293,7 @@ FDJacobianStats assemble_colored_fd_jacobian(
     // just its column (bounded cost: 2 evaluations per flagged DOF, i.e. per DOF next to a bound).
     for (const auto& [e, i, v] : central_dofs) {
         const size_t j = (static_cast<size_t>(e) * n_basis + i) * n_vars + v;
-        const double eps = options.fd_eps_rel * std::max(std::abs(u_flat[j]), 1.0);
+        const double eps = options.fd_eps_rel * std::max(std::abs(u_flat[j]), options.floor(v));
         const FeasibleEps fe = choose_feasible_eps(
             u_state, n_elem, n_basis, n_vars, static_cast<int>(j), eps, max_physical_step, scratch);
         if (!fe.central) {

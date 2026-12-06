@@ -159,6 +159,10 @@ struct PseudoTransientConfig {
     int max_rejections_per_step = 12;
     int local_trust_attempts = 3;  ///< >= 0
     double fd_eps_rel = 1.0e-8;
+    /// FD Jacobian probe floor per variable: false = max(|u_j|, 1) (legacy); true = max(|u_j|,
+    /// RMS of variable v's coefficients), so small-magnitude variables (rho nu_tilde, rho k)
+    /// get a relative probe (W32 jacobian_check).
+    bool fd_variable_floor = false;
     PTCLinearSolver linear_solver = PTCLinearSolver::KLU2;
     int iluk_level = 1;
     double gmres_tol = 1.0e-10;
@@ -346,7 +350,7 @@ private:
  */
 [[nodiscard]] std::function<void(const std::vector<double>&, std::vector<double>&)>
 ptc_fd_jacobian_matvec(const PseudoTransientProblem& problem, const std::vector<DView2>& u,
-                       double fd_eps_rel);
+                       double fd_eps_rel, bool variable_floor = false);
 
 /** Element mass matrices (n_basis x n_basis) from the inverse blocks a solver already holds. */
 [[nodiscard]] std::vector<DView2> mass_matrices_from_inverse(const std::vector<DView2>& inverse);

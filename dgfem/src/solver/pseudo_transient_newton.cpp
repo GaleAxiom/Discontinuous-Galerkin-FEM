@@ -34,6 +34,24 @@
 
 namespace dgfem {
 
+namespace {
+/// Per-variable RMS of the flat coefficient vector (DOF order (e*n_basis+i)*n_vars+v), floored
+/// at 1e-300; used as the FD probe floor when PTCConfig::fd_variable_floor is set.
+std::vector<double> fd_variable_floor_of(const std::vector<double>& u, int n_vars) {
+    std::vector<double> sum(static_cast<size_t>(n_vars), 0.0);
+    std::vector<double> count(static_cast<size_t>(n_vars), 0.0);
+    for (size_t j = 0; j < u.size(); ++j) {
+        const size_t v = j % static_cast<size_t>(n_vars);
+        sum[v] += u[j] * u[j];
+        count[v] += 1.0;
+    }
+    for (size_t v = 0; v < sum.size(); ++v) {
+        sum[v] = std::max(std::sqrt(sum[v] / std::max(count[v], 1.0)), 1.0e-300);
+    }
+    return sum;
+}
+}  // namespace
+
 using namespace newton_detail;
 
 namespace {
@@ -1037,9 +1055,12 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         const FlatResidualFunction residual = [&](const std::vector<double>& probe) {
             return eval_rhs(probe);
         };
+        FDJacobianOptions fd_options{config_.fd_eps_rel};
+        if (config_.fd_variable_floor) {
+            fd_options.variable_floor = fd_variable_floor_of(u, n_vars);
+        }
         assemble_colored_fd_jacobian(u, u_state, F, residual, coloring, problem.adjacency,
-                                     feasibility, FDJacobianOptions{config_.fd_eps_rel}, scratch,
-                                     jacobian);
+                                     feasibility, fd_options, scratch, jacobian);
         if (!linear) {
             linear = std::make_unique<ShiftedJacobianLinearSolver>(jacobian, config_);
         }
@@ -1467,7 +1488,7 @@ double relative_change_fraction(const std::vector<DView2>& u, const std::vector<
 
 std::function<void(const std::vector<double>&, std::vector<double>&)>
 ptc_fd_jacobian_matvec(const PseudoTransientProblem& problem, const std::vector<DView2>& u,
-                       double fd_eps_rel) {
+                       double fd_eps_rel, bool variable_floor) {
     if (!problem.rhs || u.empty() ||
         static_cast<int>(problem.adjacency.size()) != static_cast<int>(u.size())) {
         throw std::invalid_argument("ptc_fd_jacobian_matvec: rhs/state/adjacency mismatch");
@@ -1489,8 +1510,12 @@ ptc_fd_jacobian_matvec(const PseudoTransientProblem& problem, const std::vector<
     const std::vector<double> F0 = residual(u_flat);
     const ElementColoring coloring = make_distance2_coloring(problem.adjacency);
     auto jacobian = std::make_shared<ElementBlockJacobian>(problem.adjacency, n_basis, n_vars);
+    FDJacobianOptions fd_options{fd_eps_rel};
+    if (variable_floor) {
+        fd_options.variable_floor = fd_variable_floor_of(u_flat, n_vars);
+    }
     assemble_colored_fd_jacobian(u_flat, u_state, F0, residual, coloring, problem.adjacency,
-                                 feasibility, FDJacobianOptions{fd_eps_rel}, scratch, *jacobian);
+                                 feasibility, fd_options, scratch, *jacobian);
     return
         [jacobian](const std::vector<double>& x, std::vector<double>& y) { jacobian->apply(x, y); };
 }

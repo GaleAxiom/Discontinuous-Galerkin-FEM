@@ -86,8 +86,16 @@ private:
 };
 
 struct FDJacobianOptions {
-    /// eps_j = fd_eps_rel * max(|u_j|, 1) (NewtonBaseConfig::fd_eps_rel).
+    /// eps_j = fd_eps_rel * max(|u_j|, floor_v), floor_v = variable_floor[v] if given, else 1.
     double fd_eps_rel = 1.0e-8;
+    /// Optional per-variable perturbation floor (size n_vars). Needed for variables whose
+    /// magnitude is << 1 (e.g. rho nu_tilde ~ 1e-7): with the floor 1 the "small" probe is a
+    /// large fraction of the value and the column is inaccurate (W32 jacobian_check: ~5% error,
+    /// not decreasing with eps, in the rho nu_tilde columns).
+    std::vector<double> variable_floor;
+    [[nodiscard]] double floor(int v) const {
+        return variable_floor.empty() ? 1.0 : variable_floor[static_cast<size_t>(v)];
+    }
 };
 
 struct FDJacobianStats {

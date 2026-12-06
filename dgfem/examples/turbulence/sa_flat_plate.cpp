@@ -602,7 +602,7 @@ void write_ptc_history_row(std::ostream& out, long long global_step, const Pseud
  */
 void run_jacobian_check(const PseudoTransientProblem& problem, const State& state,
                         const std::shared_ptr<DGMesh>& mesh, const std::string& output_dir,
-                        double fd_eps_rel, unsigned seed, int n_vectors) {
+                        double fd_eps_rel, unsigned seed, int n_vectors, bool variable_floor) {
     const int n_elem = static_cast<int>(state.size());
     const int n_basis = static_cast<int>(state[0].extent(0));
     const int n_vars = static_cast<int>(state[0].extent(1));
@@ -651,7 +651,7 @@ void run_jacobian_check(const PseudoTransientProblem& problem, const State& stat
     std::cout << "jacobian_check: assembling coloured FD Jacobian (fd_eps_rel=" << fd_eps_rel
               << ")\n";
     const auto t0 = std::chrono::steady_clock::now();
-    const auto jmatvec = ptc_fd_jacobian_matvec(problem, state, fd_eps_rel);
+    const auto jmatvec = ptc_fd_jacobian_matvec(problem, state, fd_eps_rel, variable_floor);
     std::cout << "jacobian_check: Jacobian assembled in "
               << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()
               << " s\n";
@@ -1008,6 +1008,7 @@ int main(int argc, char** argv) {
         ptc.max_steps = config.get<int>("solver", "ptc_max_steps", 50);
         ptc.slow_growth_tolerance = config.get<double>("solver", "ptc_slow_growth_tolerance", 0.0);
         ptc.slow_growth_factor = config.get<double>("solver", "ptc_slow_growth_factor", 1.2);
+        ptc.fd_variable_floor = config.get<bool>("solver", "ptc_fd_variable_floor", true);
         ptc.criterion.relative_tol = config.get<double>("solver", "ptc_rel_tol", 1.0e-10);
         ptc.jacobian_max_age = config.get<int>("solver", "ptc_jacobian_max_age", 1);
         ptc.time_limit_seconds = config.get<double>("solver", "ptc_time_limit", 0.0);
@@ -1129,7 +1130,8 @@ int main(int argc, char** argv) {
                 problem, state, mesh, output_dir,
                 config.get<double>("solver", "ptc_fd_eps_rel", ptc.fd_eps_rel),
                 static_cast<unsigned>(config.get<int>("solver", "jacobian_check_seed", 12345)),
-                config.get<int>("solver", "jacobian_check_vectors", 3));
+                config.get<int>("solver", "jacobian_check_vectors", 3),
+                config.get<bool>("solver", "ptc_fd_variable_floor", true));
             gmsh::finalize();
             return 0;
         }
