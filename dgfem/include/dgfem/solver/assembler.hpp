@@ -169,6 +169,19 @@ private:
     };
     std::vector<Triplet> triplets_;
 
+    // Per-face residual buffers for assemble_euler_residual (see the threading-model note at the
+    // top of assembler.cpp): face kernels run in parallel and write ONLY their own slot here;
+    // the scatter into the two/one adjacent elements then runs serially in face order.
+    // Persistent (resized only when the mesh/basis shape changes) to avoid per-call allocation.
+    // Makes assemble_euler_residual non-reentrant per DGAssembler instance (it was already
+    // non-const).
+    std::vector<DView2> face_buf_L_;
+    std::vector<DView2> face_buf_R_;
+    std::vector<DView2> face_buf_visc_L_;
+    std::vector<DView2> face_buf_visc_R_;
+    std::vector<DView2> bface_buf_;
+    std::vector<DView2> bface_buf_visc_;
+
     /**
      * @brief Set the weak formulation (helper for constructor)
      */

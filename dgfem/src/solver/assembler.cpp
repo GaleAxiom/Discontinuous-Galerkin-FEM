@@ -1,6 +1,22 @@
 /**
  * @file assembler.cpp
  * @brief Implementation of DG assembler
+ *
+ * Threading model (assemble_euler_residual, the residual hot path):
+ *  - Every Kokkos::parallel_for here runs on the host default execution space (Kokkos::Serial
+ *    or Kokkos::OpenMP; both are supported).
+ *  - Volume kernels write only their own element's residual -> race-free.
+ *  - Face kernels (interior faces touch two elements, and several boundary faces can share one
+ *    corner element) write ONLY a per-face output slot (face_buf_*_). The accumulation into
+ *    residuals_out is then done by a SERIAL scatter in face-index order, inviscid pass before
+ *    viscous pass, i.e. exactly the summation order of the original sequential loops. The
+ *    result is therefore bit-identical between Serial and OpenMP and to the pre-threading code.
+ *  - Weak-form scratch buffers are per-thread (PerThreadScratch, kokkos_math.hpp); a kernel's
+ *    returned DView2 is the calling thread's scratch, so it is copied into its owned slot
+ *    before the same thread evaluates another kernel.
+ *  - Nested KokkosBlas/deep_copy calls inside a kernel run serially within the calling OpenMP
+ *    thread (Kokkos executes nested host dispatch inline).
+ * Not parallel: assemble_mass_matrix / add_to_* / finalize_assembly (shared Tpetra objects).
  */
 
 #include "dgfem/solver/assembler.hpp"
@@ -179,20 +195,30 @@ void DGAssembler::finalize_assembly() {
     system_matrix_->fillComplete();
 }
 
+namespace {
+
+/// dst <- src (shape-adapting). Plain loops, not Kokkos::deep_copy: called from inside
+/// parallel kernels on tiny (n_basis x n_vars) blocks, where deep_copy's generic dispatch and
+/// fence are pure overhead.
+void copy_block(DView2& dst, const DView2& src) {
+    const int rows = static_cast<int>(src.extent(0));
+    const int cols = static_cast<int>(src.extent(1));
+    if (static_cast<int>(dst.extent(0)) != rows || static_cast<int>(dst.extent(1)) != cols) {
+        dst = DView2("face_block", rows, cols);
+    }
+    for (int i = 0; i < rows; ++i) {
+        for (int j = 0; j < cols; ++j) {
+            dst(i, j) = src(i, j);
+        }
+    }
+}
+
+}  // namespace
+
 void DGAssembler::assemble_euler_residual(const std::vector<DView2>& u_coeffs,
                                           std::vector<DView2>& residuals_out) {
-    // The interior-face loops below (both inviscid and viscous) have a genuine cross-iteration
-    // write hazard on a real concurrent backend: two interior faces can axpy into the *same*
-    // neighboring element's residual (e.g. faces sharing element elem_L or elem_R). This is
-    // only correct under sequential (Serial) execution order; a threaded backend would need
-    // atomics on residuals_out or a graph-coloring pass over faces first. Enforced at compile
-    // time, not just documented, since silently getting this wrong would be a hard-to-notice
-    // race rather than a build failure.
-    static_assert(std::is_same_v<Kokkos::DefaultExecutionSpace, Kokkos::Serial>,
-                  "assemble_euler_residual's interior-face residual loops are only safe under "
-                  "Kokkos::Serial (see comment above) -- they need restructuring (atomics or "
-                  "graph-coloring) before this can build against a threaded default backend.");
-
+    // Thread-safe under any host Kokkos backend -- see the threading-model note at the top of
+    // this file (per-face buffers + serial scatter; per-thread weak-form scratch).
     int n_elem = mesh_->get_n_elements();
     int n_basis = dg_space_->get_basis()->get_n_basis();
     int n_vars = euler_weak_form_->get_n_vars();
@@ -208,88 +234,102 @@ void DGAssembler::assemble_euler_residual(const std::vector<DView2>& u_coeffs,
         }
     }
 
-    // Volume contributions. Deep-copy (not `=`) into the pre-sized slot: `volume_residual`
-    // returns a scratch buffer reused across every element/call, so a plain View assignment
-    // would alias every residuals_out[elem_id] to that same shared storage, silently corrupting
-    // all but the last-computed element once the loop finishes.
-    Kokkos::parallel_for("assemble_volume_residual", n_elem, [&](const int elem_id) {
-        const auto& elem_data = mesh_->get_element_data(elem_id);
-        Kokkos::deep_copy(
-            residuals_out[elem_id],
-            euler_weak_form_->volume_residual(elem_id, u_coeffs[elem_id], elem_data, dg_space_));
-    });
-
     const bool has_viscous_terms = euler_weak_form_->has_viscous_terms();
 
-    if (has_viscous_terms) {
-        Kokkos::parallel_for("assemble_viscous_volume_residual", n_elem, [&](const int elem_id) {
-            const auto& elem_data = mesh_->get_element_data(elem_id);
+    // Volume contributions (element-local writes only). Copy (not `=`) into the pre-sized slot:
+    // `volume_residual` returns the calling thread's scratch buffer, so a plain View assignment
+    // would alias residuals_out[elem_id] to storage the next call on this thread overwrites.
+    Kokkos::parallel_for("assemble_volume_residual", n_elem, [&](const int elem_id) {
+        const auto& elem_data = mesh_->get_element_data(elem_id);
+        copy_block(residuals_out[elem_id], euler_weak_form_->volume_residual(
+                                               elem_id, u_coeffs[elem_id], elem_data, dg_space_));
+        if (has_viscous_terms) {
             DView2 R_visc = euler_weak_form_->viscous_volume_residual(elem_id, u_coeffs[elem_id],
                                                                       elem_data, dg_space_);
             axpy(residuals_out[elem_id], 1.0, R_visc);
-        });
-    }
+        }
+    });
 
-    // Face contributions - using precomputed face data
-    // Process interior faces (see the write-hazard note + static_assert above)
+    // Interior faces: compute into per-face slots in parallel ...
     const auto& interior_faces = mesh_->get_interior_faces();
-    Kokkos::parallel_for(
-        "assemble_interior_face_residual", interior_faces.size(), [&](const size_t idx) {
-            const auto& face = interior_faces[idx];
-            const auto& face_data_L = mesh_->get_element_face_data(face.elem_L, face.face_L);
-            const auto& face_data_R = mesh_->get_element_face_data(face.elem_R, face.face_R);
-
-            auto [R_face_L, R_face_R] = euler_weak_form_->interior_face_residual(
+    const size_t n_if = interior_faces.size();
+    face_buf_L_.resize(n_if);
+    face_buf_R_.resize(n_if);
+    if (has_viscous_terms) {
+        face_buf_visc_L_.resize(n_if);
+        face_buf_visc_R_.resize(n_if);
+    }
+    Kokkos::parallel_for("assemble_interior_face_residual", n_if, [&](const size_t idx) {
+        const auto& face = interior_faces[idx];
+        const auto& face_data_L = mesh_->get_element_face_data(face.elem_L, face.face_L);
+        const auto& face_data_R = mesh_->get_element_face_data(face.elem_R, face.face_R);
+        {
+            auto [R_L, R_R] = euler_weak_form_->interior_face_residual(
                 face.elem_L, face.elem_R, u_coeffs[face.elem_L], u_coeffs[face.elem_R], face_data_L,
                 face_data_R, dg_space_, face.permutation);
+            copy_block(face_buf_L_[idx], R_L);
+            copy_block(face_buf_R_[idx], R_R);
+        }
+        if (has_viscous_terms) {
+            auto [R_L, R_R] = euler_weak_form_->viscous_interior_face_residual(
+                face.elem_L, face.elem_R, u_coeffs[face.elem_L], u_coeffs[face.elem_R], face_data_L,
+                face_data_R, dg_space_, face.permutation);
+            copy_block(face_buf_visc_L_[idx], R_L);
+            copy_block(face_buf_visc_R_[idx], R_R);
+        }
+    });
 
-            axpy(residuals_out[face.elem_L], 1.0, R_face_L);
-            axpy(residuals_out[face.elem_R], 1.0, R_face_R);
-        });
-
-    if (has_viscous_terms) {
-        Kokkos::parallel_for(
-            "assemble_interior_face_viscous_residual", interior_faces.size(),
-            [&](const size_t idx) {
-                const auto& face = interior_faces[idx];
-                const auto& face_data_L = mesh_->get_element_face_data(face.elem_L, face.face_L);
-                const auto& face_data_R = mesh_->get_element_face_data(face.elem_R, face.face_R);
-
-                auto [R_visc_L, R_visc_R] = euler_weak_form_->viscous_interior_face_residual(
-                    face.elem_L, face.elem_R, u_coeffs[face.elem_L], u_coeffs[face.elem_R],
-                    face_data_L, face_data_R, dg_space_, face.permutation);
-                axpy(residuals_out[face.elem_L], 1.0, R_visc_L);
-                axpy(residuals_out[face.elem_R], 1.0, R_visc_R);
-            });
-    }
-
-    // Process boundary faces (each boundary face touches exactly one element, so no
-    // cross-iteration write hazard here, unlike the interior-face loops above).
+    // Boundary faces: same pattern (several boundary faces can share a corner element).
     const auto& boundary_faces = mesh_->get_boundary_face_data();
-    Kokkos::parallel_for(
-        "assemble_boundary_face_residual", boundary_faces.size(), [&](const size_t idx) {
+    const size_t n_bf = boundary_faces.size();
+    bface_buf_.resize(n_bf);
+    if (has_viscous_terms) {
+        bface_buf_visc_.resize(n_bf);
+    }
+    Kokkos::parallel_for("assemble_boundary_face_residual", n_bf, [&](const size_t idx) {
+        const auto& face = boundary_faces[idx];
+        if (!face.bc_euler) {
+            return;
+        }
+        const auto& face_data = mesh_->get_element_face_data(face.elem_L, face.face_L);
+        copy_block(bface_buf_[idx],
+                   euler_weak_form_->boundary_face_residual(face.elem_L, u_coeffs[face.elem_L],
+                                                            face_data, face.bc_euler, dg_space_));
+        if (has_viscous_terms) {
+            copy_block(bface_buf_visc_[idx], euler_weak_form_->viscous_boundary_face_residual(
+                                                 face.elem_L, u_coeffs[face.elem_L], face_data,
+                                                 face.bc_euler, dg_space_));
+        }
+    });
+
+    // ... then scatter serially, in the original loop order (inviscid interior, viscous
+    // interior, inviscid boundary, viscous boundary), so the per-element summation order --
+    // and hence the result, bit for bit -- matches the original sequential assembly.
+    for (size_t idx = 0; idx < n_if; ++idx) {
+        const auto& face = interior_faces[idx];
+        axpy(residuals_out[face.elem_L], 1.0, face_buf_L_[idx]);
+        axpy(residuals_out[face.elem_R], 1.0, face_buf_R_[idx]);
+    }
+    if (has_viscous_terms) {
+        for (size_t idx = 0; idx < n_if; ++idx) {
+            const auto& face = interior_faces[idx];
+            axpy(residuals_out[face.elem_L], 1.0, face_buf_visc_L_[idx]);
+            axpy(residuals_out[face.elem_R], 1.0, face_buf_visc_R_[idx]);
+        }
+    }
+    for (size_t idx = 0; idx < n_bf; ++idx) {
+        const auto& face = boundary_faces[idx];
+        if (face.bc_euler) {
+            axpy(residuals_out[face.elem_L], 1.0, bface_buf_[idx]);
+        }
+    }
+    if (has_viscous_terms) {
+        for (size_t idx = 0; idx < n_bf; ++idx) {
             const auto& face = boundary_faces[idx];
             if (face.bc_euler) {
-                const auto& face_data = mesh_->get_element_face_data(face.elem_L, face.face_L);
-                DView2 R_face_bc = euler_weak_form_->boundary_face_residual(
-                    face.elem_L, u_coeffs[face.elem_L], face_data, face.bc_euler, dg_space_);
-
-                axpy(residuals_out[face.elem_L], 1.0, R_face_bc);
+                axpy(residuals_out[face.elem_L], 1.0, bface_buf_visc_[idx]);
             }
-        });
-
-    if (has_viscous_terms) {
-        Kokkos::parallel_for(
-            "assemble_boundary_face_viscous_residual", boundary_faces.size(),
-            [&](const size_t idx) {
-                const auto& face = boundary_faces[idx];
-                if (face.bc_euler) {
-                    const auto& face_data = mesh_->get_element_face_data(face.elem_L, face.face_L);
-                    DView2 R_visc_bc = euler_weak_form_->viscous_boundary_face_residual(
-                        face.elem_L, u_coeffs[face.elem_L], face_data, face.bc_euler, dg_space_);
-                    axpy(residuals_out[face.elem_L], 1.0, R_visc_bc);
-                }
-            });
+        }
     }
 }
 
