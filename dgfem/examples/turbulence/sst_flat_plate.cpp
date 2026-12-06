@@ -575,11 +575,24 @@ int main(int argc, char** argv) {
         };
         auto op = std::make_shared<SSTCoupledResidualOperator>(
             inf.gamma, inf.mu, prandtl, turbulent_prandtl, penalty, wall_distance,
-            std::move(turbulence_boundaries), 1.0,
+            std::move(turbulence_boundaries),
+            // physics.turbulent_flux_scale: 1 = RANS (default); 0 = laminar mean flow (mu_t removed
+            // from the momentum/energy fluxes; k/omega still transported, one-way coupled) for the
+            // Blasius verification of the mean-flow discretisation and boundary conditions.
+            config.get<double>("physics", "turbulent_flux_scale", 1.0),
             SSTCoupledResidualOperator::kDefaultWallDistanceFloor, SSTOmegaVariable::RHO_LOG_OMEGA,
             omega_ref, 0.0);
         // SST-Vm: production mu_t Omega^2 (TMR SST-Vm), realizability limiter ON (default).
-        op->set_model(SSTFrozenMeanModel(SSTProductionForm::VORTICITY));
+        {
+            // sst.realizability: on (default, spec L4) | off -- diagnostic switch.
+            const std::string realiz = config.get<std::string>("sst", "realizability", "on");
+            if (realiz != "on" && realiz != "off") {
+                throw std::invalid_argument("sst.realizability must be on|off");
+            }
+            op->set_model(SSTFrozenMeanModel(SSTProductionForm::VORTICITY,
+                                             realiz == "on" ? SSTRealizabilityLimiter::ON
+                                                            : SSTRealizabilityLimiter::OFF));
+        }
         if (op->model().production_form() != SSTProductionForm::VORTICITY) {
             throw std::logic_error("sst_flat_plate must run SST-Vm");
         }
@@ -732,6 +745,36 @@ int main(int argc, char** argv) {
                 ptc.criterion.preset_reference = previous.reference;
             }
             PseudoTransientProblem problem = solver.make_pseudo_transient_problem();
+            // physics.freeze_turbulence (diagnostic): zero the rho k / rho ln(omega) residual so k
+            // and omega stay at their initial (free-stream) values; with turbulent_flux_scale 0
+            // this is a purely laminar Navier-Stokes solve (Blasius verification).
+            // physics.freeze_mean_flow (diagnostic): zero the rho, rho u, rho v, rho E residual so
+            // only k and omega evolve on the (initial / restart) mean flow.
+            if (config.get<bool>("physics", "freeze_mean_flow", false)) {
+                problem.rhs = [rhs = problem.rhs](const SSTCoupledSolver::State& current) {
+                    auto r = rhs(current);
+                    for (auto& block : r) {
+                        for (int i = 0; i < static_cast<int>(block.extent(0)); ++i) {
+                            for (int v = 0; v < 4; ++v) {
+                                block(i, v) = 0.0;
+                            }
+                        }
+                    }
+                    return r;
+                };
+            }
+            if (config.get<bool>("physics", "freeze_turbulence", false)) {
+                problem.rhs = [rhs = problem.rhs](const SSTCoupledSolver::State& current) {
+                    auto r = rhs(current);
+                    for (auto& block : r) {
+                        for (int i = 0; i < static_cast<int>(block.extent(0)); ++i) {
+                            block(i, SSTStateLayout::DENSITY_K) = 0.0;
+                            block(i, SSTStateLayout::DENSITY_LOG_OMEGA) = 0.0;
+                        }
+                    }
+                    return r;
+                };
+            }
             struct StepExtras {
                 double rhs_inf = 0.0;
                 WallMetrics wall;
