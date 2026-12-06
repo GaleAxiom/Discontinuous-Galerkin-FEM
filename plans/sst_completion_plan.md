@@ -128,6 +128,8 @@ Last updated: 2026-12-06 ~14:50, `SA` @ `6a8b4f9` (W28 chain merged: flat plate,
 
 - 2026-12-06 **Fine p=1 SST flat plate (2000 el) CONVERGED:** 366 PTC steps total, max_relative 2.3e-9, CFL 1e8. cf(0.97)=2.591e-3 (TMR −3.7%), C_D=2.771e-3 (−2.9%), max μt/μ 215 vs 221, u profile on TMR. Coarse→fine cuts the error from −10.7% to −3.7%, so the remaining gap is resolution. Plot: dgfem-wt-D-channel/output/verification/sst_channel/flat_plate/smooth_coupled/sst_flat_plate_converged.png. Coarse p=2 (y⁺₁=3) from a uniform start failed (rejections at step 124) → p=2 via sequencing from fine p=1 next.
 
+- 2026-12-06 Laminar p=2 on the planned p=2 mesh (10/40/40, y⁺₁=3): cf(0.97) +1.7%, C_D +0.8%, so the mesh is OK for laminar p=2. **Turbulent p=2 SST from fine p=1 (same mesh): NOT converging**, cf drifts 2.54e-3 → 2.27e-3 (−15.6%) and the mean-flow residual grows (ρu 7e-3→4e-2) over 82 steps (time limit, 6.8 s/step). p=2 turbulent remains open; a read-only analysis agent is ranking suspects (penalty h_perp on anisotropic faces, quadrature order, G_t penalty, lifts, wall ω at p=2).
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
