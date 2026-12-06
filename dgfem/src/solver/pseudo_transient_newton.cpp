@@ -628,11 +628,13 @@ public:
                         in_lines += line.size();
                     }
                 }
-                std::cout << "PTC line preconditioner: " << lines.size() << " lines (" << multi
-                          << " with >1 element, mean length "
-                          << (multi > 0 ? static_cast<double>(in_lines) / multi : 0.0)
-                          << ", longest " << longest << ", " << in_lines << "/"
-                          << jacobian.n_elements() << " elements on lines)\n";
+                if (config_.verbose || std::getenv("DGFEM_PTC_VERBOSE") != nullptr) {
+                    std::cout << "PTC line preconditioner: " << lines.size() << " lines (" << multi
+                              << " with >1 element, mean length "
+                              << (multi > 0 ? static_cast<double>(in_lines) / multi : 0.0)
+                              << ", longest " << longest << ", " << in_lines << "/"
+                              << jacobian.n_elements() << " elements on lines)\n";
+                }
                 line_ = Teuchos::rcp(
                     new LineJacobiOperator(map_, std::move(lines), jacobian.n_local()));
                 ++symbolic_;
