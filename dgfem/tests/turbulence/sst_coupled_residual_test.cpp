@@ -1038,3 +1038,154 @@ TEST(SSTCoupledResidualTest, ChannelPointDataShearIncludesTheLaminarCrossDerivat
     EXPECT_DOUBLE_EQ(point.du_dy, 0.3);
     EXPECT_NEAR(point.total_shear_xy, (1.0e-3 + point.turbulent_viscosity) * (0.3 + 0.2), 1e-15);
 }
+
+// ---------------------------------------------------------------------------------------------
+// sst.omega_wall_treatment (projected analytic near-wall omega, Schoenawa & Hartmann 2014)
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+constexpr double kWallTestNu = 1.0e-3;
+constexpr double kWallTestOmegaWall = 1.0e4;
+
+std::shared_ptr<DGMesh> make_wall_mesh() {
+    auto mesh = make_mesh(0.25);
+    const auto far =
+        std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, Vec4{1.0, 0.0, 0.0, 1.2});
+    const auto wall = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
+                                                               Vec4{1.0, 0.0, 0.0, 1.2});
+    for (const auto& [name, unused] : mesh->get_boundary_tags()) {
+        (void)unused;
+        mesh->set_boundary_condition_euler(name, name == "Bottom" ? wall : far);
+    }
+    return mesh;
+}
+
+std::shared_ptr<SSTCoupledResidualOperator> make_log_wall_operator() {
+    SSTBoundaryProvider provider = [](int, int) {
+        SSTTurbulenceBoundaryData data;
+        data.k_value = [](const Vec2&) { return 0.04; };
+        data.omega_value = [](const Vec2&) { return 2.0; };
+        return data;
+    };
+    return std::make_shared<SSTCoupledResidualOperator>(
+        1.4, kWallTestNu, 0.72, 0.9, 5.0, [](const Vec2& x) { return x[1]; }, provider, 1.0,
+        SSTCoupledResidualOperator::kDefaultWallDistanceFloor, SSTOmegaVariable::RHO_LOG_OMEGA, 1.0,
+        0.0);
+}
+
+SSTCoupledResidualOperator::NearWallOmegaProfile wall_test_profile() {
+    return [](const Vec2&, double d) {
+        return sst_near_wall_omega(kWallTestNu, kWallTestOmegaWall, d);
+    };
+}
+
+/** Uniform mean flow and k; column 5 = rho ln 2, or rho Pi w_an in the wall elements of `op`. */
+std::vector<DView2> wall_test_state(const std::shared_ptr<DGMesh>& mesh,
+                                    const SSTCoupledResidualOperator* projected) {
+    const double rho = 1.0;
+    std::vector<DView2> state;
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        DView2 s = constant_state(mesh, rho, 0.04, 1.0);
+        s(0, SSTStateLayout::DENSITY_OMEGA) = rho * std::log(2.0);
+        if (projected != nullptr && projected->is_omega_wall_element(e)) {
+            const std::vector<double>& c = projected->omega_wall_projection(e);
+            for (int i = 0; i < static_cast<int>(c.size()); ++i) {
+                s(i, SSTStateLayout::DENSITY_OMEGA) = rho * c[static_cast<size_t>(i)];
+            }
+        }
+        state.push_back(s);
+    }
+    return state;
+}
+
+}  // namespace
+
+TEST(SSTOmegaWallTreatmentTest, ParsesTheConfigKeyAndTheNearWallProfileMatchesD6) {
+    EXPECT_EQ(parse_sst_omega_wall_treatment("dirichlet"), SSTOmegaWallTreatment::DIRICHLET);
+    EXPECT_EQ(parse_sst_omega_wall_treatment("projected"), SSTOmegaWallTreatment::PROJECTED);
+    EXPECT_EQ(parse_sst_omega_wall_treatment("projected_weak"),
+              SSTOmegaWallTreatment::PROJECTED_WEAK);
+    EXPECT_THROW(static_cast<void>(parse_sst_omega_wall_treatment("strong")),
+                 std::invalid_argument);
+    EXPECT_EQ(to_string(SSTOmegaWallTreatment::PROJECTED_WEAK), "projected_weak");
+    // omega_an(0) = omega_wall; y0 = Delta_d1/sqrt(10) for omega_wall = sst_wall_omega(nu, d1).
+    const double d1 = 2.0e-4;
+    const double omega_wall = sst_wall_omega(kWallTestNu, d1);
+    EXPECT_NEAR(sst_near_wall_omega(kWallTestNu, omega_wall, 0.0) / omega_wall, 1.0, 1e-13);
+    const double y = 0.01;
+    const double y0 = d1 / std::sqrt(10.0);
+    EXPECT_NEAR(sst_near_wall_omega(kWallTestNu, omega_wall, y) /
+                    (6.0 * kWallTestNu / (0.075 * (y + y0) * (y + y0))),
+                1.0, 1e-12);
+}
+
+TEST(SSTOmegaWallTreatmentTest, DefaultDirichletIsBitIdentical) {
+    auto mesh = make_wall_mesh();
+    const auto plain = make_log_wall_operator();
+    const auto explicit_dirichlet = make_log_wall_operator();
+    explicit_dirichlet->set_omega_wall_treatment(SSTOmegaWallTreatment::DIRICHLET, *mesh,
+                                                 wall_test_profile());
+    EXPECT_EQ(plain->omega_wall_treatment(), SSTOmegaWallTreatment::DIRICHLET);
+    EXPECT_FALSE(explicit_dirichlet->is_omega_wall_element(0));
+    const auto state = wall_test_state(mesh, nullptr);
+    const auto a = DGResidualAssembler(mesh, plain).assemble(state);
+    const auto b = DGResidualAssembler(mesh, explicit_dirichlet).assemble(state);
+    for (size_t e = 0; e < a.size(); ++e) {
+        for (int i = 0; i < static_cast<int>(a[e].extent(0)); ++i) {
+            for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+                EXPECT_EQ(a[e](i, v), b[e](i, v)) << e << ' ' << i << ' ' << v;
+            }
+        }
+    }
+}
+
+TEST(SSTOmegaWallTreatmentTest, ProjectedStateHasZeroWallOmegaResidualAndLeavesOthersUnchanged) {
+    auto mesh = make_wall_mesh();
+    const auto dirichlet = make_log_wall_operator();
+    const auto projected = make_log_wall_operator();
+    projected->set_omega_wall_treatment(SSTOmegaWallTreatment::PROJECTED, *mesh,
+                                        wall_test_profile());
+    int n_wall = 0;
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        n_wall += projected->is_omega_wall_element(e) ? 1 : 0;
+    }
+    ASSERT_GT(n_wall, 0);
+    ASSERT_LT(n_wall, mesh->get_n_elements());
+
+    const auto state = wall_test_state(mesh, projected.get());
+    const auto r_projected = DGResidualAssembler(mesh, projected).assemble(state);
+    const auto r_dirichlet = DGResidualAssembler(mesh, dirichlet).assemble(state);
+    // Scale of a wall element's projection rows: the residual of a unit shift of rho w.
+    auto shifted = state;
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        shifted[static_cast<size_t>(e)] = DView2("shifted", state[e].extent(0), state[e].extent(1));
+        Kokkos::deep_copy(shifted[static_cast<size_t>(e)], state[static_cast<size_t>(e)]);
+        shifted[static_cast<size_t>(e)](0, SSTStateLayout::DENSITY_OMEGA) += 1.0;
+    }
+    const auto r_shifted = DGResidualAssembler(mesh, projected).assemble(shifted);
+
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        const auto& rp = r_projected[static_cast<size_t>(e)];
+        const auto& rd = r_dirichlet[static_cast<size_t>(e)];
+        if (projected->is_omega_wall_element(e)) {
+            double scale = 0.0;
+            for (int i = 0; i < static_cast<int>(rp.extent(0)); ++i) {
+                scale = std::max(scale, std::abs(r_shifted[static_cast<size_t>(e)](
+                                            i, SSTStateLayout::DENSITY_OMEGA)));
+            }
+            ASSERT_GT(scale, 0.0);
+            for (int i = 0; i < static_cast<int>(rp.extent(0)); ++i) {
+                EXPECT_LE(std::abs(rp(i, SSTStateLayout::DENSITY_OMEGA)), 1.0e-11 * scale)
+                    << "wall element " << e << " row " << i;
+            }
+            continue;
+        }
+        for (int i = 0; i < static_cast<int>(rp.extent(0)); ++i) {
+            for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+                EXPECT_NEAR(rp(i, v), rd(i, v), 1.0e-12 * (1.0 + std::abs(rd(i, v))))
+                    << "element " << e << ' ' << i << ' ' << v;
+            }
+        }
+    }
+}
