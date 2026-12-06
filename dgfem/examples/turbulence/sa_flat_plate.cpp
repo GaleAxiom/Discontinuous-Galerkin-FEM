@@ -1,0 +1,1085 @@
+/**
+ * @file sa_flat_plate.cpp
+ * @brief NASA TMR 2D zero-pressure-gradient turbulent flat plate with SA-neg (steady PTC).
+ *
+ * Copy-adaptation of sst_flat_plate.cpp (same mesh, sequencing, restart, PTC options, output
+ * files and CSV columns; SST-only parts removed). Case
+ * (https://tmbwg.github.io/turbmodels/flatplate.html): M_inf = 0.2, Re = 5e6 per unit length,
+ * T_inf = 540 R, gamma = 1.4, Pr = 0.72, Pr_t = 0.9. Domain [-0.33333, 2] x [0, 1]; plate
+ * (no-slip, adiabatic) 0 <= x <= 2 on y = 0, symmetry plane upstream. Model: SA-neg
+ * (SANegCoupledResidualOperator, state rho, rho u, rho v, rho E, rho nu_tilde; nu_tilde never
+ * clipped), lifted model gradients by default.
+ *
+ * Non-dimensionalisation as sst_flat_plate: rho_inf = 1, a_inf = 1, R = 1, L = 1, U_inf = M_inf,
+ * p_inf = T_inf = 1/gamma, mu_inf = U_inf/Re (constant). TMR free stream nu_tilde_inf = 3 nu_inf.
+ *
+ * Boundaries (gmsh tags):
+ *  - Left, Top: FAR_FIELD; Dirichlet nu_tilde_inf (also the advective inflow datum).
+ *  - Right: OUTFLOW (p_inf); zero diffusive flux, nu_tilde_inf on local backflow.
+ *  - Symmetry (y = 0, x < 0): SLIP_WALL; zero diffusive flux.
+ *  - Wall (y = 0, x >= 0): NO_SLIP_WALL, adiabatic; nu_tilde = 0 (weak, SIPG).
+ * The wall distance is measured to the plate only (NO_SLIP_WALL faces).
+ *
+ * Usage: sa_flat_plate [config.yaml] [output_dir]
+ *
+ * Solver: PTC only (PseudoTransientNewtonSolver), solver.ptc_* keys as in sst_flat_plate plus
+ * the constrained-PTC keys (ptc_constrained, ptc_max_relative_change, ptc_nu_tilde_change_floor,
+ * ptc_line_search_max_halvings, ptc_line_search_min_fraction, ptc_cfl_increase,
+ * ptc_cfl_decrease, ptc_limited_variables). With ptc_constrained the admissible fraction is
+ * problem.max_admissible_fraction of this driver: the largest alpha <= 1 such that, at every
+ * volume quadrature point, rho and p change by at most max_relative_change relatively (and stay
+ * positive) and |d nu_tilde| <= max(max_relative_change |nu_tilde|, nu_tilde_change_floor nu_inf).
+ * Restart (solver.restart_in / restart_out + .ptc) and mesh/order sequencing (solver.sequence_from
+ * + sequence_mesh) exactly as sst_flat_plate.
+ * Live output (flushed every accepted step and at step 0): <out>/live/history.csv,
+ * live/wall.csv (global_step + wall columns every solver.live_wall_every steps). Final: wall.csv,
+ * profile_x0.97.csv (y, u, nu_tilde, mu_t_over_mu), element_residual.csv, field_points.csv,
+ * sa_flat_plate_ptc_history.csv and sa_flat_plate_summary.csv.
+ *
+ * References: TMR SA flat-plate results (cf(x = 0.97), C_D); see the config's reference block.
+ */
+
+#include <Kokkos_Core.hpp>
+#include <cmath>
+#include <dgfem/boundary/conditions.hpp>
+#include <dgfem/core/mesh.hpp>
+#include <dgfem/core/space.hpp>
+#include <dgfem/diagnostics/flat_plate_diagnostics.hpp>
+#include <dgfem/diagnostics/sst_steady_state_io.hpp>
+#include <dgfem/diagnostics/state_transfer.hpp>
+#include <dgfem/diagnostics/wall_distance.hpp>
+#include <dgfem/reference/mapping.hpp>
+#include <dgfem/solver/dg_residual_assembler.hpp>
+#include <dgfem/solver/element_adjacency.hpp>
+#include <dgfem/solver/pseudo_transient_newton.hpp>
+#include <dgfem/turbulence/sa_neg_coupled_residual.hpp>
+#include <dgfem/turbulence/sa_neg_model.hpp>
+#include <dgfem/turbulence/sa_neg_state_layout.hpp>
+#include <dgfem/utils/mesh_creation.hpp>
+#include <dgfem/utils/yaml_config.hpp>
+#include <filesystem>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <fstream>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <gmsh.h>
+
+using namespace dgfem;
+
+namespace {
+
+using State = std::vector<DView2>;
+using Layout = SANegStateLayout;
+constexpr int kNVars = Layout::N_VARIABLES;
+
+constexpr double kXMin = -0.33333;
+constexpr double kXLeadingEdge = 0.0;
+constexpr double kXMax = 2.0;
+constexpr double kYMax = 1.0;
+
+/** Free-stream state in the a_inf-based units of the file comment. */
+struct Freestream {
+    double gamma = 1.4;
+    double rho = 1.0;
+    double u = 0.2;
+    double p = 1.0 / 1.4;
+    double mu = 0.2 / 5.0e6;
+    double nu_tilde = 3.0 * 0.2 / 5.0e6;
+    double re = 5.0e6;
+};
+
+struct MeshParameters {
+    int nx_upstream = 8;
+    int nx_plate = 28;
+    int ny = 25;
+    double x_growth_plate = 1.15;
+    double first_dy = 5.4e-6;
+    // Derived, reported in the summary.
+    double x_growth_upstream = 1.0;
+    double y_growth = 1.0;
+    double first_dx = 0.0;
+};
+
+/**
+ * Two-block transfinite quad mesh, tags Symmetry / Wall / Right / Top / Left. All horizontal
+ * curves run left -> right and all vertical curves bottom -> top with identical progression on
+ * opposite sides (the convention of MeshCreator::setup_rectangular_geometry), so the grid lines
+ * are straight and every element is an axis-aligned rectangle.
+ */
+std::shared_ptr<DGMesh> make_flat_plate_mesh(MeshParameters& m) {
+    using flat_plate::geometric_first_cell;
+    using flat_plate::geometric_ratio_for_first_cell;
+    m.first_dx = geometric_first_cell(kXMax - kXLeadingEdge, m.nx_plate, m.x_growth_plate);
+    // Upstream cells shrink toward x = 0 and match the first plate cell there; a gmsh progression
+    // runs along the curve (left -> right), so its coefficient is the inverse growth ratio.
+    m.x_growth_upstream =
+        geometric_ratio_for_first_cell(kXLeadingEdge - kXMin, m.nx_upstream, m.first_dx);
+    m.y_growth = geometric_ratio_for_first_cell(kYMax, m.ny, m.first_dy);
+
+    std::vector<std::string> models;
+    gmsh::model::list(models);
+    if (!models.empty()) {
+        gmsh::clear();
+    }
+    gmsh::model::add("sa_flat_plate");
+    namespace geo = gmsh::model::geo;
+    const int p1 = geo::addPoint(kXMin, 0.0, 0.0);
+    const int p2 = geo::addPoint(kXLeadingEdge, 0.0, 0.0);
+    const int p3 = geo::addPoint(kXMax, 0.0, 0.0);
+    const int p4 = geo::addPoint(kXMax, kYMax, 0.0);
+    const int p5 = geo::addPoint(kXLeadingEdge, kYMax, 0.0);
+    const int p6 = geo::addPoint(kXMin, kYMax, 0.0);
+    const int bottom_up = geo::addLine(p1, p2);     // Symmetry
+    const int bottom_plate = geo::addLine(p2, p3);  // Wall
+    const int top_up = geo::addLine(p6, p5);        // Top (left -> right)
+    const int top_plate = geo::addLine(p5, p4);     // Top (left -> right)
+    const int left = geo::addLine(p1, p6);          // Left (bottom -> top)
+    const int middle = geo::addLine(p2, p5);        // interior (bottom -> top)
+    const int right = geo::addLine(p3, p4);         // Right (bottom -> top)
+    const int loop_up = geo::addCurveLoop({bottom_up, middle, -top_up, -left});
+    const int loop_plate = geo::addCurveLoop({bottom_plate, right, -top_plate, -middle});
+    const int surface_up = geo::addPlaneSurface({loop_up});
+    const int surface_plate = geo::addPlaneSurface({loop_plate});
+
+    const double up_coefficient = 1.0 / m.x_growth_upstream;
+    geo::mesh::setTransfiniteCurve(bottom_up, m.nx_upstream + 1, "Progression", up_coefficient);
+    geo::mesh::setTransfiniteCurve(top_up, m.nx_upstream + 1, "Progression", up_coefficient);
+    geo::mesh::setTransfiniteCurve(bottom_plate, m.nx_plate + 1, "Progression", m.x_growth_plate);
+    geo::mesh::setTransfiniteCurve(top_plate, m.nx_plate + 1, "Progression", m.x_growth_plate);
+    for (const int vertical : {left, middle, right}) {
+        geo::mesh::setTransfiniteCurve(vertical, m.ny + 1, "Progression", m.y_growth);
+    }
+    geo::mesh::setTransfiniteSurface(surface_up, "Left", {p1, p2, p5, p6});
+    geo::mesh::setTransfiniteSurface(surface_plate, "Left", {p2, p3, p4, p5});
+    geo::mesh::setRecombine(2, surface_up);
+    geo::mesh::setRecombine(2, surface_plate);
+    geo::synchronize();
+
+    gmsh::model::addPhysicalGroup(2, {surface_up, surface_plate}, 1);
+    gmsh::model::addPhysicalGroup(1, {bottom_up}, 2);
+    gmsh::model::addPhysicalGroup(1, {bottom_plate}, 3);
+    gmsh::model::addPhysicalGroup(1, {right}, 4);
+    gmsh::model::addPhysicalGroup(1, {top_up, top_plate}, 5);
+    gmsh::model::addPhysicalGroup(1, {left}, 6);
+    gmsh::model::setPhysicalName(2, 1, "Domain");
+    gmsh::model::setPhysicalName(1, 2, "Symmetry");
+    gmsh::model::setPhysicalName(1, 3, "Wall");
+    gmsh::model::setPhysicalName(1, 4, "Right");
+    gmsh::model::setPhysicalName(1, 5, "Top");
+    gmsh::model::setPhysicalName(1, 6, "Left");
+    geo::synchronize();
+    gmsh::option::setNumber("Mesh.RecombineAll", 1);
+    gmsh::model::mesh::generate(2);
+    return MeshCreator::create_dg_mesh_from_gmsh();
+}
+
+/** L2 projection of a pointwise conserved U5 state into the element's DG space. */
+DView2 project_state(const std::shared_ptr<DGMesh>& mesh, int elem_id,
+                     const std::function<std::array<double, kNVars>(const Vec2&)>& values_at) {
+    const auto space = mesh->get_dg_space();
+    const int n_basis = space->get_basis()->get_n_basis();
+    const auto& element = mesh->get_element_data(elem_id);
+    const auto& weights = space->get_volume_quad()->weights;
+    const DView2& phi = space->get_volume_basis_values();
+    std::vector<double> mass(n_basis * n_basis, 0.0);
+    std::vector<double> rhs(n_basis * kNVars, 0.0);
+    for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+        const double w = weights[q] * std::abs(element.J_det_vol(q, 0));
+        const auto values = values_at(row2(element.quad_points_vol, q));
+        for (int i = 0; i < n_basis; ++i) {
+            for (int j = 0; j < n_basis; ++j) {
+                mass[i * n_basis + j] += w * phi(q, i) * phi(q, j);
+            }
+            for (int variable = 0; variable < kNVars; ++variable) {
+                rhs[i * kNVars + variable] += w * phi(q, i) * values[variable];
+            }
+        }
+    }
+    for (int column = 0; column < n_basis; ++column) {
+        for (int row = column + 1; row < n_basis; ++row) {
+            const double factor = mass[row * n_basis + column] / mass[column * n_basis + column];
+            for (int j = column; j < n_basis; ++j) {
+                mass[row * n_basis + j] -= factor * mass[column * n_basis + j];
+            }
+            for (int variable = 0; variable < kNVars; ++variable) {
+                rhs[row * kNVars + variable] -= factor * rhs[column * kNVars + variable];
+            }
+        }
+    }
+    DView2 coefficients("sa_flat_plate_initial", n_basis, kNVars);
+    for (int row = n_basis - 1; row >= 0; --row) {
+        for (int variable = 0; variable < kNVars; ++variable) {
+            double value = rhs[row * kNVars + variable];
+            for (int j = row + 1; j < n_basis; ++j) {
+                value -= mass[row * n_basis + j] * coefficients(j, variable);
+            }
+            coefficients(row, variable) = value / mass[row * n_basis + row];
+        }
+    }
+    return coefficients;
+}
+
+double rhs_inf(const State& rhs) {
+    double norm = 0.0;
+    for (const auto& element : rhs) {
+        for (std::size_t i = 0; i < element.extent(0); ++i) {
+            for (std::size_t variable = 0; variable < element.extent(1); ++variable) {
+                norm = std::max(norm, std::abs(element(i, variable)));
+            }
+        }
+    }
+    return norm;
+}
+
+/** Mass-inverted residual, stability rates and the PTC problem (cf. SSTCoupledSolver). */
+class SASteadySolver {
+public:
+    SASteadySolver(std::shared_ptr<DGMesh> mesh, std::shared_ptr<SANegCoupledResidualOperator> op)
+        : mesh_(std::move(mesh)), op_(std::move(op)), assembler_(mesh_, op_),
+          mass_inverse_blocks_(assembler_.assemble_mass_inverse_blocks()),
+          adjacency_(build_face_adjacency(*mesh_)) {}
+
+    [[nodiscard]] State compute_rhs(const State& state) const {
+        const State residual = assembler_.assemble(state);
+        State rhs(residual.size());
+        for (size_t e = 0; e < residual.size(); ++e) {
+            rhs[e] = DView2("sa_flat_plate_rhs", residual[e].extent(0), residual[e].extent(1));
+            gemm('N', 'N', 1.0, mass_inverse_blocks_[e], residual[e], 0.0, rhs[e]);
+        }
+        return rhs;
+    }
+
+    [[nodiscard]] std::vector<double> stability_rates(const State& state) const {
+        op_->prepare_residual(state, *mesh_);
+        const auto space = mesh_->get_dg_space();
+        std::vector<double> rates(state.size());
+        for (int e = 0; e < mesh_->get_n_elements(); ++e) {
+            const DView2 vertices = mesh_->get_element_vertices(e);
+            const int n_vertices = static_cast<int>(vertices.extent(0));
+            double h_elem = std::numeric_limits<double>::max();
+            for (int i = 0; i < n_vertices; ++i) {
+                for (int j = i + 1; j < n_vertices; ++j) {
+                    h_elem = std::min(h_elem, norm(row2(vertices, i) - row2(vertices, j)));
+                }
+            }
+            rates[e] =
+                op_->local_stability_rate(e, state[e], mesh_->get_element_data(e), space, h_elem);
+        }
+        return rates;
+    }
+
+    [[nodiscard]] const std::vector<DView2>& mass_inverse_blocks() const noexcept {
+        return mass_inverse_blocks_;
+    }
+    [[nodiscard]] const std::vector<std::vector<int>>& adjacency() const noexcept {
+        return adjacency_;
+    }
+
+private:
+    std::shared_ptr<DGMesh> mesh_;
+    std::shared_ptr<SANegCoupledResidualOperator> op_;
+    DGResidualAssembler assembler_;
+    std::vector<DView2> mass_inverse_blocks_;
+    std::vector<std::vector<int>> adjacency_;
+};
+
+/**
+ * Step limits at the volume quadrature points. relative = false: positivity of rho and p only
+ * (max_step / FD feasibility); relative = true: additionally |d rho| <= r |rho|, |d p| <= r |p|,
+ * |d nu_tilde| <= max(r |nu_tilde|, nu_tilde_abs_change).
+ */
+struct StepLimits {
+    double gamma = 1.4;
+    bool relative = false;
+    double max_relative_change = 0.2;
+    double nu_tilde_abs_change = 0.0;
+};
+
+bool point_admissible(const std::array<double, kNVars>& u, const std::array<double, kNVars>& du,
+                      double alpha, const StepLimits& limits) {
+    std::array<double, kNVars> v{};
+    for (int k = 0; k < kNVars; ++k) {
+        v[k] = u[k] + alpha * du[k];
+    }
+    const auto pressure = [&](const std::array<double, kNVars>& w) {
+        return (limits.gamma - 1.0) *
+               (w[Layout::TOTAL_ENERGY] - 0.5 *
+                                              (w[Layout::MOMENTUM_X] * w[Layout::MOMENTUM_X] +
+                                               w[Layout::MOMENTUM_Y] * w[Layout::MOMENTUM_Y]) /
+                                              w[Layout::DENSITY]);
+    };
+    const double rho0 = u[Layout::DENSITY];
+    const double rho1 = v[Layout::DENSITY];
+    if (!(rho1 > 0.0) || !std::isfinite(rho1)) {
+        return false;
+    }
+    const double p1 = pressure(v);
+    if (!(p1 > 0.0) || !std::isfinite(p1)) {
+        return false;
+    }
+    if (!limits.relative) {
+        return true;
+    }
+    const double r = limits.max_relative_change;
+    if (std::abs(rho1 - rho0) > r * std::abs(rho0)) {
+        return false;
+    }
+    const double p0 = pressure(u);
+    if (std::abs(p1 - p0) > r * std::abs(p0)) {
+        return false;
+    }
+    const double nu0 = u[Layout::DENSITY_NU_TILDE] / rho0;
+    const double nu1 = v[Layout::DENSITY_NU_TILDE] / rho1;
+    return std::abs(nu1 - nu0) <= std::max(r * std::abs(nu0), limits.nu_tilde_abs_change);
+}
+
+/**
+ * Largest alpha in [0, 1] with every volume quadrature point admissible (point_admissible);
+ * per point: alpha kept if admissible, else bisection on [0, alpha] (40 iterations). Points with
+ * a non-physical base state (rho <= 0 or p <= 0) are skipped.
+ */
+double admissible_fraction(const State& u, const State& du, const DGSpace& space,
+                           const StepLimits& limits) {
+    const DView2& phi = space.get_volume_basis_values();
+    const int n_q = static_cast<int>(phi.extent(0));
+    const int n_basis = static_cast<int>(phi.extent(1));
+    double alpha = 1.0;
+    for (size_t e = 0; e < u.size(); ++e) {
+        for (int q = 0; q < n_q; ++q) {
+            std::array<double, kNVars> uq{};
+            std::array<double, kNVars> dq{};
+            for (int i = 0; i < n_basis; ++i) {
+                for (int k = 0; k < kNVars; ++k) {
+                    uq[k] += phi(q, i) * u[e](i, k);
+                    dq[k] += phi(q, i) * du[e](i, k);
+                }
+            }
+            if (!point_admissible(uq, dq, 0.0, StepLimits{limits.gamma, false, 0.0, 0.0})) {
+                continue;
+            }
+            if (point_admissible(uq, dq, alpha, limits)) {
+                continue;
+            }
+            double lo = 0.0;
+            double hi = alpha;
+            for (int it = 0; it < 40; ++it) {
+                const double mid = 0.5 * (lo + hi);
+                if (point_admissible(uq, dq, mid, limits)) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            alpha = lo;
+        }
+    }
+    return alpha;
+}
+
+/** Volume-point scan of nu_tilde: count of negative values and the minimum. */
+struct NuTildeScan {
+    long long points = 0;
+    long long negative = 0;
+    double min_nu_tilde = std::numeric_limits<double>::max();
+};
+
+NuTildeScan scan_nu_tilde(const DGMesh& mesh, const State& s) {
+    const auto space = mesh.get_dg_space();
+    const DView2& phi = space->get_volume_basis_values();
+    NuTildeScan scan;
+    for (const auto& block : s) {
+        for (int q = 0; q < static_cast<int>(phi.extent(0)); ++q) {
+            double rho = 0.0;
+            double rho_nu = 0.0;
+            for (int i = 0; i < static_cast<int>(phi.extent(1)); ++i) {
+                rho += phi(q, i) * block(i, Layout::DENSITY);
+                rho_nu += phi(q, i) * block(i, Layout::DENSITY_NU_TILDE);
+            }
+            const double nu = rho_nu / rho;
+            ++scan.points;
+            scan.negative += nu < 0.0 ? 1 : 0;
+            scan.min_nu_tilde = std::min(scan.min_nu_tilde, nu);
+        }
+    }
+    return scan;
+}
+
+/** Wall faces of the plate: centre x, length, cf, first-cell y+ and Re_x. */
+struct WallRow {
+    double x = 0.0;
+    double length = 0.0;
+    double cf = 0.0;
+    double y_plus_1 = 0.0;
+    double re_x = 0.0;
+};
+
+std::vector<WallRow> wall_rows(const State& state, const std::shared_ptr<DGMesh>& mesh,
+                               const std::shared_ptr<SANegCoupledResidualOperator>& op,
+                               const Freestream& inf) {
+    std::vector<WallRow> rows;
+    const double q_inf = 0.5 * inf.rho * inf.u * inf.u;
+    const auto space = mesh->get_dg_space();
+    const DView1& weights = space->get_volume_quad()->weights;
+    const DView2& phi = space->get_volume_basis_values();
+    for (const auto& face : mesh->get_boundary_face_data()) {
+        if (face.bc_tag != "Wall") {
+            continue;
+        }
+        const auto& face_data = mesh->get_element_face_data(face.elem_L, face.face_L);
+        const auto diagnostic = op->compute_wall_momentum_flux_diagnostic(
+            face.elem_L, state[face.elem_L], face_data,
+            mesh->get_boundary_condition_euler(face.elem_L, face.face_L), space);
+        // Same sign convention as sst_flat_plate: tau_w = -(x-momentum flux).
+        const double tau_w = -diagnostic.total();
+        double x_sum = 0.0;
+        const int n_face_q = static_cast<int>(face_data.quad_points.extent(0));
+        for (int q = 0; q < n_face_q; ++q) {
+            x_sum += face_data.quad_points(q, 0);
+        }
+        const auto& element = mesh->get_element_data(face.elem_L);
+        double density = 0.0;
+        double volume = 0.0;
+        for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+            const double w = weights[q] * std::abs(element.J_det_vol(q, 0));
+            double rho_q = 0.0;
+            for (int i = 0; i < static_cast<int>(phi.extent(1)); ++i) {
+                rho_q += phi(q, i) * state[face.elem_L](i, Layout::DENSITY);
+            }
+            density += w * rho_q;
+            volume += w;
+        }
+        density /= volume;
+        const DView2 vertices = mesh->get_element_vertices(face.elem_L);
+        double height = 0.0;
+        for (int v = 0; v < static_cast<int>(vertices.extent(0)); ++v) {
+            height = std::max(height, vertices(v, 1));
+        }
+        WallRow row;
+        row.x = x_sum / n_face_q;
+        row.length = face_data.length(0, 0);
+        row.cf = tau_w / q_inf;
+        const double u_tau = std::sqrt(std::abs(tau_w) / density);
+        row.y_plus_1 = height * u_tau * density / op->molecular_viscosity();
+        row.re_x = inf.re * row.x;
+        rows.push_back(row);
+    }
+    std::sort(rows.begin(), rows.end(),
+              [](const WallRow& a, const WallRow& b) { return a.x < b.x; });
+    return rows;
+}
+
+struct WallMetrics {
+    double cf_097 = 0.0;
+    double cf_190 = 0.0;
+    double c_d = 0.0;
+};
+
+WallMetrics wall_metrics(const std::vector<WallRow>& rows) {
+    std::vector<flat_plate::WallSample> samples;
+    samples.reserve(rows.size());
+    for (const auto& row : rows) {
+        samples.push_back({row.x, row.length, row.cf});
+    }
+    return {flat_plate::interpolate_cf(samples, 0.97), flat_plate::interpolate_cf(samples, 1.90),
+            flat_plate::drag_coefficient(samples)};
+}
+
+void write_wall_rows(std::ostream& out, bool header, const std::string& prefix_name,
+                     long long prefix_value, const std::vector<WallRow>& rows) {
+    if (header) {
+        out << (prefix_name.empty() ? std::string() : prefix_name + ",") << "x,cf,y_plus_1,re_x\n";
+    }
+    out << std::setprecision(12);
+    for (const auto& row : rows) {
+        if (!prefix_name.empty()) {
+            out << prefix_value << ',';
+        }
+        out << row.x << ',' << row.cf << ',' << row.y_plus_1 << ',' << row.re_x << '\n';
+    }
+}
+
+/**
+ * Profile on x = x_station by element point evaluation (as sst_flat_plate): every element whose
+ * x-range contains the station is sampled at n_per_element points in its y-range.
+ */
+void write_profile(const std::string& path, double x_station, int n_per_element, const State& state,
+                   const std::shared_ptr<DGMesh>& mesh, double mu) {
+    struct Point {
+        double y, u, nu_tilde, mu_t_over_mu;
+    };
+    std::vector<Point> points;
+    const auto space = mesh->get_dg_space();
+    const auto mapping = space->get_mapping();
+    const auto basis = space->get_basis();
+    for (int element_id = 0; element_id < mesh->get_n_elements(); ++element_id) {
+        const DView2 vertices = mesh->get_element_vertices(element_id);
+        double xmin = std::numeric_limits<double>::max();
+        double xmax = std::numeric_limits<double>::lowest();
+        double ymin = std::numeric_limits<double>::max();
+        double ymax = std::numeric_limits<double>::lowest();
+        for (int v = 0; v < static_cast<int>(vertices.extent(0)); ++v) {
+            xmin = std::min(xmin, vertices(v, 0));
+            xmax = std::max(xmax, vertices(v, 0));
+            ymin = std::min(ymin, vertices(v, 1));
+            ymax = std::max(ymax, vertices(v, 1));
+        }
+        if (x_station < xmin || x_station >= xmax) {
+            continue;
+        }
+        for (int s = 0; s < n_per_element; ++s) {
+            const double t = n_per_element > 1 ? static_cast<double>(s) / (n_per_element - 1) : 0.5;
+            const double y = ymin + t * (ymax - ymin);
+            const auto xi = mapping->find_reference_coords(vertices, Vec2{x_station, y});
+            if (!xi) {
+                continue;
+            }
+            const DView1 values = basis->evaluate(*xi);
+            std::array<double, kNVars> u_q{};
+            for (int i = 0; i < static_cast<int>(values.extent(0)); ++i) {
+                for (int variable = 0; variable < kNVars; ++variable) {
+                    u_q[variable] += values(i) * state[element_id](i, variable);
+                }
+            }
+            const double rho = u_q[Layout::DENSITY];
+            const double nu_tilde = u_q[Layout::DENSITY_NU_TILDE] / rho;
+            points.push_back({y, u_q[Layout::MOMENTUM_X] / rho, nu_tilde,
+                              sa_neg_eddy_viscosity(rho, nu_tilde, mu) / mu});
+        }
+    }
+    std::sort(points.begin(), points.end(),
+              [](const Point& a, const Point& b) { return a.y < b.y; });
+    std::ofstream out(path);
+    out << "# x = " << x_station << "; mu_t_over_mu = rho nu_tilde fv1 / mu (0 for nu_tilde < 0)\n"
+        << "y,u,nu_tilde,mu_t_over_mu\n"
+        << std::setprecision(12);
+    for (const auto& point : points) {
+        out << point.y << ',' << point.u << ',' << point.nu_tilde << ',' << point.mu_t_over_mu
+            << '\n';
+    }
+}
+
+constexpr const char* kPtcHistoryHeader =
+    "step,cfl,step_fraction,rejections,local_limited,jacobian_refreshed,segment_wall_s,"
+    "mass_weighted_scaled_l2,max_relative,r_rho,r_rho_u,r_rho_v,r_rho_E,r_rho_nu_tilde,"
+    "rhs_inf,cf_x0.97,cf_x1.90,c_d,max_admissible,line_search_halvings,"
+    "negative_nu_tilde_points,min_nu_tilde";
+
+void write_ptc_history_row(std::ostream& out, long long global_step, const PseudoTransientStep& row,
+                           double rhs_max, const WallMetrics& wall, const NuTildeScan& scan) {
+    out << global_step << ',' << row.cfl << ',' << row.step_fraction << ',' << row.rejections << ','
+        << row.locally_limited_elements << ',' << (row.jacobian_refreshed ? 1 : 0) << ','
+        << row.wall_seconds << ',' << row.residual.scaled_l2 << ',' << row.residual.max_relative;
+    for (double value : row.residual.per_equation) {
+        out << ',' << value;
+    }
+    out << ',' << rhs_max << ',' << wall.cf_097 << ',' << wall.cf_190 << ',' << wall.c_d << ','
+        << row.max_admissible << ',' << row.line_search_halvings << ',' << scan.negative << ','
+        << scan.min_nu_tilde << '\n';
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Kokkos::ScopeGuard kokkos_guard(argc, argv);
+    gmsh::initialize();
+    gmsh::option::setNumber("General.Terminal", 0);
+    int status = 0;
+    try {
+        const config::YamlConfig config(config::resolve_config_path(
+            argc, argv, DGFEM_EXAMPLE_CONFIG_DIR "/sa_flat_plate_config.yaml"));
+        const std::string output_dir =
+            argc > 2 ? argv[2] : config.require<std::string>("output", "dir");
+        std::filesystem::create_directories(output_dir);
+
+        // --- physics (a_inf-based units, see the file comment) ---
+        Freestream inf;
+        inf.gamma = config.get<double>("physics", "gamma", 1.4);
+        const double mach = config.require<double>("physics", "mach");
+        inf.re = config.require<double>("physics", "reynolds_per_length");
+        inf.rho = 1.0;
+        inf.u = mach;
+        inf.p = 1.0 / inf.gamma;
+        inf.mu = inf.rho * inf.u / inf.re;
+        const double nu_inf = inf.mu / inf.rho;
+        inf.nu_tilde = config.get<double>("physics", "nu_tilde_inf_over_nu_inf", 3.0) * nu_inf;
+        const double prandtl = config.get<double>("physics", "prandtl", 0.72);
+        const double turbulent_prandtl = config.get<double>("physics", "turbulent_prandtl", 0.9);
+        const double penalty = config.get<double>("physics", "penalty_prefactor", 5.0);
+        if (!(mach > 0.0) || !(inf.re > 0.0)) {
+            throw std::invalid_argument("physics.mach, reynolds_per_length > 0");
+        }
+
+        // --- mesh ---
+        MeshParameters mesh_parameters;
+        mesh_parameters.nx_upstream = config.require<int>("mesh", "nx_upstream");
+        mesh_parameters.nx_plate = config.require<int>("mesh", "nx_plate");
+        mesh_parameters.ny = config.require<int>("mesh", "ny");
+        mesh_parameters.x_growth_plate = config.require<double>("mesh", "x_growth_plate");
+        const double target_first_y_plus = config.require<double>("mesh", "target_first_y_plus");
+        mesh_parameters.first_dy =
+            flat_plate::first_cell_height_for_y_plus(target_first_y_plus, inf.re, 0.0027);
+        const int order = config.get<int>("mesh", "order", 2);
+
+        // --- optional mesh/order sequencing source (built first: gmsh keeps the target model) ---
+        const std::string restart_in = config.get<std::string>("solver", "restart_in", "");
+        const std::string sequence_from = config.get<std::string>("solver", "sequence_from", "");
+        const bool sequencing = !sequence_from.empty() && restart_in.empty();
+        if (!sequence_from.empty() && !restart_in.empty()) {
+            std::cout << "solver.sequence_from ignored: solver.restart_in is set\n";
+        }
+        std::shared_ptr<DGMesh> source_mesh;
+        if (sequencing) {
+            if (std::filesystem::exists(std::filesystem::path(output_dir) / "live" /
+                                        "history.csv")) {
+                throw std::runtime_error("sequencing restarts the step count at 0: output.dir " +
+                                         output_dir + " must not hold a previous live/history.csv");
+            }
+            MeshParameters source_parameters;
+            source_parameters.nx_upstream = config.require<int>("sequence_mesh", "nx_upstream");
+            source_parameters.nx_plate = config.require<int>("sequence_mesh", "nx_plate");
+            source_parameters.ny = config.require<int>("sequence_mesh", "ny");
+            source_parameters.x_growth_plate =
+                config.require<double>("sequence_mesh", "x_growth_plate");
+            source_parameters.first_dy = flat_plate::first_cell_height_for_y_plus(
+                config.require<double>("sequence_mesh", "target_first_y_plus"), inf.re, 0.0027);
+            const int source_order = config.require<int>("sequence_mesh", "order");
+            gmsh::clear();
+            source_mesh = make_flat_plate_mesh(source_parameters);
+            source_mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", source_order),
+                                             kNVars);
+            std::cout << "sequencing source mesh: elements=" << source_mesh->get_n_elements()
+                      << " order=" << source_order << " state=" << sequence_from << "\n";
+        }
+        gmsh::clear();
+        auto mesh = make_flat_plate_mesh(mesh_parameters);
+        mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", order), kNVars);
+        std::cout << "flat-plate mesh: elements=" << mesh->get_n_elements()
+                  << " first_dx=" << mesh_parameters.first_dx
+                  << " x_growth_upstream=" << mesh_parameters.x_growth_upstream
+                  << " first_dy=" << mesh_parameters.first_dy
+                  << " y_growth=" << mesh_parameters.y_growth << "\n";
+
+        // --- mean-flow boundaries (primitive {rho, u, v, p}) ---
+        const Vec4 freestream_primitive{inf.rho, inf.u, 0.0, inf.p};
+        auto far_field =
+            std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, freestream_primitive);
+        auto outflow =
+            std::make_shared<BoundaryConditionEuler>(BCTypeEuler::OUTFLOW, freestream_primitive);
+        auto symmetry =
+            std::make_shared<BoundaryConditionEuler>(BCTypeEuler::SLIP_WALL, freestream_primitive);
+        auto wall = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
+                                                             Vec4{inf.rho, 0.0, 0.0, inf.p});
+        mesh->set_boundary_condition_euler("Left", far_field);
+        mesh->set_boundary_condition_euler("Top", far_field);
+        mesh->set_boundary_condition_euler("Right", outflow);
+        mesh->set_boundary_condition_euler("Symmetry", symmetry);
+        mesh->set_boundary_condition_euler("Wall", wall);  // adiabatic: no isothermal target
+        const auto wall_distance = make_wall_distance_field(mesh);  // NO_SLIP_WALL = plate only
+
+        // --- turbulence boundaries ---
+        const double nu_tilde_inf = inf.nu_tilde;
+        SANegBoundaryProvider turbulence_boundaries = [mesh, nu_tilde_inf](int elem_id,
+                                                                           int face_id) {
+            const std::string tag = mesh->get_face_boundary_tag(elem_id, face_id);
+            if (tag == "Wall") {
+                return SANegTurbulenceBoundaryData::wall();
+            }
+            if (tag == "Left" || tag == "Top") {
+                return SANegTurbulenceBoundaryData::farfield(nu_tilde_inf);
+            }
+            if (tag == "Right" || tag == "Symmetry") {
+                return SANegTurbulenceBoundaryData::zero_flux(nu_tilde_inf);
+            }
+            throw std::runtime_error("unexpected SA boundary face on the flat plate: " + tag);
+        };
+        auto op = std::make_shared<SANegCoupledResidualOperator>(
+            inf.gamma, inf.mu, prandtl, turbulent_prandtl, penalty, wall_distance,
+            std::move(turbulence_boundaries),
+            // physics.turbulent_flux_scale: 1 = RANS (default); 0 = laminar mean flow.
+            config.get<double>("physics", "turbulent_flux_scale", 1.0),
+            SANegCoupledResidualOperator::kDefaultWallDistanceFloor, SANegModel{});
+        {
+            // sa.model_gradient: lifted (default) | broken.
+            const std::string gradient = config.get<std::string>("sa", "model_gradient", "lifted");
+            if (gradient != "lifted" && gradient != "broken") {
+                throw std::invalid_argument("sa.model_gradient must be lifted|broken");
+            }
+            op->set_use_lifted_gradients(gradient == "lifted");
+        }
+        SASteadySolver solver(mesh, op);
+
+        // --- initial state: free stream, optional linear no-slip ramp, or restart ---
+        const std::string method = config.get<std::string>("solver", "method", "ptc");
+        if (method != "ptc") {
+            throw std::invalid_argument("solver.method must be ptc (sa_flat_plate)");
+        }
+        const std::string restart_out = config.get<std::string>("solver", "restart_out", "");
+        const double ramp_height = config.get<double>("initial", "wall_ramp_height", 0.0);
+        State state;
+        long long step_offset = 0;
+        if (!restart_in.empty()) {
+            state = sst_io::read_state(restart_in, &step_offset);
+            if (static_cast<int>(state.size()) != mesh->get_n_elements() ||
+                static_cast<int>(state[0].extent(1)) != kNVars) {
+                throw std::runtime_error("restart_in does not match the mesh / SA state");
+            }
+        } else if (sequencing) {
+            long long source_step = 0;
+            const sst_io::ModalState source_state = sst_io::read_state(sequence_from, &source_step);
+            if (static_cast<int>(source_state.size()) != source_mesh->get_n_elements() ||
+                static_cast<int>(source_state[0].extent(0)) !=
+                    source_mesh->get_dg_space()->get_n_dofs() ||
+                static_cast<int>(source_state[0].extent(1)) != kNVars) {
+                throw std::runtime_error("sequence_from state does not match sequence_mesh");
+            }
+            const auto t_transfer = std::chrono::steady_clock::now();
+            state = state_transfer::transfer_state(*source_mesh, source_state, *mesh);
+            std::cout << "sequenced from " << sequence_from << " (source step " << source_step
+                      << ") in "
+                      << std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                       t_transfer)
+                             .count()
+                      << " s; fresh PTC start, global step 0\n";
+            source_mesh.reset();
+        } else {
+            const auto initial = [&](const Vec2& x) {
+                double u = inf.u;
+                if (ramp_height > 0.0 && x[0] >= kXLeadingEdge) {
+                    u *= std::min(1.0, x[1] / ramp_height);
+                }
+                const double rho_e = inf.p / (inf.gamma - 1.0) + 0.5 * inf.rho * u * u;
+                return std::array<double, kNVars>{inf.rho, inf.rho * u, 0.0, rho_e,
+                                                  inf.rho * inf.nu_tilde};
+            };
+            state.reserve(static_cast<std::size_t>(mesh->get_n_elements()));
+            for (int element_id = 0; element_id < mesh->get_n_elements(); ++element_id) {
+                state.push_back(project_state(mesh, element_id, initial));
+            }
+        }
+        const double initial_rhs = rhs_inf(solver.compute_rhs(state));
+
+        int completed = 0;
+        bool converged = false;
+        std::string ptc_status = "n/a";
+        sst_io::PTCContinuation continuation;
+        continuation.step = step_offset;
+        const auto t_start = std::chrono::steady_clock::now();
+        PseudoTransientConfig ptc;
+        ptc.cfl_initial = config.get<double>("solver", "ptc_cfl0", 1.0);
+        ptc.cfl_growth_max = config.get<double>("solver", "ptc_cfl_growth_max", ptc.cfl_growth_max);
+        ptc.max_steps = config.get<int>("solver", "ptc_max_steps", 50);
+        ptc.slow_growth_tolerance = config.get<double>("solver", "ptc_slow_growth_tolerance", 0.0);
+        ptc.slow_growth_factor = config.get<double>("solver", "ptc_slow_growth_factor", 1.2);
+        ptc.criterion.relative_tol = config.get<double>("solver", "ptc_rel_tol", 1.0e-10);
+        ptc.jacobian_max_age = config.get<int>("solver", "ptc_jacobian_max_age", 1);
+        ptc.time_limit_seconds = config.get<double>("solver", "ptc_time_limit", 0.0);
+        ptc.max_residual_growth =
+            config.get<double>("solver", "ptc_max_residual_growth", ptc.max_residual_growth);
+        ptc.verbose = config.get<bool>("solver", "ptc_verbose", true);
+        // Constrained PTC + line search (default ON here); ptc_limited_variables is a
+        // comma-separated list of variable indices (only used by the default limiter, which this
+        // driver replaces with its own max_admissible_fraction).
+        ptc.constrained = config.get<bool>("solver", "ptc_constrained", true);
+        ptc.max_relative_change =
+            config.get<double>("solver", "ptc_max_relative_change", ptc.max_relative_change);
+        ptc.line_search_max_halvings =
+            config.get<int>("solver", "ptc_line_search_max_halvings", ptc.line_search_max_halvings);
+        ptc.line_search_min_fraction = config.get<double>("solver", "ptc_line_search_min_fraction",
+                                                          ptc.line_search_min_fraction);
+        ptc.cfl_increase = config.get<double>("solver", "ptc_cfl_increase", ptc.cfl_increase);
+        ptc.cfl_decrease = config.get<double>("solver", "ptc_cfl_decrease", ptc.cfl_decrease);
+        const double nu_tilde_change_floor =
+            config.get<double>("solver", "ptc_nu_tilde_change_floor", 10.0);
+        {
+            const std::string list = config.get<std::string>("solver", "ptc_limited_variables", "");
+            size_t pos = 0;
+            while (pos < list.size()) {
+                const size_t comma = std::min(list.find(',', pos), list.size());
+                const std::string item = list.substr(pos, comma - pos);
+                if (item.find_first_not_of(" \t") != std::string::npos) {
+                    ptc.limited_variables.push_back(std::stoi(item));
+                }
+                pos = comma + 1;
+            }
+        }
+        {
+            // Linear solver of the PTC step: klu | gmres_ilu | gmres_block_ilu | gmres_line |
+            // jfnk (default), as sst_flat_plate.
+            const std::string linear =
+                config.get<std::string>("solver", "ptc_linear_solver", "jfnk");
+            if (linear == "klu") {
+                ptc.linear_solver = PTCLinearSolver::KLU2;
+            } else if (linear == "gmres_ilu") {
+                ptc.linear_solver = PTCLinearSolver::GMRES_ILU;
+            } else if (linear == "gmres_block_ilu") {
+                ptc.linear_solver = PTCLinearSolver::GMRES_BLOCK_ILU;
+            } else if (linear == "gmres_line") {
+                ptc.linear_solver = PTCLinearSolver::GMRES_LINE;
+            } else if (linear == "jfnk") {
+                ptc.linear_solver = PTCLinearSolver::JFNK;
+            } else {
+                throw std::invalid_argument("solver.ptc_linear_solver must be klu | gmres_ilu "
+                                            "| gmres_block_ilu | gmres_line | jfnk");
+            }
+            ptc.iluk_level = config.get<int>("solver", "ptc_iluk_level", ptc.iluk_level);
+            ptc.gmres_tol = config.get<double>("solver", "ptc_gmres_tol", ptc.gmres_tol);
+            ptc.gmres_max_iters =
+                config.get<int>("solver", "ptc_gmres_max_iters", ptc.gmres_max_iters);
+            ptc.gmres_restart = config.get<int>("solver", "ptc_gmres_restart", ptc.gmres_restart);
+            ptc.line_coupling_ratio =
+                config.get<double>("solver", "ptc_line_coupling_ratio", ptc.line_coupling_ratio);
+            ptc.jfnk_precond_age =
+                config.get<int>("solver", "ptc_jfnk_precond_age", ptc.jfnk_precond_age);
+            ptc.jfnk_tol = config.get<double>("solver", "ptc_jfnk_tol", ptc.jfnk_tol);
+            ptc.jfnk_max_iters =
+                config.get<int>("solver", "ptc_jfnk_max_iters", ptc.jfnk_max_iters);
+            ptc.jfnk_refresh_iters =
+                config.get<int>("solver", "ptc_jfnk_refresh_iters", ptc.jfnk_refresh_iters);
+            const std::string jfnk_prec =
+                config.get<std::string>("solver", "ptc_jfnk_preconditioner", "block_ilu");
+            if (jfnk_prec == "klu") {
+                ptc.jfnk_preconditioner = PTCJfnkPreconditioner::KLU2;
+            } else if (jfnk_prec == "block_ilu") {
+                ptc.jfnk_preconditioner = PTCJfnkPreconditioner::BLOCK_ILU;
+            } else if (jfnk_prec == "line") {
+                ptc.jfnk_preconditioner = PTCJfnkPreconditioner::LINE;
+            } else {
+                throw std::invalid_argument(
+                    "solver.ptc_jfnk_preconditioner must be klu | block_ilu | line");
+            }
+        }
+        if (!restart_in.empty() && std::filesystem::exists(restart_in + ".ptc")) {
+            const sst_io::PTCContinuation previous = sst_io::read_continuation(restart_in + ".ptc");
+            ptc.cfl_initial = previous.next_cfl;
+            ptc.initial_trust = previous.trust;
+            ptc.criterion.equation_scales = previous.equation_scales;
+            ptc.criterion.preset_reference = previous.reference;
+        }
+
+        // --- PTC problem ---
+        PseudoTransientProblem problem;
+        problem.rhs = [&solver](const State& current) { return solver.compute_rhs(current); };
+        problem.stability_rates = [&solver](const State& current) {
+            return solver.stability_rates(current);
+        };
+        const auto space = mesh->get_dg_space();
+        StepLimits positivity;
+        positivity.gamma = inf.gamma;
+        StepLimits constrained_limits = positivity;
+        constrained_limits.relative = true;
+        constrained_limits.max_relative_change = ptc.max_relative_change;
+        constrained_limits.nu_tilde_abs_change = nu_tilde_change_floor * nu_inf;
+        // rho > 0, p > 0 at the volume points (Newton step / finite-difference probes).
+        problem.max_step = [space, positivity](const State& current, const State& delta) {
+            return admissible_fraction(current, delta, *space, positivity);
+        };
+        problem.fd_feasibility = problem.max_step;
+        problem.max_admissible_fraction = [space, constrained_limits](const State& current,
+                                                                      const State& delta) {
+            return admissible_fraction(current, delta, *space, constrained_limits);
+        };
+        problem.adjacency = solver.adjacency();
+        problem.mass_matrices = mass_matrices_from_inverse(solver.mass_inverse_blocks());
+        problem.equation_scales = [mass = problem.mass_matrices](const State& u) {
+            return conserved_equation_scales(u, mass, {Layout::MOMENTUM_X, Layout::MOMENTUM_Y});
+        };
+
+        struct StepExtras {
+            double rhs_inf = 0.0;
+            WallMetrics wall;
+            NuTildeScan scan;
+        };
+        std::vector<StepExtras> extras;
+        const int live_wall_every = config.get<int>("solver", "live_wall_every", 1);
+        const std::filesystem::path live_dir = std::filesystem::path(output_dir) / "live";
+        std::filesystem::create_directories(live_dir);
+        const bool live_history_new = !std::filesystem::exists(live_dir / "history.csv");
+        const bool live_wall_new = !std::filesystem::exists(live_dir / "wall.csv");
+        std::ofstream live_history(live_dir / "history.csv", std::ios::app);
+        std::ofstream live_wall(live_dir / "wall.csv", std::ios::app);
+        live_history << std::setprecision(10);
+        if (live_history_new) {
+            live_history << "global_step," << kPtcHistoryHeader << '\n' << std::flush;
+        }
+        bool live_wall_header = live_wall_new;
+        const bool skip_step0 = !restart_in.empty() && !live_history_new;
+        problem.on_accepted_record = [&](const PseudoTransientStep& record, const State& s) {
+            const int step = record.step;
+            const long long global = step_offset + step;
+            StepExtras row;
+            row.rhs_inf = rhs_inf(solver.compute_rhs(s));
+            const std::vector<WallRow> rows = wall_rows(s, mesh, op, inf);
+            row.wall = wall_metrics(rows);
+            row.scan = scan_nu_tilde(*mesh, s);
+            if (live_wall_every > 0 && (step == 0 || step % live_wall_every == 0) &&
+                !(step == 0 && skip_step0)) {
+                write_wall_rows(live_wall, live_wall_header, "global_step", global, rows);
+                live_wall_header = false;
+                live_wall.flush();
+            }
+            if (static_cast<int>(extras.size()) != step) {
+                throw std::runtime_error("PTC step observer out of order");
+            }
+            extras.push_back(row);
+            if (!(step == 0 && skip_step0)) {
+                live_history << global << ',';
+                write_ptc_history_row(live_history, global, record, row.rhs_inf, row.wall,
+                                      row.scan);
+                live_history.flush();
+            }
+        };
+        const PseudoTransientResult r = PseudoTransientNewtonSolver(ptc).solve(problem, state);
+        state = r.state;
+        completed = r.steps;
+        ptc_status = r.stop_reason;
+        converged = r.converged;
+        continuation.step = step_offset + r.steps;
+        continuation.next_cfl = r.next_cfl;
+        continuation.trust = r.trust;
+        continuation.reference = r.reference;
+        continuation.equation_scales = r.equation_scales;
+        {
+            const std::string history_path = output_dir + "/sa_flat_plate_ptc_history.csv";
+            const bool append = !restart_in.empty() && std::filesystem::exists(history_path);
+            std::ofstream history(history_path, append ? std::ios::app : std::ios::trunc);
+            history << std::setprecision(10);
+            if (!append) {
+                history << kPtcHistoryHeader << '\n';
+            }
+            for (const PseudoTransientStep& row : r.history) {
+                if (append && row.step == 0) {
+                    continue;
+                }
+                const StepExtras& extra = extras.at(static_cast<std::size_t>(row.step));
+                write_ptc_history_row(history, step_offset + row.step, row, extra.rhs_inf,
+                                      extra.wall, extra.scan);
+            }
+        }
+        const double seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        std::cout << "PTC status=" << r.stop_reason << " steps=" << r.steps
+                  << " global_step=" << continuation.step << " wall_s=" << seconds
+                  << " max_relative="
+                  << (r.history.empty() ? 0.0 : r.history.back().residual.max_relative)
+                  << " next_cfl=" << r.next_cfl << " rejected=" << r.rejected_steps
+                  << " jacobian_refreshes=" << r.jacobian_refreshes << "\n";
+        if (!restart_out.empty()) {
+            sst_io::write_state(restart_out, state, continuation.step);
+            sst_io::write_continuation(restart_out + ".ptc", continuation);
+        }
+
+        // --- final outputs ---
+        const auto final_rhs_state = solver.compute_rhs(state);
+        const double final_rhs = rhs_inf(final_rhs_state);
+        {
+            // Per-element steady residual M^-1 R (max |coefficient| per variable) at the centroid.
+            std::ofstream er(output_dir + "/element_residual.csv");
+            er << std::setprecision(10)
+               << "elem,x,y,r_rho,r_rho_u,r_rho_v,r_rho_E,r_rho_nu_tilde\n";
+            const int n_q = static_cast<int>(space->get_volume_quad()->weights.extent(0));
+            for (int e = 0; e < mesh->get_n_elements(); ++e) {
+                const auto& element = mesh->get_element_data(e);
+                double xc = 0.0, yc = 0.0;
+                for (int q = 0; q < n_q; ++q) {
+                    xc += element.quad_points_vol(q, 0) / n_q;
+                    yc += element.quad_points_vol(q, 1) / n_q;
+                }
+                er << e << ',' << xc << ',' << yc;
+                for (int v = 0; v < static_cast<int>(final_rhs_state[e].extent(1)); ++v) {
+                    double m = 0.0;
+                    for (int i = 0; i < static_cast<int>(final_rhs_state[e].extent(0)); ++i) {
+                        m = std::max(m, std::abs(final_rhs_state[e](i, v)));
+                    }
+                    er << ',' << m;
+                }
+                er << '\n';
+            }
+        }
+        const std::vector<WallRow> rows = wall_rows(state, mesh, op, inf);
+        const WallMetrics metrics = wall_metrics(rows);
+        {
+            std::ofstream wall_out(output_dir + "/wall.csv");
+            write_wall_rows(wall_out, true, "", 0, rows);
+        }
+        {
+            // Field dump at every volume quadrature point.
+            op->prepare_residual(state, *mesh);
+            const int n_q = static_cast<int>(space->get_volume_quad()->weights.extent(0));
+            std::ofstream field(output_dir + "/field_points.csv");
+            field << std::setprecision(10)
+                  << "x,y,nu_tilde,mu_t_over_mu,chi,production,destruction\n";
+            for (int e = 0; e < mesh->get_n_elements(); ++e) {
+                const auto& element = mesh->get_element_data(e);
+                for (int q = 0; q < n_q; ++q) {
+                    const auto p = op->point_diagnostics(e, state[e], element, space, q);
+                    field << element.quad_points_vol(q, 0) << ',' << element.quad_points_vol(q, 1)
+                          << ',' << p.nu_tilde << ',' << p.turbulent_viscosity / inf.mu << ','
+                          << p.chi << ',' << p.production << ',' << p.destruction << '\n';
+                }
+            }
+        }
+        const double x_station = config.get<double>("output", "profile_x", 0.97);
+        std::ostringstream profile_name;
+        profile_name << output_dir << "/profile_x" << x_station << ".csv";
+        write_profile(profile_name.str(), x_station,
+                      config.get<int>("output", "profile_points_per_element", 5), state, mesh,
+                      inf.mu);
+        double max_y_plus_1 = 0.0;
+        for (const auto& row : rows) {
+            if (row.x > 0.1) {  // the leading-edge singularity is excluded from the y+ report
+                max_y_plus_1 = std::max(max_y_plus_1, row.y_plus_1);
+            }
+        }
+        const NuTildeScan nu_scan = scan_nu_tilde(*mesh, state);
+        {
+            std::ofstream out(output_dir + "/sa_flat_plate_summary.csv");
+            out << std::setprecision(12) << "# model=SA-neg\n"
+                << "# solver_method=" << method << " constrained=" << (ptc.constrained ? 1 : 0)
+                << " max_relative_change=" << ptc.max_relative_change
+                << " nu_tilde_change_floor=" << nu_tilde_change_floor << "\n"
+                << "# ptc_status=" << ptc_status << "\n"
+                << "# restart_in=" << (restart_in.empty() ? "none" : restart_in)
+                << " sequence_from=" << (sequencing ? sequence_from : std::string("none"))
+                << " step_offset=" << step_offset << " global_step=" << step_offset + completed
+                << "\n"
+                << "# negative_nu_tilde_points=" << nu_scan.negative << " of " << nu_scan.points
+                << " min_nu_tilde=" << nu_scan.min_nu_tilde << "\n"
+                << "# wall_distance_floor_activations=" << op->wall_distance_floor_activations()
+                << "\n";
+            out << "mach,re_per_length,mu,nu_tilde_inf,n_elements,order,nx_upstream,nx_plate,"
+                   "ny,first_dx,x_growth_plate,x_growth_upstream,first_dy,y_growth,"
+                   "max_y_plus_1_x_gt_0.1,initial_rhs_inf,final_rhs_inf,converged,completed_steps,"
+                   "cf_x0.97,cf_x1.90,c_d\n";
+            out << mach << ',' << inf.re << ',' << inf.mu << ',' << inf.nu_tilde << ','
+                << mesh->get_n_elements() << ',' << order << ',' << mesh_parameters.nx_upstream
+                << ',' << mesh_parameters.nx_plate << ',' << mesh_parameters.ny << ','
+                << mesh_parameters.first_dx << ',' << mesh_parameters.x_growth_plate << ','
+                << mesh_parameters.x_growth_upstream << ',' << mesh_parameters.first_dy << ','
+                << mesh_parameters.y_growth << ',' << max_y_plus_1 << ',' << initial_rhs << ','
+                << final_rhs << ',' << (converged ? 1 : 0) << ',' << completed << ','
+                << metrics.cf_097 << ',' << metrics.cf_190 << ',' << metrics.c_d << '\n';
+        }
+        std::cout << "SA flat plate model=SA-neg elements=" << mesh->get_n_elements()
+                  << " steps=" << completed << " rhs_inf=" << final_rhs
+                  << " cf(0.97)=" << metrics.cf_097 << " cf(1.90)=" << metrics.cf_190
+                  << " C_D=" << metrics.c_d << " max y+_1(x>0.1)=" << max_y_plus_1
+                  << " negative_nu_tilde_points=" << nu_scan.negative
+                  << " converged=" << (converged ? 1 : 0) << "\n";
+    } catch (const std::exception& error) {
+        std::cerr << "sa_flat_plate failed: " << error.what() << '\n';
+        status = 1;
+    }
+    gmsh::finalize();
+    return status;
+}

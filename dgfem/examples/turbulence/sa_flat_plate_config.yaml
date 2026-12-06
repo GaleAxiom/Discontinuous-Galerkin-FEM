@@ -1,0 +1,77 @@
+config:
+  # NASA TMR 2D zero-pressure-gradient flat plate, SA-neg (sa_flat_plate.cpp).
+  # Non-dimensionalisation: rho_inf = 1, a_inf = 1, R = 1 (p = rho T), L_ref = 1 (Re per unit
+  # length), so U_inf = mach, p_inf = T_inf = 1/gamma, mu_inf = U_inf/Re = 4e-8 (constant, no
+  # Sutherland law). TMR SA freestream: nu_tilde_inf = 3 nu_inf; wall nu_tilde = 0.
+  #
+  # reference: TMR SA targets
+  #   cf(x = 0.97) ~ TODO: TMR SA values
+  #   C_D          ~ TODO: TMR SA values   (C_D = (1/2) int_0^2 cf dx)
+  mesh:
+    order: 2
+    # Coarse default: (8 + 28) x 25 = 900 quads. Finer setting (not run):
+    #   nx_upstream: 16, nx_plate: 56, ny: 48, x_growth_plate: 1.07
+    nx_upstream: 8
+    nx_plate: 28
+    ny: 25
+    x_growth_plate: 1.15
+    # First wall-normal cell in wall units at x = 1 (cf = 0.0027): dy1 = y+ / (Re sqrt(cf/2)).
+    target_first_y_plus: 1.0
+  physics:
+    gamma: 1.4
+    mach: 0.2
+    reynolds_per_length: 5000000.0
+    prandtl: 0.72
+    turbulent_prandtl: 0.9
+    penalty_prefactor: 5.0
+    nu_tilde_inf_over_nu_inf: 3.0
+  sa:
+    # Model gradients (vorticity, grad rho, grad nu_tilde) of the SA source: lifted (default) | broken.
+    model_gradient: lifted
+  initial:
+    # Free stream everywhere; > 0 adds a linear no-slip ramp u = U_inf min(1, y/h) over the plate.
+    wall_ramp_height: 0.0
+  solver:
+    method: ptc
+    # Linear solver: jfnk + block_ilu default (as sst_flat_plate). Keys: ptc_linear_solver
+    # klu|gmres_ilu|gmres_block_ilu|gmres_line|jfnk, ptc_jfnk_preconditioner klu|block_ilu|line,
+    # ptc_jfnk_precond_age (5), ptc_gmres_*.
+    ptc_linear_solver: jfnk
+    ptc_jfnk_preconditioner: block_ilu
+    ptc_cfl0: 1.0
+    ptc_max_steps: 50
+    ptc_rel_tol: 0.0000000001
+    ptc_jacobian_max_age: 1
+    ptc_time_limit: 0.0
+    ptc_verbose: true
+    # Constrained PTC + Armijo line search (pseudo_transient_newton.hpp). Admissible fraction:
+    # rho, p change <= ptc_max_relative_change relatively (and stay > 0), |d nu_tilde| <=
+    # max(ptc_max_relative_change |nu_tilde|, ptc_nu_tilde_change_floor nu_inf) at volume points.
+    ptc_constrained: true
+    ptc_max_relative_change: 0.2
+    ptc_nu_tilde_change_floor: 10.0
+    ptc_line_search_max_halvings: 6
+    ptc_line_search_min_fraction: 0.05
+    ptc_cfl_increase: 2.0
+    ptc_cfl_decrease: 0.1
+    live_wall_every: 1
+    # Restart (optional): restart_out writes the final state (+ .ptc continuation data),
+    # restart_in continues from such a file instead of the free-stream start.
+    #   restart_out: output/verification/sa_flat_plate/restart.dat
+    #   restart_in: output/verification/sa_flat_plate/restart.dat
+    # Mesh/order sequencing (optional, ignored if restart_in is set): L2-project a restart_out
+    # state computed on another mesh and/or order (described by the top-level sequence_mesh
+    # section, all six keys required) onto this mesh/order; PTC starts fresh (ptc_cfl0, new
+    # scales/reference, step 0, no .ptc sidecar) and output.dir must be a new directory.
+    #   sequence_from: output/verification/sa_flat_plate_coarse/restart.dat
+  # sequence_mesh:
+  #   order: 1
+  #   nx_upstream: 8
+  #   nx_plate: 28
+  #   ny: 25
+  #   x_growth_plate: 1.15
+  #   target_first_y_plus: 1.0
+  output:
+    dir: output/verification/sa_flat_plate
+    profile_x: 0.97
+    profile_points_per_element: 5
