@@ -73,6 +73,7 @@
 #include "dgfem/solver/steady_convergence.hpp"
 
 #include <functional>
+#include <ostream>
 #include <string>
 #include <vector>
 
@@ -385,5 +386,16 @@ ptc_fd_jacobian_matvec(const PseudoTransientProblem& problem, const std::vector<
 conserved_equation_scales(const std::vector<DView2>& state, const std::vector<DView2>& mass,
                           const std::vector<int>& momentum_components,
                           const std::vector<int>& density_scaled = {});
+
+/**
+ * Diagnostic: compares the coloured FD Jacobian (as the PTC KLU/ILU path assembles it) with
+ * one-sided directional differences of problem.rhs at u, for n_vectors seeded random directions
+ * (each DOF scaled by max(|u_j|, RMS of its variable)) and eps in {1e-3, 1e-5, 1e-7}. Prints, per
+ * eps and output variable, rel_err_J = |Jv - D+|/|D+| and kink = |D+ - D-|/|D+|. Smooth and
+ * consistent: both fall ~ eps; inconsistent Jacobian: rel_err_J stays large.
+ */
+void ptc_report_jacobian_consistency(const PseudoTransientProblem& problem,
+                                     const std::vector<DView2>& u, double fd_eps_rel,
+                                     bool variable_floor, int n_vectors, std::ostream& out);
 
 }  // namespace dgfem

@@ -11,14 +11,17 @@
 #include "dgfem/weak_forms/numeric_floors.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <optional>
 
 #include <algorithm>
 #include <chrono>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace dgfem {
@@ -267,7 +270,21 @@ PseudoTransientResult CompressibleDGSolverBase::solve_to_steady_state_ptc(
         return conserved_equation_scales(u, mass, {1, 2});
     };
 
-    const PseudoTransientNewtonSolver solver(config);
+    // Diagnostic (W32): DGFEM_JACOBIAN_CHECK=1 reports FD-Jacobian consistency at u0 first.
+    if (const char* check = std::getenv("DGFEM_JACOBIAN_CHECK");
+        check && std::string(check) == "1") {
+        ptc_report_jacobian_consistency(problem, u0, config.fd_eps_rel, config.fd_variable_floor, 3,
+                                        std::cout);
+    }
+    PseudoTransientConfig run_config = config;
+    if (const char* verbose = std::getenv("DGFEM_PTC_VERBOSE");
+        verbose && std::string(verbose) == "1") {
+        run_config.verbose = true;
+    }
+    if (const char* cfl_max = std::getenv("DGFEM_PTC_CFL_MAX")) {
+        run_config.cfl_max = std::stod(cfl_max);
+    }
+    const PseudoTransientNewtonSolver solver(run_config);
     PseudoTransientResult result = solver.solve(problem, u0);
     step_stats_.rejected_steps = result.rejected_steps;
     step_stats_.steady_converged = result.converged;

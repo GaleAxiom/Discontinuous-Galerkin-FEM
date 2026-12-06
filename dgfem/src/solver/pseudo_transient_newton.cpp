@@ -29,6 +29,8 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <ostream>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -820,6 +822,18 @@ public:
         int iterations = 0;
         if (kind_ == PrecKind::KLU) {
             klu_->solve();
+            // Diagnostic (W32): DGFEM_PTC_LINCHECK=1 prints the true relative linear residual
+            // |A x - b| / |b| of the direct solve (exposes loss of digits to ill-conditioning).
+            if (std::getenv("DGFEM_PTC_LINCHECK") != nullptr) {
+                TpetraMultiVector Ax(map_, 1);
+                matrix_->apply(*sol_, Ax);
+                Ax.update(-1.0, *rhs_, 1.0);
+                Teuchos::Array<double> rn(1), bn(1);
+                Ax.norm2(rn());
+                rhs_->norm2(bn());
+                std::cout << "PTC lincheck: |Ax-b|/|b| = " << rn[0] / std::max(bn[0], 1e-300)
+                          << "\n";
+            }
         } else {
             using LinearProblem =
                 Belos::LinearProblem<TpetraScalar, TpetraMultiVector, TpetraOperator>;
@@ -1711,6 +1725,63 @@ std::vector<double> conserved_equation_scales(const std::vector<DView2>& state,
         }
     }
     return scales;
+}
+
+void ptc_report_jacobian_consistency(const PseudoTransientProblem& problem,
+                                     const std::vector<DView2>& u, double fd_eps_rel,
+                                     bool variable_floor, int n_vectors, std::ostream& out) {
+    const int n_elem = static_cast<int>(u.size());
+    const int n_basis = static_cast<int>(u[0].extent(0));
+    const int n_vars = static_cast<int>(u[0].extent(1));
+    const std::vector<double> u_flat = flatten(u, n_basis, n_vars);
+    const size_t n = u_flat.size();
+    const auto rhs = [&](const std::vector<double>& flat) {
+        return flatten(problem.rhs(unflatten(flat, n_elem, n_basis, n_vars)), n_basis, n_vars);
+    };
+    const std::vector<double> F0 = rhs(u_flat);
+    const auto J = ptc_fd_jacobian_matvec(problem, u, fd_eps_rel, variable_floor);
+    const std::vector<double> scale = fd_variable_floor_of(u_flat, n_vars, 1.0e-300);
+    std::mt19937 gen(12345);
+    std::uniform_real_distribution<double> dist(-1.0, 1.0);
+    out << "jacobian_consistency: n_dofs=" << n << " fd_eps_rel=" << fd_eps_rel
+        << " variable_floor=" << variable_floor << "\n";
+    for (const double eps : {1.0e-3, 1.0e-5, 1.0e-7}) {
+        std::vector<double> worst_err(static_cast<size_t>(n_vars), 0.0);
+        std::vector<double> worst_kink(static_cast<size_t>(n_vars), 0.0);
+        for (int k = 0; k < n_vectors; ++k) {
+            std::vector<double> v(n);
+            for (size_t j = 0; j < n; ++j) {
+                v[j] = dist(gen) * std::max(std::abs(u_flat[j]), scale[j % n_vars]);
+            }
+            std::vector<double> up(n), um(n), Jv(n);
+            for (size_t j = 0; j < n; ++j) {
+                up[j] = u_flat[j] + eps * v[j];
+                um[j] = u_flat[j] - eps * v[j];
+            }
+            const std::vector<double> Fp = rhs(up);
+            const std::vector<double> Fm = rhs(um);
+            J(v, Jv);
+            std::vector<double> e2(n_vars, 0.0), k2(n_vars, 0.0), d2(n_vars, 0.0);
+            for (size_t j = 0; j < n; ++j) {
+                const size_t var = j % n_vars;
+                const double dp = (Fp[j] - F0[j]) / eps;
+                const double dm = (F0[j] - Fm[j]) / eps;
+                e2[var] += (Jv[j] - dp) * (Jv[j] - dp);
+                k2[var] += (dp - dm) * (dp - dm);
+                d2[var] += dp * dp;
+            }
+            for (int var = 0; var < n_vars; ++var) {
+                const double d = std::sqrt(std::max(d2[var], 1.0e-300));
+                worst_err[var] = std::max(worst_err[var], std::sqrt(e2[var]) / d);
+                worst_kink[var] = std::max(worst_kink[var], std::sqrt(k2[var]) / d);
+            }
+        }
+        out << "  eps=" << eps << " rel_err_J|kink per var:";
+        for (int var = 0; var < n_vars; ++var) {
+            out << " [" << var << "] " << worst_err[var] << "|" << worst_kink[var];
+        }
+        out << "\n";
+    }
 }
 
 }  // namespace dgfem
