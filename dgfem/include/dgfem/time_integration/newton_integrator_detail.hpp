@@ -231,17 +231,33 @@ inline FeasibleEps choose_feasible_eps(
         return {eps, 0.0, false};
     }
     constexpr double kFeasibleEnough = 1.0 - 1e-9;
-
-    set_unit_delta_into(n_elem, n_basis, n_vars, global_dof, eps, scratch.delta_state,
-                        scratch.last_delta_dof);
-    const double alpha_plus = max_physical_step(u_state, scratch.delta_state);
+    (void)n_elem;
+    (void)scratch;
+    // The probe perturbs ONE DOF, hence one element e. Every feasibility predicate in the code
+    // (CompressibleDGSolverBase::compute_max_physical_step, the SST coupled solver, the SA driver's
+    // admissible_fraction) is a minimum over elements of an element-local quantity that equals 1
+    // for a zero delta. Evaluating it on the one-element sub-state {u_e}, {delta_e} is therefore
+    // exact, and turns the per-probe cost from O(n_elem) into O(1) (the FD Jacobian was O(N^2):
+    // ~60-70 % of a PTC step on 4500 elements, W33 profile).
+    const int n_local = n_basis * n_vars;
+    const int e = global_dof / n_local;
+    const int local = global_dof % n_local;
+    thread_local StateVector u_one(1), d_one(1);
+    if (u_one[0].extent(0) != static_cast<size_t>(n_basis) ||
+        u_one[0].extent(1) != static_cast<size_t>(n_vars)) {
+        u_one[0] = DView2("fd_feas_u", n_basis, n_vars);
+        d_one[0] = DView2("fd_feas_d", n_basis, n_vars);
+    }
+    Kokkos::deep_copy(u_one[0], u_state[static_cast<size_t>(e)]);
+    Kokkos::deep_copy(d_one[0], 0.0);
+    d_one[0](local / n_vars, local % n_vars) = eps;
+    const double alpha_plus = max_physical_step(u_one, d_one);
     if (alpha_plus >= kFeasibleEnough) {
         return {eps, 0.0, false};
     }
 
-    set_unit_delta_into(n_elem, n_basis, n_vars, global_dof, -eps, scratch.delta_state,
-                        scratch.last_delta_dof);
-    const double alpha_minus = max_physical_step(u_state, scratch.delta_state);
+    d_one[0](local / n_vars, local % n_vars) = -eps;
+    const double alpha_minus = max_physical_step(u_one, d_one);
     if (alpha_minus >= kFeasibleEnough) {
         return {-eps, 0.0, false};
     }
