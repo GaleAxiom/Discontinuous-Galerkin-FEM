@@ -10,6 +10,7 @@
 #include "dgfem/basis/monomial.hpp"
 
 #include <cmath>
+#include <cstdlib>
 
 #include <iostream>
 #include <sstream>
@@ -24,6 +25,17 @@ DView2 scalar_view(const char* label, double value) {
     DView2 v(label, 1, 1);
     v(0, 0) = value;
     return v;
+}
+}  // namespace
+
+namespace {
+int quad_extra_points() {
+    const char* env = std::getenv("DGFEM_QUAD_EXTRA");
+    if (env == nullptr) {
+        return 0;
+    }
+    const int extra = std::atoi(env);
+    return extra > 0 ? extra : 0;
 }
 }  // namespace
 
@@ -56,11 +68,15 @@ DGSpace::DGSpace(std::string_view element_type, int order, std::string_view basi
         face_quad_ = QuadratureFactory::gauss_legendre_1d(face_points);
     } else if (element_type == "quad") {
         // For tensor product elements, we need p+1 points in each direction.
-        int quad_points_1d = order + 1;
+        // Optional over-integration for nonlinear (RANS) fluxes: DGFEM_QUAD_EXTRA extra Gauss
+        // points per direction (default 0 = p+1, exact for the mass matrix). W32: tests whether
+        // aliasing drives the p>=2 growth at the flat-plate leading-edge singularity.
+        const int quad_extra = quad_extra_points();
+        int quad_points_1d = order + 1 + quad_extra;
         volume_quad_ = QuadratureFactory::gauss_legendre_quad(quad_points_1d);
 
         // Face rule is the same as for triangles.
-        int face_points = order + 1;
+        int face_points = order + 1 + quad_extra;
         face_quad_ = QuadratureFactory::gauss_legendre_1d(face_points);
     } else {
         std::ostringstream oss;
