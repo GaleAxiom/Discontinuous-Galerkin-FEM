@@ -6,7 +6,7 @@ tmbwg.github.io/turbmodels/ (sst.html and flatplate_sst.html). Changes from rev.
 **[rev2]**.
 
 ## Progress tracker (single source of truth; update on every merge, agent result or decision)
-Last updated: 2026-12-06 ~10:50, `SA` @ f056583+ (W5b, W7b/c, W6-A, W6-A2, W9, W10 merged; 628/628 tests pass, 1 disabled: Gate5 p=2). Running: W6-A3 near-wall study (p=1, y⁺₁=1 only, per the user; p=2/p=3 cases on hold) and W11 (Gate 5). Not pushed.
+Last updated: 2026-12-06 ~14:50, `SA` @ `6a8b4f9` (W28 chain merged: flat plate, fast steady solvers JFNK+block-ILU/line, sequencing, guard, k-scale floor, W27; ctest 645/645, 1 disabled). Open branches: w15/couette, w16/bump-channel, w21/log-k (paused), w20 (negative result). Not pushed.
 
 | Item | Status | Branch / worktree | Commits | Evidence (output/verification/…) | Waiting on |
 |---|---|---|---|---|---|
@@ -113,6 +113,8 @@ Last updated: 2026-12-06 ~10:50, `SA` @ f056583+ (W5b, W7b/c, W6-A, W6-A2, W9, W
 - 2026-12-06 **15-step p=1 comparison (quiet machine):** KLU 88.7 s; GMRES+ILU0 40.5; GMRES+block-ILU 36.8; GMRES+line 41.0. The three GMRES runs reproduce KLU (rms 43.50, cf 7.429e-2, CFL 76). **JFNK (lagged KLU) 16.5 s, 5.4× faster, and further converged** (rms 22.4, cf 6.25e-2, CFL 156): the exact Jacobian action gives better Newton steps. **W28** w28/fast-steady-solver (dgfem-wt-D-channel): W27+W22+W24+W25+W26 merged, plus ptc_jfnk_preconditioner klu|block_ilu|line (cf54200). Built by the orchestrator, ctest 645/645 (1 disabled). Benchmarking the JFNK preconditioners.
 
 - 2026-12-06 **JFNK preconditioner benchmark:** p=1 15 steps: jfnk+klu 16.8 s, **jfnk+block_ilu 9.7 s (9.1×)**, **jfnk+line 8.5 s (10.4×)** vs klu 88.7. p=2 rebuild/normal step: jfnk+klu 29.8/0.65, jfnk+block_ilu 8.0/0.21, jfnk+line 8.2/0.19 → ~21× averaged. Identical trajectory. User approved: (1) an independent review of the W28 chain, then merge into SA (W15 Couette and W16 bump as separate merges); (2) the flat-plate default is jfnk+block_ilu (7e45d3f; the channel driver gets the switch after the W15 merge); (3) the fine flat plate resumes from step 40 with jfnk+line.
+
+- 2026-12-06 **W28 chain merged into SA (6a8b4f9)** after an independent review (MERGE, no must-fix) and the orchestrator's build + ctest 645/645. Review follow-ups: (a) expose ptc_max_cumulative_growth in configs; (b) log the W17 floor vs ‖ρk‖ (check the SST MMS); (c) per-variable JFNK ε; (d) done 93d540b (line-preconditioner log behind verbose); (e) mean_scratch_ is not thread-safe, so revisit before any OpenMP build. Fine flat plate with jfnk+line, step 184 at ~0.8 s/step: cf(0.97)=2.585e-3 (TMR −4.6%), cf(1.90)=2.356e-3, C_D=2.763e-3 (TMR −3.4%); quantities stationary (<0.2% over 146 steps); the residual wanders 1–60 (switch cycling).
 
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
