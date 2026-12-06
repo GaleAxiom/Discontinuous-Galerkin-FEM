@@ -2,6 +2,14 @@
  * @file dg_residual_assembler.cpp
  * @brief Generic nonlinear DG residual assembly implementation.
  *
+ * THREADING RULE: NO Kokkos::View allocation or deallocation inside any Kokkos::parallel_for
+ * (or other Kokkos parallel dispatch) body. A labelled View constructor / deep_copy dispatches a
+ * nested kernel on the host execution space and deadlocks under Kokkos::OpenMP (even with
+ * OMP_NUM_THREADS=1). All outputs (residual, face_buf_*) are sized SERIALLY before the loops;
+ * operator temporaries live in per-thread scratch pre-sized by
+ * DGResidualOperator::reserve_thread_scratch (also serial). Loop bodies call only the *_into
+ * operator variants, which write into those buffers.
+ *
  * Threading model (assemble), mirroring assembler.cpp (assemble_euler_residual):
  *  - prepare_residual is called once, SERIALLY, before any loop; the caches it builds are
  *    read-only inside the loops.
@@ -34,17 +42,13 @@ namespace dgfem {
 
 namespace {
 
-/// dst <- src (shape-adapting). A deep copy, because an operator may return a DView2 that
-/// aliases per-thread scratch which that thread's next kernel call overwrites.
-void copy_block(DView2& dst, const DView2& src) {
-    const int rows = static_cast<int>(src.extent(0));
-    const int cols = static_cast<int>(src.extent(1));
-    if (static_cast<int>(dst.extent(0)) != rows || static_cast<int>(dst.extent(1)) != cols) {
-        dst = DView2("dg_residual_face_block", rows, cols);
-    }
-    for (int i = 0; i < rows; ++i) {
-        for (int j = 0; j < cols; ++j) {
-            dst(i, j) = src(i, j);
+/// SERIAL ONLY: size every per-face slot to (rows, cols) before the parallel loops.
+void size_blocks(std::vector<DView2>& blocks, std::size_t n, int rows, int cols) {
+    blocks.resize(n);
+    for (DView2& block : blocks) {
+        if (static_cast<int>(block.extent(0)) != rows ||
+            static_cast<int>(block.extent(1)) != cols) {
+            block = DView2("dg_residual_face_block", rows, cols);
         }
     }
 }
@@ -105,23 +109,24 @@ std::vector<DView2> DGResidualAssembler::assemble(const std::vector<DView2>& sta
     // SERIAL: builds the operator's per-assembly caches (lifts, mass inverses, AV eps). They
     // are read-only during the parallel loops below.
     op_->prepare_residual(state, *mesh_);
+    // SERIAL: pre-size the operator's per-thread scratch (no View allocation in the loops).
+    op_->reserve_thread_scratch(
+        n_basis, static_cast<int>(mesh_->get_dg_space()->get_volume_quad()->weights.extent(0)));
 
     const int n_elem = mesh_->get_n_elements();
     std::vector<DView2> residual(n_elem);
     for (DView2& element : residual) {
-        element = DView2("dg_residual", n_basis, n_vars);
-        Kokkos::deep_copy(element, 0.0);
+        element = DView2("dg_residual", n_basis, n_vars);  // zero-initialized; serial
     }
 
     const std::shared_ptr<DGSpace> dg_space = mesh_->get_dg_space();
     FirstError error;
 
-    // Volume terms: each iteration writes only its own element's residual -> race-free.
+    // Volume terms: each iteration overwrites only its own (preallocated) element residual.
     Kokkos::parallel_for("dg_residual_volume", n_elem, [&](const int elem_id) {
         try {
-            axpy(residual[elem_id], 1.0,
-                 op_->volume_residual(elem_id, state[elem_id], mesh_->get_element_data(elem_id),
-                                      dg_space));
+            op_->volume_residual_into(elem_id, state[elem_id], mesh_->get_element_data(elem_id),
+                                      dg_space, residual[elem_id]);
         } catch (...) {
             error.capture(static_cast<std::size_t>(elem_id));
         }
@@ -131,17 +136,16 @@ std::vector<DView2> DGResidualAssembler::assemble(const std::vector<DView2>& sta
     // Interior faces: compute into per-face slots in parallel ...
     const auto& interior_faces = mesh_->get_interior_faces();
     const std::size_t n_if = interior_faces.size();
-    face_buf_L_.resize(n_if);
-    face_buf_R_.resize(n_if);
+    size_blocks(face_buf_L_, n_if, n_basis, n_vars);
+    size_blocks(face_buf_R_, n_if, n_basis, n_vars);
     Kokkos::parallel_for("dg_residual_interior_faces", n_if, [&](const std::size_t idx) {
         try {
             const auto& face = interior_faces[idx];
-            const auto local = op_->interior_face_residual(
+            op_->interior_face_residual_into(
                 face.elem_L, face.elem_R, state[face.elem_L], state[face.elem_R],
                 mesh_->get_element_face_data(face.elem_L, face.face_L),
-                mesh_->get_element_face_data(face.elem_R, face.face_R), dg_space, face.permutation);
-            copy_block(face_buf_L_[idx], std::get<0>(local));
-            copy_block(face_buf_R_[idx], std::get<1>(local));
+                mesh_->get_element_face_data(face.elem_R, face.face_R), dg_space, face.permutation,
+                face_buf_L_[idx], face_buf_R_[idx]);
         } catch (...) {
             error.capture(idx);
         }
@@ -151,15 +155,14 @@ std::vector<DView2> DGResidualAssembler::assemble(const std::vector<DView2>& sta
     // Boundary faces: same pattern (several boundary faces can share one corner element).
     const auto& boundary_faces = mesh_->get_boundary_faces();
     const std::size_t n_bf = boundary_faces.size();
-    bface_buf_.resize(n_bf);
+    size_blocks(bface_buf_, n_bf, n_basis, n_vars);
     Kokkos::parallel_for("dg_residual_boundary_faces", n_bf, [&](const std::size_t idx) {
         try {
-            const auto& [elem_id, face_id] = boundary_faces[idx];
-            copy_block(bface_buf_[idx],
-                       op_->boundary_face_residual(
-                           elem_id, face_id, state[elem_id],
-                           mesh_->get_element_face_data(elem_id, face_id),
-                           mesh_->get_boundary_condition_euler(elem_id, face_id), dg_space));
+            const int elem_id = boundary_faces[idx].first;
+            const int face_id = boundary_faces[idx].second;
+            op_->boundary_face_residual_into(
+                elem_id, face_id, state[elem_id], mesh_->get_element_face_data(elem_id, face_id),
+                mesh_->get_boundary_condition_euler(elem_id, face_id), dg_space, bface_buf_[idx]);
         } catch (...) {
             error.capture(idx);
         }

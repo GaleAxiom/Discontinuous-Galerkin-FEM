@@ -376,6 +376,21 @@ Vec4 conserved_to_primitive(const Vec4& conserved, double gamma) {
     return primitive;
 }
 
+void reserve_residual_scratch(const PerThreadScratch<ResidualScratch>& scratch, int n_basis,
+                              int n_vars, int n_vol_quad) {
+    scratch.for_each_slot([&](ResidualScratch& s) {
+        reserve_view(s.r_vol, n_basis, n_vars);
+        reserve_view(s.u_quad, n_vol_quad, n_vars);
+        reserve_view(s.r_face_l, n_basis, n_vars);
+        reserve_view(s.r_face_r, n_basis, n_vars);
+        reserve_view(s.r_face_bc, n_basis, n_vars);
+    });
+}
+
+void EulerWeakFormulation::reserve_thread_scratch(int n_basis, int n_vars, int n_vol_quad) const {
+    reserve_residual_scratch(scratch_, n_basis, n_vars, n_vol_quad);
+}
+
 DView2 EulerWeakFormulation::viscous_volume_residual(int /*elem_id*/, const DView2& u_coeffs_elem,
                                                      const ElementData& /*elem_data*/,
                                                      std::shared_ptr<DGSpace> dg_space) const {

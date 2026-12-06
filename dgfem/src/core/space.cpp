@@ -112,7 +112,9 @@ DGSpace::compute_element_data(const DView2& vertices,
 
     // Compute at each volume quadrature point (independent across q, writes disjoint
     // rows of J_det_vol/dphi_dx_vol/quad_points_vol).
-    Kokkos::parallel_for("compute_element_data", n_vol_quad, [&](const int q) {
+    // Serial on purpose: setup-only, and the body allocates Views (Kokkos forbids that inside
+    // a parallel region -- deadlocks under OpenMP).
+    for (int q = 0; q < n_vol_quad; ++q) {
         Vec2 xi = row2(volume_quad_->points, q);
 
         // Compute mapping
@@ -126,7 +128,7 @@ DGSpace::compute_element_data(const DView2& vertices,
             Vec2 grad_phys = mapping_data.dxi_dx.apply(grad_ref);
             set_row2(dphi_dx_vol, q * n_basis + i, grad_phys);
         }
-    });
+    }
 
     data.vertices = vertices;
     data.J_det_vol = J_det_vol;
@@ -303,33 +305,34 @@ void DGSpace::precompute_basis_values() {
     phi_vol_ = DView2("phi_vol", n_vol_quad, n_basis);
     dphi_vol_.resize(n_vol_quad);
 
-    Kokkos::parallel_for("precompute_volume_basis_values", n_vol_quad, [&](const int q) {
+    // Serial on purpose: setup-only; basis evaluate() allocates Views, which is forbidden
+    // inside a Kokkos parallel region (deadlocks under OpenMP).
+    for (int q = 0; q < n_vol_quad; ++q) {
         Vec2 xi = row2(volume_quad_->points, q);
         DView1 phi_q = basis_->evaluate(xi);
         for (int i = 0; i < n_basis; ++i) {
             phi_vol_(q, i) = phi_q[i];
         }
         dphi_vol_[q] = basis_->evaluate_gradient(xi);
-    });
+    }
 
-    // Face basis values: (face, q) is a genuinely independent 2D index space, so use
-    // MDRangePolicy. Pre-allocate each face's view first since the per-face DView2
-    // construction itself isn't part of the independent (face, q) fill.
+    // Face basis values.
     phi_face_.resize(n_faces);
     for (int face = 0; face < n_faces; ++face) {
         phi_face_[face] = DView2("phi_face", n_face_quad, n_basis);
     }
 
-    Kokkos::parallel_for("precompute_face_basis_values",
-                         Kokkos::MDRangePolicy<Kokkos::Rank<2>>({0, 0}, {n_faces, n_face_quad}),
-                         [&](const int face, const int q) {
-                             double s = face_quad_->points(q, 0);
-                             Vec2 xi_face = map_face_quad_point(face, s);
-                             DView1 phi_q = basis_->evaluate(xi_face);
-                             for (int i = 0; i < n_basis; ++i) {
-                                 phi_face_[face](q, i) = phi_q[i];
-                             }
-                         });
+    // Serial on purpose (setup-only; evaluate() allocates Views).
+    for (int face = 0; face < n_faces; ++face) {
+        for (int q = 0; q < n_face_quad; ++q) {
+            double s = face_quad_->points(q, 0);
+            Vec2 xi_face = map_face_quad_point(face, s);
+            DView1 phi_q = basis_->evaluate(xi_face);
+            for (int i = 0; i < n_basis; ++i) {
+                phi_face_[face](q, i) = phi_q[i];
+            }
+        }
+    }
 }
 
 Vec2 DGSpace::map_face_quad_point(int face_id, double s) const {

@@ -28,6 +28,11 @@ struct ResidualScratch {
     DView2 r_face_bc;
 };
 
+/// SERIAL ONLY: pre-size every slot of `scratch` (see
+/// EulerWeakFormulation::reserve_thread_scratch).
+void reserve_residual_scratch(const PerThreadScratch<ResidualScratch>& scratch, int n_basis,
+                              int n_vars, int n_vol_quad);
+
 class EulerWeakFormulation : public TimeDependentWeakFormulation {
 public:
     explicit EulerWeakFormulation(double gamma = 1.4);
@@ -116,6 +121,11 @@ public:
                                               const Vec2& normal) const;
 
     [[nodiscard]] virtual bool has_viscous_terms() const noexcept { return false; }
+
+    /// SERIAL ONLY: pre-size every thread's residual scratch for (n_basis, n_vars) states and
+    /// n_vol_quad volume points, so the residual kernels above never allocate inside a Kokkos
+    /// parallel region (provided the shapes then match).
+    virtual void reserve_thread_scratch(int n_basis, int n_vars, int n_vol_quad) const;
 
     [[nodiscard]] virtual DView2 viscous_volume_residual(int elem_id, const DView2& u_coeffs_elem,
                                                          const ElementData& elem_data,

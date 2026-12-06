@@ -53,11 +53,13 @@ void CompressibleDGSolverBase::compute_mass_matrix_inverse_blocks() {
     // index-safe under any real parallel backend, even though it's fine on Serial.
     M_inv_blocks_.assign(n_elem, DView2{});
 
-    Kokkos::parallel_for("compute_mass_inv_blocks", n_elem, [&](const int elem_id) {
+    // Serial on purpose: setup-only, and the body allocates Views (forbidden inside a Kokkos
+    // parallel region -- deadlocks under OpenMP).
+    for (int elem_id = 0; elem_id < n_elem; ++elem_id) {
         const auto& elem_data = mesh_->get_element_data(elem_id);
         DView2 M_local = weak_form_->compute_mass_integral(elem_data, mesh_->get_dg_space());
         M_inv_blocks_[elem_id] = invert_dense(M_local);
-    });
+    }
 }
 
 CompressibleDGSolverBase::StateVector

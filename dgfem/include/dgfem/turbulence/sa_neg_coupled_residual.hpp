@@ -130,6 +130,23 @@ public:
                            std::shared_ptr<BoundaryConditionEuler> mean_boundary,
                            std::shared_ptr<DGSpace> dg_space) const override;
 
+    // Allocation-free variants (see DGResidualOperator); the returning APIs above wrap these.
+    void reserve_thread_scratch(int n_basis, int n_vol_quad) const override;
+    void volume_residual_into(int elem_id, const DView2& state, const ElementData& elem_data,
+                              const std::shared_ptr<DGSpace>& dg_space,
+                              const DView2& out) const override;
+    void interior_face_residual_into(int elem_L, int elem_R, const DView2& state_L,
+                                     const DView2& state_R, const FaceData& face_data_L,
+                                     const FaceData& face_data_R,
+                                     const std::shared_ptr<DGSpace>& dg_space,
+                                     const IView1& permutation, const DView2& out_L,
+                                     const DView2& out_R) const override;
+    void boundary_face_residual_into(int elem_id, int face_id, const DView2& state,
+                                     const FaceData& face_data,
+                                     const std::shared_ptr<BoundaryConditionEuler>& mean_boundary,
+                                     const std::shared_ptr<DGSpace>& dg_space,
+                                     const DView2& out) const override;
+
     /** Non-positive diagonal estimate of d(source)/d(rho nu_tilde) per element (mean-flow
      *  entries zero): min over volume points of -2 destruction/(rho nu_tilde). */
     [[nodiscard]] DynVec source_jacobian_diag(int elem_id, const DView2& state,

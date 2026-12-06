@@ -196,6 +196,12 @@ NavierStokesWeakFormulation::viscous_boundary_state(
     return result;
 }
 
+void NavierStokesWeakFormulation::reserve_thread_scratch(int n_basis, int n_vars,
+                                                         int n_vol_quad) const {
+    EulerWeakFormulation::reserve_thread_scratch(n_basis, n_vars, n_vol_quad);
+    reserve_residual_scratch(visc_scratch_, n_basis, n_vars, n_vol_quad);
+}
+
 DView2
 NavierStokesWeakFormulation::viscous_volume_residual(int elem_id, const DView2& u_coeffs_elem,
                                                      const ElementData& elem_data,

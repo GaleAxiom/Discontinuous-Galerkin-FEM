@@ -65,7 +65,9 @@ void DGMesh::initialize_dg_space(std::shared_ptr<DGSpace> dg_space, int n_variab
     element_data_.resize(n_elements_);
     face_data_.resize(n_elements_);
 
-    Kokkos::parallel_for("initialize_dg_space_element_data", n_elements_, [&](const int elem_id) {
+    // Serial on purpose: setup-only, and the body allocates Views (forbidden inside a Kokkos
+    // parallel region -- deadlocks under OpenMP).
+    for (int elem_id = 0; elem_id < n_elements_; ++elem_id) {
         // Get element vertices
         DView2 elem_vertices = get_element_vertices(elem_id);
 
@@ -104,7 +106,7 @@ void DGMesh::initialize_dg_space(std::shared_ptr<DGSpace> dg_space, int n_variab
 
             face_data_[elem_id][face_id] = fd;
         }
-    });
+    }
 
     std::cout << "Initialized DG space with order " << dg_space->get_order() << ", "
               << dg_space->get_basis()->get_n_basis() << " basis functions per element"

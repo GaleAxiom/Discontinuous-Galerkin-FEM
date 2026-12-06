@@ -419,6 +419,15 @@ inline void ensure_zeroed_scratch(DView2& buf, int rows, int cols) {
     }
 }
 
+/// SERIAL ONLY: (re)allocate `buf` to (rows, cols) if its shape differs. Used to pre-size scratch
+/// outside parallel regions (View allocation inside a Kokkos parallel region dispatches a nested
+/// fill kernel and deadlocks under Kokkos::OpenMP).
+inline void reserve_view(DView2& buf, int rows, int cols) {
+    if (static_cast<int>(buf.extent(0)) != rows || static_cast<int>(buf.extent(1)) != cols) {
+        buf = DView2("scratch", rows, cols);
+    }
+}
+
 /// One T per host thread, for scratch buffers that methods called from inside a
 /// Kokkos::parallel_for (DefaultHostExecutionSpace) reuse across calls. local() returns the slot
 /// of the calling thread, indexed by DefaultHostExecutionSpace::impl_hardware_thread_id()
@@ -452,6 +461,16 @@ public:
             throw std::out_of_range("PerThreadScratch: thread id outside the host thread pool");
         }
         return slots_[static_cast<std::size_t>(tid)];
+    }
+
+    /// SERIAL ONLY (never inside a Kokkos parallel region): visit every thread's slot, e.g. to
+    /// pre-size the Views it holds so that local() users inside parallel_for never allocate.
+    template <class F>
+    void for_each_slot(F&& f) const {
+        (void)local();  // ensures the slots exist
+        for (int i = 0; i < n_slots_; ++i) {
+            f(slots_[static_cast<std::size_t>(i)]);
+        }
     }
 
 private:

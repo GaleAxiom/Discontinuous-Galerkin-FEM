@@ -70,9 +70,13 @@ const GradUDyn& jump_gradient_scratch(const DynVec& jump, const Vec2& normal) {
     return buffer;
 }
 
-void zero_view(DView2& view, int n_basis, int n_vars, const char* label) {
-    view = DView2(label, n_basis, n_vars);
-    Kokkos::deep_copy(view, 0.0);
+/// Zero a preallocated buffer in place (no allocation; safe inside parallel bodies).
+void zero_in_place(const DView2& view) {
+    for (int i = 0; i < static_cast<int>(view.extent(0)); ++i) {
+        for (int j = 0; j < static_cast<int>(view.extent(1)); ++j) {
+            view(i, j) = 0.0;
+        }
+    }
 }
 
 struct MeanGradients {
@@ -103,7 +107,7 @@ DynVec first_four(const DynVec& state) {
     return DynVec{state[0], state[1], state[2], state[3]};
 }
 
-void add_first_four(DView2& destination, const DView2& contribution) {
+void add_first_four(const DView2& destination, const DView2& contribution) {
     for (int i = 0; i < static_cast<int>(destination.extent(0)); ++i) {
         for (int v = 0; v < 4; ++v) {
             destination(i, v) += contribution(i, v);
@@ -727,13 +731,31 @@ SANegCoupledResidualOperator::model_gradients_at(const LiftCache* cache, const D
 // Residual
 // ---------------------------------------------------------------------------------------------
 
+void SANegCoupledResidualOperator::reserve_thread_scratch(int n_basis, int n_vol_quad) const {
+    mean_scratch_.for_each_slot([&](std::array<DView2, 2>& slots) {
+        for (DView2& mean : slots) {
+            reserve_view(mean, n_basis, 4);
+        }
+    });
+    laminar_form_.reserve_thread_scratch(n_basis, 4, n_vol_quad);
+}
+
 DView2 SANegCoupledResidualOperator::volume_residual(int elem_id, const DView2& state,
                                                      const ElementData& elem_data,
                                                      std::shared_ptr<DGSpace> dg_space) const {
     validate_state_shape(state);
+    DView2 residual("sa_neg_coupled_volume_residual", state.extent(0), kSAVariables);
+    volume_residual_into(elem_id, state, elem_data, dg_space, residual);
+    return residual;
+}
+
+void SANegCoupledResidualOperator::volume_residual_into(int elem_id, const DView2& state,
+                                                        const ElementData& elem_data,
+                                                        const std::shared_ptr<DGSpace>& dg_space,
+                                                        const DView2& residual) const {
+    validate_state_shape(state);
     const int n_basis = static_cast<int>(state.extent(0));
-    DView2 residual;
-    zero_view(residual, n_basis, kSAVariables, "sa_neg_coupled_volume_residual");
+    zero_in_place(residual);
     const DView2 mean = extract_mean(state);
     add_first_four(residual, laminar_form_.volume_residual(elem_id, mean, elem_data, dg_space));
     add_first_four(residual,
@@ -770,7 +792,6 @@ DView2 SANegCoupledResidualOperator::volume_residual(int elem_id, const DView2& 
                           D * dot(point.grad_nu_tilde, grad_test) + point.model.source * test);
         }
     }
-    return residual;
 }
 
 std::tuple<DView2, DView2> SANegCoupledResidualOperator::interior_face_residual(
@@ -778,12 +799,23 @@ std::tuple<DView2, DView2> SANegCoupledResidualOperator::interior_face_residual(
     const FaceData& face_data_L, const FaceData& face_data_R, std::shared_ptr<DGSpace> dg_space,
     const IView1& permutation) const {
     validate_state_shape(state_L);
+    DView2 residual_L("sa_neg_coupled_face_residual_L", state_L.extent(0), kSAVariables);
+    DView2 residual_R("sa_neg_coupled_face_residual_R", state_L.extent(0), kSAVariables);
+    interior_face_residual_into(elem_L, elem_R, state_L, state_R, face_data_L, face_data_R,
+                                dg_space, permutation, residual_L, residual_R);
+    return {residual_L, residual_R};
+}
+
+void SANegCoupledResidualOperator::interior_face_residual_into(
+    int elem_L, int elem_R, const DView2& state_L, const DView2& state_R,
+    const FaceData& face_data_L, const FaceData& face_data_R,
+    const std::shared_ptr<DGSpace>& dg_space, const IView1& permutation, const DView2& residual_L,
+    const DView2& residual_R) const {
+    validate_state_shape(state_L);
     validate_state_shape(state_R);
     const int n_basis = static_cast<int>(state_L.extent(0));
-    DView2 residual_L;
-    DView2 residual_R;
-    zero_view(residual_L, n_basis, kSAVariables, "sa_neg_coupled_face_residual_L");
-    zero_view(residual_R, n_basis, kSAVariables, "sa_neg_coupled_face_residual_R");
+    zero_in_place(residual_L);
+    zero_in_place(residual_R);
     const DView2 mean_L = extract_mean(state_L);
     const DView2 mean_R = extract_mean(state_R, 1);
     auto inviscid = laminar_form_.interior_face_residual(
@@ -903,7 +935,6 @@ std::tuple<DView2, DView2> SANegCoupledResidualOperator::interior_face_residual(
                                          0.5 * theta * weight, GJ_R.F, GJ_R.G, 1, 4);
         }
     }
-    return {residual_L, residual_R};
 }
 
 DView2 SANegCoupledResidualOperator::boundary_face_residual(
@@ -911,14 +942,24 @@ DView2 SANegCoupledResidualOperator::boundary_face_residual(
     std::shared_ptr<BoundaryConditionEuler> mean_boundary,
     std::shared_ptr<DGSpace> dg_space) const {
     validate_state_shape(state);
+    DView2 residual("sa_neg_coupled_boundary_residual", state.extent(0), kSAVariables);
+    boundary_face_residual_into(elem_id, face_id, state, face_data, mean_boundary, dg_space,
+                                residual);
+    return residual;
+}
+
+void SANegCoupledResidualOperator::boundary_face_residual_into(
+    int elem_id, int face_id, const DView2& state, const FaceData& face_data,
+    const std::shared_ptr<BoundaryConditionEuler>& mean_boundary,
+    const std::shared_ptr<DGSpace>& dg_space, const DView2& residual) const {
+    validate_state_shape(state);
     if (!mean_boundary) {
         throw std::invalid_argument(
             "SA-neg boundary residual requires a mean Euler boundary condition");
     }
     const SANegTurbulenceBoundaryData turbulence_boundary = boundary_data(elem_id, face_id);
     const int n_basis = static_cast<int>(state.extent(0));
-    DView2 residual;
-    zero_view(residual, n_basis, kSAVariables, "sa_neg_coupled_boundary_residual");
+    zero_in_place(residual);
     const DView2 mean = extract_mean(state);
     add_first_four(residual, laminar_form_.boundary_face_residual(elem_id, mean, face_data,
                                                                   mean_boundary, dg_space));
@@ -1000,7 +1041,6 @@ DView2 SANegCoupledResidualOperator::boundary_face_residual(
             }
         }
     }
-    return residual;
 }
 
 // ---------------------------------------------------------------------------------------------

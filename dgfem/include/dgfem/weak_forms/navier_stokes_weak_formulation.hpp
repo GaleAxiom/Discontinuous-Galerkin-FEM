@@ -40,6 +40,8 @@ public:
     [[nodiscard]] std::string get_type() const override { return "NavierStokes"; }
     [[nodiscard]] bool has_viscous_terms() const noexcept override { return true; }
 
+    void reserve_thread_scratch(int n_basis, int n_vars, int n_vol_quad) const override;
+
     [[nodiscard]] DView2 viscous_volume_residual(int elem_id, const DView2& u_coeffs_elem,
                                                  const ElementData& elem_data,
                                                  std::shared_ptr<DGSpace> dg_space) const override;
