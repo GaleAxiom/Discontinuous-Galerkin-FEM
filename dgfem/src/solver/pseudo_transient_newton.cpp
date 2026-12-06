@@ -261,6 +261,17 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
 
     double cfl = config_.cfl_initial;
     std::vector<double> trust(n_elem, 1.0);
+    if (!config_.initial_trust.empty()) {
+        if (static_cast<int>(config_.initial_trust.size()) != n_elem) {
+            throw std::invalid_argument("PseudoTransientConfig: initial_trust size mismatch");
+        }
+        for (double t : config_.initial_trust) {
+            if (!(t > 0.0 && t <= 1.0)) {
+                throw std::invalid_argument("PseudoTransientConfig: initial_trust not in (0, 1]");
+            }
+        }
+        trust = config_.initial_trust;
+    }
     std::vector<double> shift(n_dofs, 0.0);
     std::vector<double> delta;
 
@@ -540,6 +551,9 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         result.symbolic_factorizations = linear->symbolic_factorizations();
     }
     result.orders_dropped = monitor.orders_dropped();
+    result.next_cfl = cfl;
+    result.trust = trust;
+    result.reference = monitor.measured_reference();
     result.wall_seconds = elapsed();
     return result;
 }

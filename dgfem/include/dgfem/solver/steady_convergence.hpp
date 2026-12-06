@@ -61,6 +61,10 @@ struct SteadyConvergenceCriterion {
     /// Optional per-equation magnitude scales (units of the conserved variable, positive) used
     /// only for cross-equation comparisons (reference floor, scaled_l2). Empty: s_v = 1.
     std::vector<double> equation_scales;
+    /// Optional preset measured reference r_ref_v (one per equation, positive), e.g. the
+    /// measured_reference() of an earlier solve continued from a restart: used as is, nothing is
+    /// measured (reference_window and reference_floor_rel are then ignored). Empty: measured.
+    std::vector<double> preset_reference;
 };
 
 struct SteadyResidualRecord {

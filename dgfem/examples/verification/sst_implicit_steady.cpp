@@ -40,6 +40,7 @@
 #include <dgfem/diagnostics/ns_manufactured_solution.hpp>
 #include <dgfem/diagnostics/sst_consistency_checks.hpp>
 #include <dgfem/diagnostics/sst_manufactured_solution.hpp>
+#include <dgfem/diagnostics/sst_steady_state_io.hpp>
 #include <dgfem/solver/dg_residual_assembler.hpp>
 #include <dgfem/solver/pseudo_transient_newton.hpp>
 #include <dgfem/solver/steady_convergence.hpp>
@@ -69,6 +70,10 @@ using namespace dgfem;
 namespace {
 
 using State = std::vector<DView2>;
+using sst_io::KScan;
+using sst_io::read_state;
+using sst_io::scan_k;
+using sst_io::write_state;
 constexpr int kVars = SSTStateLayout::N_VARIABLES;
 
 struct Args {
@@ -302,92 +307,6 @@ Channel make_channel(const Args& args) {
     const State u0 = project_channel(mesh, ref, gamma, omega_ref, k_factor, omega_factor);
     Channel ch{ref, re_tau, order, gamma, omega_ref, omega_wall, mesh, op, std::move(solver), u0};
     return ch;
-}
-
-/** Writes a per-element modal state (text, full precision) with a step counter. */
-void write_state(const std::filesystem::path& path, const State& s, long long step) {
-    std::ofstream f(path);
-    f << std::setprecision(17) << step << " " << s.size() << " " << s[0].extent(0) << " "
-      << s[0].extent(1) << "\n";
-    for (const auto& e : s) {
-        for (int i = 0; i < static_cast<int>(e.extent(0)); ++i) {
-            for (int v = 0; v < static_cast<int>(e.extent(1)); ++v) {
-                f << e(i, v) << (v + 1 < static_cast<int>(e.extent(1)) ? " " : "\n");
-            }
-        }
-    }
-    if (!f) {
-        throw std::runtime_error("cannot write state " + path.string());
-    }
-}
-
-State read_state(const std::filesystem::path& path, long long* step) {
-    std::ifstream f(path);
-    long long st = 0;
-    size_t n_elem = 0;
-    int n_basis = 0;
-    int n_vars = 0;
-    if (!(f >> st >> n_elem >> n_basis >> n_vars)) {
-        throw std::runtime_error("cannot read state " + path.string());
-    }
-    State s;
-    for (size_t e = 0; e < n_elem; ++e) {
-        DView2 c("restart_state", n_basis, n_vars);
-        for (int i = 0; i < n_basis; ++i) {
-            for (int v = 0; v < n_vars; ++v) {
-                if (!(f >> c(i, v))) {
-                    throw std::runtime_error("truncated state " + path.string());
-                }
-            }
-        }
-        s.push_back(c);
-    }
-    if (step != nullptr) {
-        *step = st;
-    }
-    return s;
-}
-
-/** k = rho k / rho at every closure point (volume + face traces): {count<0, points, min k}. */
-struct KScan {
-    int negative = 0;
-    int points = 0;
-    double min_k = std::numeric_limits<double>::infinity();
-    double y_min_k = 0.0;
-};
-KScan scan_k(const DGMesh& mesh, const State& s) {
-    KScan out;
-    const auto& phi_vol = mesh.get_dg_space()->get_volume_basis_values();
-    auto point_k = [](const DView2& c, const DView2& phi, int q) {
-        double rho = 0.0;
-        double rk = 0.0;
-        for (int i = 0; i < static_cast<int>(phi.extent(1)); ++i) {
-            rho += phi(q, i) * c(i, SSTStateLayout::DENSITY);
-            rk += phi(q, i) * c(i, SSTStateLayout::DENSITY_K);
-        }
-        return rk / rho;
-    };
-    auto note = [&out](double k, double y) {
-        ++out.points;
-        out.negative += k < 0.0 ? 1 : 0;
-        if (k < out.min_k) {
-            out.min_k = k;
-            out.y_min_k = y;
-        }
-    };
-    for (int e = 0; e < mesh.get_n_elements(); ++e) {
-        const auto& elem = mesh.get_element_data(e);
-        for (int q = 0; q < static_cast<int>(phi_vol.extent(0)); ++q) {
-            note(point_k(s[e], phi_vol, q), elem.quad_points_vol(q, 1));
-        }
-        for (int f = 0; f < 4; ++f) {
-            const FaceData& fd = mesh.get_face_data(e, f);
-            for (int q = 0; q < static_cast<int>(fd.phi.extent(0)); ++q) {
-                note(point_k(s[e], fd.phi, q), fd.quad_points(q, 1));
-            }
-        }
-    }
-    return out;
 }
 
 int run_channel(const std::filesystem::path& out, const Args& args) {
