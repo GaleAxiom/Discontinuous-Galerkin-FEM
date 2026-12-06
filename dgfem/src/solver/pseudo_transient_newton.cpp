@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <complex>
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -2295,6 +2296,159 @@ void ptc_report_jacobian_consistency(const PseudoTransientProblem& problem,
             out << " [" << var << "] " << worst_err[var] << "|" << worst_kink[var];
         }
         out << "\n";
+    }
+}
+
+void ptc_report_rightmost_eigenvalues(const PseudoTransientProblem& problem,
+                                      const std::vector<DView2>& u, double fd_eps_rel,
+                                      bool variable_floor, double sigma, int n_krylov, int n_report,
+                                      const std::string& csv_path, std::ostream& out) {
+    const int n_elem = static_cast<int>(u.size());
+    const int n_basis = static_cast<int>(u[0].extent(0));
+    const int n_vars = static_cast<int>(u[0].extent(1));
+    const auto feasibility = problem.fd_feasibility ? problem.fd_feasibility : problem.max_step;
+    StateVector u_state = u;
+    const std::vector<double> u_flat = flatten(u, n_basis, n_vars);
+    StateVector pert_state;
+    StateVector delta_state_scratch;
+    int last_delta_dof = -1;
+    NewtonScratch scratch{pert_state, delta_state_scratch, last_delta_dof};
+    const FlatResidualFunction residual = [&](const std::vector<double>& flat) {
+        unflatten_into(flat, n_elem, n_basis, n_vars, scratch.pert_state);
+        return flatten(problem.rhs(scratch.pert_state), n_basis, n_vars);
+    };
+    const std::vector<double> F0 = residual(u_flat);
+    const ElementColoring coloring = make_distance2_coloring(problem.adjacency);
+    ElementBlockJacobian jacobian(problem.adjacency, n_basis, n_vars);
+    FDJacobianOptions fd_options{fd_eps_rel};
+    if (variable_floor) {
+        fd_options.variable_floor = fd_variable_floor_of(u_flat, n_vars, 1.0e-4);
+    }
+    assemble_colored_fd_jacobian(u_flat, u_state, F0, residual, coloring, problem.adjacency,
+                                 feasibility, fd_options, scratch, jacobian);
+    const size_t n = u_flat.size();
+    auto matrix = jacobian.make_crs_pattern();
+    jacobian.fill_shifted_negative(*matrix, std::vector<double>(n, sigma));
+    auto map = matrix->getRowMap();
+    auto rhs = Teuchos::rcp(new TpetraMultiVector(map, 1));
+    auto sol = Teuchos::rcp(new TpetraMultiVector(map, 1));
+    auto klu = Amesos2::create<TpetraCrsMatrix, TpetraMultiVector>("klu2", matrix, sol, rhs);
+    klu->symbolicFactorization();
+    klu->numericFactorization();
+    const auto apply_inverse = [&](const std::vector<double>& x, std::vector<double>& y) {
+        {
+            auto view = rhs->getLocalViewHost(Tpetra::Access::OverwriteAll);
+            for (size_t i = 0; i < n; ++i)
+                view(i, 0) = x[i];
+        }
+        klu->solve();
+        auto view = sol->getLocalViewHost(Tpetra::Access::ReadOnly);
+        y.resize(n);
+        for (size_t i = 0; i < n; ++i)
+            y[i] = view(i, 0);
+    };
+    const int m = n_krylov;
+    std::vector<std::vector<double>> V(static_cast<size_t>(m + 1), std::vector<double>(n, 0.0));
+    std::vector<double> H(static_cast<size_t>((m + 1) * m), 0.0);  // column-major (m+1) x m
+    std::mt19937 gen(7);
+    std::uniform_real_distribution<double> dist(-1.0, 1.0);
+    double nrm = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        V[0][i] = dist(gen);
+        nrm += V[0][i] * V[0][i];
+    }
+    nrm = std::sqrt(nrm);
+    for (auto& v : V[0])
+        v /= nrm;
+    int k_used = m;
+    std::vector<double> w;
+    for (int j = 0; j < m; ++j) {
+        apply_inverse(V[j], w);
+        for (int pass = 0; pass < 2; ++pass) {  // classical Gram-Schmidt, reorthogonalised
+            for (int i = 0; i <= j; ++i) {
+                double h = 0.0;
+                for (size_t q = 0; q < n; ++q)
+                    h += V[i][q] * w[q];
+                H[static_cast<size_t>(j) * (m + 1) + i] += h;
+                for (size_t q = 0; q < n; ++q)
+                    w[q] -= h * V[i][q];
+            }
+        }
+        double hn = 0.0;
+        for (double v : w)
+            hn += v * v;
+        hn = std::sqrt(hn);
+        H[static_cast<size_t>(j) * (m + 1) + j + 1] = hn;
+        if (hn < 1.0e-14) {
+            k_used = j + 1;
+            break;
+        }
+        for (size_t q = 0; q < n; ++q)
+            V[j + 1][q] = w[q] / hn;
+    }
+    const int k = k_used;
+    std::vector<double> Hk(static_cast<size_t>(k * k));
+    for (int c = 0; c < k; ++c)
+        for (int r = 0; r < k; ++r)
+            Hk[static_cast<size_t>(c) * k + r] = H[static_cast<size_t>(c) * (m + 1) + r];
+    std::vector<double> wr(k), wi(k), vr(static_cast<size_t>(k * k)),
+        work(static_cast<size_t>(8 * k));
+    double dummy = 0.0;
+    int info = 0;
+    Teuchos::LAPACK<int, double> lapack;
+    lapack.GEEV('N', 'V', k, Hk.data(), k, wr.data(), wi.data(), &dummy, 1, vr.data(), k,
+                work.data(), static_cast<int>(work.size()), nullptr, &info);
+    std::vector<std::pair<double, int>> order;  // by Re(lambda), descending
+    std::vector<std::complex<double>> lambda(k);
+    for (int i = 0; i < k; ++i) {
+        const std::complex<double> mu(wr[i], wi[i]);
+        lambda[i] = (std::abs(mu) > 1e-300) ? sigma - 1.0 / mu : std::complex<double>(-1e300, 0);
+        order.emplace_back(lambda[i].real(), i);
+    }
+    std::sort(order.begin(), order.end(), [](auto a, auto b) { return a.first > b.first; });
+    out << "eigen: sigma=" << sigma << " krylov=" << k << " info=" << info << " n_dofs=" << n
+        << "\n";
+    for (int r = 0; r < std::min(n_report, k); ++r) {
+        const int i = order[r].second;
+        // Ritz residual estimate |h_{k+1,k} * last component| (on the inverted operator)
+        const double last = std::abs(vr[static_cast<size_t>(i) * k + (k - 1)]);
+        out << "  lambda[" << r << "] = " << lambda[i].real()
+            << (lambda[i].imag() >= 0 ? " + " : " - ") << std::abs(lambda[i].imag())
+            << " i   (|mu|=" << std::abs(std::complex<double>(wr[i], wi[i])) << ", ritz_res~"
+            << H[static_cast<size_t>(k - 1) * (m + 1) + k] * last << ")\n";
+    }
+    // Rightmost Ritz vector amplitude per element (complex pair: use both columns).
+    const int i0 = order[0].second;
+    std::vector<double> re(n, 0.0), im(n, 0.0);
+    const bool cplx = wi[i0] != 0.0;
+    const int c_re = (cplx && wi[i0] < 0.0) ? i0 - 1 : i0;
+    for (int j = 0; j < k; ++j) {
+        const double a = vr[static_cast<size_t>(c_re) * k + j];
+        const double b = cplx ? vr[static_cast<size_t>(c_re + 1) * k + j] : 0.0;
+        for (size_t q = 0; q < n; ++q) {
+            re[q] += a * V[j][q];
+            im[q] += b * V[j][q];
+        }
+    }
+    std::ofstream csv(csv_path);
+    csv << "elem";
+    for (int v = 0; v < n_vars; ++v)
+        csv << ",amp_v" << v;
+    csv << ",amp\n";
+    const int n_local = n_basis * n_vars;
+    for (int e = 0; e < n_elem; ++e) {
+        std::vector<double> a(n_vars, 0.0);
+        double tot = 0.0;
+        for (int l = 0; l < n_local; ++l) {
+            const size_t q = static_cast<size_t>(e) * n_local + l;
+            const double s2 = re[q] * re[q] + im[q] * im[q];
+            a[l % n_vars] += s2;
+            tot += s2;
+        }
+        csv << e;
+        for (double x : a)
+            csv << "," << std::sqrt(x);
+        csv << "," << std::sqrt(tot) << "\n";
     }
 }
 

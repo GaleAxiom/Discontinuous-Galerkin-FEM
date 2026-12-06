@@ -41,6 +41,7 @@
 
 #include <Kokkos_Core.hpp>
 #include <cmath>
+#include <cstdlib>
 #include <dgfem/boundary/conditions.hpp>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
@@ -1175,6 +1176,14 @@ int main(int argc, char** argv) {
 
         // Diagnostic mode: Jacobian / residual-consistency check at the initial (restart) state,
         // no PTC (run_jacobian_check).
+        if (const char* eig = std::getenv("DGFEM_EIG_SIGMA")) {
+            ptc_report_rightmost_eigenvalues(
+                problem, state, ptc.fd_eps_rel, true, std::stod(eig),
+                std::getenv("DGFEM_EIG_KRYLOV") ? std::atoi(std::getenv("DGFEM_EIG_KRYLOV")) : 60,
+                12, output_dir + "/eigenvector.csv", std::cout);
+            gmsh::finalize();
+            return 0;
+        }
         if (config.get<bool>("solver", "jacobian_check", false)) {
             run_jacobian_check(
                 problem, state, mesh, output_dir,

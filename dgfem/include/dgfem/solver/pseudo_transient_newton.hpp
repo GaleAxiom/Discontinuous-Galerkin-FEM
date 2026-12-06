@@ -418,4 +418,16 @@ void ptc_report_jacobian_consistency(const PseudoTransientProblem& problem,
                                      const std::vector<DView2>& u, double fd_eps_rel,
                                      bool variable_floor, int n_vectors, std::ostream& out);
 
+/**
+ * Diagnostic (W32): eigenvalues of J = d(problem.rhs)/du at u with the largest real part, by
+ * shift-invert Arnoldi on (sigma I - J)^{-1} (coloured FD Jacobian as the PTC path assembles it,
+ * KLU2 factorisation, n_krylov Arnoldi vectors, LAPACK GEEV on the Hessenberg matrix). Prints the
+ * n_report rightmost Ritz values lambda = sigma - 1/mu and writes per-element amplitude of the
+ * rightmost Ritz vector (elem, amplitude, per-variable amplitudes) to csv_path.
+ */
+void ptc_report_rightmost_eigenvalues(const PseudoTransientProblem& problem,
+                                      const std::vector<DView2>& u, double fd_eps_rel,
+                                      bool variable_floor, double sigma, int n_krylov, int n_report,
+                                      const std::string& csv_path, std::ostream& out);
+
 }  // namespace dgfem
