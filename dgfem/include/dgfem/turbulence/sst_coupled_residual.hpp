@@ -207,6 +207,23 @@ public:
     /** Meaning of column 5 and the log reference omega_ref (reported in every output). */
     [[nodiscard]] SSTOmegaVariable omega_variable() const noexcept { return omega_variable_; }
     [[nodiscard]] double omega_ref() const noexcept { return omega_ref_; }
+
+    /**
+     * Column-4 variable (W21). RHO_LOG_K: column 4 = rho k~, k~ = ln(k/k_ref); diffusion
+     * Gamma_k grad k~ (SIPG on the primitive k~), source (P_k - D_k)/k + Gamma_k |grad k~|^2
+     * (broken gradient; BR2 lifting is TODO), advection with the continuity mass flux (R1).
+     * Wall (NO_SLIP_WALL face with Dirichlet k data): SMALL_VALUE = weak SIPG Dirichlet
+     * k~_w = ln(k_wall/k_ref). Other Dirichlet k data -> ln(k/k_ref) (must be > 0);
+     * Neumann/Robin data are k~-flux data.
+     */
+    void set_k_variable(SSTKVariable variable, double k_ref = 1.0,
+                        SSTLogKWall wall = SSTLogKWall::SMALL_VALUE, double k_wall = 1.0e-10,
+                        double wall_offset = 1.0e-4);
+    [[nodiscard]] SSTKVariable k_variable() const noexcept { return k_variable_; }
+    [[nodiscard]] double k_ref() const noexcept { return k_ref_; }
+    [[nodiscard]] double log_k_wall_value() const noexcept { return k_wall_; }
+    /** Column-4 value of a physical k: k, or ln(k/k_ref). */
+    [[nodiscard]] double transported_k(double k) const;
     /** Constant streamwise body force per unit volume; its work term is f_x u in energy. */
     [[nodiscard]] double body_force_x() const noexcept { return body_force_x_; }
     /**
@@ -326,6 +343,11 @@ private:
     SSTOmegaVariable omega_variable_;
     double omega_ref_;
     double body_force_x_;
+    SSTKVariable k_variable_ = SSTKVariable::RHO_K;
+    double k_ref_ = 1.0;
+    SSTLogKWall log_k_wall_ = SSTLogKWall::SMALL_VALUE;
+    double k_wall_ = 1.0e-10;
+    double k_wall_offset_ = 1.0e-4;
     std::shared_ptr<std::atomic<long>> wall_distance_floor_activations_ =
         std::make_shared<std::atomic<long>>(0);
     NavierStokesWeakFormulation laminar_form_;

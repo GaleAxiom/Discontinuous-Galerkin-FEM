@@ -118,6 +118,11 @@ struct SSTCoupledResidualOperator::PointData {
     double phi5 = 0.0;
     Vec2 grad_phi5{0.0, 0.0};
     double source_phi5 = 0.0;
+    /// Transported column-4 scalar (k or k~ = ln(k/k_ref)), its broken gradient and its volume
+    /// source in residual units of column 4 (W21).
+    double phi4 = 0.0;
+    Vec2 grad_phi4{0.0, 0.0};
+    double source_phi4 = 0.0;
     /// omega used by the closure (= omega unless the log-path realizability limiter is active).
     double omega_r = 0.0;
     bool realizability_clipped = false;
@@ -184,6 +189,29 @@ double SSTCoupledResidualOperator::transported_omega(double omega) const {
     return omega;
 }
 
+void SSTCoupledResidualOperator::set_k_variable(SSTKVariable variable, double k_ref,
+                                                SSTLogKWall wall, double k_wall,
+                                                double wall_offset) {
+    require_positive(k_ref, "k_ref");
+    require_positive(k_wall, "log-k wall value");
+    require_positive(wall_offset, "log-k wall offset");
+    k_wall_offset_ = wall_offset;
+    k_variable_ = variable;
+    k_ref_ = k_ref;
+    log_k_wall_ = wall;
+    k_wall_ = k_wall;
+}
+
+double SSTCoupledResidualOperator::transported_k(double k) const {
+    if (k_variable_ == SSTKVariable::RHO_LOG_K) {
+        if (!(k > 0.0)) {
+            throw std::invalid_argument("log-k path needs positive k boundary data");
+        }
+        return std::log(k / k_ref_);
+    }
+    return k;
+}
+
 void SSTCoupledResidualOperator::validate_state_shape(const DView2& state) {
     if (state.extent(1) != kSSTVariables) {
         throw std::invalid_argument("SST coupled residual state must have six variables");
@@ -215,17 +243,37 @@ SSTCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn& 
     SSTStateLayout::validate(conserved, omega_variable_, omega_ref_, gamma_);
 
     const double rho = conserved.density;
-    const double k = SSTStateLayout::turbulent_kinetic_energy(conserved);
+    const bool log_k = k_variable_ == SSTKVariable::RHO_LOG_K;
+    const double phi4 = SSTStateLayout::turbulent_kinetic_energy(conserved);
+    const double k = log_k ? k_ref_ * std::exp(phi4) : phi4;
+    if (log_k && (!is_finite_strict(k) || !(k > 0.0))) {
+        throw std::invalid_argument("SST log-k state gives non-finite or zero k");
+    }
     const double phi5 = conserved.density_specific_dissipation_rate / rho;
     const Vec2 grad_rho = gradient[SSTStateLayout::DENSITY];
     const MeanGradients mean = mean_gradients(state, gradient, gamma_);
     const Vec2 grad_u = mean.grad_u;
     const Vec2 grad_v = mean.grad_v;
     const double pressure = SSTStateLayout::pressure(conserved, gamma_);
-    Vec2 grad_k = gradient[SSTStateLayout::DENSITY_K] - k * grad_rho;
+    Vec2 grad_k = gradient[SSTStateLayout::DENSITY_K] - phi4 * grad_rho;
     Vec2 grad_phi5 = gradient[SSTStateLayout::DENSITY_OMEGA] - phi5 * grad_rho;
     grad_k /= rho;
     grad_phi5 /= rho;
+    const Vec2 grad_phi4 = grad_k;
+    if (log_k) {
+        grad_k = k * grad_phi4;  // grad k = k grad k~
+    }
+    // Column-4 transport data: rho k path unchanged; log path (W21) divides the k sources by k
+    // and adds Gamma_k |grad k~|^2 (the image of the k diffusion under k = k_ref e^{k~}).
+    const auto finish_k = [&](PointData& point) {
+        point.phi4 = phi4;
+        point.grad_phi4 = grad_phi4;
+        const auto& sources = point.evaluation.sources;
+        point.source_phi4 =
+            log_k ? (sources.production_k - sources.destruction_k) / k +
+                        point.evaluation.coefficients.diffusion_k * dot(grad_phi4, grad_phi4)
+                  : sources.source_k();
+    };
     // model_grad_uv (lifted, or the DIAGNOSTIC ONLY override; null = broken) replaces grad u,
     // grad v in the model state (strain, vorticity, divergence and everything derived from them:
     // realizability, F2/mu_t limiter, production limiter); result.grad_u/grad_v (stress, heat
@@ -277,6 +325,7 @@ SSTCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn& 
                                  result.evaluation.coefficients.diffusion_omega *
                                      dot(*lifted_grad_phi5, *lifted_grad_phi5);
         }
+        finish_k(result);
         return result;
     }
 
@@ -300,6 +349,7 @@ SSTCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn& 
     result.grad_omega = grad_phi5;
     result.omega_r = phi5;
     result.source_phi5 = result.evaluation.sources.source_omega();
+    finish_k(result);
     return result;
 }
 
@@ -793,9 +843,10 @@ DView2 SSTCoupledResidualOperator::volume_residual(int elem_id, const DView2& st
                     weight * (grad_test[0] * turbulent.F[v] + grad_test[1] * turbulent.G[v]);
             }
             residual(i, SSTStateLayout::DENSITY_K) +=
-                weight * (state_q[SSTStateLayout::DENSITY_K] * dot(point.velocity, grad_test) -
-                          point.evaluation.coefficients.diffusion_k * dot(point.grad_k, grad_test) +
-                          point.evaluation.sources.source_k() * test);
+                weight *
+                (state_q[SSTStateLayout::DENSITY_K] * dot(point.velocity, grad_test) -
+                 point.evaluation.coefficients.diffusion_k * dot(point.grad_phi4, grad_test) +
+                 point.source_phi4 * test);
             residual(i, SSTStateLayout::DENSITY_OMEGA) +=
                 weight *
                 (state_q[SSTStateLayout::DENSITY_OMEGA] * dot(point.velocity, grad_test) -
@@ -862,7 +913,7 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
         const double mass_flux =
             laminar_form_.rusanov_flux(first_four(U_L), first_four(U_R), normal)[0];
         const bool left_upwind = mass_flux >= 0.0;
-        const double flux_k = mass_flux * (left_upwind ? point_L.k : point_R.k);
+        const double flux_k = mass_flux * (left_upwind ? point_L.phi4 : point_R.phi4);
         const double flux_omega = mass_flux * (left_upwind ? point_L.phi5 : point_R.phi5);
         const double penalty_k = penalty_prefactor_ * (p + 1) * (p + 1) *
                                  std::max(point_L.evaluation.coefficients.diffusion_k / h_L,
@@ -872,11 +923,11 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
             std::max(point_L.evaluation.coefficients.diffusion_omega / h_L,
                      point_R.evaluation.coefficients.diffusion_omega / h_R);
         const double weight = weights[q] * face_length * 0.5;
-        const double jump_k = point_R.k - point_L.k;
+        const double jump_k = point_R.phi4 - point_L.phi4;
         const double jump_omega = point_R.phi5 - point_L.phi5;
         const double avg_flux_k =
-            0.5 * (point_L.evaluation.coefficients.diffusion_k * dot(point_L.grad_k, normal) +
-                   point_R.evaluation.coefficients.diffusion_k * dot(point_R.grad_k, normal));
+            0.5 * (point_L.evaluation.coefficients.diffusion_k * dot(point_L.grad_phi4, normal) +
+                   point_R.evaluation.coefficients.diffusion_k * dot(point_R.grad_phi4, normal));
         const double avg_flux_omega =
             0.5 *
             (point_L.evaluation.coefficients.diffusion_omega * dot(point_L.grad_phi5, normal) +
@@ -934,10 +985,10 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
 
             residual_L(i, SSTStateLayout::DENSITY_K) +=
                 weight * (v_L * avg_flux_k - 0.5 * test_flux_k_L * jump_k -
-                          penalty_k * v_L * (point_L.k - point_R.k));
+                          penalty_k * v_L * (point_L.phi4 - point_R.phi4));
             residual_R(i, SSTStateLayout::DENSITY_K) +=
                 weight * (-v_R * avg_flux_k - 0.5 * test_flux_k_R * jump_k +
-                          penalty_k * v_R * (point_L.k - point_R.k));
+                          penalty_k * v_R * (point_L.phi4 - point_R.phi4));
             residual_L(i, SSTStateLayout::DENSITY_OMEGA) +=
                 weight * (v_L * avg_flux_omega - 0.5 * test_flux_omega_L * jump_omega -
                           penalty_omega * v_L * (point_L.phi5 - point_R.phi5));
@@ -986,6 +1037,28 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
     const int p = dg_space->get_order();
     const double theta = laminar_form_.get_symmetry_parameter();
     const DView1& weights = dg_space->get_face_quad()->weights;
+    // W21 log-k wall treatment of this face (NO_SLIP_WALL with Dirichlet k data only).
+    const bool log_k_wall_face =
+        k_variable_ == SSTKVariable::RHO_LOG_K &&
+        mean_boundary->get_type() == BCTypeEuler::NO_SLIP_WALL &&
+        turbulence_boundary.k_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET;
+    double log_k_wall_value = std::log(k_wall_ / k_ref_);
+    if (log_k_wall_face && log_k_wall_ == SSTLogKWall::ASYMPTOTIC) {
+        // A = k_mean / d_c^2 with the element mean of k (reference-weight average; exact for
+        // affine elements) and d_c = h_perp/2; k~_w = ln(A dd1^2 / k_ref).
+        const DView1& vw = dg_space->get_volume_quad()->weights;
+        const DView2& vphi = dg_space->get_volume_basis_values();
+        double sum_w = 0.0;
+        double sum_k = 0.0;
+        for (int q = 0; q < static_cast<int>(vw.extent(0)); ++q) {
+            const DynVec Uq = interpolate(state, vphi, q);
+            sum_w += vw[q];
+            sum_k += vw[q] * k_ref_ * std::exp(Uq[SSTStateLayout::DENSITY_K] / Uq[0]);
+        }
+        const double d_c = 0.5 * h;
+        const double amplitude = (sum_k / sum_w) / (d_c * d_c);
+        log_k_wall_value = std::log(amplitude * k_wall_offset_ * k_wall_offset_ / k_ref_);
+    }
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
         const Vec2 x = row2(face_data.quad_points, q);
         const DynVec U_L = interpolate(state, face_data.phi, q);
@@ -1023,7 +1096,8 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
         constexpr double kInflowTolerance = 1.0e-10;
         const bool inflow =
             0.5 * (un_L + un_R) < -kInflowTolerance * std::max(std::abs(un_L), std::abs(un_R));
-        const double k_R = inflow ? turbulence_boundary.evaluate_k_inflow(x) : point.k;
+        const double k_R =
+            inflow ? transported_k(turbulence_boundary.evaluate_k_inflow(x)) : point.phi4;
         // Boundary omega data are physical omega; column 5 carries omega or ln(omega/omega_ref).
         const double omega_R =
             inflow ? transported_omega(turbulence_boundary.evaluate_omega_inflow(x)) : point.phi5;
@@ -1031,7 +1105,7 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
         // with the same mean ghost) times the upwinded specific scalar (ghost value on inflow).
         const double mass_flux = laminar_form_.rusanov_flux(first_four(U_L), mean_R, normal)[0];
         const bool interior_upwind = mass_flux >= 0.0;
-        const double flux_k = mass_flux * (interior_upwind ? point.k : k_R);
+        const double flux_k = mass_flux * (interior_upwind ? point.phi4 : k_R);
         const double flux_omega = mass_flux * (interior_upwind ? point.phi5 : omega_R);
         const double penalty_k =
             penalty_prefactor_ * (p + 1) * (p + 1) * point.evaluation.coefficients.diffusion_k / h;
@@ -1049,7 +1123,15 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
                                          theta * weight, GJ.F, GJ.G, 1, 4);
         }
         // Dirichlet value, or Neumann/Robin flux datum g (zero allowed).
-        const double k_value = turbulence_boundary.evaluate_k_diffusion_data(x);
+        // Log-k path (W21): at a no-slip wall the Dirichlet datum is the small_value
+        // k~_w = ln(k_wall/k_ref) (k_w = 0 has no logarithm); other Dirichlet data are converted
+        // with ln(k/k_ref); Neumann/Robin data are k~-flux data.
+        const bool k_dirichlet =
+            turbulence_boundary.k_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET;
+        double k_value = turbulence_boundary.evaluate_k_diffusion_data(x);
+        if (k_dirichlet && k_variable_ == SSTKVariable::RHO_LOG_K) {
+            k_value = log_k_wall_face ? log_k_wall_value : transported_k(k_value);
+        }
         // Dirichlet omega -> ln(omega_w/omega_ref) on the log path (spec L6); Neumann/Robin data
         // are flux data of the transported variable (Gamma_omega d(log omega)/dn = g).
         const double omega_datum = turbulence_boundary.evaluate_omega_diffusion_data(x);
@@ -1073,17 +1155,20 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
             residual(i, SSTStateLayout::DENSITY_K) -= weight * v * flux_k;
             residual(i, SSTStateLayout::DENSITY_OMEGA) -= weight * v * flux_omega;
 
-            if (turbulence_boundary.k_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET) {
+            if (log_k_wall_face && log_k_wall_ == SSTLogKWall::FLUX) {
+                // Natural wall condition for k~: zero diffusive flux, no SIPG term.
+            } else if (turbulence_boundary.k_diffusion_type ==
+                       ScalarDiffusionBoundaryType::DIRICHLET) {
                 residual(i, SSTStateLayout::DENSITY_K) +=
                     weight *
-                    (v * point.evaluation.coefficients.diffusion_k * dot(point.grad_k, normal) +
-                     test_flux_k * (point.k - k_value) - penalty_k * v * (point.k - k_value));
+                    (v * point.evaluation.coefficients.diffusion_k * dot(point.grad_phi4, normal) +
+                     test_flux_k * (point.phi4 - k_value) - penalty_k * v * (point.phi4 - k_value));
             } else if (turbulence_boundary.k_diffusion_type ==
                        ScalarDiffusionBoundaryType::NEUMANN) {
                 residual(i, SSTStateLayout::DENSITY_K) += weight * k_value * v;
             } else {
                 residual(i, SSTStateLayout::DENSITY_K) +=
-                    weight * (-turbulence_boundary.k_robin_alpha * v * point.k + k_value * v);
+                    weight * (-turbulence_boundary.k_robin_alpha * v * point.phi4 + k_value * v);
             }
 
             if (turbulence_boundary.omega_diffusion_type ==

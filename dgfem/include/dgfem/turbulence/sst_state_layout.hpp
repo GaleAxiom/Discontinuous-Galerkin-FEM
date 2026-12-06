@@ -27,6 +27,21 @@ inline constexpr SSTOmegaVariable kDefaultSSTOmegaVariable = SSTOmegaVariable::R
     return variable == SSTOmegaVariable::RHO_LOG_OMEGA ? "rho*ln(omega/omega_ref)" : "rho*omega";
 }
 
+/**
+ * Meaning of column 4 of the coupled SST state (W21, spec "Log-k formulation"): rho*k (default),
+ * or rho*ln(k/k_ref) so that k = k_ref e^{k~} > 0 always (D7 clip inactive).
+ */
+enum class SSTKVariable { RHO_K, RHO_LOG_K };
+
+/**
+ * Wall treatment of k~ on the RHO_LOG_K path (sst.log_k_wall, W21) at NO_SLIP_WALL faces:
+ *  - SMALL_VALUE: weak SIPG Dirichlet k~_w = ln(k_wall/k_ref);
+ *  - ASYMPTOTIC: weak SIPG Dirichlet k~_w = ln(A dd1^2/k_ref), A = k_mean/(h_perp/2)^2 from the
+ *    element mean of k (near-wall k ~ A y^2), dd1 the D6 omega wall offset;
+ *  - FLUX: natural condition, zero diffusive k~ flux (no SIPG term).
+ */
+enum class SSTLogKWall { SMALL_VALUE, ASYMPTOTIC, FLUX };
+
 struct SSTConservativeState {
     double density = 0.0;
     double momentum_x = 0.0;

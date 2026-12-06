@@ -808,6 +808,33 @@ These answers to the L11 questions are binding for the W4 implementation.
   ω̃ (or k) is preserved exactly when ρ varies. Add a regression test with varying ρ and constant ω̃.
 - **R3 (F1 = 0 where k is clipped to 0):** accepted. TMR also gives F1 = tanh(0) = 0 wherever k = 0.
 
+## Log-k formulation (W21)
+
+**Status: implemented (time-boxed), branch `w21/log-k`.** `SSTKVariable {RHO_K (default), RHO_LOG_K}`
+(`SSTCoupledResidualOperator::set_k_variable`, driver key `sst.k_variable: rho_k|rho_log_k`, `sst.k_ref`).
+Column 4 becomes \(\rho\tilde k\), \(\tilde k=\ln(k/k_{ref})\), \(k=k_{ref}e^{\tilde k}>0\), so the D7 clip
+never acts (`k_clipped` stays 0). Derivation as L2 with \(\omega\to k\):
+\[
+\partial_t(\rho\tilde k)+\nabla\cdot(\rho\boldsymbol u\tilde k)=\nabla\cdot(\Gamma_k\nabla\tilde k)+\Gamma_k|\nabla\tilde k|^2+\frac{P_k-D_k}{k},
+\qquad \frac{D_k}{k}=\beta^*\rho\,\omega_r .
+\]
+- Advection: continuity mass flux times upwinded \(\tilde k\) (R1). SIPG diffusion on the primitive \(\tilde k\), penalty scale \(\Gamma_k\).
+- \(\nabla k=k\nabla\tilde k\) in \(C_{D,k\omega}\), \(C_{\tilde\omega}\), \(F_1\). \(G_{\tilde k}=\Gamma_k|\nabla\tilde k|^2\) uses the
+  **broken** gradient (BR2 lifting as for \(\tilde\omega\) is TODO).
+- Point-implicit diagonal unchanged (\(-\beta^*\omega_r\), now a pure damping since \(D_k/k\) does not depend on \(\tilde k\)).
+- Boundary k data stay physical: Dirichlet \(\to\ln(k/k_{ref})\) (must be > 0), Neumann/Robin = \(\tilde k\)-flux data, inflow ghost \(\ln(k_{in}/k_{ref})\).
+
+**Wall options** (`sst.log_k_wall`, NO_SLIP_WALL faces whose k data are Dirichlet), SIPG terms identical to the \(\tilde\omega\) wall (L6) with \(\omega\to k\):
+\(v\Gamma_k\partial_n\tilde k+\Gamma_k\partial_nv(\tilde k-\tilde k_w)-\sigma_0(p+1)^2\Gamma_k/h_\perp\,v(\tilde k-\tilde k_w)\).
+1. `small_value`: \(\tilde k_w=\ln(k_w/k_{ref})\), \(k_w=k_w^+u_\tau^2\), default \(k_w^+=0.083\,(y_0^+)^2=8.3\times10^{-5}\)
+   (DNS near-wall asymptote \(k^+\approx0.083y^{+2}\) at the \(\omega\) offset \(y_0^+=\Delta d_1^+/\sqrt{10}\)); key `sst.log_k_wall_k_plus`.
+2. `asymptotic`: same weak Dirichlet with a state-dependent datum \(\tilde k_w=\ln(A\,\Delta d_1^2/k_{ref})\), \(A=\bar k_K/(h_\perp/2)^2\)
+   (\(\bar k_K\) element mean of \(k\); near-wall \(k\approx Ay^2\)), \(\Delta d_1\) the D6 offset.
+3. `flux`: natural condition, no diffusive \(\tilde k\) wall term (zero flux); destruction alone drives \(k\) down.
+
+Tests: `SSTLogKTest.*` in `sst_log_omega_test.cpp` (chain-rule image of the \(\rho k\) residual at uniform \(k\); finite wall residual per option).
+Only `sst_channel` reads the keys (flat plate: TODO).
+
 ## References
 
 - F. R. Menter, “Two-Equation Eddy-Viscosity Turbulence Models for Engineering

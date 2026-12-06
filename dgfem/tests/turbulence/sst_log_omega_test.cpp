@@ -539,3 +539,107 @@ TEST(SSTLogOmegaTest, BR2LiftedGradientRequiresPrepareAndVanishesWithoutJumps) {
         static_cast<void>(lifted->volume_residual(0, changed, mesh->get_element_data(0), space)),
         std::logic_error);
 }
+
+// W21 log-k chain rule: with k uniform and k_ref = k (k~ = 0), the k~ residual is the rho k
+// residual minus its advective part (k x continuity residual), divided by k; every other column
+// is identical. Periodic mesh, sheared velocity (non-zero production).
+TEST(SSTLogKTest, LogKResidualIsTheChainRuleImageOfTheRhoKResidual) {
+    auto mesh = make_mesh(0.5, 2);
+    mesh->set_periodic_boundaries("Left", "Right");
+    mesh->set_periodic_boundaries("Bottom", "Top");
+    const double k = 0.04;
+    auto rho_k = make_log_operator(0.1);
+    auto log_k = make_log_operator(0.1);
+    log_k->set_k_variable(SSTKVariable::RHO_LOG_K, k);
+    std::vector<DView2> state_k;
+    std::vector<DView2> state_log;
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        DView2 s = constant_log_state(mesh, 1.0, k, 2.0);
+        s(1, SSTStateLayout::MOMENTUM_X) = 0.2;
+        s(2, SSTStateLayout::MOMENTUM_Y) = -0.1;
+        state_k.push_back(s);
+        DView2 l("log", s.extent(0), s.extent(1));
+        Kokkos::deep_copy(l, s);
+        for (int i = 0; i < static_cast<int>(s.extent(0)); ++i) {
+            l(i, SSTStateLayout::DENSITY_K) = 0.0;  // rho ln(k/k_ref) = 0
+        }
+        state_log.push_back(l);
+    }
+    rho_k->prepare_residual(state_k, *mesh);
+    log_k->prepare_residual(state_log, *mesh);
+    const auto space = mesh->get_dg_space();
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        const auto& ed = mesh->get_element_data(e);
+        const DView2 a = rho_k->volume_residual(e, state_k[e], ed, space);
+        const DView2 b = log_k->volume_residual(e, state_log[e], ed, space);
+        for (int i = 0; i < static_cast<int>(a.extent(0)); ++i) {
+            for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+                if (v == SSTStateLayout::DENSITY_K) {
+                    // volume advection of rho k = k x (volume continuity term rho u . grad v)
+                    EXPECT_NEAR(b(i, v), (a(i, v) - k * a(i, SSTStateLayout::DENSITY)) / k,
+                                1e-12 * (1.0 + std::abs(a(i, v) / k)));
+                } else {
+                    EXPECT_NEAR(a(i, v), b(i, v), 1e-13 * (1.0 + std::abs(a(i, v))));
+                }
+            }
+        }
+    }
+    for (const auto& face : mesh->get_interior_faces()) {
+        const auto& fL = mesh->get_element_face_data(face.elem_L, face.face_L);
+        const auto& fR = mesh->get_element_face_data(face.elem_R, face.face_R);
+        auto [aL, aR] =
+            rho_k->interior_face_residual(face.elem_L, face.elem_R, state_k[face.elem_L],
+                                          state_k[face.elem_R], fL, fR, space, face.permutation);
+        auto [bL, bR] =
+            log_k->interior_face_residual(face.elem_L, face.elem_R, state_log[face.elem_L],
+                                          state_log[face.elem_R], fL, fR, space, face.permutation);
+        for (int i = 0; i < static_cast<int>(aL.extent(0)); ++i) {
+            EXPECT_NEAR(bL(i, 4), (aL(i, 4) - k * aL(i, 0)) / k, 1e-12);
+            EXPECT_NEAR(bR(i, 4), (aR(i, 4) - k * aR(i, 0)) / k, 1e-12);
+            EXPECT_NEAR(bL(i, 5), aL(i, 5), 1e-13);
+        }
+    }
+}
+
+// W21: each log-k wall option assembles a finite residual on a no-slip wall mesh.
+TEST(SSTLogKTest, EachWallOptionGivesAFiniteWallResidual) {
+    auto mesh = make_mesh(0.5, 1);
+    const auto wall = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
+                                                               Vec4{1.0, 0.0, 0.0, 1.2});
+    for (const auto& [name, unused] : mesh->get_boundary_tags()) {
+        (void)unused;
+        mesh->set_boundary_condition_euler(name, wall);
+    }
+    const auto space = mesh->get_dg_space();
+    for (SSTLogKWall mode :
+         {SSTLogKWall::SMALL_VALUE, SSTLogKWall::ASYMPTOTIC, SSTLogKWall::FLUX}) {
+        auto op = make_log_operator(0.1);
+        op->set_k_variable(SSTKVariable::RHO_LOG_K, 1.0, mode, 1.0e-8, 1.0e-4);
+        std::vector<DView2> state;
+        for (int e = 0; e < mesh->get_n_elements(); ++e) {
+            DView2 s = constant_log_state(mesh, 1.0, 1.0, 2.0);
+            s(0, SSTStateLayout::DENSITY_K) = std::log(0.01);
+            s(1, SSTStateLayout::DENSITY_K) = 0.3;
+            state.push_back(s);
+        }
+        op->prepare_residual(state, *mesh);
+        double wall_k_term = 0.0;
+        for (const auto& [e, f] : mesh->get_boundary_faces()) {
+            const DView2 r =
+                op->boundary_face_residual(e, f, state[e], mesh->get_element_face_data(e, f),
+                                           mesh->get_boundary_condition_euler(e, f), space);
+            for (int i = 0; i < static_cast<int>(r.extent(0)); ++i) {
+                for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+                    ASSERT_TRUE(std::isfinite(r(i, v)));
+                }
+                wall_k_term += std::abs(r(i, SSTStateLayout::DENSITY_K));
+            }
+        }
+        // u = 0 at the wall: no advection, so FLUX gives exactly zero k~ wall terms.
+        if (mode == SSTLogKWall::FLUX) {
+            EXPECT_EQ(wall_k_term, 0.0);
+        } else {
+            EXPECT_GT(wall_k_term, 0.0);
+        }
+    }
+}

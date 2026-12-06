@@ -175,7 +175,8 @@ struct ReferenceProfile {
 DView2 project_reference(const std::shared_ptr<DGMesh>& mesh, int elem_id,
                          const ReferenceProfile& reference, double height, double gamma,
                          double pressure, double wall_temperature, double omega_ref,
-                         double perturbation = 0.0) {
+                         double perturbation = 0.0, double log_k_ref = 0.0,
+                         double log_k_floor = 0.0) {
     const auto space = mesh->get_dg_space();
     const int n_basis = space->get_basis()->get_n_basis();
     const auto& element = mesh->get_element_data(elem_id);
@@ -193,7 +194,10 @@ DView2 project_reference(const std::shared_ptr<DGMesh>& mesh, int elem_id,
         const double rho = pressure / (wall_temperature * primitive[4]);
         const double rho_e = pressure / (gamma - 1.0) + 0.5 * rho * u * u;
         const std::array<double, SSTStateLayout::N_VARIABLES> values{
-            rho, rho * u, 0.0, rho_e, rho * k, rho * std::log(omega / omega_ref)};
+            rho, rho * u, 0.0, rho_e,
+            // W21 log-k path (log_k_ref > 0): rho ln(max(k, k_floor)/k_ref).
+            log_k_ref > 0.0 ? rho * std::log(std::max(k, log_k_floor) / log_k_ref) : rho * k,
+            rho * std::log(omega / omega_ref)};
         for (int i = 0; i < n_basis; ++i) {
             for (int j = 0; j < n_basis; ++j) {
                 mass[i * n_basis + j] += w * phi(q, i) * phi(q, j);
@@ -660,6 +664,37 @@ int main(int argc, char** argv) {
         op->set_k_clip_smoothing(config.get<double>("sst", "k_clip_smoothing", 0.0));
         // sst.switch_smoothing (W14c): relative width of the smoothed closure max/min; 0 = exact.
         op->set_switch_smoothing(config.get<double>("sst", "switch_smoothing", 0.0));
+        // sst.k_variable (W21): rho_k (default) | rho_log_k. sst.log_k_wall: small_value (only
+        // option implemented): k_w = k+_w u_tau^2, default k+_w = 8.3e-5 = 0.083 (y0+)^2, the
+        // DNS near-wall asymptote k+ ~ 0.083 y+^2 at the omega offset y0+ = delta_d1+/sqrt(10).
+        const std::string k_variable = config.get<std::string>("sst", "k_variable", "rho_k");
+        double log_k_ref = 0.0;
+        double log_k_wall = 0.0;
+        if (k_variable == "rho_log_k") {
+            const std::string wall_mode =
+                config.get<std::string>("sst", "log_k_wall", "small_value");
+            SSTLogKWall wall = SSTLogKWall::SMALL_VALUE;
+            if (wall_mode == "asymptotic") {
+                wall = SSTLogKWall::ASYMPTOTIC;
+            } else if (wall_mode == "flux") {
+                wall = SSTLogKWall::FLUX;
+            } else if (wall_mode != "small_value") {
+                throw std::invalid_argument("sst.log_k_wall must be small_value|asymptotic|flux");
+            }
+            log_k_ref = config.get<double>("sst", "k_ref", 1.0);
+            const double y0_plus = delta_d1_plus / std::sqrt(10.0);
+            const double k_plus_w =
+                config.get<double>("sst", "log_k_wall_k_plus", 0.083 * y0_plus * y0_plus);
+            log_k_wall = k_plus_w * body_force * delta / rho_wall_initial;
+            // D6 offset dd1 = delta_d1+ nu_w / u_tau (asymptotic option).
+            const double u_tau = std::sqrt(body_force * delta / rho_wall_initial);
+            const double wall_offset = delta_d1_plus * mu / (rho_wall_initial * u_tau);
+            op->set_k_variable(SSTKVariable::RHO_LOG_K, log_k_ref, wall, log_k_wall, wall_offset);
+            std::cout << "sst.k_variable=rho_log_k k_ref=" << log_k_ref << " k_wall=" << log_k_wall
+                      << '\n';
+        } else if (k_variable != "rho_k") {
+            throw std::invalid_argument("sst.k_variable must be rho_k|rho_log_k");
+        }
         SSTCoupledSolver solver(mesh, op);
 
         const std::string method = config.get<std::string>("solver", "method", "implicit");
@@ -680,7 +715,8 @@ int main(int argc, char** argv) {
             for (int element_id = 0; element_id < mesh->get_n_elements(); ++element_id) {
                 state.push_back(project_reference(
                     mesh, element_id, reference, height, gamma, pressure, wall_temperature,
-                    omega_ref, config.get<double>("initial", "perturbation", 0.0)));
+                    omega_ref, config.get<double>("initial", "perturbation", 0.0), log_k_ref,
+                    log_k_wall));
             }
         }
         const auto initial_rhs_state = solver.compute_rhs(state);
