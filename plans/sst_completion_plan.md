@@ -134,6 +134,8 @@ Last updated: 2026-12-06 ~14:50, `SA` @ `6a8b4f9` (W28 chain merged: flat plate,
 
 - 2026-12-06 **SST flat plate grid convergence (p=1, realizability off + smooth clip, jfnk+block_ilu, all converged to ≤5e-9):** 900/2000/4500 el (3600/8000/18000 unknowns/var): cf(0.97) 2.402/2.591/2.677e-3 (−10.7/−3.7/−0.5% vs TMR 2.691e-3); C_D 2.578/2.771/2.854e-3 (−9.6/−2.9/+0.04% vs TMR 2.853e-3). **Observed order 1.94 (cf), 2.08 (C_D) = theory for p=1.** Richardson limit ≈ 2.75e-3 / 2.92e-3 (~+2%), unreliable because the meshes are not a strict family (x-grading changed). TMR codes: CFL3D −2.4%/−1.0%/−0.3% at 3264/13056/52224 cells. Conclusion: the k-ω SST implementation converges correctly at p=1. Open: p=2 (anisotropic-cell error, under-integration part), a strict mesh family, the bump. Plot: smooth_coupled/sst_flat_plate_grid_convergence.png.
 
+- 2026-12-06 **Convergence study, step 2 (user: continue):** (a) strict nested family r=1.5, every parameter scaled: L0 (8+28)x24 gx 1.15 y+ 1; L1 (12+42)x36 gx 1.15^(2/3) y+ 0.667; L2 (18+63)x54 gx 1.15^(4/9) y+ 0.444; p=1, each level sequenced from the previous. Runner: dgfem-orchestrator-files/tools/fp_family.py; output flat_plate/family/. (b) turbulent p=2 drift test with W31 over-integration (p+2 Gauss) binary, the same setup as fine_p2 → smooth_coupled/fine_p2_oi.
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
