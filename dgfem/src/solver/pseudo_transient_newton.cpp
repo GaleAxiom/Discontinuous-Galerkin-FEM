@@ -251,6 +251,9 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
     if (problem.on_accepted_step) {
         problem.on_accepted_step(0, u_state);
     }
+    if (problem.on_accepted_record) {
+        problem.on_accepted_record(result.history.back(), u_state);
+    }
 
     const ElementColoring coloring = make_distance2_coloring(problem.adjacency);
     ElementBlockJacobian jacobian(problem.adjacency, n_basis, n_vars);
@@ -261,6 +264,17 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
 
     double cfl = config_.cfl_initial;
     std::vector<double> trust(n_elem, 1.0);
+    if (!config_.initial_trust.empty()) {
+        if (static_cast<int>(config_.initial_trust.size()) != n_elem) {
+            throw std::invalid_argument("PseudoTransientConfig: initial_trust size mismatch");
+        }
+        for (double t : config_.initial_trust) {
+            if (!(t > 0.0 && t <= 1.0)) {
+                throw std::invalid_argument("PseudoTransientConfig: initial_trust not in (0, 1]");
+            }
+        }
+        trust = config_.initial_trust;
+    }
     std::vector<double> shift(n_dofs, 0.0);
     std::vector<double> delta;
 
@@ -492,6 +506,9 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         if (problem.on_accepted_step) {
             problem.on_accepted_step(step, u_state);
         }
+        if (problem.on_accepted_record) {
+            problem.on_accepted_record(result.history.back(), u_state);
+        }
         if (rec->converged) {
             result.converged = true;
             result.status = PTCStatus::CONVERGED;
@@ -540,6 +557,9 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         result.symbolic_factorizations = linear->symbolic_factorizations();
     }
     result.orders_dropped = monitor.orders_dropped();
+    result.next_cfl = cfl;
+    result.trust = trust;
+    result.reference = monitor.measured_reference();
     result.wall_seconds = elapsed();
     return result;
 }

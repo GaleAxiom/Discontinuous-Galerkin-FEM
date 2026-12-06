@@ -262,3 +262,19 @@ TEST(SteadyConvergenceSolverTest, PipePhysicsPseudoTransientNewtonDropsTenOrders
     }
     EXPECT_LT(max_rel, 0.05);
 }
+
+TEST(SteadyResidualMonitorTest, PresetReferenceReplacesTheMeasuredOne) {
+    SteadyConvergenceCriterion criterion;
+    criterion.relative_tol = 1.0e-3;
+    criterion.preset_reference = {10.0, 2.0};
+    SteadyResidualMonitor monitor(criterion);
+    const auto& r0 = monitor.record(0, {1.0, 1.0});
+    EXPECT_DOUBLE_EQ(r0.max_relative, 0.5);  // 1/2, not 1 (nothing measured)
+    EXPECT_FALSE(r0.converged);
+    EXPECT_EQ(monitor.measured_reference(), criterion.preset_reference);
+    const auto& r1 = monitor.record(1, {5.0e-3, 1.0e-3});
+    EXPECT_DOUBLE_EQ(r1.max_relative, 5.0e-4);
+    EXPECT_TRUE(r1.converged);
+    criterion.preset_reference = {1.0, -1.0};
+    EXPECT_THROW(SteadyResidualMonitor{criterion}, std::invalid_argument);
+}

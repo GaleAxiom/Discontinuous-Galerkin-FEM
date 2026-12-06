@@ -30,6 +30,12 @@ SteadyResidualMonitor::SteadyResidualMonitor(SteadyConvergenceCriterion criterio
                 "SteadyConvergenceCriterion: equation_scales must be finite and positive");
         }
     }
+    for (double scale : criterion_.preset_reference) {
+        if (!(std::isfinite(scale) && scale > 0.0)) {
+            throw std::invalid_argument(
+                "SteadyConvergenceCriterion: preset_reference must be finite and positive");
+        }
+    }
     for (double scale : criterion_.reference_scales) {
         if (!(std::isfinite(scale) && scale > 0.0)) {
             throw std::invalid_argument(
@@ -56,8 +62,13 @@ const SteadyResidualRecord& SteadyResidualMonitor::record(int iteration,
     auto unit = [this](size_t v) {
         return criterion_.equation_scales.empty() ? 1.0 : criterion_.equation_scales[v];
     };
-    if (criterion_.reference_window == 0 ||
-        static_cast<int>(history_.size()) < criterion_.reference_window) {
+    if (!criterion_.preset_reference.empty()) {
+        if (criterion_.preset_reference.size() != n) {
+            throw std::invalid_argument("SteadyResidualMonitor: preset_reference size mismatch");
+        }
+        reference_ = criterion_.preset_reference;
+    } else if (criterion_.reference_window == 0 ||
+               static_cast<int>(history_.size()) < criterion_.reference_window) {
         if (reference_.empty()) {
             reference_.assign(n, 0.0);
         }

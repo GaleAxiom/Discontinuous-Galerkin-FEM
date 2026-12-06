@@ -511,3 +511,80 @@ TEST(PseudoTransientNewtonTest, MassMatricesAndEquationScalesDefineTheNorms) {
     EXPECT_NEAR(r.history[0].residual.scaled_l2,
                 std::hypot(r.history[0].residual.per_equation[0], r1 / 1.0e3), 1e-12);
 }
+
+TEST(PseudoTransientNewtonTest, ContinuationDataRepeatsTheUninterruptedSolveBitForBit) {
+    // Restart contract (sst_channel solver.restart_in/out): a solve of 2N steps and two solves of
+    // N steps, the second started from the first's state with cfl_initial = next_cfl,
+    // initial_trust = trust, criterion.equation_scales = equation_scales and
+    // criterion.preset_reference = reference, take identical steps (age 1). The local trust
+    // region is active, so the carried trust factors matter.
+    const int n_elem = 9;
+    auto problem = linear_problem(n_elem, 1.0, 0.3);
+    const State u0 = make_state(n_elem, 2, [](int e, int v) {
+        return (e == 0 ? 51.0 : 1.0 + 1.0e-2 * e) * (v == 0 ? 1.0 : 1.0e-3);
+    });
+    problem.element_max_step = [n_elem](const State&, const State& delta) {
+        std::vector<double> alpha(n_elem, 1.0);
+        for (int e = 0; e < n_elem; ++e) {
+            const double size = std::abs(delta[e](0, 0));
+            alpha[e] = size > 1.0 ? 1.0 / size : 1.0;
+        }
+        return alpha;
+    };
+    problem.max_step = [](const State&, const State&) { return 1.0; };
+    problem.equation_scales = [](const State& u) {
+        std::vector<double> s(2, 0.0);
+        for (const auto& e : u) {
+            s[0] = std::max(s[0], std::abs(e(0, 0)));
+            s[1] = std::max(s[1], std::abs(e(0, 1)));
+        }
+        return s;
+    };
+    PseudoTransientConfig config;
+    config.cfl_initial = 10.0;
+    config.criterion.relative_tol = 1.0e-14;
+    config.stagnation_window = 0;
+    const int n = 6;
+    config.max_steps = 2 * n;
+    const PseudoTransientResult full = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_EQ(full.steps, 2 * n) << full.stop_reason;
+
+    config.max_steps = n;
+    const PseudoTransientResult first = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_EQ(first.steps, n);
+    int limited = 0;
+    for (const auto& row : first.history) {
+        limited += row.locally_limited_elements;
+    }
+    ASSERT_GT(limited, 0);
+    ASSERT_LT(*std::min_element(first.trust.begin(), first.trust.end()), 1.0);
+    PseudoTransientConfig next = config;
+    next.cfl_initial = first.next_cfl;
+    next.initial_trust = first.trust;
+    next.criterion.equation_scales = first.equation_scales;
+    next.criterion.preset_reference = first.reference;
+    const PseudoTransientResult second =
+        PseudoTransientNewtonSolver(next).solve(problem, first.state);
+    ASSERT_EQ(second.steps, n);
+    for (int k = 0; k <= n; ++k) {
+        const auto& a = full.history[n + k];
+        const auto& b = second.history[k];
+        if (k > 0) {
+            EXPECT_EQ(a.cfl, b.cfl) << "step " << n + k;
+        }
+        EXPECT_EQ(a.residual.max_relative, b.residual.max_relative) << "step " << n + k;
+        EXPECT_EQ(a.residual.scaled_l2, b.residual.scaled_l2) << "step " << n + k;
+    }
+    EXPECT_EQ(full.next_cfl, second.next_cfl);
+    for (int e = 0; e < n_elem; ++e) {
+        for (int v = 0; v < 2; ++v) {
+            EXPECT_EQ(full.state[e](0, v), second.state[e](0, v)) << e << "," << v;
+        }
+    }
+
+    // Without the continuation data the second segment differs (the test is not vacuous).
+    PseudoTransientConfig cold = config;
+    const PseudoTransientResult restarted =
+        PseudoTransientNewtonSolver(cold).solve(problem, first.state);
+    EXPECT_NE(restarted.history[1].cfl, full.history[n + 1].cfl);
+}

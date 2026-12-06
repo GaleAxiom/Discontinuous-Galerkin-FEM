@@ -137,10 +137,18 @@ struct PseudoTransientConfig {
         c.relative_tol = 1.0e-10;
         return c;
     }();
+    /// Optional initial per-element trust factors f_e (restart: PseudoTransientResult::trust of
+    /// the previous segment; size n_elem, each in (0, 1]). Empty: all 1. Together with
+    /// cfl_initial = next_cfl and criterion.equation_scales / preset_reference of the previous
+    /// segment, a continued solve repeats the uninterrupted one bit for bit when
+    /// jacobian_max_age = 1 (a reused Jacobian is not carried over).
+    std::vector<double> initial_trust;
     /// Optional wall-clock budget (seconds, <= 0: none); the solve stops with "time_limit".
     double time_limit_seconds = 0.0;
     bool verbose = false;
 };
+
+struct PseudoTransientStep;
 
 struct PseudoTransientProblem {
     using State = std::vector<DView2>;
@@ -165,6 +173,9 @@ struct PseudoTransientProblem {
     /// Optional observer, called with the initial state (step 0) and after every accepted
     /// pseudo-step with the new state (diagnostics only; e.g. per-step closure statistics).
     std::function<void(int step, const State& state)> on_accepted_step;
+    /// Optional observer like on_accepted_step (called right after it), that also receives the
+    /// step's history row (CFL, residual record, ...): live per-step output.
+    std::function<void(const PseudoTransientStep& row, const State& state)> on_accepted_record;
 };
 
 struct PseudoTransientStep {
@@ -206,6 +217,12 @@ struct PseudoTransientResult {
     double wall_seconds = 0.0;
     double orders_dropped = 0.0;
     std::vector<PseudoTransientStep> history;
+    /// Continuation data (restart): the CFL the next step would use, the per-element trust
+    /// factors and the criterion's measured reference r_ref_v (config.initial_trust,
+    /// cfl_initial, criterion.preset_reference of a continued solve).
+    double next_cfl = 0.0;
+    std::vector<double> trust;
+    std::vector<double> reference;
 
     /**
      * CSV: step,cfl,min_dt,max_dt,step_fraction,rejections,local_limited,jacobian_refreshed,
