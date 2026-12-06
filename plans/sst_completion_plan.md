@@ -126,6 +126,8 @@ Last updated: 2026-12-06 ~14:50, `SA` @ `6a8b4f9` (W28 chain merged: flat plate,
 
 - 2026-12-06 **FIRST CONVERGED COUPLED SST FLAT PLATE** (coarse p=1, 900 el, uniform start, jfnk+block_ilu, realizability off, k_clip_smoothing 1e-10): 259 PTC steps, 230 s, max_relative 1.8e-9, CFL 4e7. **TMR SST-Vm reference (finest 545×385):** cf(0.97008) CFL3D 2.6909e-3 / FUN3D 2.6905e-3; C_D (ref area 2) 2.8533e-3 / 2.8442e-3; k∞=9e-9a², ω∞=125U/L (ours identical). Ours: cf(0.97) 2.402e-3 (−10.7%), C_D 2.578e-3 (−9.6%); cf uniformly −10.6…−10.8% for x≥0.5, +4.6% at x=0.01. At x=0.97: near-wall u −11%, max μt/μ 199 vs 221, k −7…−22%, ω within 4–12%, δ99 0.0140 vs 0.0132. The BL is under-turbulent by ~10%: suspect resolution (~15 cells across the BL at p=1). Running: fine p=1 (2000 el) and coarse p=2 at y⁺₁=3. Flat-plate defaults: realizability off + smooth clip (5b0d094); the model default (realizability ON, spec L4) is unchanged pending a decision. User directive: keep k-ω SST; work autonomously until a good converged SST run.
 
+- 2026-12-06 **Fine p=1 SST flat plate (2000 el) CONVERGED:** 366 PTC steps total, max_relative 2.3e-9, CFL 1e8. cf(0.97)=2.591e-3 (TMR −3.7%), C_D=2.771e-3 (−2.9%), max μt/μ 215 vs 221, u profile on TMR. Coarse→fine cuts the error from −10.7% to −3.7%, so the remaining gap is resolution. Plot: dgfem-wt-D-channel/output/verification/sst_channel/flat_plate/smooth_coupled/sst_flat_plate_converged.png. Coarse p=2 (y⁺₁=3) from a uniform start failed (rejections at step 124) → p=2 via sequencing from fine p=1 next.
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
