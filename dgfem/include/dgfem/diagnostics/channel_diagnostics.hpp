@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace dgfem::channel {
@@ -69,6 +70,31 @@ check_total_shear_identity(const std::vector<double>& wall_distance,
                            double tolerance) {
     return total_shear_max_relative_deviation(wall_distance, total_shear_over_tau_w, delta) <=
            tolerance;
+}
+
+/**
+ * Unit-assumption guard of the channel driver. y+ = Re_tau*y, u+ = u, k+ = k, omega+ = omega*mu and
+ * the mesh sizing all assume rho_w = 1 (p_w = T_w for R = 1), u_tau = sqrt(f delta/rho_w) = 1 and
+ * mu = 1/Re_tau. Throws std::invalid_argument naming the violated assumption otherwise.
+ */
+inline void check_unit_assumptions(double pressure, double wall_temperature, double body_force,
+                                   double delta, double molecular_viscosity, double re_tau,
+                                   double tolerance = 1.0e-10) {
+    const double rho_w = pressure / wall_temperature;
+    if (!(std::abs(rho_w - 1.0) < tolerance)) {
+        throw std::invalid_argument("sst_channel unit assumption violated: rho_w = p_w/T_w = " +
+                                    std::to_string(rho_w) + " (must be 1)");
+    }
+    const double f_delta = body_force * delta;
+    if (!(std::abs(f_delta - 1.0) < tolerance)) {
+        throw std::invalid_argument("sst_channel unit assumption violated: body_force_x*delta = " +
+                                    std::to_string(f_delta) + " (must be 1, i.e. u_tau = 1)");
+    }
+    const double mu_re = molecular_viscosity * re_tau;
+    if (!(std::abs(mu_re - 1.0) < tolerance)) {
+        throw std::invalid_argument("sst_channel unit assumption violated: mu*Re_tau = " +
+                                    std::to_string(mu_re) + " (must be 1)");
+    }
 }
 
 }  // namespace dgfem::channel

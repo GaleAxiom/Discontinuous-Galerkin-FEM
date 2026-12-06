@@ -54,6 +54,18 @@ TEST(ChannelDiagnosticsTest, WallOmegaUsesKinematicViscosityAtWallDensity) {
               1e-3 * expected);
 }
 
+TEST(ChannelDiagnosticsTest, UnitAssumptionGuard) {
+    const double re = 180.0, mu = 1.0 / re, p = 16321.1118409;
+    EXPECT_NO_THROW(channel::check_unit_assumptions(p, p, 1.0, 1.0, mu, re));
+    EXPECT_NO_THROW(channel::check_unit_assumptions(p, p, 0.5, 2.0, mu, re));
+    EXPECT_THROW(channel::check_unit_assumptions(2.0 * p, p, 1.0, 1.0, mu, re),
+                 std::invalid_argument);
+    EXPECT_THROW(channel::check_unit_assumptions(p, p, 1.0001, 1.0, mu, re), std::invalid_argument);
+    EXPECT_THROW(channel::check_unit_assumptions(p, p, 1.0, 1.0, 1.01 * mu, re),
+                 std::invalid_argument);
+    EXPECT_THROW(channel::check_unit_assumptions(p, p, 1.0, 1.0, mu, 550.0), std::invalid_argument);
+}
+
 TEST(ChannelDiagnosticsTest, TotalShearCheckFlagsDeviationFromTheLinearProfile) {
     const double delta = 1.0;
     std::vector<double> d{0.0, 0.25, 0.5, 0.75, 1.0};

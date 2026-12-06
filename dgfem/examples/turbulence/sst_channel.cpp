@@ -538,6 +538,8 @@ int main(int argc, char** argv) {
                 "sst_channel reference coordinates require mesh.height=2 (delta=1)");
         }
         // D6 needs the KINEMATIC viscosity at the wall density (identical to mu only if rho_w = 1).
+        channel::check_unit_assumptions(pressure, wall_temperature, body_force, delta, mu,
+                                        static_cast<double>(re_tau));
         const double rho_wall_initial = pressure / wall_temperature;
         const double omega_wall =
             channel::wall_omega(mu, rho_wall_initial, body_force * delta, delta_d1_plus);
