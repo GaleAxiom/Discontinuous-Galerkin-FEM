@@ -112,6 +112,8 @@ Last updated: 2026-12-06 ~10:50, `SA` @ f056583+ (W5b, W7b/c, W6-A, W6-A2, W9, W
 
 - 2026-12-06 **15-step p=1 comparison (quiet machine):** KLU 88.7 s; GMRES+ILU0 40.5; GMRES+block-ILU 36.8; GMRES+line 41.0. The three GMRES runs reproduce KLU (rms 43.50, cf 7.429e-2, CFL 76). **JFNK (lagged KLU) 16.5 s, 5.4× faster, and further converged** (rms 22.4, cf 6.25e-2, CFL 156): the exact Jacobian action gives better Newton steps. **W28** w28/fast-steady-solver (dgfem-wt-D-channel): W27+W22+W24+W25+W26 merged, plus ptc_jfnk_preconditioner klu|block_ilu|line (cf54200). Built by the orchestrator, ctest 645/645 (1 disabled). Benchmarking the JFNK preconditioners.
 
+- 2026-12-06 **JFNK preconditioner benchmark:** p=1 15 steps: jfnk+klu 16.8 s, **jfnk+block_ilu 9.7 s (9.1×)**, **jfnk+line 8.5 s (10.4×)** vs klu 88.7. p=2 rebuild/normal step: jfnk+klu 29.8/0.65, jfnk+block_ilu 8.0/0.21, jfnk+line 8.2/0.19 → ~21× averaged. Identical trajectory. User approved: (1) an independent review of the W28 chain, then merge into SA (W15 Couette and W16 bump as separate merges); (2) the flat-plate default is jfnk+block_ilu (7e45d3f; the channel driver gets the switch after the W15 merge); (3) the fine flat plate resumes from step 40 with jfnk+line.
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
