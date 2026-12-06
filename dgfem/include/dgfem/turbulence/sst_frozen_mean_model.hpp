@@ -7,11 +7,13 @@
 
 #include "dgfem/kokkos_math.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <optional>
 
 #include <atomic>
 #include <memory>
+#include <stdexcept>
 
 namespace dgfem {
 
@@ -209,6 +211,21 @@ public:
      */
     [[nodiscard]] SSTLogOmegaEvaluation evaluate_log_omega(const SSTLogOmegaState& state) const;
 
+    /**
+     * D7 k clip, smoothed (W14): k_bar = (k + sqrt(k^2 + eps^2)) / 2 instead of max(k, 0).
+     * eps = 0 (default) is the hard Bassi clip. eps > 0 keeps k_bar > 0 and makes the closure
+     * differentiable at k = 0, which removes Newton limit cycles caused by near-wall points
+     * toggling across k = 0; for |k| >> eps it equals max(k, 0). Activations (k < 0) are still
+     * counted. Units: those of k.
+     */
+    [[nodiscard]] double k_clip_smoothing() const noexcept { return k_clip_smoothing_; }
+    void set_k_clip_smoothing(double eps) {
+        if (!(eps >= 0.0) || !std::isfinite(eps)) {
+            throw std::invalid_argument("k_clip_smoothing must be finite and >= 0");
+        }
+        k_clip_smoothing_ = eps;
+    }
+
     [[nodiscard]] SSTRealizabilityLimiter realizability() const noexcept { return realizability_; }
     void set_realizability(SSTRealizabilityLimiter realizability) noexcept {
         realizability_ = realizability;
@@ -274,6 +291,7 @@ private:
 
     SSTProductionForm production_form_ = SSTProductionForm::STRESS;
     SSTRealizabilityLimiter realizability_ = SSTRealizabilityLimiter::ON;
+    double k_clip_smoothing_ = 0.0;
     std::optional<double> blending_override_;
     std::shared_ptr<SSTModelActivationCounters> counters_ =
         std::make_shared<SSTModelActivationCounters>();

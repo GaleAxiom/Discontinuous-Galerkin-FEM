@@ -149,6 +149,8 @@ public:
     [[nodiscard]] SSTModelVelocityGradient model_velocity_gradient() const noexcept {
         return model_velocity_gradient_;
     }
+    /// D7 smooth k clip width (W14), forwarded to the model; 0 = hard clip.
+    void set_k_clip_smoothing(double eps) { model_.set_k_clip_smoothing(eps); }
     void set_model_velocity_gradient(SSTModelVelocityGradient mode) {
         model_velocity_gradient_ = mode;
         lift_.clear();

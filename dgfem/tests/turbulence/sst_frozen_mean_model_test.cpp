@@ -291,3 +291,41 @@ TEST(SSTFrozenMeanModelTest, CountsProductionLimiterActivationsAndResets) {
     EXPECT_EQ(counts.evaluations, 0);
     EXPECT_EQ(counts.production_limited, 0);
 }
+
+// W14: the smoothed D7 clip equals the hard clip away from k = 0, stays positive and
+// differentiable through k = 0, and still counts k < 0 activations.
+TEST(SSTFrozenMeanModelTest, SmoothKClipMatchesHardClipAwayFromZeroAndIsDifferentiable) {
+    SSTFrozenMeanModel hard;
+    SSTFrozenMeanModel smooth;
+    const double eps = 1.0e-6;
+    smooth.set_k_clip_smoothing(eps);
+    EXPECT_THROW(smooth.set_k_clip_smoothing(-1.0), std::invalid_argument);
+    auto state = reference_state();
+    state.velocity_divergence = 0.4;
+    const double k_ref = state.turbulent_kinetic_energy;
+    ASSERT_GT(k_ref, 1e4 * eps);
+    const auto a = hard.evaluate(state);
+    const auto b = smooth.evaluate(state);
+    EXPECT_NEAR(b.coefficients.turbulent_viscosity, a.coefficients.turbulent_viscosity,
+                1e-9 * std::abs(a.coefficients.turbulent_viscosity));
+    EXPECT_NEAR(b.sources.source_k(), a.sources.source_k(), 1e-9 * std::abs(a.sources.source_k()));
+
+    // Far below zero: effectively clipped to 0, still counted.
+    state.turbulent_kinetic_energy = -1e3 * eps;
+    const auto neg = smooth.evaluate(state);
+    EXPECT_TRUE(neg.k_clipped);
+    EXPECT_GE(neg.coefficients.turbulent_viscosity, 0.0);
+    EXPECT_LT(neg.coefficients.turbulent_viscosity, 1e-6 * a.coefficients.turbulent_viscosity);
+
+    // Through k = 0: mu_t(k) is continuous and its one-sided slopes agree (no kink).
+    auto mu_t = [&](double k) {
+        auto s = state;
+        s.turbulent_kinetic_energy = k;
+        return smooth.evaluate(s).coefficients.turbulent_viscosity;
+    };
+    const double h = 1e-3 * eps;
+    const double left = (mu_t(0.0) - mu_t(-h)) / h;
+    const double right = (mu_t(h) - mu_t(0.0)) / h;
+    EXPECT_GT(mu_t(0.0), 0.0);
+    EXPECT_NEAR(left, right, 1e-2 * std::abs(right));
+}

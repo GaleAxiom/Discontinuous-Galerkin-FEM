@@ -653,6 +653,8 @@ int main(int argc, char** argv) {
         // sst.model_velocity_gradient (W9): lifted (default) | broken.
         op->set_model_velocity_gradient(parse_sst_model_velocity_gradient(
             config.get<std::string>("sst", "model_velocity_gradient", "lifted")));
+        // sst.k_clip_smoothing (W14): smooth D7 clip width in k units; 0 = hard max(k, 0).
+        op->set_k_clip_smoothing(config.get<double>("sst", "k_clip_smoothing", 0.0));
         SSTCoupledSolver solver(mesh, op);
 
         const std::string method = config.get<std::string>("solver", "method", "implicit");

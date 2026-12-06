@@ -94,9 +94,13 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate_closure(double rho, double 
                                                              double divergence,
                                                              double cd_kw_raw) const {
     // D7 (Bassi et al.): k_bar = max(k, 0) everywhere in the closure; the conserved rho k is
-    // untouched by the caller, so conservation holds, and every clip is counted.
+    // untouched by the caller, so conservation holds, and every clip is counted. W14: optional
+    // smooth form (k + sqrt(k^2 + eps^2))/2 (differentiable at k = 0; equals max(k,0) for
+    // |k|>>eps).
     const bool k_clipped = k_input < 0.0;
-    const double k = std::max(k_input, 0.0);
+    const double eps = k_clip_smoothing_;
+    const double k = eps > 0.0 ? 0.5 * (k_input + std::sqrt(k_input * k_input + eps * eps))
+                               : std::max(k_input, 0.0);
     const double nu = mu / rho;
 
     const double cd_kw = std::max(cd_kw_raw, 1.0e-20);
