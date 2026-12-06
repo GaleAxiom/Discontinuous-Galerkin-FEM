@@ -671,3 +671,134 @@ TEST(PseudoTransientCflGrowthTest, CumulativeGrowthGuardDefaultsAndValidation) {
     config.max_cumulative_growth = 0.0;
     EXPECT_NO_THROW((void)PseudoTransientNewtonSolver(config));
 }
+
+// W32b: constrained PTC is off by default; its options alone change nothing (bit-identical).
+TEST(PseudoTransientConstrainedTest, OffByDefaultLeavesTheSolveBitIdentical) {
+    const int n_elem = 8;
+    const auto problem = linear_problem(n_elem, 1.0, 0.5);
+    const State u0 = make_state(n_elem, 3, [](int e, int v) { return std::sin(e + 2.0 * v); });
+    PseudoTransientConfig base;
+    base.criterion.relative_tol = 1.0e-11;
+    EXPECT_FALSE(base.constrained);
+    PseudoTransientConfig tweaked = base;
+    tweaked.max_relative_change = 1.0e-3;
+    tweaked.limited_variables = {1};
+    tweaked.line_search_max_halvings = 1;
+    tweaked.line_search_min_fraction = 0.9;
+    tweaked.cfl_increase = 7.0;
+    tweaked.cfl_decrease = 0.5;
+    const PseudoTransientResult a = PseudoTransientNewtonSolver(base).solve(problem, u0);
+    const PseudoTransientResult b = PseudoTransientNewtonSolver(tweaked).solve(problem, u0);
+    ASSERT_TRUE(a.converged) << a.stop_reason;
+    ASSERT_EQ(a.history.size(), b.history.size());
+    for (size_t n = 0; n < a.history.size(); ++n) {
+        EXPECT_EQ(a.history[n].cfl, b.history[n].cfl);
+        EXPECT_EQ(a.history[n].residual.scaled_l2, b.history[n].residual.scaled_l2);
+        EXPECT_EQ(b.history[n].max_admissible, 1.0);
+        EXPECT_EQ(b.history[n].line_search_halvings, 0);
+    }
+    for (int e = 0; e < n_elem; ++e) {
+        for (int v = 0; v < 3; ++v) {
+            EXPECT_EQ(a.state[e](0, v), b.state[e](0, v));
+        }
+    }
+    PseudoTransientConfig bad = base;
+    bad.constrained = true;
+    bad.newton_iters_per_step = 2;
+    EXPECT_THROW((void)PseudoTransientNewtonSolver(bad), std::invalid_argument);
+    bad.newton_iters_per_step = 1;
+    bad.cfl_decrease = 1.0;
+    EXPECT_THROW((void)PseudoTransientNewtonSolver(bad), std::invalid_argument);
+}
+
+namespace {
+
+/** L(u) = -log|u| per element (one variable that must stay positive; root u = 1, and a
+ * spurious root u = -1 on the non-physical side). Newton on log u from u = 10 overshoots to
+ * u = 10 (1 - ln 10) ~ -13. */
+PseudoTransientProblem log_problem(int n_elem) {
+    PseudoTransientProblem problem;
+    problem.rhs = [n_elem](const State& u) {
+        State out = make_state(n_elem, 1, [](int, int) { return 0.0; });
+        for (int e = 0; e < n_elem; ++e) {
+            out[e](0, 0) = -std::log(std::abs(u[e](0, 0)));
+        }
+        return out;
+    };
+    problem.stability_rates = [n_elem](const State&) { return std::vector<double>(n_elem, 1.0); };
+    problem.adjacency = chain(n_elem);
+    return problem;
+}
+
+}  // namespace
+
+TEST(PseudoTransientConstrainedTest, RelativeChangeLimiterKeepsAPositiveVariablePositive) {
+    const int n_elem = 4;
+    const State u0 = make_state(n_elem, 1, [](int, int) { return 10.0; });
+    auto min_seen = std::make_shared<double>(std::numeric_limits<double>::infinity());
+    PseudoTransientProblem problem = log_problem(n_elem);
+    problem.on_accepted_step = [min_seen](int, const State& u) {
+        for (const auto& block : u) {
+            *min_seen = std::min(*min_seen, block(0, 0));
+        }
+    };
+    PseudoTransientConfig config;
+    config.cfl_initial = 1.0e6;
+    config.max_steps = 3;
+    // Unconstrained: the first (huge-CFL) Newton step lands at u < 0 and is accepted.
+    const PseudoTransientResult free = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    EXPECT_GE(free.steps, 1);
+    EXPECT_LT(*min_seen, 0.0);
+
+    // Constrained: |du| <= 0.2 |u| per step; u stays positive and converges to 1.
+    *min_seen = std::numeric_limits<double>::infinity();
+    config.constrained = true;
+    config.max_steps = 80;
+    config.criterion.relative_tol = 1.0e-10;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(r.converged) << r.stop_reason;
+    EXPECT_GT(*min_seen, 0.0);
+    EXPECT_EQ(r.rejected_steps, 0);
+    EXPECT_LT(r.history[1].max_admissible, 0.1);  // 0.2 * 10 / (10 ln 10) ~ 0.087
+    EXPECT_DOUBLE_EQ(r.history[1].step_fraction, r.history[1].max_admissible);
+    EXPECT_DOUBLE_EQ(r.history[2].cfl, config.cfl_initial);  // limited step: CFL unchanged
+    EXPECT_DOUBLE_EQ(r.history.back().step_fraction, 1.0);
+    for (int e = 0; e < n_elem; ++e) {
+        EXPECT_NEAR(r.state[e](0, 0), 1.0, 1.0e-9);
+    }
+}
+
+TEST(PseudoTransientConstrainedTest, LineSearchRejectionCutsTheCflByCflDecrease) {
+    const int n_elem = 4;
+    PseudoTransientProblem problem = linear_problem(n_elem, 1.0, 0.0);
+    auto calls = std::make_shared<int>(0);
+    // First trial: admissible fraction below line_search_min_fraction -> rejected.
+    problem.max_admissible_fraction = [calls](const State&, const State&) {
+        return ++*calls == 1 ? 0.01 : 1.0;
+    };
+    const State u0 = make_state(n_elem, 2, [](int e, int v) { return 2.0 + 0.1 * e + v; });
+    PseudoTransientConfig config;
+    config.constrained = true;
+    config.cfl_initial = 10.0;
+    config.cfl_decrease = 0.25;  // distinct from cfl_cut_on_reject (0.1)
+    config.cfl_increase = 3.0;
+    config.criterion.relative_tol = 1.0e-10;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(r.converged) << r.stop_reason;
+    EXPECT_EQ(r.rejected_steps, 1);
+    EXPECT_EQ(r.history[1].rejections, 1);
+    EXPECT_DOUBLE_EQ(r.history[1].cfl, 2.5);
+    EXPECT_DOUBLE_EQ(r.history[1].step_fraction, 1.0);
+    if (r.history.size() > 2) {
+        EXPECT_DOUBLE_EQ(r.history[2].cfl, 7.5);  // full step: CFL *= cfl_increase
+    }
+}
+
+TEST(PseudoTransientConstrainedTest, RelativeChangeFractionHonoursLimitedVariables) {
+    const State u = make_state(2, 2, [](int e, int v) { return v == 0 ? 1.0 : 10.0 * (e + 1); });
+    const State du = make_state(2, 2, [](int, int v) { return v == 0 ? -1.0 : -4.0; });
+    EXPECT_DOUBLE_EQ(relative_change_fraction(u, du, 0.2, {}), 0.2);   // variable 0
+    EXPECT_DOUBLE_EQ(relative_change_fraction(u, du, 0.2, {1}), 0.5);  // 0.2 * 10 / 4
+    EXPECT_DOUBLE_EQ(relative_change_fraction(u, du, 0.5, {1}), 1.0);  // capped at 1
+    EXPECT_THROW((void)relative_change_fraction(u, du, 0.2, {2}), std::invalid_argument);
+}
