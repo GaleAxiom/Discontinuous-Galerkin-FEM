@@ -24,6 +24,8 @@
 #include <array>
 #include <initializer_list>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
 
@@ -396,11 +398,10 @@ inline void set_row2(DView2& m, int i, const Vec2& v) {
 /// Kokkos::View construction is a dominant per-step cost in the residual-assembly hot path: each
 /// named View allocation goes through a real aligned heap allocation plus Kokkos' own
 /// reference-counted allocation-record bookkeeping. Mirrors DGAssembler::assemble_euler_residual's
-/// own pre-existing resize-or-zero pattern for its output buffers. Only correct when the caller
-/// holds ONE such buffer reused across calls under Kokkos::Serial execution (no per-call/
-/// per-thread isolation) -- see assembler.cpp's static_assert on the analogous interior-face
-/// write hazard for the same constraint; any caller of this on a class whose methods could run
-/// concurrently under a future threaded Kokkos backend needs its own per-thread scratch instead.
+/// own pre-existing resize-or-zero pattern for its output buffers. The buffer must not be shared
+/// between concurrently running threads: callers whose methods can run inside a threaded
+/// Kokkos::parallel_for keep their scratch in a PerThreadScratch<T> (below) and pass the calling
+/// thread's slot here.
 inline void ensure_zeroed_scratch(DView2& buf, int rows, int cols) {
     if (static_cast<int>(buf.extent(0)) != rows || static_cast<int>(buf.extent(1)) != cols) {
         buf = DView2("scratch", rows, cols);
@@ -417,6 +418,47 @@ inline void ensure_zeroed_scratch(DView2& buf, int rows, int cols) {
         }
     }
 }
+
+/// One T per host thread, for scratch buffers that methods called from inside a
+/// Kokkos::parallel_for (DefaultHostExecutionSpace) reuse across calls. local() returns the slot
+/// of the calling thread, indexed by DefaultHostExecutionSpace::impl_hardware_thread_id()
+/// (omp_get_thread_num() under Kokkos::OpenMP, always 0 under Kokkos::Serial -- so Serial keeps
+/// exactly one buffer and the old single-buffer behaviour). Slots are created on first use under
+/// a mutex sized to impl_max_hardware_threads(); after that local() is lock-free. Copying or
+/// moving an owner yields a FRESH (empty) scratch: scratch contents are never part of an
+/// object's value, and sharing slots between copies would reintroduce the race.
+/// Caveat: valid only for non-nested host parallelism (one Kokkos parallel level), which is all
+/// this code base uses.
+template <class T>
+class PerThreadScratch {
+public:
+    PerThreadScratch() = default;
+    PerThreadScratch(const PerThreadScratch& /*other*/) {}
+    PerThreadScratch& operator=(const PerThreadScratch& /*other*/) { return *this; }
+    PerThreadScratch(PerThreadScratch&& /*other*/) noexcept {}
+    PerThreadScratch& operator=(PerThreadScratch&& /*other*/) noexcept { return *this; }
+
+    [[nodiscard]] T& local() const {
+        std::call_once(init_, [this] {
+            const int n = std::max(
+                1,
+                static_cast<int>(Kokkos::DefaultHostExecutionSpace::impl_max_hardware_threads()));
+            slots_ = std::make_unique<T[]>(static_cast<std::size_t>(n));
+            n_slots_ = n;
+        });
+        const int tid =
+            static_cast<int>(Kokkos::DefaultHostExecutionSpace::impl_hardware_thread_id());
+        if (tid < 0 || tid >= n_slots_) {
+            throw std::out_of_range("PerThreadScratch: thread id outside the host thread pool");
+        }
+        return slots_[static_cast<std::size_t>(tid)];
+    }
+
+private:
+    mutable std::once_flag init_;
+    mutable std::unique_ptr<T[]> slots_;
+    mutable int n_slots_ = 0;
+};
 
 /// Element-wise M += alpha * X (replaces Eigen's `M += X` on same-shaped matrices).
 inline void axpy(DView2& M, double alpha, const DView2& X) {

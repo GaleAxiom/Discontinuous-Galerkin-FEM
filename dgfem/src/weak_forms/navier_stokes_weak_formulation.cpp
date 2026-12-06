@@ -226,8 +226,8 @@ NavierStokesWeakFormulation::viscous_volume_residual(int elem_id, const DView2& 
             }
             return compute_viscous_fluxes(elem_id, U_q, grad_U);
         },
-        scratch_r_visc_vol_, scratch_u_quad_visc_);
-    return scratch_r_visc_vol_;
+        visc_scratch_.local().r_vol, visc_scratch_.local().u_quad);
+    return visc_scratch_.local().r_vol;
 }
 
 std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_residual(
@@ -240,10 +240,10 @@ std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_re
         static_cast<int>(u_coeffs_R.extent(1)) != 4) {
         throw std::invalid_argument("Navier-Stokes residuals require exactly four variables");
     }
-    ensure_zeroed_scratch(scratch_r_visc_face_l_, n_basis, n_vars);
-    ensure_zeroed_scratch(scratch_r_visc_face_r_, n_basis, n_vars);
-    DView2& R_face_L = scratch_r_visc_face_l_;
-    DView2& R_face_R = scratch_r_visc_face_r_;
+    ensure_zeroed_scratch(visc_scratch_.local().r_face_l, n_basis, n_vars);
+    ensure_zeroed_scratch(visc_scratch_.local().r_face_r, n_basis, n_vars);
+    DView2& R_face_L = visc_scratch_.local().r_face_l;
+    DView2& R_face_R = visc_scratch_.local().r_face_r;
 
     const DView2& weights = face_data_L.weights;
     const DView2& phi_L = face_data_L.phi;
@@ -365,8 +365,8 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
     if (static_cast<int>(u_coeffs.extent(1)) != 4) {
         throw std::invalid_argument("Navier-Stokes residuals require exactly four variables");
     }
-    ensure_zeroed_scratch(scratch_r_visc_face_bc_, n_basis, n_vars);
-    DView2& R_face = scratch_r_visc_face_bc_;
+    ensure_zeroed_scratch(visc_scratch_.local().r_face_bc, n_basis, n_vars);
+    DView2& R_face = visc_scratch_.local().r_face_bc;
 
     const DView2& weights = face_data.weights;
     const DView2& phi = face_data.phi;

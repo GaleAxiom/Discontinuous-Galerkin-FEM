@@ -163,12 +163,9 @@ private:
     double theta_ = 1.0;
 
     // Reused scratch buffers for the viscous residuals, mirroring EulerWeakFormulation's own
-    // scratch members. The same Kokkos::Serial-only caller contract applies here.
-    mutable DView2 scratch_r_visc_vol_;
-    mutable DView2 scratch_u_quad_visc_;
-    mutable DView2 scratch_r_visc_face_l_;
-    mutable DView2 scratch_r_visc_face_r_;
-    mutable DView2 scratch_r_visc_face_bc_;
+    // per-thread scratch (same caller contract: the returned DView2 is the calling thread's
+    // buffer, valid until that thread's next viscous-residual call on this instance).
+    PerThreadScratch<ResidualScratch> visc_scratch_;
 };
 
 }  // namespace dgfem

@@ -342,6 +342,11 @@ private:
         DView2 velocity_lift;
         DView2 snapshot;
     };
+    // THREADING: lift_/mass_inverse_/mean_scratch_ (and av_epsilon_ where present) are shared,
+    // not per-thread. Safe because prepare_residual and this class's element/face loops are plain
+    // serial for-loops (no Kokkos::parallel_for). Parallelising those loops requires moving
+    // mean_scratch_ into a PerThreadScratch (kokkos_math.hpp); lift_/mass_inverse_ are written
+    // only in prepare_residual and read-only afterwards, so they can stay shared.
     mutable std::vector<LiftCache> lift_;
     mutable std::vector<DView2> mass_inverse_;
     mutable std::array<DView2, 2> mean_scratch_;
