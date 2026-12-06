@@ -2,6 +2,8 @@ config:
   # Reference CSV (run from the repository root before the driver):
   #   /opt/homebrew/bin/python3.13 tools/sst_channel_1d.py --re-tau 180 --compressible --mach 0.1 \
   #     --out output/verification/sst_channel_1d/sst_channel_1d_Re180_compressible_M0.1.csv
+  # Note: the DG run has the SST realizability limiter ON, the 1D reference has none; 0 limiter
+  # activations are expected at the reference state (reported in the summary header).
   mesh:
     order: 2
     height: 2.0
