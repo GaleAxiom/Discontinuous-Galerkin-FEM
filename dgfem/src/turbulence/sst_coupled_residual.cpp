@@ -1276,8 +1276,13 @@ DynVec SSTCoupledResidualOperator::source_jacobian_diag(int elem_id, const DView
             // d(-beta* rho k_bar omega_r)/d(rho k) = -beta* omega_r 1[k > 0] and
             // d(-beta rho omega_r)/d(rho log_omega) = -beta omega_r 1[limiter inactive] (the
             // clipped omega_r = 3 lambda_max does not depend on log_omega).
-            const double k_rate =
-                point.k > 0.0 ? -SSTFrozenMeanModel::beta_star() * point.omega_r : 0.0;
+            // RHO_LOG_K (W21): d[(P_k - D_k)/k]/d(rho k~) at frozen rho, F1, F2 and gradients is 0
+            // (D_k/k = beta* rho omega_r and P_k/k do not depend on k: mu_t and the production
+            // limiter are both proportional to k); the Gamma_k |grad k~|^2 term is
+            // gradient-dependent and excluded, as G_omega~ is.
+            const double k_rate = k_variable_ == SSTKVariable::RHO_LOG_K ? 0.0
+                                  : point.k > 0.0 ? -SSTFrozenMeanModel::beta_star() * point.omega_r
+                                                  : 0.0;
             const double omega_rate = point.realizability_clipped
                                           ? 0.0
                                           : -point.evaluation.coefficients.beta * point.omega_r;
@@ -1290,8 +1295,11 @@ DynVec SSTCoupledResidualOperator::source_jacobian_diag(int elem_id, const DView
         // Only the pointwise destruction derivatives with frozen blending are represented:
         // d(-beta* rho k omega)/d(rho k) = -beta* omega (the k equation uses the unblended
         // beta*), and d(-beta rho omega^2)/d(rho omega) = -2 beta omega with the blended beta.
-        jacobian[SSTStateLayout::DENSITY_K] = std::min(
-            jacobian[SSTStateLayout::DENSITY_K], -SSTFrozenMeanModel::beta_star() * point.omega);
+        if (k_variable_ != SSTKVariable::RHO_LOG_K) {
+            jacobian[SSTStateLayout::DENSITY_K] =
+                std::min(jacobian[SSTStateLayout::DENSITY_K],
+                         -SSTFrozenMeanModel::beta_star() * point.omega);
+        }
         jacobian[SSTStateLayout::DENSITY_OMEGA] =
             std::min(jacobian[SSTStateLayout::DENSITY_OMEGA],
                      -2.0 * point.evaluation.coefficients.beta * point.omega);
@@ -1338,9 +1346,11 @@ double SSTCoupledResidualOperator::local_stability_rate(int elem_id, const DView
         // Destruction Jacobian magnitudes (source_jacobian_diag): beta* omega, 2 beta omega on
         // the rho*omega path; beta* omega_r, beta omega_r on the log path (spec L8).
         const double omega_factor = omega_variable_ == SSTOmegaVariable::RHO_LOG_OMEGA ? 1.0 : 2.0;
-        max_source_rate =
-            std::max({max_source_rate, SSTFrozenMeanModel::beta_star() * point.omega_r,
-                      omega_factor * coefficients.beta * point.omega_r});
+        max_source_rate = std::max({max_source_rate,
+                                    k_variable_ == SSTKVariable::RHO_LOG_K
+                                        ? 0.0
+                                        : SSTFrozenMeanModel::beta_star() * point.omega_r,
+                                    omega_factor * coefficients.beta * point.omega_r});
     }
     const double h = std::max(h_elem, kMeshSizeFloor);
     const double p1 = p + 1.0;

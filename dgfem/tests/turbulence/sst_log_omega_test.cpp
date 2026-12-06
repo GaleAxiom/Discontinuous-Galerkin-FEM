@@ -871,3 +871,46 @@ TEST(SSTLogKTest, DiagnosticChainRuleOnTheLogOmegaPath) {
     }
     g_fields_mode = 0;
 }
+
+// W21: point-implicit diagonal of column 4 on the log-k path is the exact frozen derivative 0
+// of (P_k - D_k)/k; central FD of the volume source (sheared state, a1 omega > Omega F2, uniform
+// k~ so Gamma_k |grad k~|^2 = 0) must vanish to FD accuracy relative to the source itself.
+TEST(SSTLogKTest, PointImplicitDiagonalMatchesFiniteDifferenceOfTheLogKSource) {
+    auto mesh = make_mesh(0.5, 1);
+    mesh->set_periodic_boundaries("Left", "Right");
+    mesh->set_periodic_boundaries("Bottom", "Top");
+    auto op = make_log_operator(0.1);
+    op->set_k_variable(SSTKVariable::RHO_LOG_K, 1.0);
+    const auto space = mesh->get_dg_space();
+    std::vector<DView2> state;
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        DView2 s = constant_log_state(mesh, 1.0, 0.04, 20.0);
+        s(0, SSTStateLayout::DENSITY_K) = std::log(0.04);
+        s(1, SSTStateLayout::MOMENTUM_X) = 0.05;
+        s(2, SSTStateLayout::MOMENTUM_X) = 0.08;
+        state.push_back(s);
+    }
+    op->prepare_residual(state, *mesh);
+    const auto& ed = mesh->get_element_data(0);
+    const DynVec diag = op->source_jacobian_diag(0, state[0], ed, space);
+    EXPECT_EQ(diag[SSTStateLayout::DENSITY_K], 0.0);
+    EXPECT_LT(diag[SSTStateLayout::DENSITY_LOG_OMEGA], 0.0);
+    const DView2 base = op->volume_residual(0, state[0], ed, space);
+    const double h = 1.0e-6;
+    std::array<DView2, 2> r;
+    for (int sgn = 0; sgn < 2; ++sgn) {
+        std::vector<DView2> pert = state;
+        DView2 c("c", state[0].extent(0), state[0].extent(1));
+        Kokkos::deep_copy(c, state[0]);
+        c(0, SSTStateLayout::DENSITY_K) += sgn == 0 ? h : -h;
+        pert[0] = c;
+        op->prepare_residual(pert, *mesh);
+        r[sgn] = op->volume_residual(0, c, ed, space);
+    }
+    // Mode-0 test, column 4: R = int (rho k~ u . grad v + S v); the advective part is linear in
+    // rho k~ with zero mode-0 test gradient, so dR_0/d(rho k~)_0 = int dS/d(rho k~) v0^2 ~ 0.
+    const double fd = (r[0](0, 4) - r[1](0, 4)) / (2.0 * h);
+    EXPECT_LT(std::abs(fd), 1.0e-6 * std::abs(base(0, 4)) / h * h + 1.0e-8)
+        << "fd=" << fd << " source=" << base(0, 4);
+    EXPECT_NE(base(0, 4), 0.0);
+}
