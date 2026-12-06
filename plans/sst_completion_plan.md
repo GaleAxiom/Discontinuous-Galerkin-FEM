@@ -108,6 +108,8 @@ Last updated: 2026-12-06 ~10:50, `SA` @ f056583+ (W5b, W7b/c, W6-A, W6-A2, W9, W
 
 - 2026-12-06 User: agents implement only; the orchestrator builds and benchmarks sequentially, and may stop simulations to get clean timings. Flat plate stage 2 (fine p=1 from coarse) stopped at step 47 for benchmarking; saved state at step 40. At step 47: cf(0.97)=2.584e-3 (TMR ≈2.71e-3, −4.6%), cf(1.90)=2.361e-3 (**now falls downstream**, so the coarse-mesh rise was resolution), C_D=2.759e-3 (TMR ≈2.86e-3, −3.5%).
 
+- 2026-12-06 **Linear-solver benchmark, p=2, 900 el, 3 PTC steps, quiet machine (orchestrator):** KLU 37–39 s/step (53 first); GMRES+ILU0 (W22) 10.2; GMRES+block-ILU0 (W24) 8.4; GMRES+line (W25) 8.3. All three follow KLU's residual exactly (0.888). JFNK with lagged KLU (W26): 0.66 s/step between rebuilds (30.7 s at a rebuild), residual 0.80 (a different, exact-Jacobian path). Line statistics: 150 lines, 793/900 elements, mean length 18. Next: the 15-step p=1 convergence comparison (running); **W28** merges W22/24/25/26/27 into w28/fast-steady-solver and adds `ptc_jfnk_preconditioner: klu|block_ilu|line` (implementation only).
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
