@@ -56,11 +56,13 @@ DGSpace::DGSpace(std::string_view element_type, int order, std::string_view basi
         face_quad_ = QuadratureFactory::gauss_legendre_1d(face_points);
     } else if (element_type == "quad") {
         // For tensor product elements, we need p+1 points in each direction.
-        int quad_points_1d = order + 1;
+        // EXPERIMENT (W31): over-integration p+2 points per direction for the rational / exponential
+        // RANS terms (u = rho u/rho, omega = exp(ln omega), mu_t = rho k/omega).
+        int quad_points_1d = order + 2;
         volume_quad_ = QuadratureFactory::gauss_legendre_quad(quad_points_1d);
 
         // Face rule is the same as for triangles.
-        int face_points = order + 1;
+        int face_points = order + 2;
         face_quad_ = QuadratureFactory::gauss_legendre_1d(face_points);
     } else {
         std::ostringstream oss;
