@@ -229,8 +229,12 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                                                    flat, n_vars, problem.mass_matrices);
     };
 
-    StateVector u_state = initial;
-    std::vector<double> u = flatten(initial, n_basis, n_vars);
+    // Deep copy (DView2 copies are shallow): the projection must not modify the caller's state.
+    StateVector u_state = unflatten(flatten(initial, n_basis, n_vars), n_elem, n_basis, n_vars);
+    if (problem.post_step_projection) {
+        problem.post_step_projection(u_state);
+    }
+    std::vector<double> u = flatten(u_state, n_basis, n_vars);
     StateVector pert_state;
     StateVector delta_state_scratch;
     int last_delta_dof = -1;
@@ -463,6 +467,16 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         u = std::move(u_new);
         F = std::move(F_new);
         u_state = unflatten(u, n_elem, n_basis, n_vars);
+        if (problem.post_step_projection && problem.post_step_projection(u_state) > 0) {
+            // Projected state: the residual (monitor, next Jacobian, next step) is that of the
+            // projected state, so the effective update is (alpha delta + projection).
+            u = flatten(u_state, n_basis, n_vars);
+            F = eval_rhs(u);
+            if (!all_finite(F)) {
+                throw std::runtime_error(
+                    "PseudoTransientNewtonSolver: non-finite residual after projection");
+            }
+        }
         rec = &monitor.record(step, norms(F, n_vars));
         const bool stale = !refreshed_this_step;
         ++jacobian_age;

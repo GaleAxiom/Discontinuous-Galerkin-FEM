@@ -186,6 +186,12 @@ struct PseudoTransientProblem {
     /// Optional per-equation magnitude scales of the initial state (units of U_v, positive),
     /// used when config.criterion.equation_scales is empty. Neither given: s_v = 1.
     std::function<std::vector<double>(const State&)> equation_scales;
+    /// Optional state projection (e.g. a positivity limiter), applied in place to the initial
+    /// state and to the state after every ACCEPTED pseudo-step; returns the number of modified
+    /// elements. When it modifies the state (> 0) the residual is re-evaluated on the projected
+    /// state, which is then the one the monitor, the next Jacobian and the next step see: the
+    /// effective update is (alpha delta + projection), no longer a pure Newton step. Unset: no-op.
+    std::function<int(State& state)> post_step_projection;
     /// Optional observer, called with the initial state (step 0) and after every accepted
     /// pseudo-step with the new state (diagnostics only; e.g. per-step closure statistics).
     std::function<void(int step, const State& state)> on_accepted_step;
