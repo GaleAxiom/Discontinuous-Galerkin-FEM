@@ -11,6 +11,7 @@
 #include "dgfem/turbulence/sst_state_layout.hpp"
 #include "dgfem/weak_forms/navier_stokes_weak_formulation.hpp"
 
+#include <array>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -89,6 +90,18 @@ public:
     void set_log_omega_gradient_source(SSTLogOmegaGradientSource source) {
         gradient_source_ = source;
         lift_.clear();
+    }
+
+    /**
+     * DIAGNOSTIC ONLY (W7c even-p study; not used by any production path). Per element e and
+     * volume quadrature point q, {grad u, grad v} used for the SST model state only (strain and
+     * vorticity in the closure and sources of volume_residual). The turbulent stress, heat flux
+     * and grad k keep the broken element gradient; faces, source_jacobian_diag and the stability
+     * rate are unaffected. Empty (default) = off, bit-identical to the operator without it.
+     */
+    using DiagnosticVelocityGradientTable = std::vector<std::vector<std::array<Vec2, 2>>>;
+    void set_diagnostic_model_velocity_gradient(DiagnosticVelocityGradientTable table) {
+        diagnostic_model_grad_uv_ = std::move(table);
     }
 
     /** Closure used for mu_t and the sources (W3a: SST or SST-Vm production form, D1). */
@@ -172,9 +185,10 @@ private:
 
     /** lifted_grad_phi5 (log path only): gradient used in Gamma_omega |grad lw|^2 instead of the
      *  broken one (BR2_LIFTED, volume points). */
-    [[nodiscard]] PointData evaluate_point(const DynVec& state, const GradUDyn& gradient,
-                                           const Vec2& x,
-                                           const Vec2* lifted_grad_phi5 = nullptr) const;
+    [[nodiscard]] PointData
+    evaluate_point(const DynVec& state, const GradUDyn& gradient, const Vec2& x,
+                   const Vec2* lifted_grad_phi5 = nullptr,
+                   const std::array<Vec2, 2>* model_grad_uv = nullptr) const;
     [[nodiscard]] bool uses_lifted_gradient() const noexcept;
     [[nodiscard]] double floored_wall_distance(const Vec2& x) const;
     [[nodiscard]] TurbulentFlux turbulent_flux(const PointData& point) const;
@@ -216,6 +230,8 @@ private:
     };
     mutable std::vector<LiftCache> lift_;
     mutable std::vector<DView2> mass_inverse_;
+    /// DIAGNOSTIC ONLY: see set_diagnostic_model_velocity_gradient.
+    DiagnosticVelocityGradientTable diagnostic_model_grad_uv_;
 };
 
 }  // namespace dgfem

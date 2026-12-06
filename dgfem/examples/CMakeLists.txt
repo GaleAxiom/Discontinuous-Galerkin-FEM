@@ -70,6 +70,10 @@ dgfem_add_example(sst_logomega_verification verification/sst_logomega_verificati
 # MMS implicit vs explicit):  sst_implicit_steady <out_dir> channel|mms [key=value ...]
 dgfem_add_example(sst_implicit_steady verification/sst_implicit_steady.cpp)
 
+# W7b: steady SST manufactured-solution sweeps (Gate 3 k/omega alone, Gate 5 all six):
+#   sst_mms_study <out_dir> case=.. variable=log|rho order=P cells=4,8,16 [key=value ...]
+dgfem_add_example(sst_mms_study verification/sst_mms_study.cpp)
+
 # --- turbulence/ (SST verification examples; small, seconds-long runs) ---
 
 # Decaying homogeneous turbulence: uniform periodic state, analytic k(t)/omega(t) decay for
