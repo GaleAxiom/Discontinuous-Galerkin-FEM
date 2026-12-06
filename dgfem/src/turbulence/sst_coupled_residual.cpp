@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace dgfem {
 namespace {
@@ -190,6 +191,138 @@ SSTModelVelocityGradient parse_sst_model_velocity_gradient(const std::string& te
 
 std::string to_string(SSTModelVelocityGradient mode) {
     return mode == SSTModelVelocityGradient::LIFTED ? "lifted" : "broken";
+}
+
+SSTOmegaWallTreatment parse_sst_omega_wall_treatment(const std::string& text) {
+    if (text == "dirichlet") {
+        return SSTOmegaWallTreatment::DIRICHLET;
+    }
+    if (text == "projected") {
+        return SSTOmegaWallTreatment::PROJECTED;
+    }
+    if (text == "projected_weak") {
+        return SSTOmegaWallTreatment::PROJECTED_WEAK;
+    }
+    throw std::invalid_argument(
+        "sst.omega_wall_treatment must be dirichlet|projected|projected_weak, got '" + text + "'");
+}
+
+std::string to_string(SSTOmegaWallTreatment treatment) {
+    switch (treatment) {
+    case SSTOmegaWallTreatment::PROJECTED:
+        return "projected";
+    case SSTOmegaWallTreatment::PROJECTED_WEAK:
+        return "projected_weak";
+    case SSTOmegaWallTreatment::DIRICHLET:
+        break;
+    }
+    return "dirichlet";
+}
+
+void SSTCoupledResidualOperator::set_omega_wall_treatment(SSTOmegaWallTreatment treatment,
+                                                          const DGMesh& mesh,
+                                                          NearWallOmegaProfile profile) {
+    omega_wall_treatment_ = treatment;
+    omega_wall_element_.clear();
+    omega_wall_target_.clear();
+    omega_wall_projection_.clear();
+    omega_wall_rate_.clear();
+    lift_.clear();
+    if (treatment == SSTOmegaWallTreatment::DIRICHLET) {
+        return;
+    }
+    if (!profile) {
+        throw std::invalid_argument(
+            "projected omega wall treatment requires a near-wall omega profile");
+    }
+    const auto space = mesh.get_dg_space();
+    if (!space) {
+        throw std::invalid_argument("projected omega wall treatment requires a mesh DG space");
+    }
+    const int n_elem = mesh.get_n_elements();
+    const int n_basis = space->get_basis()->get_n_basis();
+    const DView1& weights = space->get_volume_quad()->weights;
+    const DView2& phi = space->get_volume_basis_values();
+    const int n_quad = static_cast<int>(weights.extent(0));
+    omega_wall_element_.assign(static_cast<size_t>(n_elem), 0);
+    omega_wall_target_.assign(static_cast<size_t>(n_elem), {});
+    omega_wall_projection_.assign(static_cast<size_t>(n_elem), {});
+    omega_wall_rate_.assign(static_cast<size_t>(n_elem), 0.0);
+    for (const auto& [elem_id, face_id] : mesh.get_boundary_faces()) {
+        const auto bc = mesh.get_boundary_condition_euler(elem_id, face_id);
+        if (bc && bc->get_type() == BCTypeEuler::NO_SLIP_WALL) {
+            omega_wall_element_[static_cast<size_t>(elem_id)] = 1;
+        }
+    }
+    const double beta1 = SSTFrozenMeanModel::beta_inner();
+    for (int e = 0; e < n_elem; ++e) {
+        if (omega_wall_element_[static_cast<size_t>(e)] == 0) {
+            continue;
+        }
+        const auto& elem = mesh.get_element_data(e);
+        std::vector<double> target(static_cast<size_t>(n_quad), 0.0);
+        // Mass matrix and right-hand side b_i = int_K phi_i w_an (same quadrature as the residual).
+        std::vector<double> a(static_cast<size_t>(n_basis * n_basis), 0.0);
+        std::vector<double> b(static_cast<size_t>(n_basis), 0.0);
+        double omega_integral = 0.0;
+        double volume = 0.0;
+        for (int q = 0; q < n_quad; ++q) {
+            const Vec2 x = row2(elem.quad_points_vol, q);
+            const double d = wall_distance_(x);
+            if (!is_finite_strict(d) || d < 0.0) {
+                throw std::invalid_argument(
+                    "SST wall-distance field must return finite, non-negative values");
+            }
+            const double omega_an = profile(x, d);
+            if (!is_finite_strict(omega_an) || omega_an <= 0.0) {
+                throw std::invalid_argument("near-wall omega profile must be finite and positive");
+            }
+            target[static_cast<size_t>(q)] = transported_omega(omega_an);
+            const double w = weights[q] * std::abs(elem.J_det_vol(q, 0));
+            omega_integral += w * omega_an;
+            volume += w;
+            for (int i = 0; i < n_basis; ++i) {
+                b[static_cast<size_t>(i)] += w * phi(q, i) * target[static_cast<size_t>(q)];
+                for (int j = 0; j < n_basis; ++j) {
+                    a[static_cast<size_t>(i * n_basis + j)] += w * phi(q, i) * phi(q, j);
+                }
+            }
+        }
+        // Solve M c = b (SPD; Gaussian elimination without pivoting, as for the lift inverses).
+        for (int c = 0; c < n_basis; ++c) {
+            const double pivot = a[static_cast<size_t>(c * n_basis + c)];
+            for (int r = c + 1; r < n_basis; ++r) {
+                const double factor = a[static_cast<size_t>(r * n_basis + c)] / pivot;
+                for (int k = c; k < n_basis; ++k) {
+                    a[static_cast<size_t>(r * n_basis + k)] -=
+                        factor * a[static_cast<size_t>(c * n_basis + k)];
+                }
+                b[static_cast<size_t>(r)] -= factor * b[static_cast<size_t>(c)];
+            }
+        }
+        std::vector<double> coefficients(static_cast<size_t>(n_basis), 0.0);
+        for (int r = n_basis - 1; r >= 0; --r) {
+            double value = b[static_cast<size_t>(r)];
+            for (int k = r + 1; k < n_basis; ++k) {
+                value -=
+                    a[static_cast<size_t>(r * n_basis + k)] * coefficients[static_cast<size_t>(k)];
+            }
+            coefficients[static_cast<size_t>(r)] = value / a[static_cast<size_t>(r * n_basis + r)];
+        }
+        omega_wall_target_[static_cast<size_t>(e)] = std::move(target);
+        omega_wall_projection_[static_cast<size_t>(e)] = std::move(coefficients);
+        omega_wall_rate_[static_cast<size_t>(e)] = beta1 * omega_integral / volume;
+    }
+}
+
+double SSTCoupledResidualOperator::projected_wall_trace(int elem_id, const DView2& face_phi,
+                                                        int q) const {
+    const std::vector<double>& c = omega_wall_projection_.at(static_cast<size_t>(elem_id));
+    double value = 0.0;
+    for (int i = 0; i < static_cast<int>(c.size()); ++i) {
+        value += face_phi(q, i) * c[static_cast<size_t>(i)];
+    }
+    return value;
 }
 
 double SSTCoupledResidualOperator::transported_omega(double omega) const {
@@ -647,17 +780,27 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
         const double length = scalar_of(fd.length);
         const SSTTurbulenceBoundaryData data =
             lift_log_omega ? boundary_data(elem_id, face_id) : SSTTurbulenceBoundaryData{};
+        const auto mean_boundary = (lift_velocity || is_omega_wall_element(elem_id))
+                                       ? mesh.get_boundary_condition_euler(elem_id, face_id)
+                                       : nullptr;
+        // Projected wall treatments: no wall datum (PROJECTED) or the trace of Pi w_an
+        // (PROJECTED_WEAK) on the NO_SLIP_WALL faces of wall elements.
+        const bool projected_wall_face = is_omega_wall_element(elem_id) && mean_boundary &&
+                                         mean_boundary->get_type() == BCTypeEuler::NO_SLIP_WALL;
         const bool log_dirichlet =
-            lift_log_omega && data.omega_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET;
-        const auto mean_boundary =
-            lift_velocity ? mesh.get_boundary_condition_euler(elem_id, face_id) : nullptr;
+            lift_log_omega && data.omega_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET &&
+            !(projected_wall_face && omega_wall_treatment_ == SSTOmegaWallTreatment::PROJECTED);
+        const bool weak_projected_datum =
+            projected_wall_face && omega_wall_treatment_ == SSTOmegaWallTreatment::PROJECTED_WEAK;
         for (int q = 0; q < static_cast<int>(face_weights.extent(0)); ++q) {
             const Vec2 x = row2(fd.quad_points, q);
             const auto t = trace_at(state[elem_id], fd.phi, q);
             const double weight = face_weights[q] * length * 0.5;
             if (log_dirichlet) {
                 // Dirichlet omega datum; flux data: the trace is the interior one, no lifting.
-                const double lw_b = transported_omega(data.evaluate_omega(x));
+                const double lw_b = weak_projected_datum
+                                        ? projected_wall_trace(elem_id, fd.phi, q)
+                                        : transported_omega(data.evaluate_omega(x));
                 add_face(elem_id, fd, q, kLogColumn, t[4] / t[0] - lw_b, weight);
             }
             if (lift_velocity) {
@@ -822,6 +965,28 @@ DView2 SSTCoupledResidualOperator::volume_residual(int elem_id, const DView2& st
                  point.source_phi5 * test);
         }
     }
+    if (strong_omega_wall_element(elem_id)) {
+        // PROJECTED wall treatment: the column-5 equation is the L2 projection equation
+        // -r_K int_K v (U5_h - rho_h w_an) = 0 (SSTOmegaWallTreatment), not the transport one.
+        const std::vector<double>& target = omega_wall_target_[static_cast<size_t>(elem_id)];
+        const double rate = omega_wall_rate_[static_cast<size_t>(elem_id)];
+        for (int i = 0; i < n_basis; ++i) {
+            residual(i, SSTStateLayout::DENSITY_OMEGA) = 0.0;
+        }
+        for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+            double rho_q = 0.0;
+            double u5_q = 0.0;
+            for (int j = 0; j < n_basis; ++j) {
+                rho_q += phi(q, j) * state(j, SSTStateLayout::DENSITY);
+                u5_q += phi(q, j) * state(j, SSTStateLayout::DENSITY_OMEGA);
+            }
+            const double weight = weights[q] * std::abs(elem_data.J_det_vol(q, 0));
+            const double defect = u5_q - rho_q * target[static_cast<size_t>(q)];
+            for (int i = 0; i < n_basis; ++i) {
+                residual(i, SSTStateLayout::DENSITY_OMEGA) -= rate * weight * phi(q, i) * defect;
+            }
+        }
+    }
     return residual;
 }
 
@@ -975,6 +1140,18 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
                                          0.5 * theta * weight, GJ_R.F, GJ_R.G, 1, 4);
         }
     }
+    // PROJECTED wall treatment: a wall element's column-5 rows hold only the projection equation.
+    const auto drop_omega_rows = [n_basis](DView2& residual) {
+        for (int i = 0; i < n_basis; ++i) {
+            residual(i, SSTStateLayout::DENSITY_OMEGA) = 0.0;
+        }
+    };
+    if (strong_omega_wall_element(elem_L)) {
+        drop_omega_rows(residual_L);
+    }
+    if (strong_omega_wall_element(elem_R)) {
+        drop_omega_rows(residual_R);
+    }
     return {residual_L, residual_R};
 }
 
@@ -1005,6 +1182,9 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
     const int p = dg_space->get_order();
     const double theta = laminar_form_.get_symmetry_parameter();
     const DView1& weights = dg_space->get_face_quad()->weights;
+    const bool projected_weak_wall_face =
+        omega_wall_treatment_ == SSTOmegaWallTreatment::PROJECTED_WEAK &&
+        is_omega_wall_element(elem_id) && mean_boundary->get_type() == BCTypeEuler::NO_SLIP_WALL;
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
         const Vec2 x = row2(face_data.quad_points, q);
         const DynVec U_L = interpolate(state, face_data.phi, q);
@@ -1072,10 +1252,15 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
         // Dirichlet omega -> ln(omega_w/omega_ref) on the log path (spec L6); Neumann/Robin data
         // are flux data of the transported variable (Gamma_omega d(log omega)/dn = g).
         const double omega_datum = turbulence_boundary.evaluate_omega_diffusion_data(x);
-        const double omega_value =
+        double omega_value =
             turbulence_boundary.omega_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET
                 ? transported_omega(omega_datum)
                 : omega_datum;
+        if (projected_weak_wall_face &&
+            turbulence_boundary.omega_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET) {
+            // PROJECTED_WEAK: the wall datum is the trace of Pi w_an (SSTOmegaWallTreatment).
+            omega_value = projected_wall_trace(elem_id, face_data.phi, q);
+        }
 
         for (int i = 0; i < n_basis; ++i) {
             const double v = face_data.phi(q, i);
@@ -1120,6 +1305,12 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
                     weight *
                     (-turbulence_boundary.omega_robin_alpha * v * point.phi5 + omega_value * v);
             }
+        }
+    }
+    if (strong_omega_wall_element(elem_id)) {
+        // PROJECTED: no face term (wall Dirichlet one included) in a wall element's column 5.
+        for (int i = 0; i < n_basis; ++i) {
+            residual(i, SSTStateLayout::DENSITY_OMEGA) = 0.0;
         }
     }
     return residual;
@@ -1167,6 +1358,10 @@ DynVec SSTCoupledResidualOperator::source_jacobian_diag(int elem_id, const DView
             std::min(jacobian[SSTStateLayout::DENSITY_OMEGA],
                      -2.0 * point.evaluation.coefficients.beta * point.omega);
     }
+    if (strong_omega_wall_element(elem_id)) {
+        // PROJECTED: M^{-1} dR5/dU5 = -r_K exactly (the projection equation is linear in U5).
+        jacobian[SSTStateLayout::DENSITY_OMEGA] = -omega_wall_rate_[static_cast<size_t>(elem_id)];
+    }
     return jacobian;
 }
 
@@ -1212,6 +1407,9 @@ double SSTCoupledResidualOperator::local_stability_rate(int elem_id, const DView
         max_source_rate =
             std::max({max_source_rate, SSTFrozenMeanModel::beta_star() * point.omega_r,
                       omega_factor * coefficients.beta * point.omega_r});
+    }
+    if (strong_omega_wall_element(elem_id)) {
+        max_source_rate = std::max(max_source_rate, omega_wall_rate_[static_cast<size_t>(elem_id)]);
     }
     const double h = std::max(h_elem, kMeshSizeFloor);
     const double p1 = p + 1.0;

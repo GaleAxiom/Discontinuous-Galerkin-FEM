@@ -68,6 +68,13 @@ using SSTBoundaryProvider = std::function<SSTTurbulenceBoundaryData(int elem_id,
  */
 [[nodiscard]] double sst_wall_omega(double nu, double delta_d1);
 
+/**
+ * Exact near-wall omega consistent with the D6 wall value (decision D6, spec log-omega chapter):
+ * omega(d) = 6 nu/(beta1 (d + y0)^2) with y0 = sqrt(6 nu/(beta1 omega_wall)) = Delta_d1/sqrt(10),
+ * so omega(0) = omega_wall. Used by the projected wall treatment (SSTOmegaWallTreatment).
+ */
+[[nodiscard]] double sst_near_wall_omega(double nu, double omega_wall, double wall_distance);
+
 /** D6 first distance Delta_d1 = delta_d1_plus nu/u_tau (default Delta_d1+ = 0.1); pass an
  *  estimated u_tau (a factor-2 error moves c_f by < 0.15 %, tools/sst_channel_1d.py). */
 [[nodiscard]] double sst_wall_first_distance(double nu, double u_tau, double delta_d1_plus = 0.1);

@@ -8,6 +8,8 @@
 #include "dgfem/turbulence/sst_frozen_mean_model.hpp"
 #include "dgfem/weak_forms/numeric_floors.hpp"
 
+#include <cmath>
+
 #include <stdexcept>
 #include <string>
 
@@ -104,6 +106,18 @@ double sst_wall_omega(double nu, double delta_d1) {
         throw std::invalid_argument("sst_wall_omega requires finite positive nu and Delta_d1");
     }
     return 10.0 * 6.0 * nu / (SSTFrozenMeanModel::beta_inner() * delta_d1 * delta_d1);
+}
+
+double sst_near_wall_omega(double nu, double omega_wall, double wall_distance) {
+    if (!is_finite_strict(nu) || nu <= 0.0 || !is_finite_strict(omega_wall) || omega_wall <= 0.0 ||
+        !is_finite_strict(wall_distance) || wall_distance < 0.0) {
+        throw std::invalid_argument(
+            "sst_near_wall_omega requires finite positive nu and omega_wall and d >= 0");
+    }
+    const double beta1 = SSTFrozenMeanModel::beta_inner();
+    const double y0 = std::sqrt(6.0 * nu / (beta1 * omega_wall));
+    const double y = wall_distance + y0;
+    return 6.0 * nu / (beta1 * y * y);
 }
 
 double sst_wall_first_distance(double nu, double u_tau, double delta_d1_plus) {

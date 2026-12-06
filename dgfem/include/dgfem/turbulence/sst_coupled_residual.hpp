@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace dgfem {
 
@@ -50,6 +51,29 @@ enum class SSTModelVelocityGradient { LIFTED, BROKEN };
 /** "lifted" | "broken" (throws std::invalid_argument otherwise). */
 [[nodiscard]] SSTModelVelocityGradient parse_sst_model_velocity_gradient(const std::string& text);
 [[nodiscard]] std::string to_string(SSTModelVelocityGradient mode);
+
+/**
+ * Wall treatment of the omega equation (sst.omega_wall_treatment).
+ *
+ * - DIRICHLET (default): weak (SIPG) Dirichlet omega_wall (D6, Delta_d1+ = 0.1) on no-slip wall
+ *   faces; a constant the wall element's polynomial cannot follow (true omega ~ 6 nu/(beta1 y^2)).
+ * - PROJECTED (strong; Schoenawa & Hartmann, JCP 262 (2014)): in every element with a
+ *   NO_SLIP_WALL face, the column-5 equation is replaced by the L2 projection equation
+ *     R_i = -r_K int_K v_i (U5_h - rho_h w_an) dx = 0,   w_an = transported(omega_an(d)),
+ *   omega_an(d) = 6 nu/(beta1 (d + y0)^2) (sst_near_wall_omega; omega_an(0) = omega_wall), i.e.
+ *   M (w_h - Pi w_an) = 0 at constant density. r_K = beta1 * (element mean of omega_an), the
+ *   near-wall destruction rate, so the rows are scaled like the omega source. All face
+ *   contributions to the column-5 rows of those elements (wall Dirichlet terms included) are
+ *   dropped; their neighbours still see the projected trace through the interior faces.
+ * - PROJECTED_WEAK: the wall element keeps its omega equation; the weak Dirichlet datum on its
+ *   NO_SLIP_WALL faces (and the BR2 lifting datum) is the trace of Pi w_an instead of
+ *   transported(omega_wall).
+ */
+enum class SSTOmegaWallTreatment { DIRICHLET, PROJECTED, PROJECTED_WEAK };
+
+/** "dirichlet" | "projected" | "projected_weak" (throws std::invalid_argument otherwise). */
+[[nodiscard]] SSTOmegaWallTreatment parse_sst_omega_wall_treatment(const std::string& text);
+[[nodiscard]] std::string to_string(SSTOmegaWallTreatment treatment);
 
 /**
  * @brief U6 residual operator that keeps the existing four-state path independent.
@@ -176,6 +200,30 @@ public:
     using DiagnosticVelocityGradientTable = std::vector<std::vector<std::array<Vec2, 2>>>;
     void set_diagnostic_model_velocity_gradient(DiagnosticVelocityGradientTable table) {
         diagnostic_model_grad_uv_ = std::move(table);
+    }
+
+    /** Physical analytic near-wall omega at point x with wall distance d (projected treatment). */
+    using NearWallOmegaProfile = std::function<double(const Vec2& x, double wall_distance)>;
+    /**
+     * Select the omega wall treatment (see SSTOmegaWallTreatment). For PROJECTED/PROJECTED_WEAK
+     * the wall elements (elements with a NO_SLIP_WALL boundary face of `mesh`), the analytic
+     * profile at their volume points, the projection Pi w_an and the rate r_K are precomputed
+     * here (the mesh must carry its DG space and boundary conditions); `profile` is required.
+     * DIRICHLET clears all of it (bit-identical to never calling this).
+     */
+    void set_omega_wall_treatment(SSTOmegaWallTreatment treatment, const DGMesh& mesh,
+                                  NearWallOmegaProfile profile = {});
+    [[nodiscard]] SSTOmegaWallTreatment omega_wall_treatment() const noexcept {
+        return omega_wall_treatment_;
+    }
+    /** True if elem_id is a projected-treatment wall element (always false for DIRICHLET). */
+    [[nodiscard]] bool is_omega_wall_element(int elem_id) const noexcept {
+        return elem_id >= 0 && elem_id < static_cast<int>(omega_wall_element_.size()) &&
+               omega_wall_element_[static_cast<size_t>(elem_id)] != 0;
+    }
+    /** Modal coefficients of Pi w_an (primitive column-5 variable) of a wall element. */
+    [[nodiscard]] const std::vector<double>& omega_wall_projection(int elem_id) const {
+        return omega_wall_projection_.at(static_cast<size_t>(elem_id));
     }
 
     /** Closure used for mu_t and the sources (W3a: SST or SST-Vm production form, D1). */
@@ -331,6 +379,19 @@ private:
     std::shared_ptr<std::atomic<long>> wall_distance_floor_activations_ =
         std::make_shared<std::atomic<long>>(0);
     NavierStokesWeakFormulation laminar_form_;
+    SSTOmegaWallTreatment omega_wall_treatment_ = SSTOmegaWallTreatment::DIRICHLET;
+    /// Projected wall treatment, per element (empty for DIRICHLET): wall flag, w_an at the volume
+    /// quadrature points, the coefficients of Pi w_an and the projection rate r_K.
+    std::vector<char> omega_wall_element_;
+    std::vector<std::vector<double>> omega_wall_target_;
+    std::vector<std::vector<double>> omega_wall_projection_;
+    std::vector<double> omega_wall_rate_;
+    [[nodiscard]] bool strong_omega_wall_element(int elem_id) const noexcept {
+        return omega_wall_treatment_ == SSTOmegaWallTreatment::PROJECTED &&
+               is_omega_wall_element(elem_id);
+    }
+    /** Trace of Pi w_an at face point q of a PROJECTED_WEAK wall element. */
+    [[nodiscard]] double projected_wall_trace(int elem_id, const DView2& face_phi, int q) const;
     SSTFrozenMeanModel model_;
     SSTLogOmegaGradientSource gradient_source_ = SSTLogOmegaGradientSource::BR2_LIFTED;
     SSTModelVelocityGradient model_velocity_gradient_ = SSTModelVelocityGradient::LIFTED;
