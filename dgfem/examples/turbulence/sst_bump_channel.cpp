@@ -100,14 +100,14 @@ namespace {
 constexpr std::array<double, 3> kStations{0.63, 0.75, 0.87};
 
 struct BumpMeshParameters {
-    int n_upstream = 16;
-    int n_lead = 6;
-    int n_bump = 16;
-    int n_trail = 6;
-    int n_downstream = 16;
+    int n_upstream = 20;
+    int n_lead = 11;
+    int n_bump = 32;
+    int n_trail = 11;
+    int n_downstream = 20;
     int n_normal = 25;
     double first_cell_height = 1.0e-5;
-    double dx_edge = 0.05;
+    double dx_edge = 0.3 / 11.0;  // = lead/trail wall dx (~ bump dx 0.9/32)
     int bump_spline_points = 101;
 };
 

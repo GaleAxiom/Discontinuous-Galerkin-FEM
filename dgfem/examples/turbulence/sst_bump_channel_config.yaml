@@ -18,34 +18,36 @@ config:
   #   - u/U_inf, mu_t/mu profiles at x = 0.63, 0.75, 0.87 (TMR SST profiles)     : TBD
   mesh:
     order: 2
-    # COARSE default: 16 + 6 + 16 + 6 + 16 = 60 streamwise x 25 wall-normal elements.
-    # Finer setting (uncomment): 32 + 12 + 32 + 12 + 32 = 120 x 49, first_cell_height 5.0e-6,
-    #   dx_edge 0.025.
+    # Default: 20 + 11 + 32 + 11 + 20 = 94 streamwise x 25 wall-normal elements (n_bump >= 32).
+    # Cell sizes match at the block junctions: wall dx = 0.3/11 = 0.0273 (lead/trail) vs
+    #   0.9/32 = 0.0281 (bump), dx_edge = 0.3/11 (symmetry blocks, geometric ratio ~1.33).
+    # Finer setting (uncomment): 40 + 22 + 64 + 22 + 40 = 188 x 49, first_cell_height 5.0e-6,
+    #   dx_edge 0.3/22.
     # x in [-25, 0], geometric stretching away from x = 0
-    n_upstream: 16
+    n_upstream: 20
     # x in [0, 0.3], uniform (wall)
-    n_lead: 6
+    n_lead: 11
     # x in [0.3, 1.2], uniform (bump)
-    n_bump: 16
+    n_bump: 32
     # x in [1.2, 1.5], uniform (wall)
-    n_trail: 6
+    n_trail: 11
     # x in [1.5, 26.5], geometric stretching away from x = 1.5
-    n_downstream: 16
+    n_downstream: 20
     # y in [wall, 5], geometric growth from first_cell_height
     n_normal: 25
     # y+ ~ 1 at x ~ 0.75 for Re = 3e6
     first_cell_height: 1.0e-5
     # first symmetry-block cell at x = 0 and x = 1.5
-    dx_edge: 0.05
+    dx_edge: 0.0272727272727
     bump_spline_points: 101
-    # n_upstream: 32
-    # n_lead: 12
-    # n_bump: 32
-    # n_trail: 12
-    # n_downstream: 32
+    # n_upstream: 40
+    # n_lead: 22
+    # n_bump: 64
+    # n_trail: 22
+    # n_downstream: 40
     # n_normal: 49
     # first_cell_height: 5.0e-6
-    # dx_edge: 0.025
+    # dx_edge: 0.0136363636364
   physics:
     gamma: 1.4
     mach: 0.2
