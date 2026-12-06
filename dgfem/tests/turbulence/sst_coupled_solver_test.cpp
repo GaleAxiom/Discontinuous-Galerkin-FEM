@@ -123,6 +123,36 @@ TEST(SSTCoupledSolverTest, ComputesAPhysicalStepFractionForANegativeTurbulenceUp
     EXPECT_LT(alpha, 1.0);
 }
 
+TEST(SSTCoupledSolverTest, FiniteDifferenceFeasibilityIsElementLocalAndMatchesTheGlobalStep) {
+    // W12: the FD-Jacobian feasibility probe perturbs one DOF, so only that element can become
+    // infeasible; the element-local check must return exactly the whole-state step fraction.
+    auto mesh = make_mesh();
+    set_boundaries(mesh);
+    auto solver = SSTCoupledSolver(mesh, make_operator());
+    const auto state = constant_state(mesh);
+    const int n_elem = static_cast<int>(state.size());
+    const int n_basis = static_cast<int>(state[0].extent(0));
+    auto zero = constant_state(mesh);
+    for (auto& block : zero) {
+        Kokkos::deep_copy(block, 0.0);
+    }
+    EXPECT_EQ(solver.fd_admissible_step(state, zero), 1.0);
+    for (int e : {0, n_elem / 2, n_elem - 1}) {
+        for (int v = 0; v < 6; ++v) {
+            for (double magnitude : {1e-8, -0.5, -8.0, -50.0}) {
+                auto delta = zero;
+                for (auto& block : delta) {
+                    block = DView2("delta", n_basis, 6);
+                }
+                delta[e](0, v) = magnitude;
+                EXPECT_EQ(solver.fd_admissible_step(state, delta),
+                          solver.max_admissible_step(state, delta))
+                    << "elem " << e << " var " << v << " magnitude " << magnitude;
+            }
+        }
+    }
+}
+
 TEST(SSTCoupledSolverTest, StableStepMatchesTheAdvectiveViscousAndSourceRateFormula) {
     auto mesh = make_mesh();
     set_boundaries(mesh);

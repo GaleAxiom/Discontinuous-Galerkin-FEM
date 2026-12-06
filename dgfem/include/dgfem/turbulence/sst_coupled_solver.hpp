@@ -47,6 +47,10 @@ public:
     advance_implicit(const State& state, const std::vector<double>& dt,
                      ImplicitEulerNewtonConfig config = ImplicitEulerNewtonConfig{}) const;
     [[nodiscard]] double max_admissible_step(const State& state, const State& delta) const;
+    /// Finite-difference probe feasibility (W12): identical to max_admissible_step for an
+    /// admissible base state, but only elements with a nonzero delta are inspected (admissibility
+    /// is element-local), so a one-DOF probe costs O(1) elements instead of O(n).
+    [[nodiscard]] double fd_admissible_step(const State& state, const State& delta) const;
 
     /**
      * Steady solve by pseudo-transient continuation (W5b, pseudo_transient_newton.hpp): local
