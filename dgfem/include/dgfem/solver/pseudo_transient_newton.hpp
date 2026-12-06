@@ -107,10 +107,11 @@ struct PseudoTransientConfig {
     double inner_newton_tol_rel = 1.0e-2;
     /// Refresh J every this many accepted steps (1 = every step). Default 1 (W5b round 2 study,
     /// output/verification/sst_implicit/r2/channel_re100_jac*, ns_sipg_mms/w5b_r2/*_jac*):
-    /// SST channel (24 el, p = 2) age 1/2/3/5 -> 23 steps 8.7 s / STAGNATED at 1.9e-4 (period-2
-    /// cycle) / 28 steps 4.2 s / 28 steps 3.9 s; graded NS MMS p = 2 n = 8 -> 16.7 / 11.4 /
-    /// 10.3 / 9.3 s, 15 steps each. Reuse is up to ~2x faster, but age 2 failed on the channel,
-    /// so it stays opt-in; the CRS pattern and the symbolic factorisation are reused always.
+    /// SST channel (24 el, p = 2) age 1/2/3/5 -> 23 steps 8.7 s / STAGNATED at 1.9e-4 (flat stall
+    /// at CFL 1e8; fresh-J steps also make no progress; cause unconfirmed, possibly the D7 kink) /
+    /// 28 steps 4.2 s / 28 steps 3.9 s; graded NS MMS p = 2 n = 8 -> 16.7 / 11.4 / 10.3 / 9.3 s, 15
+    /// steps each. Reuse is up to ~2x faster, but age 2 failed on the channel, so it stays opt-in;
+    /// the CRS pattern and the symbolic factorisation are reused always.
     int jacobian_max_age = 1;
     /// Also refresh after an accepted stale-J step with rhat_{n+1}/rhat_n above this.
     double jacobian_refresh_ratio = 0.5;
