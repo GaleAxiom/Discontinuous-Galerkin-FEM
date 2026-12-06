@@ -232,6 +232,51 @@ DView2 project_reference(const std::shared_ptr<DGMesh>& mesh, int elem_id,
     return coefficients;
 }
 
+/** W21 converter: column 4 of a RHO_K element state -> L2 projection of
+ *  rho ln(max(k, k_floor)/k_ref), with rho and k from the RHO_K polynomial at the volume points. */
+void convert_rho_k_to_log_k(const std::shared_ptr<DGMesh>& mesh, int elem_id, DView2& coefficients,
+                            double k_ref, double k_floor) {
+    const auto space = mesh->get_dg_space();
+    const int n_basis = space->get_basis()->get_n_basis();
+    const auto& element = mesh->get_element_data(elem_id);
+    const auto& weights = space->get_volume_quad()->weights;
+    const DView2& phi = space->get_volume_basis_values();
+    std::vector<double> mass(n_basis * n_basis, 0.0);
+    std::vector<double> rhs(n_basis, 0.0);
+    for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+        const double w = weights[q] * std::abs(element.J_det_vol(q, 0));
+        double rho = 0.0;
+        double rho_k = 0.0;
+        for (int i = 0; i < n_basis; ++i) {
+            rho += phi(q, i) * coefficients(i, SSTStateLayout::DENSITY);
+            rho_k += phi(q, i) * coefficients(i, SSTStateLayout::DENSITY_K);
+        }
+        const double value = rho * std::log(std::max(rho_k / rho, k_floor) / k_ref);
+        for (int i = 0; i < n_basis; ++i) {
+            for (int j = 0; j < n_basis; ++j) {
+                mass[i * n_basis + j] += w * phi(q, i) * phi(q, j);
+            }
+            rhs[i] += w * phi(q, i) * value;
+        }
+    }
+    for (int column = 0; column < n_basis; ++column) {
+        for (int row = column + 1; row < n_basis; ++row) {
+            const double factor = mass[row * n_basis + column] / mass[column * n_basis + column];
+            for (int j = column; j < n_basis; ++j) {
+                mass[row * n_basis + j] -= factor * mass[column * n_basis + j];
+            }
+            rhs[row] -= factor * rhs[column];
+        }
+    }
+    for (int row = n_basis - 1; row >= 0; --row) {
+        double value = rhs[row];
+        for (int j = row + 1; j < n_basis; ++j) {
+            value -= mass[row * n_basis + j] * coefficients(j, SSTStateLayout::DENSITY_K);
+        }
+        coefficients(row, SSTStateLayout::DENSITY_K) = value / mass[row * n_basis + row];
+    }
+}
+
 double rhs_inf(const SSTCoupledSolver::State& rhs) {
     double norm = 0.0;
     for (const auto& element : rhs) {
@@ -703,12 +748,30 @@ int main(int argc, char** argv) {
         }
         const std::string restart_in = config.get<std::string>("solver", "restart_in", "");
         const std::string restart_out = config.get<std::string>("solver", "restart_out", "");
+        // solver.restart_in_k_variable (W21): rho_k converts a RHO_K restart to RHO_LOG_K.
+        const std::string restart_k_variable =
+            config.get<std::string>("solver", "restart_in_k_variable", "");
+        if (!restart_k_variable.empty() && restart_k_variable != "rho_k" &&
+            restart_k_variable != "rho_log_k") {
+            throw std::invalid_argument("solver.restart_in_k_variable must be rho_k|rho_log_k");
+        }
+        const bool convert_restart_k =
+            !restart_in.empty() && restart_k_variable == "rho_k" && log_k_ref > 0.0;
         SSTCoupledSolver::State state;
         long long step_offset = 0;
         if (!restart_in.empty()) {
             state = sst_io::read_state(restart_in, &step_offset);
             if (static_cast<int>(state.size()) != mesh->get_n_elements()) {
                 throw std::runtime_error("restart_in element count does not match the mesh");
+            }
+            if (convert_restart_k) {
+                // W21: RHO_K restart -> RHO_LOG_K (fresh PTC: the continuation is not read).
+                for (int e = 0; e < mesh->get_n_elements(); ++e) {
+                    convert_rho_k_to_log_k(mesh, e, state[e], log_k_ref, log_k_wall);
+                }
+                step_offset = 0;
+                std::cout << "restart_in converted rho_k -> rho_log_k (k_floor=" << log_k_wall
+                          << ")\n";
             }
         } else {
             state.reserve(static_cast<std::size_t>(mesh->get_n_elements()));
@@ -759,7 +822,8 @@ int main(int argc, char** argv) {
             ptc.max_residual_growth =
                 config.get<double>("solver", "ptc_max_residual_growth", ptc.max_residual_growth);
             ptc.verbose = config.get<bool>("solver", "ptc_verbose", true);
-            if (!restart_in.empty() && std::filesystem::exists(restart_in + ".ptc")) {
+            if (!restart_in.empty() && !convert_restart_k &&
+                std::filesystem::exists(restart_in + ".ptc")) {
                 const sst_io::PTCContinuation previous =
                     sst_io::read_continuation(restart_in + ".ptc");
                 ptc.cfl_initial = previous.next_cfl;
