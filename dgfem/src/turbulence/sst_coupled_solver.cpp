@@ -285,6 +285,23 @@ std::vector<double> SSTCoupledSolver::element_newton_admissible_steps(const Stat
     return fractions;
 }
 
+std::vector<double> floor_turbulent_kinetic_energy_scale(std::vector<double> scales,
+                                                         double fraction) {
+    // W17: in external flows the free-stream k is tiny (TMR: 9e-9 a^2), so ||rho k|| is ~0 at a
+    // uniform start and any physical growth of k in the boundary layer looks like a 100x
+    // residual increase to the PTC growth test and CFL law. Floor the rho k scale at a fraction
+    // of the mean kinetic-energy density ||rho u||^2/||rho|| (same units as rho k). Wall-bounded
+    // internal flows (k ~ u_tau^2 everywhere) are unaffected by the default 1e-3.
+    const double rho = scales.at(SSTStateLayout::DENSITY);
+    const double momentum = scales.at(SSTStateLayout::MOMENTUM_X);
+    if (rho > 0.0 && momentum > 0.0) {
+        const double floor = fraction * momentum * momentum / rho;
+        double& k = scales.at(SSTStateLayout::DENSITY_K);
+        k = std::max(k, floor);
+    }
+    return scales;
+}
+
 PseudoTransientProblem SSTCoupledSolver::make_pseudo_transient_problem() const {
     PseudoTransientProblem problem;
     problem.rhs = [this](const State& current) { return compute_rhs(current); };
@@ -309,9 +326,10 @@ PseudoTransientProblem SSTCoupledSolver::make_pseudo_transient_problem() const {
     problem.mass_matrices = mass_matrices_from_inverse(mass_inverse_blocks_);
     const bool log_path = residual_operator_->omega_variable() == SSTOmegaVariable::RHO_LOG_OMEGA;
     problem.equation_scales = [mass = problem.mass_matrices, log_path](const State& u) {
-        return conserved_equation_scales(
+        std::vector<double> scales = conserved_equation_scales(
             u, mass, {SSTStateLayout::MOMENTUM_X, SSTStateLayout::MOMENTUM_Y},
             log_path ? std::vector<int>{SSTStateLayout::DENSITY_LOG_OMEGA} : std::vector<int>{});
+        return floor_turbulent_kinetic_energy_scale(scales);
     };
     return problem;
 }

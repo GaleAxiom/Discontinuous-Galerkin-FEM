@@ -791,6 +791,25 @@ int main(int argc, char** argv) {
             std::ofstream wall_out(output_dir + "/wall.csv");
             write_wall_rows(wall_out, true, "", 0, rows);
         }
+        {
+            // Diagnostic field dump: every volume quadrature point (location, k, omega, mu_t/mu
+            // and the closure switch mask; bit 0 k clipped, bit 7 realizability limited).
+            op->prepare_residual(state, *mesh);
+            const auto space = mesh->get_dg_space();
+            const int n_q = static_cast<int>(space->get_volume_quad()->weights.extent(0));
+            std::ofstream field(output_dir + "/field_points.csv");
+            field << std::setprecision(10) << "x,y,k,omega,mu_t_over_mu,switch_mask\n";
+            for (int e = 0; e < mesh->get_n_elements(); ++e) {
+                const auto& element = mesh->get_element_data(e);
+                for (int q = 0; q < n_q; ++q) {
+                    const auto p = op->channel_point_data(e, state[e], element, space, q);
+                    field << element.quad_points_vol(q, 0) << ',' << element.quad_points_vol(q, 1)
+                          << ',' << p.turbulent_kinetic_energy << ',' << p.omega << ','
+                          << p.turbulent_viscosity / inf.mu << ','
+                          << static_cast<int>(p.switch_mask) << '\n';
+                }
+            }
+        }
         const double x_station = config.get<double>("output", "profile_x", 0.97);
         std::ostringstream profile_name;
         profile_name << output_dir << "/profile_x" << x_station << ".csv";

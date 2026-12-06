@@ -316,3 +316,21 @@ TEST(SSTCoupledSolverTest, PseudoTransientSteadySolveConvergesWithTheLocalLogOme
     }
     EXPECT_LT(std::sqrt(n1), 1.0e-8 * std::sqrt(n0));
 }
+
+TEST(SSTCoupledSolverTest, TurbulentKineticEnergyScaleIsFlooredByTheMeanKineticEnergy) {
+    // W17: a free-stream-dominated state has ||rho k|| ~ 0; the floor uses ||rho u||^2/||rho||.
+    std::vector<double> scales(6, 0.0);
+    scales[SSTStateLayout::DENSITY] = 2.0;
+    scales[SSTStateLayout::MOMENTUM_X] = scales[SSTStateLayout::MOMENTUM_Y] = 4.0;
+    scales[SSTStateLayout::MEAN_TOTAL_ENERGY] = 10.0;
+    scales[SSTStateLayout::DENSITY_K] = 1e-9;
+    scales[SSTStateLayout::DENSITY_LOG_OMEGA] = 2.0;
+    const auto floored = floor_turbulent_kinetic_energy_scale(scales);
+    EXPECT_DOUBLE_EQ(floored[SSTStateLayout::DENSITY_K], 1e-3 * 16.0 / 2.0);
+    for (int v : {0, 1, 2, 3, 5}) {
+        EXPECT_EQ(floored[v], scales[v]);
+    }
+    // A turbulent state (channel: k ~ u_tau^2 ~ U^2/300) keeps its own norm.
+    scales[SSTStateLayout::DENSITY_K] = 0.5;
+    EXPECT_EQ(floor_turbulent_kinetic_energy_scale(scales)[SSTStateLayout::DENSITY_K], 0.5);
+}
