@@ -190,7 +190,8 @@ double SSTCoupledResidualOperator::floored_wall_distance(const Vec2& x) const {
 
 SSTCoupledResidualOperator::PointData
 SSTCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn& gradient,
-                                           const Vec2& x, const Vec2* lifted_grad_phi5) const {
+                                           const Vec2& x, const Vec2* lifted_grad_phi5,
+                                           const std::array<Vec2, 2>* model_grad_uv) const {
     if (state.size() != kSSTVariables || gradient.size() != kSSTVariables) {
         throw std::invalid_argument(
             "SST coupled point data requires a six-state and six gradients");
@@ -210,7 +211,11 @@ SSTCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn& 
     Vec2 grad_phi5 = gradient[SSTStateLayout::DENSITY_OMEGA] - phi5 * grad_rho;
     grad_k /= rho;
     grad_phi5 /= rho;
-    const double vorticity = std::abs(grad_v[0] - grad_u[1]);
+    // DIAGNOSTIC ONLY: model_grad_uv (null in production) replaces grad u, grad v in the model
+    // state (strain, vorticity); result.grad_u/grad_v (stress, heat flux) stay broken.
+    const Vec2 model_grad_u = model_grad_uv != nullptr ? (*model_grad_uv)[0] : grad_u;
+    const Vec2 model_grad_v = model_grad_uv != nullptr ? (*model_grad_uv)[1] : grad_v;
+    const double vorticity = std::abs(model_grad_v[0] - model_grad_u[1]);
     const double wall_distance = floored_wall_distance(x);
 
     PointData result;
@@ -233,9 +238,9 @@ SSTCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn& 
         model_state.omega_ref = omega_ref_;
         model_state.molecular_viscosity = molecular_viscosity_;
         model_state.wall_distance = wall_distance;
-        model_state.strain_xx = grad_u[0];
-        model_state.strain_yy = grad_v[1];
-        model_state.strain_xy = 0.5 * (grad_u[1] + grad_v[0]);
+        model_state.strain_xx = model_grad_u[0];
+        model_state.strain_yy = model_grad_v[1];
+        model_state.strain_xy = 0.5 * (model_grad_u[1] + model_grad_v[0]);
         model_state.vorticity = vorticity;
         model_state.grad_turbulent_kinetic_energy = grad_k;
         model_state.grad_log_omega = grad_phi5;
@@ -258,9 +263,9 @@ SSTCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn& 
         return result;
     }
 
-    const double strain_rate =
-        std::sqrt(std::max(0.0, grad_u[0] * grad_u[0] + grad_v[1] * grad_v[1] +
-                                    0.5 * (grad_u[1] + grad_v[0]) * (grad_u[1] + grad_v[0])));
+    const double strain_rate = std::sqrt(std::max(
+        0.0, model_grad_u[0] * model_grad_u[0] + model_grad_v[1] * model_grad_v[1] +
+                 0.5 * (model_grad_u[1] + model_grad_v[0]) * (model_grad_u[1] + model_grad_v[0])));
     SSTFrozenMeanState model_state;
     model_state.density = rho;
     model_state.turbulent_kinetic_energy = k;
@@ -269,7 +274,8 @@ SSTCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn& 
     model_state.wall_distance = wall_distance;
     model_state.strain_rate = strain_rate;
     model_state.vorticity = vorticity;
-    model_state.velocity_divergence = grad_u[0] + grad_v[1];  // W3a: exact SST production
+    model_state.velocity_divergence =
+        model_grad_u[0] + model_grad_v[1];  // W3a: exact SST production
     model_state.grad_turbulent_kinetic_energy = grad_k;
     model_state.grad_specific_dissipation_rate = grad_phi5;
     result.evaluation = model_.evaluate(model_state);
@@ -573,8 +579,12 @@ DView2 SSTCoupledResidualOperator::volume_residual(int elem_id, const DView2& st
                 lifted_grad += phi(q, i) * Vec2{(*lift)(i, 0), (*lift)(i, 1)};
             }
         }
-        const PointData point =
-            evaluate_point(state_q, gradient_q, x, lift != nullptr ? &lifted_grad : nullptr);
+        const std::array<Vec2, 2>* model_grad_uv = nullptr;  // DIAGNOSTIC ONLY override
+        if (!diagnostic_model_grad_uv_.empty()) {
+            model_grad_uv = &diagnostic_model_grad_uv_.at(elem_id).at(q);
+        }
+        const PointData point = evaluate_point(
+            state_q, gradient_q, x, lift != nullptr ? &lifted_grad : nullptr, model_grad_uv);
         const TurbulentFlux turbulent = turbulent_flux(point);
         const double weight = weights[q] * std::abs(elem_data.J_det_vol(q, 0));
         for (int i = 0; i < n_basis; ++i) {
