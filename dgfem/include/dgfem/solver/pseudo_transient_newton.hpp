@@ -148,6 +148,8 @@ struct PseudoTransientConfig {
     bool verbose = false;
 };
 
+struct PseudoTransientStep;
+
 struct PseudoTransientProblem {
     using State = std::vector<DView2>;
     /// du/dt = L(u) (mass-inverted, complete right-hand side).
@@ -171,6 +173,9 @@ struct PseudoTransientProblem {
     /// Optional observer, called with the initial state (step 0) and after every accepted
     /// pseudo-step with the new state (diagnostics only; e.g. per-step closure statistics).
     std::function<void(int step, const State& state)> on_accepted_step;
+    /// Optional observer like on_accepted_step (called right after it), that also receives the
+    /// step's history row (CFL, residual record, ...): live per-step output.
+    std::function<void(const PseudoTransientStep& row, const State& state)> on_accepted_record;
 };
 
 struct PseudoTransientStep {

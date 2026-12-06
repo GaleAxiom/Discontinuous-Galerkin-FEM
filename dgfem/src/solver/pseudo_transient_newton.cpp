@@ -251,6 +251,9 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
     if (problem.on_accepted_step) {
         problem.on_accepted_step(0, u_state);
     }
+    if (problem.on_accepted_record) {
+        problem.on_accepted_record(result.history.back(), u_state);
+    }
 
     const ElementColoring coloring = make_distance2_coloring(problem.adjacency);
     ElementBlockJacobian jacobian(problem.adjacency, n_basis, n_vars);
@@ -502,6 +505,9 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         }
         if (problem.on_accepted_step) {
             problem.on_accepted_step(step, u_state);
+        }
+        if (problem.on_accepted_record) {
+            problem.on_accepted_record(result.history.back(), u_state);
         }
         if (rec->converged) {
             result.converged = true;

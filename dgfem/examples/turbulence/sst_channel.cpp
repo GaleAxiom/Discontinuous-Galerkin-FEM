@@ -16,7 +16,9 @@
  * rejections). PTC options under solver: ptc_cfl0, ptc_cfl_growth_max, ptc_max_steps,
  * ptc_rel_tol (per-equation relative drop), ptc_jacobian_max_age, ptc_time_limit (s, checked
  * before each step), ptc_max_residual_growth. Per-step history: sst_channel_ptc_history.csv
- * (appended across restarts; step numbers are global).
+ * (appended across restarts; step numbers are global). Live output, flushed after every accepted
+ * step and at step 0: <output_dir>/live/history.csv (global_step + the history columns) and
+ * live/profiles.csv (global_step + the profile columns, every solver.live_profile_every steps).
  * Restart: solver.restart_out writes the final state (+ <file>.ptc continuation data: next CFL,
  * trust factors, residual reference, equation scales); solver.restart_in starts from such a file
  * instead of the 1D reference projection. With ptc_jacobian_max_age = 1 a continued PTC solve
@@ -311,11 +313,17 @@ double state_pressure(const DynVec& state, double gamma) {
     return (gamma - 1.0) * (energy - 0.5 * rho * (u * u + v * v));
 }
 
-double write_profile(const std::string& path, const SSTCoupledSolver::State& state,
-                     const std::shared_ptr<DGMesh>& mesh,
-                     const std::shared_ptr<SSTCoupledResidualOperator>& op, double height,
-                     double re_tau, double gamma, double expected_tau_w,
-                     const ReferenceProfile& reference) {
+/**
+ * Writes the profile rows to output (with the header if header is true); a non-empty
+ * prefix_name adds a first column prefix_name with value prefix_value on every row (live output).
+ * Returns the total-shear identity's max relative deviation.
+ */
+double write_profile_rows(std::ostream& output, bool header, const std::string& prefix_name,
+                          long long prefix_value, const SSTCoupledSolver::State& state,
+                          const std::shared_ptr<DGMesh>& mesh,
+                          const std::shared_ptr<SSTCoupledResidualOperator>& op, double height,
+                          double re_tau, double gamma, double expected_tau_w,
+                          const ReferenceProfile& reference) {
     struct Point {
         double y, y_plus, u_plus, k_plus, omega, omega_plus, mu_t_over_mu, total_shear_over_tau_w,
             pressure, density, temperature, reference_u_plus, reference_k_plus, reference_omega,
@@ -377,17 +385,21 @@ double write_profile(const std::string& path, const SSTCoupledSolver::State& sta
     }
     std::sort(points.begin(), points.end(),
               [](const Point& lhs, const Point& rhs) { return lhs.y < rhs.y; });
-    std::ofstream output(path);
-    output << "y,y_plus,u_plus,k_plus,omega,omega_plus,mu_t_over_mu,total_shear_over_tau_w,"
-              "pressure,density,temperature,reference_u_plus,reference_k_plus,reference_omega,"
-              "reference_mu_t_over_mu,reference_total_shear\n";
+    const std::string prefix =
+        prefix_name.empty() ? std::string() : std::to_string(prefix_value) + ",";
+    if (header) {
+        output << (prefix_name.empty() ? std::string() : prefix_name + ",");
+        output << "y,y_plus,u_plus,k_plus,omega,omega_plus,mu_t_over_mu,total_shear_over_tau_w,"
+                  "pressure,density,temperature,reference_u_plus,reference_k_plus,reference_omega,"
+                  "reference_mu_t_over_mu,reference_total_shear\n";
+    }
     output << std::setprecision(17);
     for (const auto& point : points) {
-        output << point.y << ',' << point.y_plus << ',' << point.u_plus << ',' << point.k_plus
-               << ',' << point.omega << ',' << point.omega_plus << ',' << point.mu_t_over_mu << ','
-               << point.total_shear_over_tau_w << ',' << point.pressure << ',' << point.density
-               << ',' << point.temperature << ',' << point.reference_u_plus << ','
-               << point.reference_k_plus << ',' << point.reference_omega << ','
+        output << prefix << point.y << ',' << point.y_plus << ',' << point.u_plus << ','
+               << point.k_plus << ',' << point.omega << ',' << point.omega_plus << ','
+               << point.mu_t_over_mu << ',' << point.total_shear_over_tau_w << ',' << point.pressure
+               << ',' << point.density << ',' << point.temperature << ',' << point.reference_u_plus
+               << ',' << point.reference_k_plus << ',' << point.reference_omega << ','
                << point.reference_mu_t_over_mu << ',' << point.reference_total_shear << '\n';
     }
     std::vector<double> wall_distance;
@@ -397,6 +409,16 @@ double write_profile(const std::string& path, const SSTCoupledSolver::State& sta
         shear.push_back(point.total_shear_over_tau_w);
     }
     return channel::total_shear_max_relative_deviation(wall_distance, shear, height / 2.0);
+}
+
+double write_profile(const std::string& path, const SSTCoupledSolver::State& state,
+                     const std::shared_ptr<DGMesh>& mesh,
+                     const std::shared_ptr<SSTCoupledResidualOperator>& op, double height,
+                     double re_tau, double gamma, double expected_tau_w,
+                     const ReferenceProfile& reference) {
+    std::ofstream output(path);
+    return write_profile_rows(output, true, "", 0, state, mesh, op, height, re_tau, gamma,
+                              expected_tau_w, reference);
 }
 
 struct WallSummary {
@@ -525,6 +547,25 @@ double bulk_velocity(const SSTCoupledSolver::State& state, const std::shared_ptr
     }
     bulk_density = density_integral / volume;
     return momentum_integral / density_integral;
+}
+
+constexpr const char* kPtcHistoryHeader =
+    "step,cfl,step_fraction,rejections,local_limited,jacobian_refreshed,segment_wall_s,"
+    "mass_weighted_scaled_l2,max_relative,r_rho,r_rho_u,r_rho_v,r_rho_E,r_rho_k,"
+    "r_rho_log_omega,tau_w,k_clipped_solver,realizability_clipped_solver,negative_k_points,"
+    "min_k,normalized_max";
+
+void write_ptc_history_row(std::ostream& out, long long global_step, const PseudoTransientStep& row,
+                           double tau_w, long long k_clipped, long long realizability_clipped,
+                           int negative_k_points, double min_k, double normalized_max) {
+    out << global_step << ',' << row.cfl << ',' << row.step_fraction << ',' << row.rejections << ','
+        << row.locally_limited_elements << ',' << (row.jacobian_refreshed ? 1 : 0) << ','
+        << row.wall_seconds << ',' << row.residual.scaled_l2 << ',' << row.residual.max_relative;
+    for (double value : row.residual.per_equation) {
+        out << ',' << value;
+    }
+    out << ',' << tau_w << ',' << k_clipped << ',' << realizability_clipped << ','
+        << negative_k_points << ',' << min_k << ',' << normalized_max << '\n';
 }
 
 }  // namespace
@@ -709,11 +750,40 @@ int main(int argc, char** argv) {
             std::vector<StepExtras> extras;
             const auto& model = op->model();
             SSTModelActivationCounts last = model.activation_counts();
-            problem.on_accepted_step = [&](int step, const SSTCoupledSolver::State& s) {
+            // Live output (flushed after every accepted step and at step 0; appended across
+            // restart segments): live/history.csv and, every live_profile_every steps,
+            // live/profiles.csv.
+            const int live_profile_every = config.get<int>("solver", "live_profile_every", 1);
+            const std::filesystem::path live_dir = std::filesystem::path(output_dir) / "live";
+            std::filesystem::create_directories(live_dir);
+            const bool live_history_new = !std::filesystem::exists(live_dir / "history.csv");
+            const bool live_profiles_new = !std::filesystem::exists(live_dir / "profiles.csv");
+            std::ofstream live_history(live_dir / "history.csv", std::ios::app);
+            std::ofstream live_profiles(live_dir / "profiles.csv", std::ios::app);
+            live_history << std::setprecision(10);
+            if (live_history_new) {
+                live_history << "global_step," << kPtcHistoryHeader << '\n' << std::flush;
+            }
+            bool live_profile_header = live_profiles_new;
+            // A continued segment's step 0 is the previous segment's last row: not repeated.
+            const bool live_skip_history_step0 = !restart_in.empty() && !live_history_new;
+            const bool live_skip_profile_step0 = !restart_in.empty() && !live_profiles_new;
+            problem.on_accepted_record = [&](const PseudoTransientStep& record,
+                                             const SSTCoupledSolver::State& s) {
+                const int step = record.step;
                 const SSTModelActivationCounts now = model.activation_counts();
                 const auto rhs = solver.compute_rhs(s);
                 StepExtras row;
                 row.tau_w = wall_summary(s, mesh, op).tau_w;
+                const long long global = step_offset + step;
+                if (live_profile_every > 0 && (step == 0 || step % live_profile_every == 0) &&
+                    !(step == 0 && live_skip_profile_step0)) {
+                    (void)write_profile_rows(
+                        live_profiles, live_profile_header, "global_step", global, s, mesh, op,
+                        height, static_cast<double>(re_tau), gamma, body_force * delta, reference);
+                    live_profile_header = false;
+                    live_profiles.flush();
+                }
                 const SSTModelActivationCounts after = model.activation_counts();
                 diagnostic.evaluations += after.evaluations - now.evaluations;
                 diagnostic.k_clipped += after.k_clipped - now.k_clipped;
@@ -733,6 +803,13 @@ int main(int argc, char** argv) {
                 }
                 extras.push_back(row);
                 last = after;
+                if (!(step == 0 && live_skip_history_step0)) {
+                    live_history << global << ',';
+                    write_ptc_history_row(live_history, global, record, row.tau_w, row.k_clipped,
+                                          row.realizability_clipped, row.negative_k_points,
+                                          row.min_k, row.metrics.max);
+                    live_history.flush();
+                }
             };
             const PseudoTransientResult r = PseudoTransientNewtonSolver(ptc).solve(problem, state);
             state = r.state;
@@ -753,27 +830,16 @@ int main(int argc, char** argv) {
             std::ofstream history(history_path, append ? std::ios::app : std::ios::trunc);
             history << std::setprecision(10);
             if (!append) {
-                history << "step,cfl,step_fraction,rejections,local_limited,jacobian_refreshed,"
-                           "segment_wall_s,mass_weighted_scaled_l2,max_relative,r_rho,r_rho_u,"
-                           "r_rho_v,r_rho_E,r_rho_k,r_rho_log_omega,tau_w,k_clipped_solver,"
-                           "realizability_clipped_solver,negative_k_points,min_k,"
-                           "normalized_max\n";
+                history << kPtcHistoryHeader << '\n';
             }
             for (const PseudoTransientStep& row : r.history) {
                 if (append && row.step == 0) {
                     continue;
                 }
                 const StepExtras& extra = extras.at(static_cast<std::size_t>(row.step));
-                history << step_offset + row.step << ',' << row.cfl << ',' << row.step_fraction
-                        << ',' << row.rejections << ',' << row.locally_limited_elements << ','
-                        << (row.jacobian_refreshed ? 1 : 0) << ',' << row.wall_seconds << ','
-                        << row.residual.scaled_l2 << ',' << row.residual.max_relative;
-                for (double value : row.residual.per_equation) {
-                    history << ',' << value;
-                }
-                history << ',' << extra.tau_w << ',' << extra.k_clipped << ','
-                        << extra.realizability_clipped << ',' << extra.negative_k_points << ','
-                        << extra.min_k << ',' << extra.metrics.max << '\n';
+                write_ptc_history_row(history, step_offset + row.step, row, extra.tau_w,
+                                      extra.k_clipped, extra.realizability_clipped,
+                                      extra.negative_k_points, extra.min_k, extra.metrics.max);
             }
             const double seconds =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
