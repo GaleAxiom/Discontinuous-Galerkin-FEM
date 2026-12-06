@@ -535,3 +535,32 @@ TEST(NavierStokesSIPGTest, GradedAspectRatio100MeshKeepsTheP1VelocityRate) {
         std::log(coarse.l2_error_velocity / fine.l2_error_velocity) / std::log(6.0 / 4.0);
     EXPECT_GT(rate, 1.75);
 }
+
+// W5b: the same graded aspect-ratio ~100-112 box at p = 2 with the pseudo-transient Newton path
+// (NSManufacturedOptions::pseudo_transient). The legacy ImplicitEulerNewton pseudo-step path
+// failed at p = 2, n = 8 (each pseudo-step demanded a 1e-8 Newton reduction of a residual that
+// was already near the round-off floor of the mass-inverted residual on the thin cells); PTC
+// converges n = 4..12 in 14-41 steps (output/verification/ns_sipg_mms/w5b). Here n = 4 -> 6
+// (observed velocity rate 2.88) to keep the test short.
+TEST(NavierStokesSIPGTest, GradedAspectRatio100MeshPseudoTransientNewtonConvergesAtP2) {
+    NSManufacturedOptions opts;
+    opts.family = NSManufacturedFamily::Box;
+    opts.order = 2;
+    opts.mu = 0.21;
+    opts.y_stretch = 5.0;
+    opts.y_cells_factor = 4;
+    opts.pseudo_transient = true;
+    opts.cells_per_side = 4;
+    const NSManufacturedResult coarse = run_ns_manufactured_solution(opts);
+    opts.cells_per_side = 6;
+    const NSManufacturedResult fine = run_ns_manufactured_solution(opts);
+    ASSERT_TRUE(coarse.converged) << coarse.failure;
+    ASSERT_TRUE(fine.converged) << fine.failure;
+    EXPECT_LT(coarse.pseudo_steps, 30);
+    EXPECT_LT(fine.pseudo_steps, 30);
+    EXPECT_LE(fine.final_residual, 1.0e-6 * fine.initial_residual);
+    EXPECT_GE(fine.max_aspect_ratio, 100.0);
+    const double rate =
+        std::log(coarse.l2_error_velocity / fine.l2_error_velocity) / std::log(6.0 / 4.0);
+    EXPECT_GT(rate, 2.7);
+}

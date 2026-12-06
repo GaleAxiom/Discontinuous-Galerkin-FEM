@@ -89,7 +89,8 @@ private:
  * y_cells_factor = m gives n x (m n) cells (n in x, m n in y). y_stretch = beta > 0 then maps
  * y -> (exp(beta y) - 1) / (exp(beta) - 1), a smooth wall-normal grading toward y = 0 refined
  * consistently with n: the bottom-row aspect ratio dx/dy tends to m (exp(beta) - 1)/beta and the
- * top-row one to m (1 - exp(-beta))/beta (m = 4, beta = 5: 118 and 0.79).
+ * top-row one to m (1 - exp(-beta))/beta (m = 4, beta = 5: limits 118 and 0.79; the measured
+ * max aspect ratio is 100.5 / 106.1 / 109.0 / 111.9 at n = 4 / 6 / 8 / 12, approaching 118).
  */
 [[nodiscard]] std::shared_ptr<DGMesh> make_unit_square_quad_mesh(int n, double distortion = 0.0,
                                                                  double y_stretch = 0.0,
@@ -118,6 +119,16 @@ struct NSManufacturedOptions {
     /// accepted pseudo-steps are replayed and their final state is used.
     double residual_accept_rel = 1.0e-5;
     double target_cfl = 1.0e8;
+    /// W5b: solve with the pseudo-transient continuation Newton path
+    /// (solve_to_steady_state_ptc, pseudo_transient_newton.hpp) instead of the legacy
+    /// ImplicitEulerNewton pseudo-steps at target_cfl. Stop criterion: every equation's
+    /// normalised residual (mass-inverted) below residual_tol_rel times its value at the
+    /// projected exact solution; converged = that criterion (residual_accept_rel unused). A PTC
+    /// stop at the residual floor sets floor_reached and is NOT counted as converged.
+    /// CFL0 = 100 (the start is the projected exact solution).
+    bool pseudo_transient = false;
+    int ptc_max_steps = 100;
+    int ptc_jacobian_max_age = 1;  ///< PseudoTransientConfig::jacobian_max_age
     /// Wall-normal grading beta and y-cell multiplier of make_unit_square_quad_mesh.
     double y_stretch = 0.0;
     int y_cells_factor = 1;
@@ -146,7 +157,16 @@ struct NSManufacturedResult {
     double l2_error_temperature = 0.0;
     bool converged = false;  ///< steady residual below the accept tolerance (see options)
     int pseudo_steps = 0;
-    double initial_residual = 0.0;  ///< residual of the projected exact solution
+    int jacobian_refreshes = 0;  ///< pseudo_transient only
+    /// pseudo_transient only: PTC stop_reason ("converged", "floor", "stagnated", ...,
+    /// "exception"); floor_reached = stagnated at the residual floor (NOT converged).
+    std::string stop_reason;
+    bool floor_reached = false;
+    double final_max_relative = 0.0;     ///< pseudo_transient only: max_v r_v / r_ref_v
+    long long residual_evaluations = 0;  ///< pseudo_transient only
+    /// Residual of the projected exact solution (legacy: ||R||; pseudo_transient: the scaled
+    /// physical-L2 norm of M^-1 R, sqrt(sum_v (||L_v||_{L2} / ||U_v||_{L2})^2)).
+    double initial_residual = 0.0;
     double final_residual = 0.0;
     std::string failure;  ///< non-empty if the Newton path threw (errors are then NaN)
     /// Non-empty if a pseudo-step failed after the accept tolerance was reached and the accepted

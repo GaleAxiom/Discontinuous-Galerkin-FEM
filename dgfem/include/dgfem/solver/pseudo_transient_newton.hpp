@@ -1,0 +1,249 @@
+/**
+ * @file pseudo_transient_newton.hpp
+ * @brief Pseudo-transient continuation (PTC) Newton steady solver, generic in n_vars (W5b).
+ *
+ * Solves L(u) = 0 for a DG right-hand side du/dt = L(u) = M^{-1} R(u) (the solver's rhs_func) by
+ * backward-Euler pseudo-time steps with a LOCAL (per-element) pseudo-time step
+ *
+ *     dt_e = CFL_n * f_e / rate_e(u_n),
+ *
+ * where rate_e is the solver's explicit stability rate (1/rate_e = local stable dt at CFL 1),
+ * CFL_n the global pseudo-CFL and f_e <= 1 a per-element trust factor (below). One Newton
+ * iteration per pseudo-step by default:
+ *
+ *     (diag(1/dt) - J) delta = L(u_n),   J = dL/du (coloured finite differences),
+ *     u_{n+1} = u_n + alpha delta,  alpha = max admissible fraction (1 unless limited).
+ *
+ * CFL law (switched evolution relaxation, SER): after an accepted step
+ *     CFL_{n+1} = CFL_n * (rhat_{n} / rhat_{n+1})^ser_exponent,
+ * with the growth factor clipped to [1/cfl_growth_max, cfl_growth_max], raised to at least
+ * cfl_min_growth (2) after a clean step (alpha = 1, no local limiting, ||L|| not increased: a
+ * slowly decaying residual otherwise freezes the CFL near CFL0 -- seen on the graded NS MMS),
+ * and CFL clipped to
+ * [cfl_min, cfl_max]; rhat is the combined residual norm q = sqrt(sum_v (r_v / s_v)^2) (W5b
+ * round 2): r_v is the per-equation norm of L(u) -- the physical L2 norm ||L_v||_{L2(Omega)}
+ * when the problem supplies element mass matrices (so thin cells of a graded mesh do not
+ * dominate, as they do in the unweighted coefficient norm), else the coefficient L2 norm -- and
+ * s_v the problem's equation_scales (units of U_v, e.g. ||U_v||_{L2}), so q has units 1/time
+ * and equations with different units are not mixed. (Per-equation normalisation by the INITIAL
+ * residual is not used here: it is ~0 for some equations -- e.g. rho v in a start from an exact
+ * velocity profile -- and made the ratio erratic.)
+ * A limited step (alpha < 1) does not grow the CFL: CFL_{n+1} = CFL_n * max(alpha,
+ * 1/cfl_growth_max). The STOP criterion is the normalised per-equation one (config.criterion,
+ * SteadyResidualMonitor, steady_convergence.hpp), on the same r_v.
+ *
+ * Exit status (PseudoTransientResult::status / stop_reason):
+ *  - CONVERGED ("converged"): the criterion was met. The only status with converged = true.
+ *  - FLOOR_REACHED ("floor"): stagnation in the Newton regime below floor_max_relative -- the
+ *    residual stopped decreasing (the best max_relative of the last stagnation_window accepted
+ *    steps is not below stagnation_improvement x the best before them) while every one of those
+ *    steps ran at CFL >= stagnation_cfl_fraction x cfl_max (so the pseudo-time term no longer
+ *    limits the Newton step), and the best max_relative reached is <= floor_max_relative. This
+ *    is the round-off / discrete floor of the residual evaluation: NOT converged to the
+ *    requested tolerance; converged = false, floor_reached = true.
+ *  - STAGNATED ("stagnated"): the same stagnation test with best max_relative >
+ *    floor_max_relative (a genuine stall, not converged).
+ *  - MAX_STEPS, TIME_LIMIT, REJECTIONS ("max_steps", "time_limit", "rejections"): not converged.
+ * Stagnation is only tested in the Newton regime: at a small CFL a plateau is the
+ * pseudo-transient itself and the solve continues.
+ *
+ * Step rejection (non-finite / non-physical trial residual, alpha < min_step_fraction, a failed
+ * linear solve, or a growth of ||L(u)||_2 above max_residual_growth) cuts the CFL by
+ * cfl_cut_on_reject and retries from the same state; a stale Jacobian is refreshed first.
+ *
+ * Local trust region: when the problem supplies element_max_step (per-element admissible
+ * fraction of the update, e.g. the SST |delta log omega| <= ln 10 trust region), elements whose
+ * fraction is < 1 get f_e *= 0.5 * alpha_e and the (cheap: numeric factorisation + solve only)
+ * linear solve is repeated up to local_trust_attempts times, so one stiff near-wall point cuts
+ * only its own pseudo-time step instead of scaling the whole update. f_e recovers by x2 per
+ * accepted step. The global max_step bound is still applied afterwards as the final safeguard.
+ *
+ * Jacobian reuse: J = dL/du does not depend on dt, so a CFL change needs only a new numeric
+ * factorisation of diag(1/dt) - J. J itself (sum over colours of one residual evaluation per
+ * (basis function, variable)) is refreshed every jacobian_max_age accepted steps, after a
+ * rejection with a stale J, or when an accepted step with a stale J reduced rhat by less than
+ * jacobian_refresh_ratio. The CRS matrix (ElementBlockJacobian::make_crs_pattern /
+ * fill_shifted_negative) is built once, and the KLU2 symbolic factorisation (or the Ifpack2
+ * ILU(k) symbolic phase on the GMRES path) is computed once and reused for every refresh.
+ */
+
+#pragma once
+
+#include "dgfem/kokkos_math.hpp"
+#include "dgfem/solver/steady_convergence.hpp"
+
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace dgfem {
+
+enum class PTCLinearSolver {
+    KLU2,       ///< Amesos2 KLU2 direct solve (required path)
+    GMRES_ILU,  ///< Belos GMRES, right-preconditioned by Ifpack2 RILUK (ILU(k))
+};
+
+struct PseudoTransientConfig {
+    int max_steps = 200;
+    double cfl_initial = 1.0;
+    double cfl_min = 1.0e-3;
+    double cfl_max = 1.0e8;
+    double ser_exponent = 1.0;
+    double cfl_growth_max = 10.0;
+    /// Minimum growth after a clean step (alpha = 1, no local limiting, ||L|| not increased).
+    double cfl_min_growth = 2.0;
+    double cfl_cut_on_reject = 0.1;
+    /// Stagnation / floor detection (see the file comment). stagnation_window accepted steps
+    /// (>= 2) at CFL >= stagnation_cfl_fraction * cfl_max ([0, 1]) without the best
+    /// max_relative improving below stagnation_improvement ((0, 1)) x the previous best stop the
+    /// solve as "floor" (best <= floor_max_relative, > 0) or "stagnated". window 0 disables.
+    int stagnation_window = 8;
+    double stagnation_improvement = 0.5;
+    double stagnation_cfl_fraction = 0.1;
+    double floor_max_relative = 1.0e-6;
+    /// Newton (chord) iterations per pseudo-step; 1 = classic PTC.
+    int newton_iters_per_step = 1;
+    /// Inner stop for newton_iters_per_step > 1: ||G_k|| <= inner_newton_tol_rel ||G_0||.
+    double inner_newton_tol_rel = 1.0e-2;
+    /// Refresh J every this many accepted steps (1 = every step). Default 1 (W5b round 2 study,
+    /// output/verification/sst_implicit/r2/channel_re100_jac*, ns_sipg_mms/w5b_r2/*_jac*):
+    /// SST channel (24 el, p = 2) age 1/2/3/5 -> 23 steps 8.7 s / STAGNATED at 1.9e-4 (flat stall
+    /// at CFL 1e8; fresh-J steps also make no progress; cause unconfirmed, possibly the D7 kink) /
+    /// 28 steps 4.2 s / 28 steps 3.9 s; graded NS MMS p = 2 n = 8 -> 16.7 / 11.4 / 10.3 / 9.3 s, 15
+    /// steps each. Reuse is up to ~2x faster, but age 2 failed on the channel, so it stays opt-in;
+    /// the CRS pattern and the symbolic factorisation are reused always.
+    int jacobian_max_age = 1;
+    /// Also refresh after an accepted stale-J step with rhat_{n+1}/rhat_n above this.
+    double jacobian_refresh_ratio = 0.5;
+    /// Reject a trial step whose combined residual q (file comment) exceeds this factor times
+    /// the current one (>= 1). 100 is deliberately loose: PTC transients legitimately raise q
+    /// (SST channel, 24 el p = 2: accepted growth x29 at step 11, then 10 orders in 23 steps);
+    /// tighter values throttle the CFL ramp -- 10: 114 steps (6 rejections, 37 s), 3: not
+    /// converged in 200 steps (0.56 orders) (output/verification/sst_implicit/r2/
+    /// channel_re100_growth*). A genuinely bad step is caught by the CFL cut on the next steps.
+    double max_residual_growth = 100.0;
+    double min_step_fraction = 1.0e-3;
+    int max_rejections_per_step = 12;
+    int local_trust_attempts = 3;  ///< >= 0
+    double fd_eps_rel = 1.0e-8;
+    PTCLinearSolver linear_solver = PTCLinearSolver::KLU2;
+    int iluk_level = 1;
+    double gmres_tol = 1.0e-10;
+    int gmres_max_iters = 400;
+    int gmres_restart = 100;
+    /// Default: every equation's normalised residual 10 orders below its initial value.
+    SteadyConvergenceCriterion criterion = [] {
+        SteadyConvergenceCriterion c;
+        c.relative_tol = 1.0e-10;
+        return c;
+    }();
+    /// Optional wall-clock budget (seconds, <= 0: none); the solve stops with "time_limit".
+    double time_limit_seconds = 0.0;
+    bool verbose = false;
+};
+
+struct PseudoTransientProblem {
+    using State = std::vector<DView2>;
+    /// du/dt = L(u) (mass-inverted, complete right-hand side).
+    std::function<State(const State&)> rhs;
+    /// Per-element explicit stability rate (1/time); the local stable dt at CFL 1 is 1/rate.
+    std::function<std::vector<double>(const State&)> stability_rates;
+    /// Optional: largest alpha in [0, 1] with u + alpha delta admissible (global).
+    std::function<double(const State&, const State&)> max_step;
+    /// Optional: the same per element (local trust region, see the file comment).
+    std::function<std::vector<double>(const State&, const State&)> element_max_step;
+    /// Optional feasibility predicate for the finite-difference probes (default: max_step).
+    std::function<double(const State&, const State&)> fd_feasibility;
+    /// Face adjacency (build_face_adjacency); required for the coloured Jacobian.
+    std::vector<std::vector<int>> adjacency;
+    /// Optional element mass matrices (n_basis x n_basis, one per element): residual norms are
+    /// then physical L2 norms (SteadyResidualMonitor::per_equation_mass_l2).
+    std::vector<DView2> mass_matrices;
+    /// Optional per-equation magnitude scales of the initial state (units of U_v, positive),
+    /// used when config.criterion.equation_scales is empty. Neither given: s_v = 1.
+    std::function<std::vector<double>(const State&)> equation_scales;
+    /// Optional observer, called with the initial state (step 0) and after every accepted
+    /// pseudo-step with the new state (diagnostics only; e.g. per-step closure statistics).
+    std::function<void(int step, const State& state)> on_accepted_step;
+};
+
+struct PseudoTransientStep {
+    int step = 0;      ///< 0 = initial state
+    double cfl = 0.0;  ///< CFL used to take this step (initial CFL on row 0)
+    double min_dt = 0.0;
+    double max_dt = 0.0;
+    double step_fraction = 1.0;
+    int rejections = 0;
+    int locally_limited_elements = 0;
+    bool jacobian_refreshed = false;
+    int linear_iterations = 0;
+    long long residual_evaluations = 0;  ///< cumulative
+    int jacobian_refreshes = 0;          ///< cumulative
+    double wall_seconds = 0.0;           ///< cumulative
+    SteadyResidualRecord residual;
+};
+
+enum class PTCStatus { CONVERGED, FLOOR_REACHED, STAGNATED, MAX_STEPS, TIME_LIMIT, REJECTIONS };
+
+struct PseudoTransientResult {
+    std::vector<DView2> state;
+    /// True only for status CONVERGED (the requested criterion met).
+    bool converged = false;
+    /// True for status FLOOR_REACHED (stagnated at the residual floor; NOT converged).
+    bool floor_reached = false;
+    PTCStatus status = PTCStatus::MAX_STEPS;
+    /// "converged", "floor", "stagnated", "max_steps", "time_limit" or "rejections".
+    std::string stop_reason;
+    /// Equation scales s_v actually used (empty: s_v = 1).
+    std::vector<double> equation_scales;
+    int steps = 0;
+    int rejected_steps = 0;
+    int jacobian_refreshes = 0;
+    long long residual_evaluations = 0;
+    int numeric_factorizations = 0;
+    int symbolic_factorizations = 0;
+    long long linear_iterations = 0;
+    double wall_seconds = 0.0;
+    double orders_dropped = 0.0;
+    std::vector<PseudoTransientStep> history;
+
+    /**
+     * CSV: step,cfl,min_dt,max_dt,step_fraction,rejections,local_limited,jacobian_refreshed,
+     * linear_iters,residual_evals,jacobian_refreshes,wall_s,total_l2,scaled_l2,max_relative,
+     * normalized_rms,r_0..r_{n-1},rhat_0..rhat_{n-1}.
+     */
+    void write_csv(const std::string& path) const;
+};
+
+class PseudoTransientNewtonSolver {
+public:
+    using State = std::vector<DView2>;
+    explicit PseudoTransientNewtonSolver(PseudoTransientConfig config = {});
+
+    [[nodiscard]] PseudoTransientResult solve(const PseudoTransientProblem& problem,
+                                              const State& initial) const;
+
+    [[nodiscard]] const PseudoTransientConfig& config() const noexcept { return config_; }
+
+private:
+    PseudoTransientConfig config_;
+    bool log_ = false;  ///< config.verbose, or the DGFEM_PTC_VERBOSE env switch (logging only)
+};
+
+/** Element mass matrices (n_basis x n_basis) from the inverse blocks a solver already holds. */
+[[nodiscard]] std::vector<DView2> mass_matrices_from_inverse(const std::vector<DView2>& inverse);
+
+/**
+ * Default conserved-variable scales for PseudoTransientProblem::equation_scales: s_v =
+ * ||U_v||_{L2(Omega)} (mass-weighted), except that the momentum components listed in
+ * momentum_components share s = ||rho |u| ||_{L2} (so rho v ~ 0 in a shear flow is judged on
+ * the momentum magnitude), and variables listed in density_scaled use ||rho||_{L2} (a variable
+ * rho phi whose phi is dimensionless and may be ~0, e.g. rho ln(omega/omega_ref)). Any scale
+ * still 0 is replaced by ||rho||_{L2} (variable 0) -- the problem is then documented as such.
+ */
+[[nodiscard]] std::vector<double>
+conserved_equation_scales(const std::vector<DView2>& state, const std::vector<DView2>& mass,
+                          const std::vector<int>& momentum_components,
+                          const std::vector<int>& density_scaled = {});
+
+}  // namespace dgfem

@@ -14,6 +14,7 @@
 #include <dgfem/turbulence/sst_frozen_mean_model.hpp>
 
 #include <algorithm>
+#include <stdexcept>
 #include <vector>
 
 #include <gmsh.h>
@@ -163,4 +164,76 @@ TEST(SSTDecayingTurbulenceTest, LogOmegaOuterBlendingMatchesAnalyticDecay) {
 
 TEST(SSTDecayingTurbulenceTest, LogOmegaSSPRK3IsThirdOrderInTime) {
     expect_third_order(SSTOmegaVariable::RHO_LOG_OMEGA);
+}
+
+// W5b item 5: the solver's stable-step estimate (SSTCoupledSolver::max_stable_dt, cfl = 0.8)
+// never exceeds the measured explicit SSPRK3 limit, i.e. measured dt_crit / estimate >= 1
+// (sst_stability_study, output/verification/sst_stability/after_w5b: min ratio over the 20
+// (dx, p, k0) cases). Here: run 200 SSPRK3 steps AT the estimate from a 1e-10 relative
+// perturbation of the uniform state (the study's stability test) and require that the
+// perturbation neither grows past 100x nor is still growing at the end (dev(200) <= 2 dev(100)).
+TEST(SSTDecayingTurbulenceTest, SolverStableStepEstimateIsStable) {
+    reset_gmsh();
+    struct Case {
+        int order;
+        double k0;
+        double dx = 0.25;
+    };
+    // Returns true when the perturbation stays bounded over 200 steps at dt_factor * estimate.
+    auto stable_at = [](const SSTDecayingTurbulenceCase& decay, double dt_factor) {
+        const auto& prm = decay.parameters();
+        SSTCoupledSolver::State state = decay.initial_state();
+        const double speed = std::hypot(prm.velocity_x, prm.velocity_y);
+        const std::vector<double> scales{prm.density,          prm.density * 0.3,
+                                         prm.density * 0.1,    prm.pressure / (prm.gamma - 1.0),
+                                         prm.density * prm.k0, prm.density};
+        for (int e = 0; e < static_cast<int>(state.size()); ++e) {
+            for (int i = 0; i < static_cast<int>(state[e].extent(0)); ++i) {
+                for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+                    state[e](i, v) +=
+                        1.0e-10 * scales[v] * std::sin(12.9898 * e + 78.233 * i + 37.719 * v + 0.5);
+                }
+            }
+        }
+        auto deviation = [&](const SSTDecaySample& s) {
+            return std::max({s.rho_max_deviation / prm.density, s.u_max_deviation / speed,
+                             s.v_max_deviation / speed, s.p_max_deviation / prm.pressure,
+                             s.k_max_deviation / s.k_mean, s.omega_max_deviation / s.omega_mean});
+        };
+        const double dt = dt_factor * decay.solver().max_stable_dt(decay.initial_state());
+        const std::vector<double> dts(state.size(), dt);
+        const double dev0 = deviation(decay.sample(state, 0.0));
+        double dev_half = dev0;
+        double dev = dev0;
+        try {
+            for (int step = 1; step <= 200; ++step) {
+                state = decay.solver().advance(state, dts);
+                dev = deviation(decay.sample(state, step * dt));
+                if (!std::isfinite(dev) || dev > 100.0 * dev0) {
+                    return false;
+                }
+                if (step == 100) {
+                    dev_half = dev;
+                }
+            }
+        } catch (const std::exception&) {
+            return false;
+        }
+        return dev <= 2.0 * dev_half;
+    };
+    // The last case is the study's tightest one (dx = 0.125, p = 2, k0 = 1e-8: measured
+    // dt_crit / estimate = 1.066).
+    for (const Case c : {Case{1, 1.0e-8}, Case{1, 0.1}, Case{1, 1.0}, Case{1, 10.0}, Case{2, 0.1},
+                         Case{2, 1.0}, Case{2, 1.0e-8, 0.125}}) {
+        SSTDecayingTurbulenceParameters prm;
+        prm.omega_variable = SSTOmegaVariable::RHO_LOG_OMEGA;
+        prm.dx = c.dx;
+        prm.order = c.order;
+        prm.k0 = c.k0;
+        const SSTDecayingTurbulenceCase decay(prm);
+        EXPECT_TRUE(stable_at(decay, 1.0)) << "p=" << c.order << " k0=" << c.k0 << " dx=" << c.dx;
+        // Control: the harness detects instability 1.6x above the estimate (measured
+        // dt_crit / estimate is 1.07-1.44 over the study).
+        EXPECT_FALSE(stable_at(decay, 1.6)) << "p=" << c.order << " k0=" << c.k0 << " dx=" << c.dx;
+    }
 }

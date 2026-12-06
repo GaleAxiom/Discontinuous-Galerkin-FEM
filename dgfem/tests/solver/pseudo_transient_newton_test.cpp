@@ -1,0 +1,513 @@
+/**
+ * @file pseudo_transient_newton_test.cpp
+ * @brief W5b pseudo-transient continuation (PTC) Newton solver on synthetic element systems with
+ * known Newton behaviour: the SER CFL law, the local (per-element) trust region, symbolic
+ * factorisation reuse, KLU2 vs ILU(k)-GMRES, and step rejection.
+ */
+
+#include <cmath>
+#include <dgfem/solver/pseudo_transient_newton.hpp>
+
+#include <algorithm>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+using namespace dgfem;
+
+namespace {
+
+using State = std::vector<DView2>;
+
+/** n_elem elements, one basis function, n_vars variables, periodic chain adjacency. */
+std::vector<std::vector<int>> chain(int n_elem) {
+    std::vector<std::vector<int>> adjacency(n_elem);
+    for (int e = 0; e < n_elem; ++e) {
+        adjacency[e] = {(e + n_elem - 1) % n_elem, (e + 1) % n_elem};
+    }
+    return adjacency;
+}
+
+State make_state(int n_elem, int n_vars, const std::function<double(int, int)>& value) {
+    State state(n_elem);
+    for (int e = 0; e < n_elem; ++e) {
+        state[e] = DView2("ptc_state", 1, n_vars);
+        for (int v = 0; v < n_vars; ++v) {
+            state[e](0, v) = value(e, v);
+        }
+    }
+    return state;
+}
+
+/** L(u) = -a (u - 1) + c (u_{e-1} + u_{e+1} - 2 u_e): linear, steady state u = 1. */
+PseudoTransientProblem linear_problem(int n_elem, double a, double c) {
+    PseudoTransientProblem problem;
+    problem.rhs = [n_elem, a, c](const State& u) {
+        State out =
+            make_state(n_elem, static_cast<int>(u[0].extent(1)), [](int, int) { return 0.0; });
+        for (int e = 0; e < n_elem; ++e) {
+            const int l = (e + n_elem - 1) % n_elem;
+            const int r = (e + 1) % n_elem;
+            for (int v = 0; v < static_cast<int>(u[e].extent(1)); ++v) {
+                out[e](0, v) =
+                    -a * (u[e](0, v) - 1.0) + c * (u[l](0, v) + u[r](0, v) - 2.0 * u[e](0, v));
+            }
+        }
+        return out;
+    };
+    problem.stability_rates = [n_elem](const State&) { return std::vector<double>(n_elem, 1.0); };
+    problem.adjacency = chain(n_elem);
+    return problem;
+}
+
+}  // namespace
+
+TEST(PseudoTransientNewtonTest, CflFollowsTheSwitchedEvolutionRelaxationLaw) {
+    // Uncoupled linear L = -(u - 1) with rate 1: one Newton step at dt = CFL reduces every
+    // residual by exactly 1/(1 + CFL), so SER gives CFL_{n+1} = CFL_n (1 + CFL_n), capped x10.
+    const int n_elem = 6;
+    const auto problem = linear_problem(n_elem, 1.0, 0.0);
+    const State u0 = make_state(n_elem, 2, [](int e, int v) { return 2.0 + 0.1 * e + v; });
+    PseudoTransientConfig config;
+    config.cfl_initial = 1.0;
+    config.cfl_growth_max = 10.0;
+    config.criterion.relative_tol = 1.0e-12;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(r.converged) << r.stop_reason;
+    const std::vector<double> expected{1.0, 2.0, 6.0, 42.0, 420.0};
+    ASSERT_GE(r.history.size(), expected.size() + 1);
+    for (size_t n = 0; n < expected.size(); ++n) {
+        EXPECT_NEAR(r.history[n + 1].cfl, expected[n], 1.0e-5 * expected[n]) << "step " << n + 1;
+        const double ratio =
+            r.history[n + 1].residual.normalized_rms / r.history[n].residual.normalized_rms;
+        EXPECT_NEAR(ratio, 1.0 / (1.0 + expected[n]), 1.0e-6) << "step " << n + 1;
+    }
+    EXPECT_EQ(r.rejected_steps, 0);
+    for (int e = 0; e < n_elem; ++e) {
+        for (int v = 0; v < 2; ++v) {
+            EXPECT_NEAR(r.state[e](0, v), 1.0, 1.0e-10);
+        }
+    }
+}
+
+TEST(PseudoTransientNewtonTest, ReusesTheSymbolicFactorizationAcrossJacobianRefreshes) {
+    const int n_elem = 8;
+    const auto problem = linear_problem(n_elem, 1.0, 0.5);
+    const State u0 = make_state(n_elem, 3, [](int e, int v) { return std::sin(e + 2.0 * v); });
+    for (PTCLinearSolver method : {PTCLinearSolver::KLU2, PTCLinearSolver::GMRES_ILU}) {
+        PseudoTransientConfig config;
+        config.linear_solver = method;
+        config.jacobian_max_age = 2;
+        config.criterion.relative_tol = 1.0e-11;
+        const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+        ASSERT_TRUE(r.converged) << r.stop_reason;
+        EXPECT_GT(r.jacobian_refreshes, 1);
+        EXPECT_EQ(r.symbolic_factorizations, 1);
+        EXPECT_GE(r.numeric_factorizations, r.steps);
+        EXPECT_GE(r.orders_dropped, 11.0);
+        // Jacobian age 2: refreshes on steps 1, 3, 5, ... (the problem is linear, so a stale J
+        // is exact and never triggers the ratio-based refresh).
+        EXPECT_EQ(r.jacobian_refreshes, (r.steps + 1) / 2);
+        if (method == PTCLinearSolver::GMRES_ILU) {
+            EXPECT_GT(r.linear_iterations, 0);
+        }
+        for (int e = 0; e < n_elem; ++e) {
+            for (int v = 0; v < 3; ++v) {
+                EXPECT_NEAR(r.state[e](0, v), 1.0, 1.0e-9);
+            }
+        }
+    }
+}
+
+TEST(PseudoTransientNewtonTest, LocalTrustRegionCutsOnlyTheOffendingElement) {
+    // Element 0 starts 50 away from the steady state, the others 1e-2 away. The admissible
+    // update is |alpha delta| <= 1 per element. With only the global bound every update is
+    // scaled by the worst element (alpha ~ 1/50), so the easy elements crawl; the local trust
+    // region cuts element 0's pseudo-time step only and the others take full Newton steps.
+    // Element 0 itself needs ~50 unit moves either way.
+    const int n_elem = 9;
+    auto problem = linear_problem(n_elem, 1.0, 0.0);
+    const State u0 =
+        make_state(n_elem, 1, [](int e, int) { return e == 0 ? 51.0 : 1.0 + 1.0e-2 * e; });
+    auto element_fraction = [n_elem](const State&, const State& delta) {
+        std::vector<double> alpha(n_elem, 1.0);
+        for (int e = 0; e < n_elem; ++e) {
+            const double size = std::abs(delta[e](0, 0));
+            alpha[e] = size > 1.0 ? 1.0 / size : 1.0;
+        }
+        return alpha;
+    };
+    problem.max_step = [element_fraction](const State& u, const State& delta) {
+        const auto alpha = element_fraction(u, delta);
+        return *std::min_element(alpha.begin(), alpha.end());
+    };
+    PseudoTransientConfig config;
+    config.cfl_initial = 10.0;
+    config.criterion.relative_tol = 1.0e-10;
+    config.max_steps = 5;
+
+    const PseudoTransientResult global = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    problem.element_max_step = element_fraction;
+    const PseudoTransientResult local = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_EQ(global.steps, 5);
+    ASSERT_EQ(local.steps, 5);
+    int limited = 0;
+    for (const auto& row : local.history) {
+        limited += row.locally_limited_elements;
+        EXPECT_DOUBLE_EQ(row.step_fraction, 1.0);  // the global safeguard never had to act
+    }
+    EXPECT_GT(limited, 0);
+    double easy_global = 0.0;
+    double easy_local = 0.0;
+    for (int e = 1; e < n_elem; ++e) {
+        easy_global = std::max(easy_global, std::abs(global.state[e](0, 0) - 1.0));
+        easy_local = std::max(easy_local, std::abs(local.state[e](0, 0) - 1.0));
+    }
+    EXPECT_GT(easy_global, 1.0e-2);  // still ~90% of the initial 0.08 after 5 scaled steps
+    EXPECT_LT(easy_local, 1.0e-6);
+    // Both keep element 0 inside the trust region (<= 1 per step).
+    EXPECT_GE(local.state[0](0, 0), 51.0 - 5.0 - 1e-12);
+    EXPECT_GE(global.state[0](0, 0), 51.0 - 5.0 - 1e-12);
+
+    // Run to convergence with the local region.
+    config.max_steps = 400;
+    const PseudoTransientResult full = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(full.converged) << full.stop_reason;
+    EXPECT_NEAR(full.state[0](0, 0), 1.0, 1.0e-9);
+}
+
+TEST(PseudoTransientNewtonTest, RejectsAnOvershootingStepAndCutsTheCfl) {
+    // L = -(exp(u) - e): a pure Newton step from u = -5 overshoots to u ~ 400.
+    const int n_elem = 4;
+    PseudoTransientProblem problem;
+    problem.rhs = [n_elem](const State& u) {
+        State out = make_state(n_elem, 1, [](int, int) { return 0.0; });
+        for (int e = 0; e < n_elem; ++e) {
+            if (u[e](0, 0) > 50.0) {
+                throw std::runtime_error("non-physical state");
+            }
+            out[e](0, 0) = -(std::exp(u[e](0, 0)) - std::exp(1.0));
+        }
+        return out;
+    };
+    problem.stability_rates = [n_elem](const State&) { return std::vector<double>(n_elem, 1.0); };
+    problem.adjacency = chain(n_elem);
+    const State u0 = make_state(n_elem, 1, [](int, int) { return -5.0; });
+    PseudoTransientConfig config;
+    config.cfl_initial = 1.0e6;
+    config.criterion.relative_tol = 1.0e-10;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(r.converged) << r.stop_reason;
+    EXPECT_GT(r.rejected_steps, 0);
+    EXPECT_LT(r.history[1].cfl, config.cfl_initial);
+    for (int e = 0; e < n_elem; ++e) {
+        EXPECT_NEAR(r.state[e](0, 0), 1.0, 1.0e-9);
+    }
+}
+
+TEST(PseudoTransientNewtonTest, SlowlyDecayingResidualStillRampsTheCfl) {
+    // Stiffness far below the stability rate (a = 1e-2, rate 1): one step at CFL c reduces the
+    // residual by 1/(1 + 0.01 c) only, so pure SER grows the CFL by ~1% per step and needs
+    // hundreds of steps (the graded NS MMS stalled like this at CFL0 = 1: 100 steps, rel 0.7).
+    // After a clean step the CFL grows at least x cfl_min_growth = 2.
+    const int n_elem = 5;
+    const auto problem = linear_problem(n_elem, 1.0e-2, 0.0);
+    const State u0 = make_state(n_elem, 1, [](int e, int) { return 2.0 + e; });
+    PseudoTransientConfig config;
+    config.criterion.relative_tol = 1.0e-10;
+    config.max_steps = 60;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(r.converged) << r.stop_reason;
+    EXPECT_LT(r.steps, 30);
+    EXPECT_NEAR(r.history[2].cfl, 2.0, 1e-12);
+    EXPECT_NEAR(r.history[3].cfl, 4.0, 1e-12);
+
+    config.cfl_min_growth = 1.0;  // pure SER (the pre-fix behaviour)
+    const PseudoTransientResult ser = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    EXPECT_FALSE(ser.converged);
+}
+
+TEST(PseudoTransientNewtonTest, ObserverSeesTheInitialAndEveryAcceptedState) {
+    const int n_elem = 4;
+    auto problem = linear_problem(n_elem, 1.0, 0.0);
+    std::vector<int> steps;
+    std::vector<double> first_values;
+    problem.on_accepted_step = [&](int step, const State& state) {
+        steps.push_back(step);
+        first_values.push_back(state[0](0, 0));
+    };
+    const State u0 = make_state(n_elem, 1, [](int, int) { return 3.0; });
+    PseudoTransientConfig config;
+    config.criterion.relative_tol = 1.0e-10;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(r.converged);
+    ASSERT_EQ(static_cast<int>(steps.size()), r.steps + 1);
+    for (int n = 0; n <= r.steps; ++n) {
+        EXPECT_EQ(steps[n], n);
+    }
+    EXPECT_DOUBLE_EQ(first_values.front(), 3.0);
+    EXPECT_DOUBLE_EQ(first_values.back(), r.state[0](0, 0));
+}
+
+namespace {
+
+/** L = -(u - 1) + noise: the noise changes on every evaluation (a residual floor of size q). */
+PseudoTransientProblem noisy_problem(int n_elem, double q) {
+    PseudoTransientProblem problem = linear_problem(n_elem, 1.0, 0.0);
+    auto base = problem.rhs;
+    auto calls = std::make_shared<long long>(0);
+    problem.rhs = [base, calls, q](const State& u) {
+        State out = base(u);
+        ++*calls;
+        for (size_t e = 0; e < out.size(); ++e) {
+            out[e](0, 0) += q * std::sin(1.0e3 * static_cast<double>(*calls) + 7.0 * e);
+        }
+        return out;
+    };
+    return problem;
+}
+
+PseudoTransientConfig fixed_cfl_config(double cfl) {
+    PseudoTransientConfig config;
+    config.cfl_initial = cfl;
+    config.cfl_max = cfl;
+    config.cfl_min = std::min(cfl, 1.0e-3);
+    config.cfl_growth_max = 1.0;
+    config.cfl_min_growth = 1.0;
+    config.criterion.relative_tol = 1.0e-14;
+    config.max_steps = 80;
+    return config;
+}
+
+}  // namespace
+
+TEST(PseudoTransientNewtonTest, ExitStatusConvergedIsTheOnlyConvergedStatus) {
+    const auto problem = linear_problem(4, 1.0, 0.0);
+    const State u0 = make_state(4, 1, [](int e, int) { return 2.0 + e; });
+    PseudoTransientConfig config;
+    config.criterion.relative_tol = 1.0e-10;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    EXPECT_EQ(r.status, PTCStatus::CONVERGED);
+    EXPECT_EQ(r.stop_reason, "converged");
+    EXPECT_TRUE(r.converged);
+    EXPECT_FALSE(r.floor_reached);
+}
+
+TEST(PseudoTransientNewtonTest, ExitStatusFloorReachedAtARoundOffFloor) {
+    // Floor 1e-12 on an O(1) initial residual; tolerance 1e-14 is unreachable. Newton-regime
+    // CFL (cfl = cfl_max): stops after the stagnation window as "floor", NOT converged.
+    const PseudoTransientConfig config = fixed_cfl_config(1.0);
+    const State u0 = make_state(4, 1, [](int e, int) { return 2.0 + e; });
+    const PseudoTransientResult r =
+        PseudoTransientNewtonSolver(config).solve(noisy_problem(4, 1.0e-12), u0);
+    EXPECT_EQ(r.status, PTCStatus::FLOOR_REACHED);
+    EXPECT_EQ(r.stop_reason, "floor");
+    EXPECT_FALSE(r.converged);
+    EXPECT_TRUE(r.floor_reached);
+    EXPECT_LT(r.steps, 70);
+    EXPECT_LT(r.history.back().residual.max_relative, 1.0e-10);
+}
+
+TEST(PseudoTransientNewtonTest, ExitStatusStagnatedAboveTheFloorThreshold) {
+    const PseudoTransientConfig config = fixed_cfl_config(1.0);
+    const State u0 = make_state(4, 1, [](int e, int) { return 2.0 + e; });
+    const PseudoTransientResult r =
+        PseudoTransientNewtonSolver(config).solve(noisy_problem(4, 1.0e-3), u0);
+    EXPECT_EQ(r.status, PTCStatus::STAGNATED);
+    EXPECT_EQ(r.stop_reason, "stagnated");
+    EXPECT_FALSE(r.converged);
+    EXPECT_FALSE(r.floor_reached);
+}
+
+TEST(PseudoTransientNewtonTest, NoStagnationStopOutsideTheNewtonRegimeGivesMaxSteps) {
+    // Same plateau, but the CFL (1) stays below stagnation_cfl_fraction x cfl_max (0.1 x 1e8):
+    // a plateau there is the pseudo-transient itself, so the solve runs to max_steps.
+    PseudoTransientConfig config = fixed_cfl_config(1.0);
+    config.cfl_max = 1.0e8;
+    config.max_steps = 40;
+    const State u0 = make_state(4, 1, [](int e, int) { return 2.0 + e; });
+    const PseudoTransientResult r =
+        PseudoTransientNewtonSolver(config).solve(noisy_problem(4, 1.0e-3), u0);
+    EXPECT_EQ(r.status, PTCStatus::MAX_STEPS);
+    EXPECT_EQ(r.stop_reason, "max_steps");
+    EXPECT_EQ(r.steps, 40);
+    EXPECT_FALSE(r.converged);
+}
+
+TEST(PseudoTransientNewtonTest, ExitStatusTimeLimit) {
+    const auto problem = linear_problem(4, 1.0e-2, 0.0);
+    const State u0 = make_state(4, 1, [](int e, int) { return 2.0 + e; });
+    PseudoTransientConfig config;
+    config.time_limit_seconds = 1.0e-12;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    EXPECT_EQ(r.status, PTCStatus::TIME_LIMIT);
+    EXPECT_FALSE(r.converged);
+}
+
+TEST(PseudoTransientNewtonTest, MinStepFractionRejectsAndExhaustsIntoRejectionsStatus) {
+    // Every update is admissible only to 1e-4 < min_step_fraction (1e-3): each attempt is
+    // rejected, the CFL is cut, and after max_rejections_per_step the solve stops.
+    auto problem = linear_problem(4, 1.0, 0.0);
+    problem.max_step = [](const State&, const State&) { return 1.0e-4; };
+    const State u0 = make_state(4, 1, [](int e, int) { return 2.0 + e; });
+    PseudoTransientConfig config;
+    config.max_rejections_per_step = 3;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    EXPECT_EQ(r.status, PTCStatus::REJECTIONS);
+    EXPECT_EQ(r.stop_reason, "rejections");
+    EXPECT_EQ(r.rejected_steps, 4);
+    EXPECT_EQ(r.steps, 0);
+    EXPECT_FALSE(r.converged);
+}
+
+TEST(PseudoTransientNewtonTest, MinStepFractionRejectionRecoversAtASmallerCfl) {
+    // Updates larger than 10 are admissible only to 1e-4 (rejected); smaller ones fully.
+    auto problem = linear_problem(4, 1.0, 0.0);
+    problem.max_step = [](const State&, const State& delta) {
+        for (const auto& d : delta) {
+            if (std::abs(d(0, 0)) > 10.0) {
+                return 1.0e-4;
+            }
+        }
+        return 1.0;
+    };
+    const State u0 = make_state(4, 1, [](int e, int) { return 101.0 + e; });
+    PseudoTransientConfig config;
+    config.cfl_initial = 1.0e6;
+    config.criterion.relative_tol = 1.0e-10;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(r.converged) << r.stop_reason;
+    EXPECT_GT(r.history[1].rejections, 0);
+    EXPECT_LT(r.history[1].cfl, config.cfl_initial);
+}
+
+TEST(PseudoTransientNewtonTest, ResidualGrowthRejectsAFiniteOvershoot) {
+    // L = -(exp(u) - e): Newton from u = -5 at CFL 1e6 overshoots to u ~ 397, where the residual
+    // is finite (~1e172) but grew by >> max_residual_growth: rejected, CFL cut, then converges.
+    const int n_elem = 4;
+    PseudoTransientProblem problem;
+    problem.rhs = [n_elem](const State& u) {
+        State out = make_state(n_elem, 1, [](int, int) { return 0.0; });
+        for (int e = 0; e < n_elem; ++e) {
+            out[e](0, 0) = -(std::exp(u[e](0, 0)) - std::exp(1.0));
+        }
+        return out;
+    };
+    problem.stability_rates = [n_elem](const State&) { return std::vector<double>(n_elem, 1.0); };
+    problem.adjacency = chain(n_elem);
+    const State u0 = make_state(n_elem, 1, [](int, int) { return -5.0; });
+    PseudoTransientConfig config;
+    config.cfl_initial = 1.0e6;
+    config.criterion.relative_tol = 1.0e-10;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(r.converged) << r.stop_reason;
+    EXPECT_GT(r.history[1].rejections, 0);
+    EXPECT_LT(r.history[1].cfl, config.cfl_initial);
+    for (const auto& row : r.history) {
+        EXPECT_LT(row.residual.total_l2, 1.0e3);  // no accepted step carries the overshoot
+    }
+}
+
+TEST(PseudoTransientNewtonTest, SlowStaleJacobianStepTriggersARefresh) {
+    // L = -(exp(u) - e) from u = 0.5 with a Jacobian that never ages out (max_age 100): the
+    // chord iteration with J(0.5) contracts by |1 - e/e^0.5| ~ 0.65 > jacobian_refresh_ratio
+    // (0.5) per step, so a stale step refreshes J. With the ratio rule disabled J is never
+    // refreshed after the first assembly.
+    const int n_elem = 3;
+    PseudoTransientProblem problem;
+    problem.rhs = [n_elem](const State& u) {
+        State out = make_state(n_elem, 1, [](int, int) { return 0.0; });
+        for (int e = 0; e < n_elem; ++e) {
+            out[e](0, 0) = -(std::exp(u[e](0, 0)) - std::exp(1.0));
+        }
+        return out;
+    };
+    problem.stability_rates = [n_elem](const State&) { return std::vector<double>(n_elem, 1.0); };
+    problem.adjacency = chain(n_elem);
+    const State u0 = make_state(n_elem, 1, [](int, int) { return 0.5; });
+    PseudoTransientConfig config;
+    config.cfl_initial = 1.0e8;
+    config.jacobian_max_age = 100;
+    config.max_steps = 300;
+    config.criterion.relative_tol = 1.0e-10;
+    const PseudoTransientResult with_rule = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(with_rule.converged) << with_rule.stop_reason;
+    EXPECT_GT(with_rule.jacobian_refreshes, 1);
+    config.jacobian_refresh_ratio = 1.0e30;
+    const PseudoTransientResult no_rule = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(no_rule.converged) << no_rule.stop_reason;
+    EXPECT_EQ(no_rule.jacobian_refreshes, 1);
+    EXPECT_GT(no_rule.steps, with_rule.steps);
+}
+
+TEST(PseudoTransientNewtonTest, RejectionWithAStaleJacobianRefreshesIt) {
+    // Linear problem, J never ages out and the ratio rule is off: J is assembled once, EXCEPT
+    // that the rejected attempt on step 2 (stale J, age 1) refreshes it before the retry.
+    auto problem = linear_problem(4, 1.0, 0.0);
+    auto calls = std::make_shared<int>(0);
+    problem.max_step = [calls](const State&, const State&) { return ++*calls == 2 ? 1.0e-4 : 1.0; };
+    problem.fd_feasibility = [](const State&, const State&) { return 1.0; };  // FD probes
+    const State u0 = make_state(4, 1, [](int e, int) { return 2.0 + e; });
+    PseudoTransientConfig config;
+    config.jacobian_max_age = 100;
+    config.jacobian_refresh_ratio = 1.0e30;
+    config.criterion.relative_tol = 1.0e-10;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(r.converged) << r.stop_reason;
+    EXPECT_EQ(r.rejected_steps, 1);
+    EXPECT_EQ(r.history[2].rejections, 1);
+    EXPECT_EQ(r.jacobian_refreshes, 2);
+    EXPECT_TRUE(r.history[1].jacobian_refreshed);
+    EXPECT_TRUE(r.history[2].jacobian_refreshed);
+    EXPECT_FALSE(r.history[3].jacobian_refreshed);
+}
+
+TEST(PseudoTransientNewtonTest, ConfigValidationRejectsInvalidParameters) {
+    int index = 0;
+    auto invalid = [&index](const std::function<void(PseudoTransientConfig&)>& edit) {
+        PseudoTransientConfig config;
+        edit(config);
+        EXPECT_THROW(PseudoTransientNewtonSolver{config}, std::invalid_argument)
+            << "case " << index;
+        ++index;
+    };
+    invalid([](auto& c) { c.cfl_min_growth = 0.5; });
+    invalid([](auto& c) { c.cfl_min_growth = 20.0; });  // > cfl_growth_max
+    invalid([](auto& c) { c.local_trust_attempts = -1; });
+    invalid([](auto& c) { c.max_residual_growth = 0.5; });
+    invalid([](auto& c) { c.stagnation_window = 1; });
+    invalid([](auto& c) { c.stagnation_improvement = 1.0; });
+    invalid([](auto& c) { c.stagnation_cfl_fraction = 1.5; });
+    invalid([](auto& c) { c.floor_max_relative = 0.0; });
+    PseudoTransientConfig ok;
+    ok.stagnation_window = 0;  // disabled
+    EXPECT_NO_THROW(PseudoTransientNewtonSolver{ok});
+}
+
+TEST(PseudoTransientNewtonTest, MassMatricesAndEquationScalesDefineTheNorms) {
+    // Two variables of very different magnitude; unit mass matrices of different sizes.
+    const int n_elem = 2;
+    auto problem = linear_problem(n_elem, 1.0, 0.0);
+    for (double h : {1.0, 1.0e-2}) {
+        DView2 m("m", 1, 1);
+        m(0, 0) = h;
+        problem.mass_matrices.push_back(m);
+    }
+    problem.equation_scales = [](const State&) { return std::vector<double>{1.0, 1.0e3}; };
+    const State u0 = make_state(n_elem, 2, [](int e, int v) { return (v == 0 ? 2.0 : 1.0e3) + e; });
+    PseudoTransientConfig config;
+    config.criterion.relative_tol = 1.0e-10;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(config).solve(problem, u0);
+    ASSERT_TRUE(r.converged);
+    ASSERT_EQ(r.equation_scales.size(), 2U);
+    EXPECT_DOUBLE_EQ(r.equation_scales[1], 1.0e3);
+    // r_0 = sqrt(1 * 1^2 + 1e-2 * 2^2) at u0 (L = -(u - 1)).
+    EXPECT_NEAR(r.history[0].residual.per_equation[0], std::sqrt(1.0 + 4.0e-2), 1e-12);
+    const double r1 = r.history[0].residual.per_equation[1];
+    EXPECT_NEAR(r.history[0].residual.scaled_l2,
+                std::hypot(r.history[0].residual.per_equation[0], r1 / 1.0e3), 1e-12);
+}

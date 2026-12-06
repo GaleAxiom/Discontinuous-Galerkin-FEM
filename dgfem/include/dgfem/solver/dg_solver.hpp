@@ -9,6 +9,8 @@
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/reconstruction/reconstruction_technique_base.hpp"
 #include "dgfem/reconstruction/troubled_cell_indicator_base.hpp"
+#include "dgfem/solver/pseudo_transient_newton.hpp"
+#include "dgfem/solver/steady_convergence.hpp"
 #include "dgfem/time_integration/time_integrator_base.hpp"
 #include "dgfem/time_integration/timestep_controller_base.hpp"
 #include "dgfem/trilinos_types.hpp"
@@ -16,6 +18,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 
 #include <array>
 #include <chrono>
@@ -351,6 +354,23 @@ public:
         residual_callback_ = std::move(callback);
     }
 
+    /**
+     * @brief Optional normalised steady stop criterion for solve_to_steady_state (W5b; see
+     * steady_convergence.hpp for the definitions). When set, every pseudo-step records the
+     * per-equation L2 norms of the assembled residual in a SteadyResidualMonitor, and the solve
+     * also stops (steady_converged = true) once the criterion passes -- in addition to the
+     * existing raw absolute test residual_norm < residual_tol (pass residual_tol = 0 to use the
+     * criterion alone). Unset (default): behaviour is unchanged.
+     */
+    void set_steady_convergence_criterion(SteadyConvergenceCriterion criterion) {
+        steady_criterion_ = std::move(criterion);
+    }
+    void clear_steady_convergence_criterion() { steady_criterion_.reset(); }
+    /** Normalised residual history of the last solve_to_steady_state (empty if no criterion). */
+    [[nodiscard]] const std::vector<SteadyResidualRecord>& steady_residual_history() const {
+        return steady_history_;
+    }
+
 protected:
     CompressibleDGSolverBase(std::shared_ptr<DGMesh> mesh,
                              std::shared_ptr<EulerWeakFormulation> weak_form,
@@ -391,6 +411,22 @@ protected:
                           double residual_tol, int save_every = 1, double target_cfl = 1.0);
     [[nodiscard]] std::pair<double, double>
     compute_density_range(const StateVector& u_coeffs) const;
+
+    /**
+     * @brief Steady solve by pseudo-transient continuation Newton (W5b, see
+     * pseudo_transient_newton.hpp): local pseudo-time steps CFL / rate_e from
+     * compute_local_stability_rates, the coloured FD Jacobian of the mass-inverted residual,
+     * KLU2 (or ILU(k)-GMRES) with a reused symbolic factorisation, compute_max_physical_step as
+     * the admissibility bound (rho, p > 0). The stop criterion is config.criterion (normalised
+     * per-equation residuals of M^{-1} R). Requires the limiter to be disabled (a limiter is a
+     * non-smooth projection, see ImplicitEulerNewtonTimeIntegrator's SCOPE note).
+     * steady_converged/reached_max_steps in step_control_stats() are set accordingly.
+     */
+    [[nodiscard]] PseudoTransientResult
+    solve_to_steady_state_ptc(std::function<DynVec(const Vec2&)> initial_condition,
+                              const PseudoTransientConfig& config);
+    /** Flat (n_elem x n_basis*n_vars) copy of a per-element state, the frame layout. */
+    [[nodiscard]] DView2 flatten_state(const StateVector& state) const;
 
     // Populates ResidualContext::max_physical_step (see that field's doc comment in
     // time_integrator_base.hpp): the largest alpha in [0,1] such that u + alpha*delta stays
@@ -440,6 +476,8 @@ private:
     mutable std::shared_ptr<TimeIntegrator> time_integrator_;
     std::shared_ptr<TimestepController> timestep_controller_;
     ResidualStepCallback residual_callback_;
+    std::optional<SteadyConvergenceCriterion> steady_criterion_;
+    std::vector<SteadyResidualRecord> steady_history_;
     std::shared_ptr<TroubledCellIndicator> troubled_cell_indicator_;
     std::shared_ptr<ReconstructionTechnique> reconstruction_technique_;
 
@@ -465,7 +503,9 @@ public:
     [[nodiscard]] std::vector<DView2> solve(std::function<DynVec(const Vec2&)> initial_condition,
                                             double T_final, double dt, int save_every = 1);
 
+    using CompressibleDGSolverBase::flatten_state;
     using CompressibleDGSolverBase::solve_to_steady_state;
+    using CompressibleDGSolverBase::solve_to_steady_state_ptc;
 };
 
 /**
@@ -491,7 +531,9 @@ public:
     [[nodiscard]] std::vector<DView2> solve(std::function<DynVec(const Vec2&)> initial_condition,
                                             double T_final, double dt, int save_every = 1);
 
+    using CompressibleDGSolverBase::flatten_state;
     using CompressibleDGSolverBase::solve_to_steady_state;
+    using CompressibleDGSolverBase::solve_to_steady_state_ptc;
 };
 
 }  // namespace dgfem

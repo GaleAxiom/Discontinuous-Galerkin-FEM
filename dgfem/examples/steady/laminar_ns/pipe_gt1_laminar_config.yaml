@@ -5,6 +5,14 @@ config:
     dx: 0.025
     order: 1
   solver:
+    # method: "explicit" (default, the legacy SSPRK3 local-time-stepping path) or "ptc"
+    # (pseudo-transient Newton; coarse analogue dx=0.1 drops 10 orders in 19 steps -- use
+    # residual_tol_rel ~1e-10 with it).
+    # Stop: residual_tol keeps the legacy raw absolute criterion (1e-12, unchanged default; it is
+    # not reached on the explicit path, so the run ends at max_steps as before). residual_tol_rel
+    # (W5b normalised per-equation relative criterion) is opt-in, e.g. ~1e-10 with method "ptc".
+    method: "explicit"
+    ptc_max_steps: 200
     max_steps: 40000
     residual_tol: 1.0e-12
     save_every: 2000

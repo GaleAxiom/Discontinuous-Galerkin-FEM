@@ -44,9 +44,11 @@
 #include <cmath>
 
 #include <algorithm>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 using namespace dgfem;
@@ -65,9 +67,74 @@ struct PhysicsParams {
 
 struct SolverParams {
     int max_steps;
+    /// Normalised per-equation relative tolerance (SteadyConvergenceCriterion::relative_tol,
+    /// against each equation's peak residual: reference_window = 0, because this start is the
+    /// analytic velocity profile and the residual first grows while T develops).
+    double residual_tol_rel;
+    /// Legacy raw absolute tolerance (config key residual_tol, kept as a backward-compatible
+    /// alias with its original meaning: the explicit path's residual_tol argument, the PTC
+    /// criterion's absolute_tol). 0 = disabled.
     double residual_tol;
     int save_every;
+    /// "explicit" (SSPRK3 local time stepping, the legacy default) or "ptc" (pseudo-transient
+    /// Newton, selectable by config).
+    std::string method;
+    int ptc_max_steps;
 };
+
+/**
+ * Steady solve with the configured method and the normalised relative stop criterion (W5b: the
+ * former raw absolute residual_tol = 1e-12 was unreachable -- the explicit residual only decays
+ * with the slowest thermal mode, see steady_convergence_test.cpp). Returns the final flat state;
+ * appends the per-iteration combined residual to residual_history when given.
+ */
+DView2 solve_pipe(NavierStokesDGSolver& solver, const std::function<DynVec(const Vec2&)>& ic,
+                  const SolverParams& solv, double target_cfl,
+                  std::vector<double>* residual_history) {
+    SteadyConvergenceCriterion criterion;
+    criterion.relative_tol = solv.residual_tol_rel;
+    criterion.absolute_tol = solv.residual_tol;
+    criterion.reference_window = 0;
+    if (solv.method == "ptc") {
+        PseudoTransientConfig config;
+        config.criterion = criterion;
+        config.max_steps = solv.ptc_max_steps;
+        const PseudoTransientResult r = solver.solve_to_steady_state_ptc(ic, config);
+        std::cout << "PTC steady solve: " << r.stop_reason << ", " << r.steps << " pseudo-steps, "
+                  << r.jacobian_refreshes << " Jacobian refreshes, " << r.residual_evaluations
+                  << " residual evaluations, " << r.orders_dropped << " orders, " << r.wall_seconds
+                  << " s" << (r.converged ? "" : " -- NOT converged") << std::endl;
+        if (residual_history) {
+            for (const auto& row : r.history) {
+                residual_history->push_back(row.residual.total_l2);
+            }
+        }
+        return solver.flatten_state(r.state);
+    }
+    if (solv.method != "explicit") {
+        throw std::runtime_error("pipe_gt1_laminar_example: solver.method must be ptc|explicit");
+    }
+    if (solv.residual_tol_rel > 0.0) {
+        SteadyConvergenceCriterion relative_only = criterion;
+        relative_only.absolute_tol = 0.0;  // the absolute test is solve_to_steady_state's own
+        solver.set_steady_convergence_criterion(relative_only);
+    }
+    auto frames = solver.solve_to_steady_state(ic, solv.max_steps, solv.residual_tol,
+                                               solv.save_every, target_cfl);
+    if (residual_history) {
+        for (const auto& rec : solver.steady_residual_history()) {
+            residual_history->push_back(rec.total_l2);
+        }
+    }
+    std::cout << "Explicit steady solve: "
+              << (solver.step_control_stats().steady_converged ? "converged" : "NOT converged")
+              << " (max relative residual "
+              << (solver.steady_residual_history().empty()
+                      ? 0.0
+                      : solver.steady_residual_history().back().max_relative)
+              << ")" << std::endl;
+    return frames.back();
+}
 
 /**
  * @brief Runs one (dx, order) resolution of the laminar Poiseuille case and returns the profile-
@@ -95,9 +162,7 @@ AnalyticLaminarComparison run_one_resolution(double dx, int order, double target
         return primitive_to_conserved(Vec4{1.0, u, 0.0, 1.0}, phys.gamma);
     };
 
-    auto solutions = solver.solve_to_steady_state(ic, solv.max_steps, solv.residual_tol,
-                                                  solv.save_every, target_cfl);
-    DView2 sol = solutions.back();
+    DView2 sol = solve_pipe(solver, ic, solv, target_cfl, nullptr);
     // cell_height=dx: profile.u is a cell AVERAGE (mode-0 coefficient), regardless of order --
     // compare against the exact cell-averaged analytic solution, not the bare pointwise value at
     // the centroid, so the h/p-refinement sweeps measure genuine discretization error, not this
@@ -155,8 +220,17 @@ int main(int argc, char** argv) {
         const double dx_opt = cfg.require<double>("mesh", "dx");
         const int order_opt = cfg.require<int>("mesh", "order");
         const int max_steps = cfg.require<int>("solver", "max_steps");
-        const double residual_tol = cfg.require<double>("solver", "residual_tol");
+        // residual_tol_rel (normalised, W5b) and/or the legacy residual_tol (raw absolute,
+        // backward-compatible alias); at least one must be positive.
+        const double residual_tol_rel = cfg.get<double>("solver", "residual_tol_rel", 0.0);
+        const double residual_tol = cfg.get<double>("solver", "residual_tol", 0.0);
+        if (!(residual_tol_rel > 0.0) && !(residual_tol > 0.0)) {
+            throw std::runtime_error(
+                "pipe_gt1_laminar_example: set solver.residual_tol_rel and/or solver.residual_tol");
+        }
         const int save_every = cfg.require<int>("solver", "save_every");
+        const std::string method = cfg.get<std::string>("solver", "method", "explicit");
+        const int ptc_max_steps = cfg.get<int>("solver", "ptc_max_steps", 200);
         const double target_cfl_opt = cfg.require<double>("solver", "target_cfl");
 
         const double gamma = cfg.require<double>("physics", "gamma");
@@ -173,7 +247,8 @@ int main(int argc, char** argv) {
         const double force_x = 12.0 * mu * u_bulk_target / (height * height);
 
         const PhysicsParams phys{gamma, height, mu, force_x, prandtl, penalty, wall_temperature};
-        const SolverParams solv{max_steps, residual_tol, save_every};
+        const SolverParams solv{max_steps,  residual_tol_rel, residual_tol,
+                                save_every, method,           ptc_max_steps};
 
         if (study == "h_refinement") {
             std::cout << "=== Pipe GT1 laminar h-refinement study (order=1 fixed) ===\n";
@@ -222,11 +297,6 @@ int main(int argc, char** argv) {
         NavierStokesDGSolver solver(mesh, weak_form);
 
         std::vector<double> residual_history;
-        solver.set_residual_callback(
-            [&residual_history](int /*step*/, double residual_norm,
-                                const std::vector<double>& /*residual_norm_per_var*/) {
-                residual_history.push_back(residual_norm);
-            });
 
         auto ic = [gamma, mu, force_x, height](const Vec2& x) -> DynVec {
             double y = x[1];
@@ -235,9 +305,7 @@ int main(int argc, char** argv) {
         };
 
         Timer solve_timer("Pipe GT1 laminar solve");
-        auto solutions =
-            solver.solve_to_steady_state(ic, max_steps, residual_tol, save_every, target_cfl_opt);
-        DView2 sol = solutions.back();
+        DView2 sol = solve_pipe(solver, ic, solv, target_cfl_opt, &residual_history);
 
         auto profile = extract_channel_profile(mesh, sol, weak_form->get_n_vars());
 

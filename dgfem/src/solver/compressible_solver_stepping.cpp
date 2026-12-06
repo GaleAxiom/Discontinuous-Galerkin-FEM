@@ -84,6 +84,11 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
     constexpr int kReferenceWindowSteps = 10;
     constexpr double kReferenceFloor = 1e-12;
     std::vector<double> residual_ref(n_vars, 0.0);
+    std::optional<SteadyResidualMonitor> monitor;
+    steady_history_.clear();
+    if (steady_criterion_) {
+        monitor.emplace(*steady_criterion_);
+    }
 
     for (int step = 0; step < max_steps; ++step) {
         std::vector<double> rates = compute_local_stability_rates(u_current);
@@ -154,6 +159,18 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
             step_stats_.steady_converged = true;
             break;
         }
+        if (monitor) {
+            const SteadyResidualRecord& rec = monitor->record(step, residual_norm_per_var);
+            steady_history_.push_back(rec);
+            if (rec.converged) {
+                std::ostringstream msg;
+                msg << "Converged: normalised steady criterion met at step " << step
+                    << " (max relative residual " << rec.max_relative << ").";
+                log(Stage::TimeStep, msg.str());
+                step_stats_.steady_converged = true;
+                break;
+            }
+        }
 
         // `residual` above is exactly assemble_residual(u_current) -- the same, expensive
         // assembly every integrator's own first stage needs as rhs_func(u_current). ctx.rhs_at_u_n
@@ -222,6 +239,52 @@ std::vector<DView2> CompressibleDGSolverBase::solve_to_steady_state(
 
     saved_frames.push_back(flatten_frames({u_current})[0]);
     return saved_frames;
+}
+
+PseudoTransientResult CompressibleDGSolverBase::solve_to_steady_state_ptc(
+    std::function<DynVec(const Vec2&)> initial_condition, const PseudoTransientConfig& config) {
+    if (limiter_enabled_) {
+        throw std::invalid_argument(
+            "solve_to_steady_state_ptc: the slope limiter must be disabled for a Newton solve");
+    }
+    step_stats_ = StepControlStats{};
+    compute_mass_matrix_inverse_blocks();
+    const StateVector u0 = project_initial_condition(std::move(initial_condition));
+
+    PseudoTransientProblem problem;
+    problem.rhs = [this](const StateVector& u) { return apply_mass_inv(assemble_residual(u)); };
+    problem.stability_rates = [this](const StateVector& u) {
+        return compute_local_stability_rates(u);
+    };
+    problem.max_step = [this](const StateVector& u, const StateVector& delta) {
+        return compute_max_physical_step(u, delta);
+    };
+    problem.adjacency = build_element_adjacency_list();
+    // Physical L2 residual norms and conserved-variable scales (momentum components share
+    // ||rho |u| ||), see pseudo_transient_newton.hpp.
+    problem.mass_matrices = mass_matrices_from_inverse(M_inv_blocks_);
+    problem.equation_scales = [mass = problem.mass_matrices](const StateVector& u) {
+        return conserved_equation_scales(u, mass, {1, 2});
+    };
+
+    const PseudoTransientNewtonSolver solver(config);
+    PseudoTransientResult result = solver.solve(problem, u0);
+    step_stats_.rejected_steps = result.rejected_steps;
+    step_stats_.steady_converged = result.converged;
+    step_stats_.reached_max_steps = result.status == PTCStatus::MAX_STEPS;
+    {
+        std::ostringstream msg;
+        msg << "PTC steady solve: " << result.stop_reason << " after " << result.steps
+            << " pseudo-steps, " << result.jacobian_refreshes << " Jacobian refreshes, "
+            << result.residual_evaluations << " residual evaluations, " << result.orders_dropped
+            << " orders, " << result.wall_seconds << " s";
+        log(Stage::TimeStep, msg.str());
+    }
+    return result;
+}
+
+DView2 CompressibleDGSolverBase::flatten_state(const StateVector& state) const {
+    return flatten_frames({state})[0];
 }
 
 std::vector<DView2>
