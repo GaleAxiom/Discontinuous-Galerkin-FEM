@@ -68,6 +68,8 @@ Last updated: 2026-12-06, `SA` @ `74f3c19` (W5b, W7b+W7c, W6-A, W6-A2 merged; 61
 
 - 2026-12-06 **First converged DG RANS channel (W6-A3, Re_τ 180, p=2, 240 el, pre-W9 broken model gradient):** PTC from the 1D state; segments 1–2, 45 steps, about 18 min (about 26 s/step). Result: max_relative 1.5e-6 at step 45, 3e-7 at step 46. τ_w 1.0000 and total-shear identity 7e-5, so the momentum balance is exact. **But** u⁺ sits about 2.1 above the 1D reference across the log layer: centreline 19.7 vs 17.6; U_b 17.05 vs 15.12 (+12.8%); bulk Mach 0.113 vs 0.100; cf 6.89e-3 vs 8.73e-3 (−21%). Near the wall ω is 2.4–6x high and k⁺ 7–20x low at y⁺ < 8. μt/μ is 0.13 vs 0.45 at y⁺ 7.4 and 1.08 vs 1.61 at y⁺ 13. The outer region (y⁺ > 40) matches within about 3%. Reading: an under-resolved near-wall ω/k layer (first element y⁺ 0–3, p=2, ω ~ 1/y²) produces a buffer-layer velocity shift. Candidate contributor: the even-p broken velocity gradient in P_k (W9). **Next:** rerun after W9; a near-wall h-study (y⁺₁ 3 → 1 → 0.3) and p=3 to decide discretisation error vs defect. A live dashboard (local http.server on :8765, `.claude/launch.json` in the AI dir) reads `w6a3_re180/live/`.
 
+- 2026-12-06 (user: refine the first cell first) — W6-A3 extended with a near-wall study on current SA (pre-W9). Cases: y⁺₁ = 1 and 0.3 at p=2, and p=3 at y⁺₁ = 3. PTC from the 1D state, ≤4 segments each. Output → w6a3_hstudy/{yp1_p2,yp03_p2,yp3_p3}/. W9 status at 10:29: lifted gradient 5d2d264, p=2 tests enabled and re-pinned 4801a87, channel_point_data μ∂v/∂x df038dd; sweeps finishing.
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
