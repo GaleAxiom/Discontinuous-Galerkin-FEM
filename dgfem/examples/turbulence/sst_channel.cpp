@@ -394,6 +394,8 @@ struct WallSummary {
     double top_turbulent = 0.0;
     int bottom_faces = 0;
     int top_faces = 0;
+    double bottom_length = 0.0;  // total wall length, the weight of the face averages
+    double top_length = 0.0;
 };
 
 WallSummary wall_summary(const SSTCoupledSolver::State& state, const std::shared_ptr<DGMesh>& mesh,
@@ -408,29 +410,33 @@ WallSummary wall_summary(const SSTCoupledSolver::State& state, const std::shared
             face.elem_L, state[face.elem_L], face_data,
             mesh->get_boundary_condition_euler(face.elem_L, face.face_L), mesh->get_dg_space());
         const double signed_flux = diagnostic.total();
+        // Each diagnostic is a per-face average; weight by the face length (length-weighted mean).
+        const double length = face_data.length(0, 0);
+        const double laminar = diagnostic.laminar_consistency + diagnostic.laminar_penalty;
+        const double turbulent = diagnostic.turbulent_consistency + diagnostic.turbulent_penalty;
         if (face.bc_tag == "Bottom") {
-            summary.bottom_tau_w -= signed_flux;
-            summary.bottom_laminar -= diagnostic.laminar_consistency + diagnostic.laminar_penalty;
-            summary.bottom_turbulent -=
-                diagnostic.turbulent_consistency + diagnostic.turbulent_penalty;
+            summary.bottom_tau_w -= length * signed_flux;
+            summary.bottom_laminar -= length * laminar;
+            summary.bottom_turbulent -= length * turbulent;
+            summary.bottom_length += length;
             ++summary.bottom_faces;
         } else {
-            summary.top_tau_w -= signed_flux;
-            summary.top_laminar -= diagnostic.laminar_consistency + diagnostic.laminar_penalty;
-            summary.top_turbulent -=
-                diagnostic.turbulent_consistency + diagnostic.turbulent_penalty;
+            summary.top_tau_w -= length * signed_flux;
+            summary.top_laminar -= length * laminar;
+            summary.top_turbulent -= length * turbulent;
+            summary.top_length += length;
             ++summary.top_faces;
         }
     }
-    if (summary.bottom_faces > 0) {
-        summary.bottom_tau_w /= summary.bottom_faces;
-        summary.bottom_laminar /= summary.bottom_faces;
-        summary.bottom_turbulent /= summary.bottom_faces;
+    if (summary.bottom_length > 0.0) {
+        summary.bottom_tau_w /= summary.bottom_length;
+        summary.bottom_laminar /= summary.bottom_length;
+        summary.bottom_turbulent /= summary.bottom_length;
     }
-    if (summary.top_faces > 0) {
-        summary.top_tau_w /= summary.top_faces;
-        summary.top_laminar /= summary.top_faces;
-        summary.top_turbulent /= summary.top_faces;
+    if (summary.top_length > 0.0) {
+        summary.top_tau_w /= summary.top_length;
+        summary.top_laminar /= summary.top_length;
+        summary.top_turbulent /= summary.top_length;
     }
     const int n_walls = (summary.bottom_faces > 0) + (summary.top_faces > 0);
     if (n_walls > 0) {
@@ -446,14 +452,23 @@ void write_summary(const std::string& path, int re_tau, int n_elements, double f
                    double residual_tolerance, bool converged, int completed_steps,
                    double omega_wall, const WallSummary& wall, double total_shear_deviation,
                    const std::string& variant, const SSTModelActivationCounts& counts,
-                   bool realizability_on) {
+                   const SSTModelActivationCounts& total_counts, bool realizability_on) {
     std::ofstream output(path);
-    output << "# sst_variant=" << variant << " (D1)\n"
-           << "# realizability_limiter=" << (realizability_on ? "ON" : "OFF") << "\n"
-           << "# model_evaluations=" << counts.evaluations << "\n"
-           << "# k_clip_activations=" << counts.k_clipped << " (D7)\n"
-           << "# realizability_limiter_activations=" << counts.omega_realizability_clipped << "\n"
-           << "# production_limiter_activations=" << counts.production_limited << "\n";
+    output
+        << "# sst_variant=" << variant << " (D1)\n"
+        << "# realizability_limiter=" << (realizability_on ? "ON" : "OFF") << "\n"
+        << "# counts below are SOLVER-ONLY (snapshot taken before the profile/wall diagnostics,\n"
+        << "# which evaluate the model themselves); *_total_incl_diagnostics adds those\n"
+        << "# model_evaluations=" << counts.evaluations << "\n"
+        << "# k_clip_activations=" << counts.k_clipped << " (D7)\n"
+        << "# realizability_limiter_activations=" << counts.omega_realizability_clipped << "\n"
+        << "# production_limiter_activations=" << counts.production_limited << "\n"
+        << "# model_evaluations_total_incl_diagnostics=" << total_counts.evaluations << "\n"
+        << "# k_clip_activations_total_incl_diagnostics=" << total_counts.k_clipped << "\n"
+        << "# realizability_limiter_activations_total_incl_diagnostics="
+        << total_counts.omega_realizability_clipped << "\n"
+        << "# production_limiter_activations_total_incl_diagnostics="
+        << total_counts.production_limited << "\n";
     output << "re_tau,n_elements,first_y_plus,expected_tau_w,measured_tau_w,wall_tau_rel_error,"
               "cf,bulk_velocity,bulk_mach,target_mach,bulk_mach_rel_error,initial_rhs_inf,"
               "final_rhs_inf,initial_normalized_rhs,final_normalized_rhs,residual_tolerance,"
@@ -538,6 +553,8 @@ int main(int argc, char** argv) {
                 "sst_channel reference coordinates require mesh.height=2 (delta=1)");
         }
         // D6 needs the KINEMATIC viscosity at the wall density (identical to mu only if rho_w = 1).
+        channel::check_unit_assumptions(pressure, wall_temperature, body_force, delta, mu,
+                                        static_cast<double>(re_tau));
         const double rho_wall_initial = pressure / wall_temperature;
         const double omega_wall =
             channel::wall_omega(mu, rho_wall_initial, body_force * delta, delta_d1_plus);
@@ -619,6 +636,8 @@ int main(int argc, char** argv) {
             ++completed;
             converged = residual_tolerance > 0.0 && current_metrics.max <= residual_tolerance;
         }
+        // Solver-only activation counts: the diagnostics below evaluate the model too.
+        const SSTModelActivationCounts solver_counts = op->model().activation_counts();
         const double total_shear_deviation =
             write_profile(output_dir + "/sst_channel_profile.csv", state, mesh, op, height,
                           static_cast<double>(re_tau), gamma, body_force * delta, reference);
@@ -657,7 +676,7 @@ int main(int argc, char** argv) {
                       target_mach, initial_rhs, residual_history.back().raw, initial_metrics.max,
                       residual_history.back().metrics.max, residual_tolerance, converged, completed,
                       omega_wall, wall_diagnostics, total_shear_deviation,
-                      op->model().variant_name(), op->model().activation_counts(),
+                      op->model().variant_name(), solver_counts, op->model().activation_counts(),
                       op->model().realizability() == SSTRealizabilityLimiter::ON);
         std::cout << "SST channel Re_tau=" << re_tau << " elements=" << mesh->get_n_elements()
                   << " first y+=" << first_y_plus << " steps=" << completed
@@ -666,9 +685,8 @@ int main(int argc, char** argv) {
                   << " tau_w=" << wall_diagnostics.tau_w << " expected tau_w=" << body_force * delta
                   << " total_shear_max_rel_dev=" << total_shear_deviation
                   << " variant=" << op->model().variant_name()
-                  << " k_clips=" << op->model().activation_counts().k_clipped
-                  << " realizability_clips="
-                  << op->model().activation_counts().omega_realizability_clipped
+                  << " k_clips=" << solver_counts.k_clipped
+                  << " realizability_clips=" << solver_counts.omega_realizability_clipped
                   << " bulk_mach=" << bulk_mach << " converged=" << (converged ? 1 : 0) << "\n";
         // Optional assertion of the body-force-balance identity (meaningful at steady state only).
         const double total_shear_tolerance = config.get<double>("solver", "total_shear_tol", 0.0);
