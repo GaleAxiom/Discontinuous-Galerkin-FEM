@@ -574,10 +574,28 @@ constexpr const char* kPtcHistoryHeader =
     "step,cfl,step_fraction,rejections,local_limited,jacobian_refreshed,segment_wall_s,"
     "mass_weighted_scaled_l2,max_relative,r_rho,r_rho_u,r_rho_v,r_rho_E,r_rho_nu_tilde,"
     "rhs_inf,cf_x0.97,cf_x1.90,c_d,max_admissible,line_search_halvings,"
-    "negative_nu_tilde_points,min_nu_tilde";
+    "negative_nu_tilde_points,min_nu_tilde,av_cells,max_av";
+
+/** Artificial-viscosity summary of the last prepare_residual (av.scale = 0 -> zeros). */
+struct AvStats {
+    int cells = 0;
+    double max = 0.0;
+};
+
+AvStats av_stats(const SANegCoupledResidualOperator& op) {
+    AvStats stats;
+    for (double eps : op.artificial_viscosity_field()) {
+        if (eps > 0.0) {
+            ++stats.cells;
+            stats.max = std::max(stats.max, eps);
+        }
+    }
+    return stats;
+}
 
 void write_ptc_history_row(std::ostream& out, long long global_step, const PseudoTransientStep& row,
-                           double rhs_max, const WallMetrics& wall, const NuTildeScan& scan) {
+                           double rhs_max, const WallMetrics& wall, const NuTildeScan& scan,
+                           const AvStats& av) {
     out << global_step << ',' << row.cfl << ',' << row.step_fraction << ',' << row.rejections << ','
         << row.locally_limited_elements << ',' << (row.jacobian_refreshed ? 1 : 0) << ','
         << row.wall_seconds << ',' << row.residual.scaled_l2 << ',' << row.residual.max_relative;
@@ -586,7 +604,7 @@ void write_ptc_history_row(std::ostream& out, long long global_step, const Pseud
     }
     out << ',' << rhs_max << ',' << wall.cf_097 << ',' << wall.cf_190 << ',' << wall.c_d << ','
         << row.max_admissible << ',' << row.line_search_halvings << ',' << scan.negative << ','
-        << scan.min_nu_tilde << '\n';
+        << scan.min_nu_tilde << ',' << av.cells << ',' << av.max << '\n';
 }
 
 /**
@@ -944,6 +962,15 @@ int main(int argc, char** argv) {
             }
             op->set_use_lifted_gradients(gradient == "lifted");
         }
+        {
+            // av: Persson-Peraire sensor artificial viscosity (scale = 0 -> off, bit-identical).
+            SANegArtificialViscosity av;
+            av.scale = config.get<double>("av", "scale", 0.0);
+            av.s0_offset = config.get<double>("av", "s0_offset", 4.0);
+            av.kappa = config.get<double>("av", "kappa", 1.0);
+            av.sensor_variable = config.get<int>("av", "sensor_variable", 0);
+            op->set_artificial_viscosity(av);
+        }
         SASteadySolver solver(mesh, op);
 
         // --- initial state: free stream, optional linear no-slip ramp, or restart ---
@@ -1141,6 +1168,7 @@ int main(int argc, char** argv) {
             double rhs_inf = 0.0;
             WallMetrics wall;
             NuTildeScan scan;
+            AvStats av;
         };
         std::vector<StepExtras> extras;
         const int live_wall_every = config.get<int>("solver", "live_wall_every", 1);
@@ -1161,6 +1189,7 @@ int main(int argc, char** argv) {
             const long long global = step_offset + step;
             StepExtras row;
             row.rhs_inf = rhs_inf(solver.compute_rhs(s));
+            row.av = av_stats(*op);  // prepare_residual(s) just ran in compute_rhs
             const std::vector<WallRow> rows = wall_rows(s, mesh, op, inf);
             row.wall = wall_metrics(rows);
             row.scan = scan_nu_tilde(*mesh, s);
@@ -1176,8 +1205,8 @@ int main(int argc, char** argv) {
             extras.push_back(row);
             if (!(step == 0 && skip_step0)) {
                 live_history << global << ',';
-                write_ptc_history_row(live_history, global, record, row.rhs_inf, row.wall,
-                                      row.scan);
+                write_ptc_history_row(live_history, global, record, row.rhs_inf, row.wall, row.scan,
+                                      row.av);
                 live_history.flush();
             }
         };
@@ -1205,7 +1234,7 @@ int main(int argc, char** argv) {
                 }
                 const StepExtras& extra = extras.at(static_cast<std::size_t>(row.step));
                 write_ptc_history_row(history, step_offset + row.step, row, extra.rhs_inf,
-                                      extra.wall, extra.scan);
+                                      extra.wall, extra.scan, extra.av);
             }
         }
         const double seconds =

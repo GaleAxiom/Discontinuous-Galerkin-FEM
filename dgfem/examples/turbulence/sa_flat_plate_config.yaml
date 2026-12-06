@@ -75,3 +75,9 @@ config:
     dir: output/verification/sa_flat_plate
     profile_x: 0.97
     profile_points_per_element: 5
+  # Persson-Peraire sensor artificial viscosity (scale = 0 -> off, bit-identical).
+  av:
+    scale: 0.0
+    s0_offset: 4.0
+    kappa: 1.0
+    sensor_variable: 0  # 0 = rho, 1 = rho u

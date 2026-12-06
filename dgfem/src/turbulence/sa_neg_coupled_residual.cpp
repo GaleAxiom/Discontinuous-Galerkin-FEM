@@ -396,8 +396,132 @@ SANegTurbulenceBoundaryData SANegCoupledResidualOperator::boundary_data(int elem
 // BR2 liftings (copy-adaptation of SSTCoupledResidualOperator::prepare_residual)
 // ---------------------------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------------------------
+// Artificial viscosity (Persson & Peraire 2006)
+// ---------------------------------------------------------------------------------------------
+
+void SANegCoupledResidualOperator::set_artificial_viscosity(
+    const SANegArtificialViscosity& options) {
+    if (!is_finite_strict(options.scale) || options.scale < 0.0) {
+        throw std::invalid_argument("SA-neg AV scale must be finite and non-negative");
+    }
+    if (!is_finite_strict(options.s0_offset)) {
+        throw std::invalid_argument("SA-neg AV s0_offset must be finite");
+    }
+    require_positive(options.kappa, "AV kappa");
+    if (options.sensor_variable != 0 && options.sensor_variable != 1) {
+        throw std::invalid_argument("SA-neg AV sensor_variable must be 0 (rho) or 1 (rho u)");
+    }
+    av_ = options;
+    av_epsilon_.clear();
+}
+
+double SANegCoupledResidualOperator::element_av(int elem_id) const {
+    if (av_.scale <= 0.0) {
+        return 0.0;
+    }
+    if (elem_id < 0 || elem_id >= static_cast<int>(av_epsilon_.size())) {
+        throw std::logic_error("SA-neg artificial viscosity: call prepare_residual first");
+    }
+    return av_epsilon_[elem_id];
+}
+
+void SANegCoupledResidualOperator::prepare_artificial_viscosity(const std::vector<DView2>& state,
+                                                                const DGMesh& mesh) const {
+    const int n_elem = mesh.get_n_elements();
+    av_epsilon_.assign(static_cast<size_t>(n_elem), 0.0);
+    const auto space = mesh.get_dg_space();
+    const int p = space->get_order();
+    if (p < 1) {
+        return;
+    }
+    const int n_basis = space->get_basis()->get_n_basis();
+    // Highest-degree modes: Dubiner (triangle, j outer, i <= p-j) -> i + j = p; tensor Legendre
+    // (quad, idx = j (p+1) + i) -> max(i, j) = p. The basis is identified by its size.
+    std::vector<char> top_mode(static_cast<size_t>(n_basis), 0);
+    if (n_basis == (p + 1) * (p + 1)) {
+        for (int j = 0; j <= p; ++j) {
+            for (int i = 0; i <= p; ++i) {
+                top_mode[static_cast<size_t>(j * (p + 1) + i)] = std::max(i, j) == p ? 1 : 0;
+            }
+        }
+    } else if (n_basis == (p + 1) * (p + 2) / 2) {
+        int idx = 0;
+        for (int j = 0; j <= p; ++j) {
+            for (int i = 0; i <= p - j; ++i) {
+                top_mode[static_cast<size_t>(idx++)] = (i + j == p) ? 1 : 0;
+            }
+        }
+    } else {
+        throw std::invalid_argument("SA-neg AV: unrecognised modal basis size");
+    }
+    const DView1& weights = space->get_volume_quad()->weights;
+    const DView2& phi = space->get_volume_basis_values();
+    const int n_quad = static_cast<int>(weights.extent(0));
+    const int sensor = av_.sensor_variable;
+    const double s0 = -(av_.s0_offset + 4.0 * std::log10(static_cast<double>(p)));
+    const double kappa = av_.kappa;
+    constexpr double kPi = 3.14159265358979323846;
+    for (int e = 0; e < n_elem; ++e) {
+        const auto& elem = mesh.get_element_data(e);
+        const DView2& U = state[e];
+        double high = 0.0;
+        double total = 0.0;
+        double area = 0.0;
+        std::array<double, 4> mean{};
+        for (int q = 0; q < n_quad; ++q) {
+            const double w = weights[q] * std::abs(elem.J_det_vol(q, 0));
+            double u = 0.0;
+            double u_high = 0.0;
+            std::array<double, 4> value{};
+            for (int i = 0; i < n_basis; ++i) {
+                const double term = phi(q, i) * U(i, sensor);
+                u += term;
+                if (top_mode[static_cast<size_t>(i)] != 0) {
+                    u_high += term;
+                }
+                for (int v = 0; v < 4; ++v) {
+                    value[v] += phi(q, i) * U(i, v);
+                }
+            }
+            high += w * u_high * u_high;
+            total += w * u * u;
+            area += w;
+            for (int v = 0; v < 4; ++v) {
+                mean[v] += w * value[v];
+            }
+        }
+        const double s = std::log10((high + 1.0e-30) / (total + 1.0e-30));
+        double ramp = 0.0;
+        if (s > s0 + kappa) {
+            ramp = 1.0;
+        } else if (s >= s0 - kappa) {
+            ramp = 0.5 * (1.0 + std::sin(kPi * (s - s0) / (2.0 * kappa)));
+        }
+        if (ramp <= 0.0 || area <= 0.0) {
+            continue;
+        }
+        const double rho = mean[0] / area;
+        const double u = mean[1] / (area * rho);
+        const double v = mean[2] / (area * rho);
+        const double pressure = (gamma_ - 1.0) * (mean[3] / area - 0.5 * rho * (u * u + v * v));
+        const double sound = std::sqrt(gamma_ * std::max(pressure, 0.0) / rho);
+        const double lambda = std::sqrt(u * u + v * v) + sound;
+        const double h = std::sqrt(area);
+        av_epsilon_[static_cast<size_t>(e)] = av_.scale * (h / p) * lambda * ramp;
+    }
+}
+
 void SANegCoupledResidualOperator::prepare_residual(const std::vector<DView2>& state,
                                                     const DGMesh& mesh) const {
+    if (av_.scale > 0.0) {
+        if (static_cast<int>(state.size()) != mesh.get_n_elements()) {
+            throw std::invalid_argument("SA-neg prepare_residual: state element count mismatch");
+        }
+        prepare_artificial_viscosity(state, mesh);
+    } else {
+        av_epsilon_.clear();
+    }
     if (!use_lifted_gradients_) {
         lift_.clear();
         return;
@@ -618,6 +742,7 @@ DView2 SANegCoupledResidualOperator::volume_residual(int elem_id, const DView2& 
     const DView1& weights = dg_space->get_volume_quad()->weights;
     const DView2& phi = dg_space->get_volume_basis_values();
     const LiftCache* cache = prepared_lift(elem_id, state, "volume_residual");
+    const double eps = element_av(elem_id);
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
         const Vec2 x = row2(elem_data.quad_points_vol, q);
         const DynVec state_q = interpolate(state, phi, q);
@@ -631,6 +756,11 @@ DView2 SANegCoupledResidualOperator::volume_residual(int elem_id, const DView2& 
         for (int i = 0; i < n_basis; ++i) {
             const Vec2 grad_test = row2(elem_data.dphi_dx_vol, q * n_basis + i);
             const double test = phi(q, i);
+            if (eps > 0.0) {
+                for (int v = 0; v < kSAVariables; ++v) {
+                    residual(i, v) -= weight * eps * dot(gradient_q[v], grad_test);
+                }
+            }
             for (int v = 1; v < 4; ++v) {
                 residual(i, v) -=
                     weight * (grad_test[0] * turbulent.F[v] + grad_test[1] * turbulent.G[v]);
@@ -677,6 +807,12 @@ std::tuple<DView2, DView2> SANegCoupledResidualOperator::interior_face_residual(
     const DView2& phi_R = face_data_R.phi;
     const int p = dg_space->get_order();
     const double theta = laminar_form_.get_symmetry_parameter();
+    // Artificial viscosity: SIPG with eps_f = (eps_L + eps_R)/2 in the penalty.
+    const double eps_L = element_av(elem_L);
+    const double eps_R = element_av(elem_R);
+    const bool av_active = eps_L > 0.0 || eps_R > 0.0;
+    const double penalty_av =
+        penalty_prefactor_ * (p + 1) * (p + 1) * 0.5 * (eps_L + eps_R) / std::min(h_L, h_R);
 
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
         const int q_R = permutation.extent(0) > 0 ? permutation(q) : q;
@@ -736,6 +872,29 @@ std::tuple<DView2, DView2> SANegCoupledResidualOperator::interior_face_residual(
                                              penalty_nu * v_L * (-jump_nu));
             residual_R(i, kNuT) += weight * (-v_R * avg_flux_nu - 0.5 * test_flux_R * jump_nu +
                                              penalty_nu * v_R * (-jump_nu));
+        }
+        if (av_active) {
+            const GradUDyn& grad_L = gradient(state_L, face_data_L.dphi_dx_face, q);
+            const GradUDyn& grad_R = gradient(state_R, face_data_R.dphi_dx_face, q_R, 1);
+            for (int v = 0; v < kSAVariables; ++v) {
+                const double jump = U_R[v] - U_L[v];
+                const double avg_flux =
+                    0.5 * (eps_L * dot(grad_L[v], normal) + eps_R * dot(grad_R[v], normal));
+                for (int i = 0; i < n_basis; ++i) {
+                    const double v_L = phi_L(q, i);
+                    const double v_R = phi_R(q_R, i);
+                    const double test_flux_L =
+                        eps_L * dot(row2(face_data_L.dphi_dx_face, q * n_basis + i), normal);
+                    const double test_flux_R =
+                        eps_R * dot(row2(face_data_R.dphi_dx_face, q_R * n_basis + i), normal);
+                    residual_L(i, v) +=
+                        weight * (v_L * avg_flux - 0.5 * theta * test_flux_L * jump +
+                                  penalty_av * v_L * jump);
+                    residual_R(i, v) +=
+                        weight * (-v_R * avg_flux - 0.5 * theta * test_flux_R * jump -
+                                  penalty_av * v_R * jump);
+                }
+            }
         }
         if (theta != 0.0) {
             add_adjoint_consistency_term(residual_L, face_data_L.dphi_dx_face, q, n_basis,
@@ -968,6 +1127,8 @@ double SANegCoupledResidualOperator::local_stability_rate(int elem_id, const DVi
     double max_nu = 0.0;
     double max_source_rate = 0.0;
     const LiftCache* cache = prepared_lift(elem_id, state, "local_stability_rate");
+    // AV acts on the conserved variables directly: its diffusivity is eps itself.
+    max_nu = std::max(max_nu, element_av(elem_id));
     for (int q = 0; q < n_quad; ++q) {
         const ModelGradients model_gradients =
             model_gradients_at(cache, state, phi, elem_data.dphi_dx_vol, q);

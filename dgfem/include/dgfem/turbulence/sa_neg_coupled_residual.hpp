@@ -19,6 +19,18 @@
 namespace dgfem {
 
 /**
+ * @brief Sensor-based artificial viscosity (Persson & Peraire 2006, AIAA 2006-112), smooth in the
+ *        state so it can be differentiated by the steady Newton Jacobian. scale = 0 disables it
+ *        (bit-identical residual).
+ */
+struct SANegArtificialViscosity {
+    double scale = 0.0;       ///< epsilon_0
+    double s0_offset = 4.0;   ///< c0 in s0 = -(c0 + 4 log10 p)
+    double kappa = 1.0;       ///< half-width of the sine ramp in log10 sensor units
+    int sensor_variable = 0;  ///< 0 = rho, 1 = rho u
+};
+
+/**
  * @brief Coupled SA-neg residual, mirroring SSTCoupledResidualOperator (mean-flow parts are a
  *        copy-adaptation of it; SST files are untouched).
  *
@@ -40,6 +52,15 @@ namespace dgfem {
  *    diffusion flux and all face-point model evaluations use the broken gradient (face-adjacency
  *    stencil of the coloured FD Jacobian).
  * nu_tilde = (rho nu_tilde)/rho is never clipped.
+ *
+ * Optional artificial viscosity (set_artificial_viscosity, off by default): per element
+ * eps_e = scale (h_e/p) (|u|+c)_mean r(s_e), s_e = log10(int (u-u_{p-1})^2 / int u^2) of the
+ * sensor variable, where u - u_{p-1} is the part of u in the modes of the highest degree: total
+ * degree i+j = p for the Dubiner (triangle) basis, max(i,j) = p for the tensor Legendre (quad)
+ * basis; h_e = sqrt(|K_e|); r is a C^1 sine ramp around s0 = -(c0 + 4 log10 p). eps_e is computed
+ * in prepare_residual and adds -div(eps grad U) to all five equations: broken-gradient volume
+ * term, SIPG on interior faces (face-average eps in the penalty, same theta and h_perp penalty as
+ * the nu_tilde diffusion), and no AV flux on boundary faces (natural condition).
  */
 class SANegCoupledResidualOperator final : public DGResidualOperator {
 public:
@@ -141,6 +162,14 @@ public:
         lift_.clear();
     }
     [[nodiscard]] const SANegModel& model() const noexcept { return model_; }
+    void set_artificial_viscosity(const SANegArtificialViscosity& options);
+    [[nodiscard]] const SANegArtificialViscosity& artificial_viscosity() const noexcept {
+        return av_;
+    }
+    /** Per-element epsilon from the last prepare_residual (empty if AV is off). */
+    [[nodiscard]] const std::vector<double>& artificial_viscosity_field() const noexcept {
+        return av_epsilon_;
+    }
     void set_model(const SANegModel& model) { model_ = model; }
 
     [[nodiscard]] double gamma() const noexcept { return gamma_; }
@@ -191,6 +220,8 @@ private:
                                     const std::shared_ptr<BoundaryConditionEuler>& bc) const;
     [[nodiscard]] SANegTurbulenceBoundaryData boundary_data(int elem_id, int face_id) const;
     static void validate_state_shape(const DView2& state);
+    void prepare_artificial_viscosity(const std::vector<DView2>& state, const DGMesh& mesh) const;
+    [[nodiscard]] double element_av(int elem_id) const;
 
     double gamma_;
     double molecular_viscosity_;
@@ -206,6 +237,8 @@ private:
     std::shared_ptr<std::atomic<long>> wall_distance_floor_activations_ =
         std::make_shared<std::atomic<long>>(0);
     NavierStokesWeakFormulation laminar_form_;
+    SANegArtificialViscosity av_;
+    mutable std::vector<double> av_epsilon_;
     mutable std::vector<LiftCache> lift_;
     mutable std::vector<DView2> mass_inverse_;
     mutable std::array<DView2, 2> mean_scratch_;
