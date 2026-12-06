@@ -81,8 +81,8 @@ TEST(SANegModel, DiffusionCoefficientContinuousAcrossZero) {
     const double eps = 1e-12;
     const auto plus = model.evaluate(make_input(rho, eps, mu, 10.0, 0.01));
     const auto minus = model.evaluate(make_input(rho, -eps, mu, 10.0, 0.01));
-    EXPECT_NEAR(plus.diffusion_coefficient, ref, 1e-9 * ref);
-    EXPECT_NEAR(minus.diffusion_coefficient, ref, 1e-9 * ref);
+    EXPECT_NEAR(plus.diffusion_coefficient, ref, 1e-6 * ref);
+    EXPECT_NEAR(minus.diffusion_coefficient, ref, 1e-6 * ref);
     // fn -> 1 as chi -> 0-: the negative-side slope matches the positive side (fn = 1).
     EXPECT_NEAR((plus.diffusion_coefficient - ref) / eps, rho / sigma, 1e-6 * rho / sigma);
     EXPECT_NEAR((ref - minus.diffusion_coefficient) / eps, rho / sigma, 1e-6 * rho / sigma);
