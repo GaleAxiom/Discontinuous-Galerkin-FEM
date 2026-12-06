@@ -174,6 +174,11 @@ PseudoTransientNewtonSolver::PseudoTransientNewtonSolver(PseudoTransientConfig c
             "PseudoTransientConfig: slow_growth_tolerance >= 0 and slow_growth_factor in [1, "
             "cfl_growth_max] required");
     }
+    if (!(config_.max_cumulative_growth >= 0.0) || !std::isfinite(config_.max_cumulative_growth) ||
+        (config_.max_cumulative_growth > 0.0 && config_.max_cumulative_growth < 1.0)) {
+        throw std::invalid_argument(
+            "PseudoTransientConfig: max_cumulative_growth must be 0 (off) or >= 1");
+    }
     if (!(config_.max_residual_growth >= 1.0) || !std::isfinite(config_.max_residual_growth)) {
         throw std::invalid_argument(
             "PseudoTransientConfig: max_residual_growth must be finite and >= 1");
@@ -309,6 +314,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         result.stop_reason = "converged";
     }
 
+    double best_rhat = rec->scaled_l2;
     for (int step = 1; step <= config_.max_steps && !result.converged; ++step) {
         if (config_.time_limit_seconds > 0.0 && elapsed() > config_.time_limit_seconds) {
             result.status = PTCStatus::TIME_LIMIT;
@@ -432,10 +438,14 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                 why = error.what();
             }
             if (!failed) {
-                if (monitor.scaled_l2(norms(F_new, n_vars)) >
-                    config_.max_residual_growth * rhat_old) {
+                const double rhat_trial = monitor.scaled_l2(norms(F_new, n_vars));
+                if (rhat_trial > config_.max_residual_growth * rhat_old) {
                     failed = true;
                     why = "residual growth";
+                } else if (config_.max_cumulative_growth > 0.0 &&
+                           rhat_trial > config_.max_cumulative_growth * best_rhat) {
+                    failed = true;
+                    why = "cumulative residual growth";
                 }
             }
             if (failed) {
@@ -464,6 +474,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         F = std::move(F_new);
         u_state = unflatten(u, n_elem, n_basis, n_vars);
         rec = &monitor.record(step, norms(F, n_vars));
+        best_rhat = std::min(best_rhat, rec->scaled_l2);
         const bool stale = !refreshed_this_step;
         ++jacobian_age;
         ++result.steps;

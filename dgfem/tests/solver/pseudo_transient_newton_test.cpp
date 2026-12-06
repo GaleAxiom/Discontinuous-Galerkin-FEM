@@ -601,3 +601,14 @@ TEST(PseudoTransientCflGrowthTest, SlowResidualRiseGrowsTheCflOnlyWhenEnabledAnd
     EXPECT_NEAR(pseudo_transient_cfl_growth(config, 1.02, 1.0, 3), 1.0 / 1.02, 1e-14);
     EXPECT_LE(pseudo_transient_cfl_growth(config, 1.02, 0.5, 0), 0.5);
 }
+
+// W23: cumulative residual-growth guard is on by default (x1e3 of the best accepted residual)
+// and validated (0 = off, otherwise >= 1).
+TEST(PseudoTransientCflGrowthTest, CumulativeGrowthGuardDefaultsAndValidation) {
+    PseudoTransientConfig config;
+    EXPECT_DOUBLE_EQ(config.max_cumulative_growth, 1.0e3);
+    config.max_cumulative_growth = 0.5;
+    EXPECT_THROW((void)PseudoTransientNewtonSolver(config), std::invalid_argument);
+    config.max_cumulative_growth = 0.0;
+    EXPECT_NO_THROW((void)PseudoTransientNewtonSolver(config));
+}

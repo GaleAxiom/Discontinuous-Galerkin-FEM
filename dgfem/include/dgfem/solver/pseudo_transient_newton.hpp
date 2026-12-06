@@ -130,6 +130,11 @@ struct PseudoTransientConfig {
     /// converged in 200 steps (0.56 orders) (output/verification/sst_implicit/r2/
     /// channel_re100_growth*). A genuinely bad step is caught by the CFL cut on the next steps.
     double max_residual_growth = 100.0;
+    /// W23: cumulative guard. Reject a trial step whose scaled residual exceeds this factor times
+    /// the best (smallest) scaled residual accepted so far in this solve (per-step growth below
+    /// max_residual_growth can otherwise compound, e.g. log-k runs accepted x1e4 in total).
+    /// 0 = off. Physical transients seen so far stay below x100 of the best (flat plate ~x65).
+    double max_cumulative_growth = 1.0e3;
     double min_step_fraction = 1.0e-3;
     int max_rejections_per_step = 12;
     int local_trust_attempts = 3;  ///< >= 0
