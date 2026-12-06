@@ -387,8 +387,15 @@ void DGMesh::build_precomputed_faces() {
 
             if (elem_R >= 0) {
                 // Interior face - only process once
-                const auto face_sig =
-                    std::minmax(std::make_pair(elem_L, face_L), std::make_pair(elem_R, face_R));
+                // NOTE: not std::minmax -- it returns REFERENCES to its arguments, which here are
+                // temporaries destroyed at the end of the full expression (dangling references,
+                // undefined behaviour). It happened to work with clang/libc++ and collapsed almost
+                // every key to one value with gcc/libstdc++ (2 interior faces instead of 1739).
+                const std::pair<int, int> side_L{elem_L, face_L};
+                const std::pair<int, int> side_R{elem_R, face_R};
+                const std::pair<std::pair<int, int>, std::pair<int, int>> face_sig =
+                    side_L < side_R ? std::make_pair(side_L, side_R)
+                                    : std::make_pair(side_R, side_L);
 
                 if (processed_interior_faces.find(face_sig) == processed_interior_faces.end()) {
                     processed_interior_faces.insert(face_sig);

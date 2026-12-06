@@ -242,14 +242,14 @@ inline FeasibleEps choose_feasible_eps(
     const int n_local = n_basis * n_vars;
     const int e = global_dof / n_local;
     const int local = global_dof % n_local;
-    thread_local StateVector u_one(1), d_one(1);
-    if (u_one[0].extent(0) != static_cast<size_t>(n_basis) ||
-        u_one[0].extent(1) != static_cast<size_t>(n_vars)) {
-        u_one[0] = DView2("fd_feas_u", n_basis, n_vars);
-        d_one[0] = DView2("fd_feas_d", n_basis, n_vars);
-    }
+    // Plain thread_local storage + UNMANAGED views (no Kokkos allocation tracking): thread_local
+    // Kokkos Views would be destroyed after Kokkos::finalize at program exit (abort).
+    thread_local std::vector<double> u_buf, d_buf;
+    u_buf.assign(static_cast<size_t>(n_local), 0.0);
+    d_buf.assign(static_cast<size_t>(n_local), 0.0);
+    StateVector u_one{DView2(u_buf.data(), n_basis, n_vars)};
+    StateVector d_one{DView2(d_buf.data(), n_basis, n_vars)};
     Kokkos::deep_copy(u_one[0], u_state[static_cast<size_t>(e)]);
-    Kokkos::deep_copy(d_one[0], 0.0);
     d_one[0](local / n_vars, local % n_vars) = eps;
     const double alpha_plus = max_physical_step(u_one, d_one);
     if (alpha_plus >= kFeasibleEnough) {
