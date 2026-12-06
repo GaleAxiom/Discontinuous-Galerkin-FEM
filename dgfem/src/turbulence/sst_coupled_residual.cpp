@@ -42,10 +42,15 @@ DynVec interpolate(const DView2& coefficients, const DView2& phi, int q) {
     return state;
 }
 
-GradUDyn gradient(const DView2& coefficients, const DView2& dphi_dx, int q) {
+/** Gradient at quadrature point q, written into a reusable per-slot buffer (no allocation after
+ *  the first call; same zero-then-accumulate arithmetic as a fresh vector). The returned
+ *  reference is valid until the next call with the same slot. */
+const GradUDyn& gradient(const DView2& coefficients, const DView2& dphi_dx, int q, int slot = 0) {
+    static thread_local std::array<GradUDyn, 2> buffers;
+    GradUDyn& result = buffers[slot];
     const int n_basis = static_cast<int>(coefficients.extent(0));
     const int n_vars = static_cast<int>(coefficients.extent(1));
-    GradUDyn result(n_vars, Vec2{0.0, 0.0});
+    result.assign(static_cast<size_t>(n_vars), Vec2{0.0, 0.0});
     for (int i = 0; i < n_basis; ++i) {
         const Vec2 grad_phi = row2(dphi_dx, q * n_basis + i);
         for (int v = 0; v < n_vars; ++v) {
@@ -53,6 +58,16 @@ GradUDyn gradient(const DView2& coefficients, const DView2& dphi_dx, int q) {
         }
     }
     return result;
+}
+
+/** jump_gradient into a reusable buffer (same values as sipg_adjoint.hpp's jump_gradient). */
+const GradUDyn& jump_gradient_scratch(const DynVec& jump, const Vec2& normal) {
+    static thread_local GradUDyn buffer;
+    buffer.assign(static_cast<size_t>(jump.size()), Vec2{0.0, 0.0});
+    for (int v = 0; v < jump.size(); ++v) {
+        buffer[v] = jump[v] * normal;
+    }
+    return buffer;
 }
 
 void zero_view(DView2& view, int n_basis, int n_vars, const char* label) {
@@ -335,9 +350,12 @@ SSTCoupledResidualOperator::TurbulentFlux SSTCoupledResidualOperator::turbulent_
     return flux;
 }
 
-DView2 SSTCoupledResidualOperator::extract_mean(const DView2& state) const {
+DView2 SSTCoupledResidualOperator::extract_mean(const DView2& state, int slot) const {
     validate_state_shape(state);
-    DView2 mean("sst_mean_state", state.extent(0), 4);
+    DView2& mean = mean_scratch_[slot];
+    if (mean.extent(0) != state.extent(0) || mean.extent(1) != 4) {
+        mean = DView2("sst_mean_state", state.extent(0), 4);
+    }
     for (int i = 0; i < static_cast<int>(state.extent(0)); ++i) {
         for (int v = 0; v < 4; ++v) {
             mean(i, v) = state(i, v);
@@ -470,7 +488,7 @@ SSTCoupledResidualOperator::compute_wall_momentum_flux_diagnostic(
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
         const Vec2 x = row2(face_data.quad_points, q);
         const DynVec state_q = interpolate(state, face_data.phi, q);
-        const GradUDyn gradient_q = gradient(state, face_data.dphi_dx_face, q);
+        const GradUDyn& gradient_q = gradient(state, face_data.dphi_dx_face, q);
         const PointData point = evaluate_point(state_q, gradient_q, x);
         const NavierStokesWeakFormulation::ViscousBoundaryState boundary =
             laminar_form_.viscous_boundary_state(first_four(state_q), x, mean_boundary);
@@ -478,7 +496,8 @@ SSTCoupledResidualOperator::compute_wall_momentum_flux_diagnostic(
         const TurbulentFlux physical = turbulent_flux(
             point, boundary_gradients.velocity, boundary_gradients.grad_u,
             boundary_gradients.grad_v, boundary_gradients.grad_temperature, boundary.heat_flux);
-        const GradUDyn jump_n = jump_gradient(first_four(state_q) - boundary.state, normal);
+        const GradUDyn& jump_n =
+            jump_gradient_scratch(first_four(state_q) - boundary.state, normal);
         const MeanGradients jump = mean_gradients(boundary.state, jump_n, gamma_);
         const TurbulentFlux GJ = turbulent_flux(point, jump.velocity, jump.grad_u, jump.grad_v,
                                                 jump.grad_temperature, boundary.heat_flux);
@@ -763,7 +782,7 @@ DView2 SSTCoupledResidualOperator::volume_residual(int elem_id, const DView2& st
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
         const Vec2 x = row2(elem_data.quad_points_vol, q);
         const DynVec state_q = interpolate(state, phi, q);
-        const GradUDyn gradient_q = gradient(state, elem_data.dphi_dx_vol, q);
+        const GradUDyn& gradient_q = gradient(state, elem_data.dphi_dx_vol, q);
         Vec2 lifted_grad{0.0, 0.0};
         if (lift != nullptr) {
             const double rho_q = state_q[SSTStateLayout::DENSITY];
@@ -818,7 +837,7 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
     zero_view(residual_L, n_basis, kSSTVariables, "sst_coupled_face_residual_L");
     zero_view(residual_R, n_basis, kSSTVariables, "sst_coupled_face_residual_R");
     const DView2 mean_L = extract_mean(state_L);
-    const DView2 mean_R = extract_mean(state_R);
+    const DView2 mean_R = extract_mean(state_R, 1);
     auto inviscid = laminar_form_.interior_face_residual(
         elem_L, elem_R, mean_L, mean_R, face_data_L, face_data_R, dg_space, permutation);
     add_first_four(residual_L, std::get<0>(inviscid));
@@ -851,7 +870,7 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
         const PointData point_L = evaluate_point(
             U_L, gradient(state_L, face_data_L.dphi_dx_face, q), row2(face_data_L.quad_points, q));
         const PointData point_R =
-            evaluate_point(U_R, gradient(state_R, face_data_R.dphi_dx_face, q_R),
+            evaluate_point(U_R, gradient(state_R, face_data_R.dphi_dx_face, q_R, 1),
                            row2(face_data_R.quad_points, q_R));
         const TurbulentFlux turbulent_L = turbulent_flux(point_L);
         const TurbulentFlux turbulent_R = turbulent_flux(point_R);
@@ -885,7 +904,7 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
                                                      (turbulent_L.G + turbulent_R.G) * normal[1]);
         // G_t(U_s)(J (x) n) with J = U_L - U_R (mean flow), mu_t frozen at each side's trace:
         // shared by the Hartmann--Houston penalty and the SIPG adjoint term below.
-        const GradUDyn jump_n = jump_gradient(first_four(U_L) - first_four(U_R), normal);
+        const GradUDyn& jump_n = jump_gradient_scratch(first_four(U_L) - first_four(U_R), normal);
         const MeanGradients jump_L = mean_gradients(U_L, jump_n, gamma_);
         const MeanGradients jump_R = mean_gradients(U_R, jump_n, gamma_);
         const TurbulentFlux GJ_L =
@@ -989,7 +1008,7 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
         const Vec2 x = row2(face_data.quad_points, q);
         const DynVec U_L = interpolate(state, face_data.phi, q);
-        const GradUDyn gradient_L = gradient(state, face_data.dphi_dx_face, q);
+        const GradUDyn& gradient_L = gradient(state, face_data.dphi_dx_face, q);
         const PointData point = evaluate_point(U_L, gradient_L, x);
         // Turbulent stress/heat flux boundary terms use the laminar viscous boundary state U_b
         // (wall velocity and interior density at a no-slip wall, T_wall at an isothermal one,
@@ -1037,7 +1056,7 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
             penalty_prefactor_ * (p + 1) * (p + 1) * point.evaluation.coefficients.diffusion_k / h;
         const double penalty_omega = penalty_prefactor_ * (p + 1) * (p + 1) *
                                      point.evaluation.coefficients.diffusion_omega / h;
-        const GradUDyn jump_n = jump_gradient(first_four(U_L) - U_b, normal);
+        const GradUDyn& jump_n = jump_gradient_scratch(first_four(U_L) - U_b, normal);
         const MeanGradients jump = mean_gradients(U_b, jump_n, gamma_);
         const TurbulentFlux GJ = turbulent_flux(point, jump.velocity, jump.grad_u, jump.grad_v,
                                                 jump.grad_temperature, boundary.heat_flux);

@@ -307,7 +307,9 @@ private:
                                                const Vec2& grad_u, const Vec2& grad_v,
                                                const Vec2& grad_temperature,
                                                bool include_heat_flux) const;
-    [[nodiscard]] DView2 extract_mean(const DView2& state) const;
+    /** Mean-flow (first four) columns of `state`, copied into a reusable scratch buffer: the
+     *  returned view aliases `mean_scratch_[slot]` (valid until the next call with that slot). */
+    [[nodiscard]] DView2 extract_mean(const DView2& state, int slot = 0) const;
     [[nodiscard]] DynVec mean_ghost(const DynVec& state, const Vec2& normal, const Vec2& x,
                                     const std::shared_ptr<BoundaryConditionEuler>& bc) const;
     [[nodiscard]] SSTTurbulenceBoundaryData boundary_data(int elem_id, int face_id) const;
@@ -342,6 +344,7 @@ private:
     };
     mutable std::vector<LiftCache> lift_;
     mutable std::vector<DView2> mass_inverse_;
+    mutable std::array<DView2, 2> mean_scratch_;
     /// DIAGNOSTIC ONLY: see set_diagnostic_model_velocity_gradient.
     DiagnosticVelocityGradientTable diagnostic_model_grad_uv_;
 };
