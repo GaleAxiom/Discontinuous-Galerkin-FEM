@@ -820,8 +820,11 @@ never acts (`k_clipped` stays 0). Derivation as L2 with \(\omega\to k\):
 \]
 - Advection: continuity mass flux times upwinded \(\tilde k\) (R1). SIPG diffusion on the primitive \(\tilde k\), penalty scale \(\Gamma_k\).
 - \(\nabla k=k\nabla\tilde k\) in \(C_{D,k\omega}\), \(C_{\tilde\omega}\), \(F_1\). \(G_{\tilde k}=\Gamma_k|\nabla\tilde k|^2\) uses the
-  **broken** gradient (BR2 lifting as for \(\tilde\omega\) is TODO).
-- Point-implicit diagonal unchanged (\(-\beta^*\omega_r\), now a pure damping since \(D_k/k\) does not depend on \(\tilde k\)).
+  **BR2-lifted** gradient (as \(G_{\tilde\omega}\); boundary datum = the weak Dirichlet \(\tilde k\) datum, no lifting on flux walls).
+  Weak chain-rule mismatch vs the \(\rho k\) path converges at about 4th order (2nd with the broken gradient).
+- Point-implicit diagonal of column 4: exactly 0 (\(D_k/k=\beta^*\rho\omega_r\) and \(P_k/k\) do not depend on \(\tilde k\) at frozen closure); no k term in the stability-rate source part.
+- `solver.restart_in_k_variable: rho_k` converts a \(\rho k\) restart (L2 projection of \(\rho\ln(\max(k,k_w)/k_{ref})\)).
+- Coarse channel p=1, \(y_1^+=3\): every wall option diverges from both the 1D reference and the converged \(\rho k\) state (W21 round 4); open.
 - Boundary k data stay physical: Dirichlet \(\to\ln(k/k_{ref})\) (must be > 0), Neumann/Robin = \(\tilde k\)-flux data, inflow ghost \(\ln(k_{in}/k_{ref})\).
 
 **Wall options** (`sst.log_k_wall`, NO_SLIP_WALL faces whose k data are Dirichlet), SIPG terms identical to the \(\tilde\omega\) wall (L6) with \(\omega\to k\):
