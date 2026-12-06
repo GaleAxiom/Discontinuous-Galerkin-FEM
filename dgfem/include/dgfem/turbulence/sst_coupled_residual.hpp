@@ -299,10 +299,22 @@ private:
 
     /** lifted_grad_phi5 (log path only): gradient used in Gamma_omega |grad lw|^2 instead of the
      *  broken one (BR2_LIFTED, volume points). */
-    [[nodiscard]] PointData
-    evaluate_point(const DynVec& state, const GradUDyn& gradient, const Vec2& x,
-                   const Vec2* lifted_grad_phi5 = nullptr,
-                   const std::array<Vec2, 2>* model_grad_uv = nullptr) const;
+    [[nodiscard]] PointData evaluate_point(const DynVec& state, const GradUDyn& gradient,
+                                           const Vec2& x, const Vec2* lifted_grad_phi5 = nullptr,
+                                           const std::array<Vec2, 2>* model_grad_uv = nullptr,
+                                           const Vec2* lifted_grad_phi4 = nullptr) const;
+    /** RHO_LOG_K with BR2_LIFTED: Gamma_k |grad k~|^2 uses the lifted gradient of k~. */
+    [[nodiscard]] bool uses_lifted_log_k_gradient() const noexcept {
+        return k_variable_ == SSTKVariable::RHO_LOG_K &&
+               gradient_source_ == SSTLogOmegaGradientSource::BR2_LIFTED;
+    }
+    /** Log-k path: whether boundary face (elem, face) carries a weak Dirichlet k~ datum and its
+     *  value at x (wall options of SSTLogKWall; other Dirichlet k data -> ln(k/k_ref)). */
+    [[nodiscard]] bool log_k_dirichlet_datum(const DView2& state, const FaceData& face_data,
+                                             const BoundaryConditionEuler& mean_boundary,
+                                             const SSTTurbulenceBoundaryData& data,
+                                             const DGSpace& dg_space, const Vec2& x,
+                                             double& value) const;
     [[nodiscard]] bool uses_lifted_gradient() const noexcept;
     [[nodiscard]] bool uses_lifted_velocity_gradient() const noexcept {
         return model_velocity_gradient_ == SSTModelVelocityGradient::LIFTED;
@@ -360,6 +372,7 @@ private:
     struct LiftCache {
         DView2 lift;
         DView2 velocity_lift;
+        DView2 lift_k;
         DView2 snapshot;
     };
     mutable std::vector<LiftCache> lift_;
