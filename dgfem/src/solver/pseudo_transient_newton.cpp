@@ -886,6 +886,17 @@ PseudoTransientNewtonSolver::PseudoTransientNewtonSolver(PseudoTransientConfig c
         !(config_.floor_max_relative > 0.0)) {
         throw std::invalid_argument("PseudoTransientConfig: invalid stagnation parameters");
     }
+    if (config_.constrained &&
+        (!(config_.max_relative_change > 0.0) || config_.line_search_max_halvings < 0 ||
+         !(config_.line_search_min_fraction > 0.0 && config_.line_search_min_fraction <= 1.0) ||
+         !(config_.cfl_increase >= 1.0) ||
+         !(config_.cfl_decrease > 0.0 && config_.cfl_decrease < 1.0) ||
+         config_.newton_iters_per_step != 1)) {
+        throw std::invalid_argument(
+            "PseudoTransientConfig: invalid constrained-PTC parameters (max_relative_change > 0, "
+            "line_search_max_halvings >= 0, line_search_min_fraction in (0, 1], cfl_increase >= "
+            "1, cfl_decrease in (0, 1), newton_iters_per_step == 1)");
+    }
     // Logging-only diagnostic switch for drivers that do not expose verbose: config_ (and so the
     // solve) is unchanged.
     log_ = config_.verbose || std::getenv("DGFEM_PTC_VERBOSE") != nullptr;
@@ -1069,6 +1080,8 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         int linear_iters = 0;
         bool accepted = false;
         double alpha = 1.0;
+        double alpha_max_used = 1.0;  // constrained PTC: admissible fraction
+        int halvings = 0;             // constrained PTC: line-search halvings
         double cfl_used = cfl;
         double min_dt = 0.0;
         double max_dt = 0.0;
@@ -1131,10 +1144,59 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                         break;
                     }
                 }
-                // Chord Newton iterations within the pseudo-step (first one done above).
+                // Constrained PTC (config comment): admissible fraction, then Armijo backtracking
+                // on the scaled norm of the unsteady residual G(a) = a delta / dt - L(u + a delta).
+                // G(0) = -L(u), so its norm is rhat_old.
                 std::vector<double> u_k = u;
                 alpha = 1.0;
-                for (int it = 0; it < config_.newton_iters_per_step; ++it) {
+                alpha_max_used = 1.0;
+                halvings = 0;
+                if (config_.constrained) {
+                    const StateVector delta_view = unflatten(delta, n_elem, n_basis, n_vars);
+                    double a_max = problem.max_step ? problem.max_step(u_state, delta_view) : 1.0;
+                    a_max =
+                        std::min(a_max, problem.max_admissible_fraction
+                                            ? problem.max_admissible_fraction(u_state, delta_view)
+                                            : relative_change_fraction(u_state, delta_view,
+                                                                       config_.max_relative_change,
+                                                                       config_.limited_variables));
+                    a_max = std::isfinite(a_max) ? std::clamp(a_max, 0.0, 1.0) : 0.0;
+                    alpha_max_used = a_max;
+                    double a = a_max;
+                    bool found = false;
+                    std::vector<double> G(n_dofs);
+                    for (int h = 0; h <= config_.line_search_max_halvings &&
+                                    a >= config_.line_search_min_fraction;
+                         ++h) {
+                        halvings = h;
+                        for (int j = 0; j < n_dofs; ++j) {
+                            u_k[j] = u[j] + a * delta[j];
+                        }
+                        F_new = eval_rhs(u_k);
+                        if (all_finite(F_new)) {
+                            for (int e = 0; e < n_elem; ++e) {
+                                for (int k = 0; k < n_local; ++k) {
+                                    const size_t j = static_cast<size_t>(e) * n_local + k;
+                                    G[j] = a * delta[j] / dt[e] - F_new[j];
+                                }
+                            }
+                            const double q = monitor.scaled_l2(norms(G, n_vars));
+                            if (q <= (1.0 - 1.0e-4 * a) * rhat_old) {
+                                found = true;
+                                break;
+                            }
+                        }
+                        a *= 0.5;
+                    }
+                    alpha = a;
+                    if (!found) {
+                        failed = true;
+                        why = "line search (alpha_max " + std::to_string(a_max) + ", alpha " +
+                              std::to_string(a) + ")";
+                    }
+                }
+                // Chord Newton iterations within the pseudo-step (first one done above).
+                for (int it = 0; it < config_.newton_iters_per_step && !config_.constrained; ++it) {
                     if (it > 0) {
                         std::vector<double> G(n_dofs);
                         for (int e = 0; e < n_elem; ++e) {
@@ -1196,7 +1258,9 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                     std::cout << "PTC step " << step << " rejected (" << why << ") at CFL " << cfl
                               << std::endl;
                 }
-                cfl = std::max(cfl * config_.cfl_cut_on_reject, config_.cfl_min);
+                cfl = std::max(
+                    cfl * (config_.constrained ? config_.cfl_decrease : config_.cfl_cut_on_reject),
+                    config_.cfl_min);
                 need_factor = true;  // JFNK: refactor the preconditioner at the new shift
                 if (jacobian_age > 0) {
                     refresh_jacobian();
@@ -1231,8 +1295,14 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         if (jfnk && linear_iters > config_.jfnk_refresh_iters) {
             force_refresh = true;
         }
-        const double growth = pseudo_transient_cfl_growth(config_, ratio, alpha, local_limited);
-        cfl = std::clamp(cfl_used * growth, config_.cfl_min, config_.cfl_max);
+        if (config_.constrained) {
+            // Constrained PTC: grow only after a full step; a limited step keeps the CFL.
+            cfl = std::clamp(alpha >= 1.0 ? cfl_used * config_.cfl_increase : cfl_used,
+                             config_.cfl_min, config_.cfl_max);
+        } else {
+            const double growth = pseudo_transient_cfl_growth(config_, ratio, alpha, local_limited);
+            cfl = std::clamp(cfl_used * growth, config_.cfl_min, config_.cfl_max);
+        }
         for (double& t : trust) {
             t = std::min(1.0, 2.0 * t);
         }
@@ -1251,6 +1321,8 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         row.jacobian_refreshes = result.jacobian_refreshes;
         row.wall_seconds = elapsed();
         row.residual = *rec;
+        row.max_admissible = alpha_max_used;
+        row.line_search_halvings = halvings;
         result.history.push_back(row);
         result.linear_iterations += linear_iters;
         if (log_) {
@@ -1258,7 +1330,11 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                       << " cfl=" << cfl_used << " rel=" << rec->max_relative << " rms=" << rhat_new
                       << " alpha=" << alpha << " rej=" << rejections << " loc=" << local_limited
                       << " jac=" << refreshed_this_step << " evals=" << result.residual_evaluations
-                      << " lin=" << linear_iters << " t=" << row.wall_seconds << std::endl;
+                      << " lin=" << linear_iters << " t=" << row.wall_seconds;
+            if (config_.constrained) {
+                std::cout << " amax=" << alpha_max_used << " ls=" << halvings;
+            }
+            std::cout << std::endl;
         }
         if (problem.on_accepted_step) {
             problem.on_accepted_step(step, u_state);
@@ -1336,6 +1412,7 @@ void PseudoTransientResult::write_csv(const std::string& path) const {
     for (size_t v = 0; v < n; ++v) {
         out << ",rhat_" << v;
     }
+    out << ",alpha_max,line_search_halvings";
     out << "\n" << std::scientific << std::setprecision(10);
     for (const auto& row : history) {
         out << row.step << "," << row.cfl << "," << row.min_dt << "," << row.max_dt << ","
@@ -1350,8 +1427,42 @@ void PseudoTransientResult::write_csv(const std::string& path) const {
         for (double value : row.residual.normalized) {
             out << "," << value;
         }
+        out << "," << row.max_admissible << "," << row.line_search_halvings;
         out << "\n";
     }
+}
+
+double relative_change_fraction(const std::vector<DView2>& u, const std::vector<DView2>& du,
+                                double max_relative_change,
+                                const std::vector<int>& limited_variables) {
+    constexpr double tiny = 1.0e-14;
+    double a = 1.0;
+    for (size_t e = 0; e < u.size(); ++e) {
+        const int nb = static_cast<int>(u[e].extent(0));
+        const int nv = static_cast<int>(u[e].extent(1));
+        auto limit = [&](int v) {
+            if (v < 0 || v >= nv) {
+                throw std::invalid_argument("relative_change_fraction: variable out of range");
+            }
+            for (int i = 0; i < nb; ++i) {
+                const double ui = std::abs(u[e](i, v));
+                const double di = std::abs(du[e](i, v));
+                if (ui > tiny && max_relative_change * ui < a * di) {
+                    a = max_relative_change * ui / di;
+                }
+            }
+        };
+        if (limited_variables.empty()) {
+            for (int v = 0; v < nv; ++v) {
+                limit(v);
+            }
+        } else {
+            for (int v : limited_variables) {
+                limit(v);
+            }
+        }
+    }
+    return a;
 }
 
 std::vector<DView2> mass_matrices_from_inverse(const std::vector<DView2>& inverse) {

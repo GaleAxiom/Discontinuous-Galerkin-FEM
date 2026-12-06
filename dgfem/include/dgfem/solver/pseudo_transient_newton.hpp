@@ -189,6 +189,28 @@ struct PseudoTransientConfig {
     std::vector<double> initial_trust;
     /// Optional wall-clock budget (seconds, <= 0: none); the solve stops with "time_limit".
     double time_limit_seconds = 0.0;
+    /// W32b: physicality-constrained PTC with line search (Ceze & Fidkowski, Comput. Fluids
+    /// 2015; MIT ProjectX practice). OFF by default (bit-identical legacy path). When on, each
+    /// pseudo-step: Newton update du as usual; alpha_max = min(max_step, max_admissible_fraction
+    /// or the default per-variable relative-change limiter); alpha = min(1, alpha_max); then
+    /// backtracking (halving, up to line_search_max_halvings) on the UNSTEADY residual
+    /// G(alpha) = alpha du / dt - L(u + alpha du) (the backward-Euler system du is the Newton
+    /// step of; G(0) = -L(u)) in the same scaled norm q, accepting the first alpha with
+    /// q(G(alpha)) <= (1 - 1e-4 alpha) q(L(u)) (Armijo). alpha < line_search_min_fraction (or
+    /// no alpha passing) rejects the step: u kept, CFL *= cfl_decrease. Accepted: CFL *=
+    /// cfl_increase if alpha == 1, else unchanged; clipped to [cfl_min, cfl_max]. The SER law
+    /// and the slow-growth tolerance are not used; max_residual_growth / max_cumulative_growth
+    /// guards still apply (their rejections also cut by cfl_decrease). Requires
+    /// newton_iters_per_step == 1.
+    bool constrained = false;
+    /// Default limiter: |alpha du_i| <= max_relative_change |u_i| per coefficient (row of an
+    /// element block) for the variables (columns) in limited_variables (empty = all).
+    double max_relative_change = 0.2;
+    std::vector<int> limited_variables;
+    int line_search_max_halvings = 6;
+    double line_search_min_fraction = 0.05;
+    double cfl_increase = 2.0;
+    double cfl_decrease = 0.1;
     bool verbose = false;
 };
 
@@ -199,6 +221,16 @@ struct PseudoTransientConfig {
  */
 [[nodiscard]] double pseudo_transient_cfl_growth(const PseudoTransientConfig& config, double ratio,
                                                  double alpha, int local_limited);
+
+/**
+ * Default admissible fraction of constrained PTC: min over coefficients i of the limited
+ * variables (empty = all) with |u_i| > 1e-14 of max_relative_change |u_i| / |du_i|, clipped to
+ * (0, 1] (1 if nothing limits).
+ */
+[[nodiscard]] double relative_change_fraction(const std::vector<DView2>& u,
+                                              const std::vector<DView2>& du,
+                                              double max_relative_change,
+                                              const std::vector<int>& limited_variables);
 
 struct PseudoTransientStep;
 
@@ -212,6 +244,9 @@ struct PseudoTransientProblem {
     std::function<double(const State&, const State&)> max_step;
     /// Optional: the same per element (local trust region, see the file comment).
     std::function<std::vector<double>(const State&, const State&)> element_max_step;
+    /// Optional (constrained PTC only): alpha_max in (0, 1] with u + alpha du physical. Empty:
+    /// the default relative-change limiter (PseudoTransientConfig::max_relative_change).
+    std::function<double(const State& u, const State& du)> max_admissible_fraction;
     /// Optional feasibility predicate for the finite-difference probes (default: max_step).
     std::function<double(const State&, const State&)> fd_feasibility;
     /// Face adjacency (build_face_adjacency); required for the coloured Jacobian.
@@ -244,6 +279,10 @@ struct PseudoTransientStep {
     int jacobian_refreshes = 0;          ///< cumulative
     double wall_seconds = 0.0;           ///< cumulative
     SteadyResidualRecord residual;
+    /// Constrained PTC: admissible fraction alpha_max that bounded the step (1 otherwise) and
+    /// the number of line-search halvings (step_fraction is the accepted alpha).
+    double max_admissible = 1.0;
+    int line_search_halvings = 0;
 };
 
 enum class PTCStatus { CONVERGED, FLOOR_REACHED, STAGNATED, MAX_STEPS, TIME_LIMIT, REJECTIONS };
@@ -279,7 +318,7 @@ struct PseudoTransientResult {
     /**
      * CSV: step,cfl,min_dt,max_dt,step_fraction,rejections,local_limited,jacobian_refreshed,
      * linear_iters,residual_evals,jacobian_refreshes,wall_s,total_l2,scaled_l2,max_relative,
-     * normalized_rms,r_0..r_{n-1},rhat_0..rhat_{n-1}.
+     * normalized_rms,r_0..r_{n-1},rhat_0..rhat_{n-1},alpha_max,line_search_halvings.
      */
     void write_csv(const std::string& path) const;
 };

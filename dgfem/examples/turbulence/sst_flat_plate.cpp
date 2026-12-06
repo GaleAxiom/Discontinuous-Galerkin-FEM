@@ -683,6 +683,26 @@ int main(int argc, char** argv) {
             ptc.max_residual_growth =
                 config.get<double>("solver", "ptc_max_residual_growth", ptc.max_residual_growth);
             ptc.verbose = config.get<bool>("solver", "ptc_verbose", true);
+            // W32b constrained PTC + line search (off by default); ptc_limited_variables is a
+            // comma-separated list of variable indices (empty = all), YamlConfig has no lists.
+            ptc.constrained = config.get<bool>("solver", "ptc_constrained", false);
+            ptc.max_relative_change =
+                config.get<double>("solver", "ptc_max_relative_change", ptc.max_relative_change);
+            ptc.line_search_max_halvings = config.get<int>("solver", "ptc_line_search_max_halvings",
+                                                           ptc.line_search_max_halvings);
+            {
+                const std::string list =
+                    config.get<std::string>("solver", "ptc_limited_variables", "");
+                size_t pos = 0;
+                while (pos < list.size()) {
+                    const size_t comma = std::min(list.find(',', pos), list.size());
+                    const std::string item = list.substr(pos, comma - pos);
+                    if (item.find_first_not_of(" \t") != std::string::npos) {
+                        ptc.limited_variables.push_back(std::stoi(item));
+                    }
+                    pos = comma + 1;
+                }
+            }
             {
                 // Linear solver of the PTC step: klu (Amesos2 KLU2, default) | gmres_ilu (Belos
                 // GMRES + Ifpack2 RILUK, level ptc_iluk_level) | gmres_block_ilu (Belos GMRES +
