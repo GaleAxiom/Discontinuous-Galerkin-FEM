@@ -29,6 +29,7 @@
 #include <filesystem>
 
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -52,6 +53,10 @@ struct ReferenceProfile {
     std::vector<double> omega;
     std::vector<double> rho;
     std::vector<double> temperature;
+    std::vector<double> turbulent_viscosity_ratio;
+    std::vector<double> total_shear;
+    double mach = std::numeric_limits<double>::quiet_NaN();
+    double wall_temperature = std::numeric_limits<double>::quiet_NaN();
 
     static ReferenceProfile read(const std::string& path) {
         if (path.empty()) {
@@ -64,7 +69,21 @@ struct ReferenceProfile {
         ReferenceProfile profile;
         std::string line;
         while (std::getline(input, line)) {
-            if (line.empty() || line.front() == '#') {
+            if (line.empty()) {
+                continue;
+            }
+            if (line.front() == '#') {
+                const std::string mach_key = "mach_bulk = ";
+                const std::string temperature_key = "T_w = ";
+                if (const std::size_t position = line.find(mach_key);
+                    position != std::string::npos) {
+                    profile.mach = std::stod(line.substr(position + mach_key.size()));
+                }
+                if (const std::size_t position = line.find(temperature_key);
+                    position != std::string::npos) {
+                    profile.wall_temperature =
+                        std::stod(line.substr(position + temperature_key.size()));
+                }
                 continue;
             }
             std::stringstream fields(line);
@@ -87,10 +106,16 @@ struct ReferenceProfile {
             profile.omega.push_back(row[6]);
             profile.rho.push_back(row[12]);
             profile.temperature.push_back(row[13]);
+            profile.turbulent_viscosity_ratio.push_back(row[8]);
+            profile.total_shear.push_back(row[11]);
         }
         if (profile.y.size() < 2) {
             throw std::runtime_error("SST channel reference CSV has fewer than two data rows: " +
                                      path);
+        }
+        if (std::abs(profile.y.front()) > 1.0e-10 || std::abs(profile.y.back() - 1.0) > 1.0e-10) {
+            throw std::runtime_error(
+                "SST channel reference CSV must cover the normalized half-channel [0,1]");
         }
         for (std::size_t i = 1; i < profile.y.size(); ++i) {
             if (!(profile.y[i] > profile.y[i - 1]) || profile.omega[i] <= 0.0 ||
@@ -116,11 +141,13 @@ struct ReferenceProfile {
         return values[i] + t * (values[i + 1] - values[i]);
     }
 
-    [[nodiscard]] std::array<double, 5> at(double y_full, double height) const {
+    [[nodiscard]] std::array<double, 7> at(double y_full, double height) const {
         const double y_half = std::clamp(std::min(y_full, height - y_full), y.front(), y.back());
-        return {interpolate(y, u, y_half), interpolate(y, k, y_half),
-                interpolate(y, omega, y_half), interpolate(y, rho, y_half),
-                interpolate(y, temperature, y_half)};
+        return {
+            interpolate(y, u, y_half),           interpolate(y, k, y_half),
+            interpolate(y, omega, y_half),       interpolate(y, rho, y_half),
+            interpolate(y, temperature, y_half), interpolate(y, turbulent_viscosity_ratio, y_half),
+            interpolate(y, total_shear, y_half)};
     }
 };
 
@@ -138,7 +165,7 @@ DView2 project_reference(const std::shared_ptr<DGMesh>& mesh, int elem_id,
     std::vector<double> rhs(n_basis * SSTStateLayout::N_VARIABLES, 0.0);
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
         const double w = weights[q] * std::abs(element.J_det_vol(q, 0));
-        const auto primitive = reference.at(element.quad_points_vol(q, 0), height);
+        const auto primitive = reference.at(element.quad_points_vol(q, 1), height);
         const double u = primitive[0];
         const double k = primitive[1];
         const double omega = primitive[2];
@@ -151,8 +178,7 @@ DView2 project_reference(const std::shared_ptr<DGMesh>& mesh, int elem_id,
                 mass[i * n_basis + j] += w * phi(q, i) * phi(q, j);
             }
             for (int variable = 0; variable < SSTStateLayout::N_VARIABLES; ++variable) {
-                rhs[i * SSTStateLayout::N_VARIABLES + variable] +=
-                    w * phi(q, i) * values[variable];
+                rhs[i * SSTStateLayout::N_VARIABLES + variable] += w * phi(q, i) * values[variable];
             }
         }
     }
@@ -193,68 +219,262 @@ double rhs_inf(const SSTCoupledSolver::State& rhs) {
     return norm;
 }
 
+DynVec interpolate_state(const DView2& coefficients, const DView2& phi, int q) {
+    const int n_basis = static_cast<int>(coefficients.extent(0));
+    const int n_variables = static_cast<int>(coefficients.extent(1));
+    DynVec state(n_variables);
+    for (int i = 0; i < n_basis; ++i) {
+        for (int variable = 0; variable < n_variables; ++variable) {
+            state[variable] += phi(q, i) * coefficients(i, variable);
+        }
+    }
+    return state;
+}
+
+GradUDyn gradient_state(const DView2& coefficients, const DView2& dphi_dx, int q) {
+    const int n_basis = static_cast<int>(coefficients.extent(0));
+    const int n_variables = static_cast<int>(coefficients.extent(1));
+    const int gradient_offset = q * n_basis;
+    GradUDyn gradient(n_variables, Vec2{0.0, 0.0});
+    for (int i = 0; i < n_basis; ++i) {
+        const Vec2 grad_phi = row2(dphi_dx, gradient_offset + i);
+        for (int variable = 0; variable < n_variables; ++variable) {
+            gradient[variable][0] += coefficients(i, variable) * grad_phi[0];
+            gradient[variable][1] += coefficients(i, variable) * grad_phi[1];
+        }
+    }
+    return gradient;
+}
+
+struct ResidualMetrics {
+    std::array<double, SSTStateLayout::N_VARIABLES> normalized{};
+    double max = 0.0;
+};
+
+ResidualMetrics residual_metrics(const SSTCoupledSolver::State& rhs,
+                                 const SSTCoupledSolver::State& state,
+                                 const std::shared_ptr<DGMesh>& mesh) {
+    std::array<double, SSTStateLayout::N_VARIABLES> rhs_squared{};
+    std::array<double, SSTStateLayout::N_VARIABLES> state_squared{};
+    double volume = 0.0;
+    const auto space = mesh->get_dg_space();
+    const DView1& weights = space->get_volume_quad()->weights;
+    const DView2& phi = space->get_volume_basis_values();
+    for (std::size_t element = 0; element < rhs.size(); ++element) {
+        const auto& element_data = mesh->get_element_data(static_cast<int>(element));
+        for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+            const double weight = weights[q] * std::abs(element_data.J_det_vol(q, 0));
+            volume += weight;
+            for (int variable = 0; variable < SSTStateLayout::N_VARIABLES; ++variable) {
+                double rhs_q = 0.0;
+                double state_q = 0.0;
+                for (int basis = 0; basis < static_cast<int>(phi.extent(1)); ++basis) {
+                    rhs_q += phi(q, basis) * rhs[element](basis, variable);
+                    state_q += phi(q, basis) * state[element](basis, variable);
+                }
+                rhs_squared[variable] += weight * rhs_q * rhs_q;
+                state_squared[variable] += weight * state_q * state_q;
+            }
+        }
+    }
+    ResidualMetrics metrics;
+    for (int variable = 0; variable < SSTStateLayout::N_VARIABLES; ++variable) {
+        metrics.normalized[variable] =
+            std::sqrt(rhs_squared[variable]) /
+            std::max(std::sqrt(state_squared[variable]), std::sqrt(volume));
+        metrics.max = std::max(metrics.max, metrics.normalized[variable]);
+    }
+    return metrics;
+}
+
+double state_pressure(const DynVec& state, double gamma) {
+    const double rho = state[SSTStateLayout::DENSITY];
+    const double u = state[SSTStateLayout::MOMENTUM_X] / rho;
+    const double v = state[SSTStateLayout::MOMENTUM_Y] / rho;
+    const double energy = state[SSTStateLayout::MEAN_TOTAL_ENERGY];
+    return (gamma - 1.0) * (energy - 0.5 * rho * (u * u + v * v));
+}
+
 void write_profile(const std::string& path, const SSTCoupledSolver::State& state,
-                   const std::shared_ptr<DGMesh>& mesh, double height, double re_tau,
-                   double gamma, double omega_ref) {
+                   const std::shared_ptr<DGMesh>& mesh,
+                   const std::shared_ptr<SSTCoupledResidualOperator>& op, double height,
+                   double re_tau, double gamma, double expected_tau_w,
+                   const ReferenceProfile& reference) {
     struct Point {
-        double y, y_plus, u, k, omega, pressure;
+        double y, y_plus, u_plus, k_plus, omega, omega_plus, mu_t_over_mu, total_shear_over_tau_w,
+            pressure, density, temperature, reference_u_plus, reference_k_plus, reference_omega,
+            reference_mu_t_over_mu, reference_total_shear;
     };
     std::vector<Point> points;
     points.reserve(static_cast<std::size_t>(mesh->get_n_elements()));
+    const auto space = mesh->get_dg_space();
+    const DView1& weights = space->get_volume_quad()->weights;
+    const DView2& phi = space->get_volume_basis_values();
+    const double molecular_viscosity = op->molecular_viscosity();
     for (int element_id = 0; element_id < mesh->get_n_elements(); ++element_id) {
-        const DView2 vertices = mesh->get_element_vertices(element_id);
-        double y = 0.0;
-        for (int vertex = 0; vertex < static_cast<int>(vertices.extent(0)); ++vertex) {
-            y += vertices(vertex, 1);
+        const auto& element = mesh->get_element_data(element_id);
+        double weight_sum = 0.0;
+        std::array<double, 16> average{};
+        for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+            const double weight = weights[q] * std::abs(element.J_det_vol(q, 0));
+            const DynVec state_q = interpolate_state(state[element_id], phi, q);
+            const auto point = op->channel_point_data(
+                state_q, gradient_state(state[element_id], element.dphi_dx_vol, q),
+                row2(element.quad_points_vol, q));
+            const double pressure = state_pressure(state_q, gamma);
+            const double temperature = pressure / point.density;
+            const double wall_y = std::min(row2(element.quad_points_vol, q)[1],
+                                           height - row2(element.quad_points_vol, q)[1]);
+            const auto reference_q = reference.at(row2(element.quad_points_vol, q)[1], height);
+            const std::array<double, 16> values{
+                row2(element.quad_points_vol, q)[1],
+                re_tau * wall_y,
+                point.velocity_x,
+                point.turbulent_kinetic_energy,
+                point.omega,
+                point.omega * molecular_viscosity,
+                point.turbulent_viscosity / molecular_viscosity,
+                (row2(element.quad_points_vol, q)[1] <= height / 2.0 ? 1.0 : -1.0) *
+                    point.total_shear_xy / expected_tau_w,
+                pressure,
+                point.density,
+                temperature,
+                reference_q[0],
+                reference_q[1],
+                reference_q[2],
+                reference_q[5],
+                reference_q[6]};
+            for (std::size_t component = 0; component < average.size(); ++component) {
+                average[component] += weight * values[component];
+            }
+            weight_sum += weight;
         }
-        y /= static_cast<double>(vertices.extent(0));
-        const double rho = state[element_id](0, SSTStateLayout::DENSITY);
-        const double u = state[element_id](0, SSTStateLayout::MOMENTUM_X) / rho;
-        const double k = state[element_id](0, SSTStateLayout::DENSITY_K) / rho;
-        const double log_omega = state[element_id](0, SSTStateLayout::DENSITY_LOG_OMEGA) / rho;
-        const double energy = state[element_id](0, SSTStateLayout::MEAN_TOTAL_ENERGY);
-        const double pressure = (gamma - 1.0) * (energy - 0.5 * rho * u * u);
-        const double wall_y = std::min(y, height - y);
-        points.push_back({y, re_tau * wall_y, u, k, omega_ref * std::exp(log_omega), pressure});
+        if (weight_sum <= 0.0) {
+            continue;
+        }
+        for (double& value : average) {
+            value /= weight_sum;
+        }
+        points.push_back({average[0], average[1], average[2], average[3], average[4], average[5],
+                          average[6], average[7], average[8], average[9], average[10], average[11],
+                          average[12], average[13], average[14], average[15]});
     }
-    std::sort(points.begin(), points.end(), [](const Point& lhs, const Point& rhs) {
-        return lhs.y < rhs.y;
-    });
+    std::sort(points.begin(), points.end(),
+              [](const Point& lhs, const Point& rhs) { return lhs.y < rhs.y; });
     std::ofstream output(path);
-    output << "y,y_plus,u_plus,k_plus,omega,pressure\n";
+    output << "y,y_plus,u_plus,k_plus,omega,omega_plus,mu_t_over_mu,total_shear_over_tau_w,"
+              "pressure,density,temperature,reference_u_plus,reference_k_plus,reference_omega,"
+              "reference_mu_t_over_mu,reference_total_shear\n";
     output << std::setprecision(17);
     for (const auto& point : points) {
-        output << point.y << ',' << point.y_plus << ',' << point.u << ',' << point.k << ','
-               << point.omega << ',' << point.pressure << '\n';
+        output << point.y << ',' << point.y_plus << ',' << point.u_plus << ',' << point.k_plus
+               << ',' << point.omega << ',' << point.omega_plus << ',' << point.mu_t_over_mu << ','
+               << point.total_shear_over_tau_w << ',' << point.pressure << ',' << point.density
+               << ',' << point.temperature << ',' << point.reference_u_plus << ','
+               << point.reference_k_plus << ',' << point.reference_omega << ','
+               << point.reference_mu_t_over_mu << ',' << point.reference_total_shear << '\n';
     }
+}
+
+struct WallSummary {
+    double tau_w = 0.0;
+    double bottom_tau_w = 0.0;
+    double top_tau_w = 0.0;
+    double bottom_laminar = 0.0;
+    double bottom_turbulent = 0.0;
+    double top_laminar = 0.0;
+    double top_turbulent = 0.0;
+    int bottom_faces = 0;
+    int top_faces = 0;
+};
+
+WallSummary wall_summary(const SSTCoupledSolver::State& state, const std::shared_ptr<DGMesh>& mesh,
+                         const std::shared_ptr<SSTCoupledResidualOperator>& op) {
+    WallSummary summary;
+    for (const auto& face : mesh->get_boundary_face_data()) {
+        if (face.bc_tag != "Bottom" && face.bc_tag != "Top") {
+            continue;
+        }
+        const auto& face_data = mesh->get_element_face_data(face.elem_L, face.face_L);
+        const auto diagnostic = op->compute_wall_momentum_flux_diagnostic(
+            face.elem_L, state[face.elem_L], face_data,
+            mesh->get_boundary_condition_euler(face.elem_L, face.face_L), mesh->get_dg_space());
+        const double signed_flux = diagnostic.total();
+        if (face.bc_tag == "Bottom") {
+            summary.bottom_tau_w -= signed_flux;
+            summary.bottom_laminar -= diagnostic.laminar_consistency + diagnostic.laminar_penalty;
+            summary.bottom_turbulent -=
+                diagnostic.turbulent_consistency + diagnostic.turbulent_penalty;
+            ++summary.bottom_faces;
+        } else {
+            summary.top_tau_w -= signed_flux;
+            summary.top_laminar -= diagnostic.laminar_consistency + diagnostic.laminar_penalty;
+            summary.top_turbulent -=
+                diagnostic.turbulent_consistency + diagnostic.turbulent_penalty;
+            ++summary.top_faces;
+        }
+    }
+    if (summary.bottom_faces > 0) {
+        summary.bottom_tau_w /= summary.bottom_faces;
+        summary.bottom_laminar /= summary.bottom_faces;
+        summary.bottom_turbulent /= summary.bottom_faces;
+    }
+    if (summary.top_faces > 0) {
+        summary.top_tau_w /= summary.top_faces;
+        summary.top_laminar /= summary.top_faces;
+        summary.top_turbulent /= summary.top_faces;
+    }
+    const int n_walls = (summary.bottom_faces > 0) + (summary.top_faces > 0);
+    if (n_walls > 0) {
+        summary.tau_w = (summary.bottom_tau_w + summary.top_tau_w) / n_walls;
+    }
+    return summary;
 }
 
 void write_summary(const std::string& path, int re_tau, int n_elements, double first_y_plus,
-                   double expected_wall_shear, double bulk_velocity, double initial_rhs,
-                   double final_rhs, int completed_steps, double omega_wall) {
+                   double expected_wall_shear, double wall_shear, double cf, double bulk_velocity,
+                   double bulk_mach, double target_mach, double initial_rhs, double final_rhs,
+                   double initial_normalized_rhs, double final_normalized_rhs,
+                   double residual_tolerance, bool converged, int completed_steps,
+                   double omega_wall, const WallSummary& wall) {
     std::ofstream output(path);
-    output << "re_tau,n_elements,first_y_plus,expected_tau_w,bulk_velocity,initial_rhs_inf,"
-              "final_rhs_inf,completed_steps,omega_wall\n";
+    output << "re_tau,n_elements,first_y_plus,expected_tau_w,measured_tau_w,wall_tau_rel_error,"
+              "cf,bulk_velocity,bulk_mach,target_mach,bulk_mach_rel_error,initial_rhs_inf,"
+              "final_rhs_inf,initial_normalized_rhs,final_normalized_rhs,residual_tolerance,"
+              "converged,completed_steps,omega_wall,bottom_tau_w,top_tau_w,bottom_laminar,"
+              "bottom_turbulent,top_laminar,top_turbulent,bottom_faces,top_faces\n";
     output << std::setprecision(17) << re_tau << ',' << n_elements << ',' << first_y_plus << ','
-           << expected_wall_shear << ',' << bulk_velocity << ',' << initial_rhs << ',' << final_rhs
-           << ',' << completed_steps << ',' << omega_wall << '\n';
+           << expected_wall_shear << ',' << wall_shear << ','
+           << (wall_shear - expected_wall_shear) / expected_wall_shear << ',' << cf << ','
+           << bulk_velocity << ',' << bulk_mach << ',' << target_mach << ','
+           << (bulk_mach - target_mach) / target_mach << ',' << initial_rhs << ',' << final_rhs
+           << ',' << initial_normalized_rhs << ',' << final_normalized_rhs << ','
+           << residual_tolerance << ',' << (converged ? 1 : 0) << ',' << completed_steps << ','
+           << omega_wall << ',' << wall.bottom_tau_w << ',' << wall.top_tau_w << ','
+           << wall.bottom_laminar << ',' << wall.bottom_turbulent << ',' << wall.top_laminar << ','
+           << wall.top_turbulent << ',' << wall.bottom_faces << ',' << wall.top_faces << '\n';
 }
 
 double bulk_velocity(const SSTCoupledSolver::State& state, const std::shared_ptr<DGMesh>& mesh,
-                     double height) {
-    double integral = 0.0;
+                     double& bulk_density) {
+    double momentum_integral = 0.0;
+    double density_integral = 0.0;
+    double volume = 0.0;
+    const auto space = mesh->get_dg_space();
+    const DView1& weights = space->get_volume_quad()->weights;
+    const DView2& phi = space->get_volume_basis_values();
     for (int element_id = 0; element_id < mesh->get_n_elements(); ++element_id) {
-        const DView2 vertices = mesh->get_element_vertices(element_id);
-        double ymin = std::numeric_limits<double>::max();
-        double ymax = std::numeric_limits<double>::lowest();
-        for (int vertex = 0; vertex < static_cast<int>(vertices.extent(0)); ++vertex) {
-            ymin = std::min(ymin, vertices(vertex, 1));
-            ymax = std::max(ymax, vertices(vertex, 1));
+        const auto& element = mesh->get_element_data(element_id);
+        for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+            const double weight = weights[q] * std::abs(element.J_det_vol(q, 0));
+            const DynVec state_q = interpolate_state(state[element_id], phi, q);
+            momentum_integral += weight * state_q[SSTStateLayout::MOMENTUM_X];
+            density_integral += weight * state_q[SSTStateLayout::DENSITY];
+            volume += weight;
         }
-        const double rho = state[element_id](0, SSTStateLayout::DENSITY);
-        integral += (state[element_id](0, SSTStateLayout::MOMENTUM_X) / rho) * (ymax - ymin);
     }
-    return integral / height;
+    bulk_density = density_integral / volume;
+    return momentum_integral / density_integral;
 }
 
 }  // namespace
@@ -267,7 +487,8 @@ int main(int argc, char** argv) {
     try {
         const config::YamlConfig config(config::resolve_config_path(
             argc, argv, DGFEM_EXAMPLE_CONFIG_DIR "/sst_channel_config.yaml"));
-        const std::string output_dir = argc > 2 ? argv[2] : config.require<std::string>("output", "dir");
+        const std::string output_dir =
+            argc > 2 ? argv[2] : config.require<std::string>("output", "dir");
         std::filesystem::create_directories(output_dir);
 
         const int re_tau = config.require<int>("physics", "re_tau");
@@ -279,9 +500,12 @@ int main(int argc, char** argv) {
         // GMSH's bilateral transfinite progression uses mesh_dx as a target scale.  With the
         // checked-in ratio=3 convention the first wall cell is about 2*mesh_dx; halve the target
         // scale so the measured first y+ lands in the requested 2--4 range.
-        const double mesh_dx = target_first_y_plus /
-                               (2.0 * static_cast<double>(re_tau));
+        const double mesh_dx = target_first_y_plus / (2.0 * static_cast<double>(re_tau));
         const double gamma = config.get<double>("physics", "gamma", 1.4);
+        const double target_mach = config.get<double>("physics", "mach", 0.1);
+        if (target_mach <= 0.0) {
+            throw std::invalid_argument("physics.mach must be positive");
+        }
         const double pressure = config.get<double>("physics", "pressure", 1.0);
         const double wall_temperature = config.get<double>("physics", "wall_temperature", 1.0);
         const double mu = config.get<double>("physics", "molecular_viscosity", 1.0 / re_tau);
@@ -291,16 +515,35 @@ int main(int argc, char** argv) {
         const double body_force = config.get<double>("physics", "body_force_x", 1.0);
         const double omega_ref = config.get<double>("physics", "omega_ref", 1.0);
         const double delta_d1_plus = config.get<double>("physics", "delta_d1_plus", 0.1);
+        if (std::abs(height - 2.0) > 1.0e-12) {
+            throw std::invalid_argument(
+                "sst_channel reference coordinates require mesh.height=2 (delta=1)");
+        }
         const double delta_d1 = delta_d1_plus * mu;
         const double omega_wall = sst_wall_omega(mu, delta_d1);
         const int max_steps = config.get<int>("solver", "max_steps", 4);
         const double dt = config.get<double>("solver", "dt", 1.0e-4);
+        const double residual_tolerance = config.get<double>("solver", "residual_tol", 0.0);
+        const bool require_convergence = config.get<bool>("solver", "require_convergence", false);
+        if (residual_tolerance < 0.0) {
+            throw std::invalid_argument("solver.residual_tol must be non-negative");
+        }
         const std::string reference_path = config.require<std::string>("reference", "csv");
         const ReferenceProfile reference = ReferenceProfile::read(reference_path);
+        if (std::isfinite(reference.mach) && std::abs(reference.mach - target_mach) > 1.0e-8) {
+            throw std::runtime_error("reference Mach metadata does not match physics.mach");
+        }
+        if (std::isfinite(reference.wall_temperature) &&
+            std::abs(reference.wall_temperature - wall_temperature) /
+                    std::max(1.0, std::abs(reference.wall_temperature)) >
+                1.0e-8) {
+            throw std::runtime_error(
+                "reference wall-temperature metadata does not match physics.wall_temperature");
+        }
 
         gmsh::clear();
-        auto mesh = MeshCreator::create_rectangular_mesh(
-            mesh_dx, false, 0.0, mesh_dx, 0.0, height, MeshGrading::BilateralBump, grading);
+        auto mesh = MeshCreator::create_rectangular_mesh(mesh_dx, false, 0.0, mesh_dx, 0.0, height,
+                                                         MeshGrading::BilateralBump, grading);
         mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", order),
                                   SSTStateLayout::N_VARIABLES);
         mesh->set_periodic_boundaries("Left", "Right");
@@ -313,7 +556,8 @@ int main(int argc, char** argv) {
         SSTBoundaryProvider turbulence_boundaries = [mesh, omega_wall](int elem_id, int face_id) {
             const std::string tag = mesh->get_face_boundary_tag(elem_id, face_id);
             if (tag != "Bottom" && tag != "Top") {
-                throw std::runtime_error("unexpected SST boundary face in periodic channel: " + tag);
+                throw std::runtime_error("unexpected SST boundary face in periodic channel: " +
+                                         tag);
             }
             SSTTurbulenceBoundaryData data;
             data.k_value = [](const Vec2&) { return 0.0; };
@@ -323,8 +567,8 @@ int main(int argc, char** argv) {
         auto op = std::make_shared<SSTCoupledResidualOperator>(
             gamma, mu, prandtl, turbulent_prandtl, penalty, wall_distance,
             std::move(turbulence_boundaries), 1.0,
-            SSTCoupledResidualOperator::kDefaultWallDistanceFloor,
-            SSTOmegaVariable::RHO_LOG_OMEGA, omega_ref, body_force);
+            SSTCoupledResidualOperator::kDefaultWallDistanceFloor, SSTOmegaVariable::RHO_LOG_OMEGA,
+            omega_ref, body_force);
         SSTCoupledSolver solver(mesh, op);
 
         SSTCoupledSolver::State state;
@@ -333,23 +577,41 @@ int main(int argc, char** argv) {
             state.push_back(project_reference(mesh, element_id, reference, height, gamma, pressure,
                                               wall_temperature, omega_ref));
         }
-        const double initial_rhs = rhs_inf(solver.compute_rhs(state));
+        const auto initial_rhs_state = solver.compute_rhs(state);
+        const double initial_rhs = rhs_inf(initial_rhs_state);
+        const ResidualMetrics initial_metrics = residual_metrics(initial_rhs_state, state, mesh);
         std::vector<double> dts(static_cast<std::size_t>(mesh->get_n_elements()), dt);
         ImplicitEulerNewtonConfig newton;
         newton.max_newton_iters = config.get<int>("solver", "max_newton_iters", 12);
         newton.newton_tol_rel = config.get<double>("solver", "newton_tol_rel", 1.0e-5);
         int completed = 0;
-        std::vector<double> residual_history{initial_rhs};
-        for (; completed < max_steps; ++completed) {
+        struct ResidualRecord {
+            double raw = 0.0;
+            ResidualMetrics metrics;
+        };
+        std::vector<ResidualRecord> residual_history{{initial_rhs, initial_metrics}};
+        bool converged = residual_tolerance > 0.0 && initial_metrics.max <= residual_tolerance;
+        while (completed < max_steps && !converged) {
             state = solver.advance_implicit(state, dts, newton);
-            residual_history.push_back(rhs_inf(solver.compute_rhs(state)));
+            const auto current_rhs = solver.compute_rhs(state);
+            const ResidualMetrics current_metrics = residual_metrics(current_rhs, state, mesh);
+            residual_history.push_back({rhs_inf(current_rhs), current_metrics});
+            ++completed;
+            converged = residual_tolerance > 0.0 && current_metrics.max <= residual_tolerance;
         }
-        write_profile(output_dir + "/sst_channel_profile.csv", state, mesh, height,
-                      static_cast<double>(re_tau), gamma, omega_ref);
+        write_profile(output_dir + "/sst_channel_profile.csv", state, mesh, op, height,
+                      static_cast<double>(re_tau), gamma, body_force * delta, reference);
         std::ofstream residuals(output_dir + "/sst_channel_residual_history.csv");
-        residuals << "step,rhs_inf\n" << std::setprecision(17);
+        residuals << "step,rhs_inf,normalized_rho,normalized_momentum_x,normalized_momentum_y,"
+                     "normalized_energy,normalized_rho_k,normalized_rho_log_omega,normalized_max\n"
+                  << std::setprecision(17);
         for (std::size_t step = 0; step < residual_history.size(); ++step) {
-            residuals << step << ',' << residual_history[step] << '\n';
+            const auto& record = residual_history[step];
+            residuals << step << ',' << record.raw;
+            for (double value : record.metrics.normalized) {
+                residuals << ',' << value;
+            }
+            residuals << ',' << record.metrics.max << '\n';
         }
 
         double first_y_plus = std::numeric_limits<double>::max();
@@ -363,13 +625,27 @@ int main(int argc, char** argv) {
             }
             first_y_plus = std::min(first_y_plus, ymax * re_tau);
         }
+        const WallSummary wall_diagnostics = wall_summary(state, mesh, op);
+        double bulk_density = 0.0;
+        const double bulk = bulk_velocity(state, mesh, bulk_density);
+        const double bulk_mach = bulk / std::sqrt(gamma * wall_temperature);
+        const double rho_wall = pressure / wall_temperature;
+        const double cf = 2.0 * wall_diagnostics.tau_w / (rho_wall * bulk * bulk);
         write_summary(output_dir + "/sst_channel_summary.csv", re_tau, mesh->get_n_elements(),
-                      first_y_plus, body_force * delta, bulk_velocity(state, mesh, height),
-                      initial_rhs, residual_history.back(), completed, omega_wall);
+                      first_y_plus, body_force * delta, wall_diagnostics.tau_w, cf, bulk, bulk_mach,
+                      target_mach, initial_rhs, residual_history.back().raw, initial_metrics.max,
+                      residual_history.back().metrics.max, residual_tolerance, converged, completed,
+                      omega_wall, wall_diagnostics);
         std::cout << "SST channel Re_tau=" << re_tau << " elements=" << mesh->get_n_elements()
                   << " first y+=" << first_y_plus << " steps=" << completed
-                  << " rhs_inf=" << residual_history.back() << " expected tau_w=" << body_force * delta
-                  << "\n";
+                  << " rhs_inf=" << residual_history.back().raw
+                  << " normalized_rhs=" << residual_history.back().metrics.max
+                  << " tau_w=" << wall_diagnostics.tau_w << " expected tau_w=" << body_force * delta
+                  << " bulk_mach=" << bulk_mach << " converged=" << (converged ? 1 : 0) << "\n";
+        if (require_convergence && !converged) {
+            throw std::runtime_error("SST channel did not reach solver.residual_tol within "
+                                     "solver.max_steps");
+        }
     } catch (const std::exception& error) {
         std::cerr << "sst_channel failed: " << error.what() << '\n';
         status = 1;

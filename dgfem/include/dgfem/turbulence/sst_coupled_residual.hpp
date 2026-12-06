@@ -48,6 +48,30 @@ class SSTCoupledResidualOperator final : public DGResidualOperator {
 public:
     using WallDistanceField = std::function<double(const Vec2&)>;
 
+    /** Pointwise mean/turbulent quantities used by channel post-processing. */
+    struct ChannelPointData {
+        double density = 0.0;
+        double velocity_x = 0.0;
+        double turbulent_kinetic_energy = 0.0;
+        double omega = 0.0;
+        double turbulent_viscosity = 0.0;
+        double du_dy = 0.0;
+        double total_shear_xy = 0.0;
+    };
+
+    /** Face-averaged wall momentum flux pieces, in the same sign convention as the residual. */
+    struct WallMomentumFluxDiagnostic {
+        double laminar_consistency = 0.0;
+        double laminar_penalty = 0.0;
+        double turbulent_consistency = 0.0;
+        double turbulent_penalty = 0.0;
+
+        [[nodiscard]] double total() const noexcept {
+            return laminar_consistency + laminar_penalty + turbulent_consistency +
+                   turbulent_penalty;
+        }
+    };
+
     /**
      * Default wall-distance floor d_min. The spec (sst_model_specification.md, "Blending and
      * eddy viscosity") makes the floor an implementation parameter to be recorded in diagnostics
@@ -122,6 +146,15 @@ public:
     [[nodiscard]] double omega_ref() const noexcept { return omega_ref_; }
     /** Constant streamwise body force per unit volume; its work term is f_x u in energy. */
     [[nodiscard]] double body_force_x() const noexcept { return body_force_x_; }
+    /** Evaluate channel quantities from one reconstructed U6 state and physical gradient. */
+    [[nodiscard]] ChannelPointData channel_point_data(const DynVec& state, const GradUDyn& gradient,
+                                                      const Vec2& x) const;
+    /** Diagnostic wall traction for a NO_SLIP_WALL face, including turbulent stress terms. */
+    [[nodiscard]] WallMomentumFluxDiagnostic
+    compute_wall_momentum_flux_diagnostic(int elem_id, const DView2& state,
+                                          const FaceData& face_data,
+                                          std::shared_ptr<BoundaryConditionEuler> mean_boundary,
+                                          std::shared_ptr<DGSpace> dg_space) const;
     /** Column-5 value of a physical omega: omega, or ln(omega/omega_ref). */
     [[nodiscard]] double transported_omega(double omega) const;
     /** Number of closure evaluations (volume and face points) at which the floor was applied. */
