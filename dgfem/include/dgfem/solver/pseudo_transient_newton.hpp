@@ -71,8 +71,10 @@
 
 #include "dgfem/kokkos_math.hpp"
 #include "dgfem/solver/steady_convergence.hpp"
+#include "dgfem/time_integration/time_integrator_base.hpp"
 
 #include <functional>
+#include <ostream>
 #include <string>
 #include <vector>
 
@@ -101,6 +103,15 @@ enum class PTCJfnkPreconditioner {
     KLU2,
     BLOCK_ILU,
     LINE,
+};
+
+/// Element ordering of the block ILU(0) (GMRES_BLOCK_ILU, JFNK with BLOCK_ILU): natural mesh
+/// order (default) or greedy Minimum Discarded Fill (Persson & Peraire, SIAM J. Sci. Comput.
+/// 30(6), 2008, Sec. 4.2), which eliminates strongly coupled chains (e.g. wall-normal lines of
+/// anisotropic boundary-layer cells) consecutively.
+enum class PTCBlockIluOrdering {
+    NATURAL,
+    MDF,
 };
 
 struct PseudoTransientConfig {
@@ -159,6 +170,13 @@ struct PseudoTransientConfig {
     int max_rejections_per_step = 12;
     int local_trust_attempts = 3;  ///< >= 0
     double fd_eps_rel = 1.0e-8;
+    /// FD Jacobian probe floor per variable: false = max(|u_j|, 1) (legacy); true = max(|u_j|,
+    /// RMS of variable v's coefficients), so small-magnitude variables (rho nu_tilde, rho k)
+    /// get a relative probe (W32 jacobian_check).
+    bool fd_variable_floor = false;
+    /// Lower bound of the per-variable floor: probe >= fd_eps_rel*fd_floor_min, so the FD
+    /// difference stays above residual round-off when the residual is large (impulsive start).
+    double fd_floor_min = 1.0e-4;
     PTCLinearSolver linear_solver = PTCLinearSolver::KLU2;
     int iluk_level = 1;
     double gmres_tol = 1.0e-10;
@@ -175,6 +193,32 @@ struct PseudoTransientConfig {
     int jfnk_max_iters = 60;
     int jfnk_refresh_iters = 25;
     PTCJfnkPreconditioner jfnk_preconditioner = PTCJfnkPreconditioner::KLU2;
+    /// Block ILU(0) element ordering (see PTCBlockIluOrdering). NATURAL is bit-identical to the
+    /// pre-MDF factorisation.
+    PTCBlockIluOrdering block_ilu_ordering = PTCBlockIluOrdering::NATURAL;
+    /// MDF: recompute the ordering every this many block-ILU factorisations (1 = every Jacobian
+    /// refresh); 0 = compute it once (first factorisation) and keep it.
+    int block_ilu_reorder_age = 1;
+    /// Two-level multiplicative coarse-scale correction on top of the block ILU(0) (GMRES_BLOCK_ILU
+    /// and JFNK with BLOCK_ILU; Persson & Peraire, SIAM J. Sci. Comput. 30(6), 2008, Sec. 5):
+    /// x = P A0^{-1} R r, then x += M_ILU^{-1} (r - A x), with R = P^T the injection of the
+    /// low-order modes of the orthonormal modal basis and A0 = R A P factorised by KLU2.
+    /// -1 = off (default, bit-identical), 0 = constant mode only (p = 0),
+    /// 1 = tensor-degree <= 1 modes {1, x, y, xy} (Q1; tensor-Legendre quad basis only).
+    int block_ilu_coarse_level = -1;
+    /// Linear p-multigrid preconditioner (Fidkowski et al. JCP 2005; Diosady & Darmofal JCP
+    /// 2009) for gmres_block_ilu and JFNK + block_ilu: V-cycle over the tensor orders
+    /// q = p, ..., 0 (modes P_i(x) P_j(y), i, j <= q; tensor-Legendre quad basis), Galerkin
+    /// level operators R_q A P_q by sub-block extraction, block-ILU(0) Richardson smoothers.
+    /// Coarsest level q = 0: pmg_coarse_gmres_iters > 0 => block-ILU-preconditioned GMRES to
+    /// pmg_coarse_tol (nonlinear => the outer solver switches to flexible GMRES);
+    /// pmg_coarse_gmres_iters = 0 => 10 block-ILU Richardson sweeps (linear, plain GMRES).
+    /// Off by default (bit-identical). Overrides block_ilu_coarse_level.
+    bool pmg = false;
+    int pmg_pre_smooth = 1;
+    int pmg_post_smooth = 1;
+    int pmg_coarse_gmres_iters = 50;
+    double pmg_coarse_tol = 1.0e-2;
     /// Default: every equation's normalised residual 10 orders below its initial value.
     SteadyConvergenceCriterion criterion = [] {
         SteadyConvergenceCriterion c;
@@ -189,6 +233,28 @@ struct PseudoTransientConfig {
     std::vector<double> initial_trust;
     /// Optional wall-clock budget (seconds, <= 0: none); the solve stops with "time_limit".
     double time_limit_seconds = 0.0;
+    /// W32b: physicality-constrained PTC with line search (Ceze & Fidkowski, Comput. Fluids
+    /// 2015; MIT ProjectX practice). OFF by default (bit-identical legacy path). When on, each
+    /// pseudo-step: Newton update du as usual; alpha_max = min(max_step, max_admissible_fraction
+    /// or the default per-variable relative-change limiter); alpha = min(1, alpha_max); then
+    /// backtracking (halving, up to line_search_max_halvings) on the UNSTEADY residual
+    /// G(alpha) = alpha du / dt - L(u + alpha du) (the backward-Euler system du is the Newton
+    /// step of; G(0) = -L(u)) in the same scaled norm q, accepting the first alpha with
+    /// q(G(alpha)) <= (1 - 1e-4 alpha) q(L(u)) (Armijo). alpha < line_search_min_fraction (or
+    /// no alpha passing) rejects the step: u kept, CFL *= cfl_decrease. Accepted: CFL *=
+    /// cfl_increase if alpha == 1, else unchanged; clipped to [cfl_min, cfl_max]. The SER law
+    /// and the slow-growth tolerance are not used; max_residual_growth / max_cumulative_growth
+    /// guards still apply (their rejections also cut by cfl_decrease). Requires
+    /// newton_iters_per_step == 1.
+    bool constrained = false;
+    /// Default limiter: |alpha du_i| <= max_relative_change |u_i| per coefficient (row of an
+    /// element block) for the variables (columns) in limited_variables (empty = all).
+    double max_relative_change = 0.2;
+    std::vector<int> limited_variables;
+    int line_search_max_halvings = 6;
+    double line_search_min_fraction = 0.05;
+    double cfl_increase = 2.0;
+    double cfl_decrease = 0.1;
     bool verbose = false;
 };
 
@@ -199,6 +265,16 @@ struct PseudoTransientConfig {
  */
 [[nodiscard]] double pseudo_transient_cfl_growth(const PseudoTransientConfig& config, double ratio,
                                                  double alpha, int local_limited);
+
+/**
+ * Default admissible fraction of constrained PTC: min over coefficients i of the limited
+ * variables (empty = all) with |u_i| > 1e-14 of max_relative_change |u_i| / |du_i|, clipped to
+ * (0, 1] (1 if nothing limits).
+ */
+[[nodiscard]] double relative_change_fraction(const std::vector<DView2>& u,
+                                              const std::vector<DView2>& du,
+                                              double max_relative_change,
+                                              const std::vector<int>& limited_variables);
 
 struct PseudoTransientStep;
 
@@ -212,8 +288,16 @@ struct PseudoTransientProblem {
     std::function<double(const State&, const State&)> max_step;
     /// Optional: the same per element (local trust region, see the file comment).
     std::function<std::vector<double>(const State&, const State&)> element_max_step;
+    /// Optional (constrained PTC only): alpha_max in (0, 1] with u + alpha du physical. Empty:
+    /// the default relative-change limiter (PseudoTransientConfig::max_relative_change).
+    std::function<double(const State& u, const State& du)> max_admissible_fraction;
     /// Optional feasibility predicate for the finite-difference probes (default: max_step).
     std::function<double(const State&, const State&)> fd_feasibility;
+    /// Optional element-local form of the FD feasibility predicate (opt-in fast path, see
+    /// ElementStepFractionFunction / newton_detail::choose_feasible_eps): single-DOF probes then
+    /// evaluate it on the perturbed element only. Must match fd_feasibility (or max_step) on
+    /// single-element deltas; leave empty for predicates that need the full state (SST).
+    ElementStepFractionFunction fd_element_feasibility;
     /// Face adjacency (build_face_adjacency); required for the coloured Jacobian.
     std::vector<std::vector<int>> adjacency;
     /// Optional element mass matrices (n_basis x n_basis, one per element): residual norms are
@@ -244,6 +328,10 @@ struct PseudoTransientStep {
     int jacobian_refreshes = 0;          ///< cumulative
     double wall_seconds = 0.0;           ///< cumulative
     SteadyResidualRecord residual;
+    /// Constrained PTC: admissible fraction alpha_max that bounded the step (1 otherwise) and
+    /// the number of line-search halvings (step_fraction is the accepted alpha).
+    double max_admissible = 1.0;
+    int line_search_halvings = 0;
 };
 
 enum class PTCStatus { CONVERGED, FLOOR_REACHED, STAGNATED, MAX_STEPS, TIME_LIMIT, REJECTIONS };
@@ -279,7 +367,7 @@ struct PseudoTransientResult {
     /**
      * CSV: step,cfl,min_dt,max_dt,step_fraction,rejections,local_limited,jacobian_refreshed,
      * linear_iters,residual_evals,jacobian_refreshes,wall_s,total_l2,scaled_l2,max_relative,
-     * normalized_rms,r_0..r_{n-1},rhat_0..rhat_{n-1}.
+     * normalized_rms,r_0..r_{n-1},rhat_0..rhat_{n-1},alpha_max,line_search_halvings.
      */
     void write_csv(const std::string& path) const;
 };
@@ -299,6 +387,16 @@ private:
     bool log_ = false;  ///< config.verbose, or the DGFEM_PTC_VERBOSE env switch (logging only)
 };
 
+/**
+ * Diagnostics (Jacobian consistency checks): the coloured finite-difference Jacobian J = dL/du at
+ * u, assembled exactly as PseudoTransientNewtonSolver's KLU / GMRES-ILU paths do (same distance-2
+ * colouring of problem.adjacency, same feasibility predicate fd_feasibility / max_step, same
+ * fd_eps_rel), returned as a flat matvec y = J x (DOF order (e * n_basis + i) * n_vars + v).
+ */
+[[nodiscard]] std::function<void(const std::vector<double>&, std::vector<double>&)>
+ptc_fd_jacobian_matvec(const PseudoTransientProblem& problem, const std::vector<DView2>& u,
+                       double fd_eps_rel, bool variable_floor = false);
+
 /** Element mass matrices (n_basis x n_basis) from the inverse blocks a solver already holds. */
 [[nodiscard]] std::vector<DView2> mass_matrices_from_inverse(const std::vector<DView2>& inverse);
 
@@ -314,5 +412,28 @@ private:
 conserved_equation_scales(const std::vector<DView2>& state, const std::vector<DView2>& mass,
                           const std::vector<int>& momentum_components,
                           const std::vector<int>& density_scaled = {});
+
+/**
+ * Diagnostic: compares the coloured FD Jacobian (as the PTC KLU/ILU path assembles it) with
+ * one-sided directional differences of problem.rhs at u, for n_vectors seeded random directions
+ * (each DOF scaled by max(|u_j|, RMS of its variable)) and eps in {1e-3, 1e-5, 1e-7}. Prints, per
+ * eps and output variable, rel_err_J = |Jv - D+|/|D+| and kink = |D+ - D-|/|D+|. Smooth and
+ * consistent: both fall ~ eps; inconsistent Jacobian: rel_err_J stays large.
+ */
+void ptc_report_jacobian_consistency(const PseudoTransientProblem& problem,
+                                     const std::vector<DView2>& u, double fd_eps_rel,
+                                     bool variable_floor, int n_vectors, std::ostream& out);
+
+/**
+ * Diagnostic (W32): eigenvalues of J = d(problem.rhs)/du at u with the largest real part, by
+ * shift-invert Arnoldi on (sigma I - J)^{-1} (coloured FD Jacobian as the PTC path assembles it,
+ * KLU2 factorisation, n_krylov Arnoldi vectors, LAPACK GEEV on the Hessenberg matrix). Prints the
+ * n_report rightmost Ritz values lambda = sigma - 1/mu and writes per-element amplitude of the
+ * rightmost Ritz vector (elem, amplitude, per-variable amplitudes) to csv_path.
+ */
+void ptc_report_rightmost_eigenvalues(const PseudoTransientProblem& problem,
+                                      const std::vector<DView2>& u, double fd_eps_rel,
+                                      bool variable_floor, double sigma, int n_krylov, int n_report,
+                                      const std::string& csv_path, std::ostream& out);
 
 }  // namespace dgfem

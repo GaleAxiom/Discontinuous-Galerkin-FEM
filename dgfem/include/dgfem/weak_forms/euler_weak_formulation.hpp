@@ -6,6 +6,7 @@
 #pragma once
 
 #include "dgfem/boundary/conditions.hpp"
+#include "dgfem/kokkos_math.hpp"
 #include "dgfem/weak_forms/weak_formulation_base.hpp"
 
 #include <stdexcept>
@@ -16,6 +17,22 @@ namespace dgfem {
 /**
  * @brief Weak formulation for Euler equations
  */
+/// Reusable per-thread scratch for one family of residual kernels (volume, interior face,
+/// boundary face). Held in a PerThreadScratch by EulerWeakFormulation (inviscid kernels) and
+/// NavierStokesWeakFormulation (viscous kernels).
+struct ResidualScratch {
+    DView2 r_vol;
+    DView2 u_quad;
+    DView2 r_face_l;
+    DView2 r_face_r;
+    DView2 r_face_bc;
+};
+
+/// SERIAL ONLY: pre-size every slot of `scratch` (see
+/// EulerWeakFormulation::reserve_thread_scratch).
+void reserve_residual_scratch(const PerThreadScratch<ResidualScratch>& scratch, int n_basis,
+                              int n_vars, int n_vol_quad);
+
 class EulerWeakFormulation : public TimeDependentWeakFormulation {
 public:
     explicit EulerWeakFormulation(double gamma = 1.4);
@@ -104,6 +121,11 @@ public:
                                               const Vec2& normal) const;
 
     [[nodiscard]] virtual bool has_viscous_terms() const noexcept { return false; }
+
+    /// SERIAL ONLY: pre-size every thread's residual scratch for (n_basis, n_vars) states and
+    /// n_vol_quad volume points, so the residual kernels above never allocate inside a Kokkos
+    /// parallel region (provided the shapes then match).
+    virtual void reserve_thread_scratch(int n_basis, int n_vars, int n_vol_quad) const;
 
     [[nodiscard]] virtual DView2 viscous_volume_residual(int elem_id, const DView2& u_coeffs_elem,
                                                          const ElementData& elem_data,
@@ -212,25 +234,21 @@ private:
     // dominant per-step cost -- see kokkos_math.hpp's ensure_zeroed_scratch doc comment). Public
     // signature is unchanged (still returns DView2 by value -- a Kokkos::View copy is a cheap
     // shared-pointer-style rebind, not a data copy) so every caller/test is unaffected; only the
-    // buffer's LIFETIME changed, not the math. Only correct under Kokkos::Serial (one mutable
-    // buffer per instance, no per-call isolation) -- same constraint as assembler.cpp's
-    // static_assert on the interior-face write hazard; a future threaded Kokkos backend would
-    // need per-thread scratch here instead.
+    // buffer's LIFETIME changed, not the math. Thread safety: the buffers live in a
+    // PerThreadScratch (one set per host thread, see kokkos_math.hpp), so these methods may be
+    // called concurrently from a threaded Kokkos::parallel_for; under Kokkos::Serial there is
+    // exactly one set, i.e. the previous single-buffer behaviour.
     //
     // CALLER CONTRACT (the exact hazard that caused a real, confirmed NaN regression the first
     // time this was added): the returned DView2 IS the scratch buffer, not a copy of it. A caller
     // that plainly ASSIGNS the result somewhere and expects it to stay valid past the next call
     // on this same instance (e.g. `residuals_out[e] = weak_form->volume_residual(...)`) will see
-    // that slot silently aliased/overwritten by the next element's call. Callers must either (a)
-    // consume the result immediately (e.g. axpy into an independently-owned accumulator, as every
-    // face-residual call site in DGAssembler does), or (b) Kokkos::deep_copy it into an
+    // that slot silently aliased/overwritten by the next call ON THE SAME THREAD. Callers must
+    // either (a) consume the result immediately (e.g. axpy into an independently-owned accumulator,
+    // as every face-residual call site in DGAssembler does), or (b) Kokkos::deep_copy it into an
     // independently-owned buffer before this instance computes another residual (as
     // DGAssembler::assemble_euler_residual's volume-residual loop does).
-    mutable DView2 scratch_r_vol_;
-    mutable DView2 scratch_u_quad_;
-    mutable DView2 scratch_r_face_l_;
-    mutable DView2 scratch_r_face_r_;
-    mutable DView2 scratch_r_face_bc_;
+    PerThreadScratch<ResidualScratch> scratch_;
 };
 
 /// Thrown when a flux evaluation meets a non-physical state (rho <= 0, p <= 0 or non-finite)

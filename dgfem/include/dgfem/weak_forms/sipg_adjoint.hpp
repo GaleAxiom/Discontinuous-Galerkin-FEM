@@ -56,9 +56,9 @@ inline constexpr double kSIPGSymmetry = 1.0;
  * and v in [var_begin, var_end). {flux_x, flux_y} must be G(U)(J (x) n), i.e. the viscous flux of
  * jump_gradient(J, n) at the trace state U; grad_phi is FaceData::dphi_dx_face at quadrature row q.
  */
-inline void add_adjoint_consistency_term(DView2& R, const DView2& grad_phi, int q, int n_basis,
-                                         double scale, const DynVec& flux_x, const DynVec& flux_y,
-                                         int var_begin, int var_end) {
+inline void add_adjoint_consistency_term(const DView2& R, const DView2& grad_phi, int q,
+                                         int n_basis, double scale, const DynVec& flux_x,
+                                         const DynVec& flux_y, int var_begin, int var_end) {
     for (int i = 0; i < n_basis; ++i) {
         const Vec2 grad = row2(grad_phi, q * n_basis + i);
         for (int v = var_begin; v < var_end; ++v) {

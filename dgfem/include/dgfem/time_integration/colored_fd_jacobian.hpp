@@ -47,6 +47,8 @@ public:
 
     [[nodiscard]] int n_elements() const noexcept { return static_cast<int>(columns_.size()); }
     [[nodiscard]] int n_local() const noexcept { return n_local_; }
+    [[nodiscard]] int n_basis() const noexcept { return n_basis_; }
+    [[nodiscard]] int n_vars() const noexcept { return n_basis_ > 0 ? n_local_ / n_basis_ : 0; }
     [[nodiscard]] int n_dofs() const noexcept { return n_elements() * n_local_; }
     /** Column elements of block row e: e itself first, then its face neighbours. */
     [[nodiscard]] const std::vector<int>& column_elements(int e) const { return columns_[e]; }
@@ -80,14 +82,28 @@ public:
 
 private:
     int n_local_ = 0;
+    int n_basis_ = 0;
     std::vector<std::vector<int>> columns_;
     std::vector<int> offsets_;
     std::vector<std::vector<double>> values_;
 };
 
 struct FDJacobianOptions {
-    /// eps_j = fd_eps_rel * max(|u_j|, 1) (NewtonBaseConfig::fd_eps_rel).
+    /// eps_j = fd_eps_rel * max(|u_j|, floor_v), floor_v = variable_floor[v] if given, else 1.
     double fd_eps_rel = 1.0e-8;
+    /// Optional per-variable perturbation floor (size n_vars). Needed for variables whose
+    /// magnitude is << 1 (e.g. rho nu_tilde ~ 1e-7): with the floor 1 the "small" probe is a
+    /// large fraction of the value and the column is inaccurate (W32 jacobian_check: ~5% error,
+    /// not decreasing with eps, in the rho nu_tilde columns).
+    std::vector<double> variable_floor;
+    /// Optional element-local feasibility predicate (opt-in fast path, see
+    /// newton_detail::choose_feasible_eps): when set, probes use it on the perturbed element only
+    /// instead of the full-state max_physical_step. Leave empty for full-state-only predicates
+    /// (e.g. SST, whose validate_state needs the full state).
+    ElementStepFractionFunction element_step_fraction;
+    [[nodiscard]] double floor(int v) const {
+        return variable_floor.empty() ? 1.0 : variable_floor[static_cast<size_t>(v)];
+    }
 };
 
 struct FDJacobianStats {

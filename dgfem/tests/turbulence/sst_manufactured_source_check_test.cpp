@@ -99,7 +99,10 @@ public:
 
     [[nodiscard]] PointEvaluation evaluate(const Vec2& x) const {
         const Arr6 U = conserved(x);
-        const auto [Ux, Uy] = gradient([&](const Vec2& y) { return conserved(y); }, x);
+        // Not a structured binding: Apple clang with -fopenmp cannot capture those in lambdas.
+        const auto gradU = gradient([&](const Vec2& y) { return conserved(y); }, x);
+        const auto& Ux = gradU.first;
+        const auto& Uy = gradU.second;
         const auto [Tx, Ty] = gradient([&](const Vec2& y) { return temperature(y); }, x);
 
         const double rho = U[0];

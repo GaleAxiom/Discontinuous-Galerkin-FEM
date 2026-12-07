@@ -53,6 +53,54 @@ public:
     boundary_face_residual(int elem_id, int face_id, const DView2& state, const FaceData& face_data,
                            std::shared_ptr<BoundaryConditionEuler> mean_boundary,
                            std::shared_ptr<DGSpace> dg_space) const = 0;
+
+    // ---- Allocation-free variants used by DGResidualAssembler inside Kokkos::parallel_for ----
+    // THREADING RULE: no Kokkos::View may be allocated or deallocated inside a Kokkos parallel
+    // body (a labelled View allocation dispatches a nested fill kernel -> deadlock under
+    // Kokkos::OpenMP). The *_into variants OVERWRITE caller-preallocated `out` buffers of shape
+    // (n_basis, n_vars). The defaults below fall back to the allocating API (Serial-correct but
+    // NOT OpenMP-safe); operators used with a threaded backend must override them and keep all
+    // temporaries in scratch pre-sized by reserve_thread_scratch.
+
+    /// SERIAL ONLY: pre-size per-thread scratch (called by DGResidualAssembler before the loops).
+    virtual void reserve_thread_scratch(int /*n_basis*/, int /*n_vol_quad*/) const {}
+
+    virtual void volume_residual_into(int elem_id, const DView2& state,
+                                      const ElementData& elem_data,
+                                      const std::shared_ptr<DGSpace>& dg_space,
+                                      const DView2& out) const {
+        copy_into(out, volume_residual(elem_id, state, elem_data, dg_space));
+    }
+
+    virtual void interior_face_residual_into(int elem_L, int elem_R, const DView2& state_L,
+                                             const DView2& state_R, const FaceData& face_data_L,
+                                             const FaceData& face_data_R,
+                                             const std::shared_ptr<DGSpace>& dg_space,
+                                             const IView1& permutation, const DView2& out_L,
+                                             const DView2& out_R) const {
+        const auto local = interior_face_residual(elem_L, elem_R, state_L, state_R, face_data_L,
+                                                  face_data_R, dg_space, permutation);
+        copy_into(out_L, std::get<0>(local));
+        copy_into(out_R, std::get<1>(local));
+    }
+
+    virtual void boundary_face_residual_into(int elem_id, int face_id, const DView2& state,
+                                             const FaceData& face_data,
+                                             const std::shared_ptr<BoundaryConditionEuler>& bc,
+                                             const std::shared_ptr<DGSpace>& dg_space,
+                                             const DView2& out) const {
+        copy_into(out, boundary_face_residual(elem_id, face_id, state, face_data, bc, dg_space));
+    }
+
+protected:
+    /// out <- src element-wise (shapes must match; no allocation).
+    static void copy_into(const DView2& out, const DView2& src) {
+        for (int i = 0; i < static_cast<int>(out.extent(0)); ++i) {
+            for (int j = 0; j < static_cast<int>(out.extent(1)); ++j) {
+                out(i, j) = src(i, j);
+            }
+        }
+    }
 };
 
 }  // namespace dgfem

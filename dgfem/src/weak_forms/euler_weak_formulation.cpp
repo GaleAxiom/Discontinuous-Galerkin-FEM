@@ -140,9 +140,9 @@ DView2 EulerWeakFormulation::volume_residual(int /*elem_id*/, const DView2& u_co
 
     accumulate_volume_residual(
         u_coeffs_elem, phi, dphi_dx, weights, J_det, /*sign=*/1.0,
-        [this](int /*q*/, const DynVec& U_q) { return get_fluxes(U_q); }, scratch_r_vol_,
-        scratch_u_quad_);
-    return scratch_r_vol_;
+        [this](int /*q*/, const DynVec& U_q) { return get_fluxes(U_q); }, scratch_.local().r_vol,
+        scratch_.local().u_quad);
+    return scratch_.local().r_vol;
 }
 
 std::tuple<DView2, DView2> EulerWeakFormulation::interior_face_residual(
@@ -155,10 +155,10 @@ std::tuple<DView2, DView2> EulerWeakFormulation::interior_face_residual(
     if (n_vars != 4 || static_cast<int>(u_coeffs_R.extent(1)) != 4) {
         throw std::invalid_argument("Euler residuals require exactly four conserved variables");
     }
-    ensure_zeroed_scratch(scratch_r_face_l_, n_basis, n_vars);
-    ensure_zeroed_scratch(scratch_r_face_r_, n_basis, n_vars);
-    DView2& R_face_L = scratch_r_face_l_;
-    DView2& R_face_R = scratch_r_face_r_;
+    ensure_zeroed_scratch(scratch_.local().r_face_l, n_basis, n_vars);
+    ensure_zeroed_scratch(scratch_.local().r_face_r, n_basis, n_vars);
+    DView2& R_face_L = scratch_.local().r_face_l;
+    DView2& R_face_R = scratch_.local().r_face_r;
 
     const DView2& weights = face_data_L.weights;
     const DView2& phi_L = face_data_L.phi;
@@ -215,8 +215,8 @@ DView2 EulerWeakFormulation::boundary_face_residual(int /*elem_id*/, const DView
     if (n_vars != 4) {
         throw std::invalid_argument("Euler residuals require exactly four conserved variables");
     }
-    ensure_zeroed_scratch(scratch_r_face_bc_, n_basis, n_vars);
-    DView2& R_face_bc = scratch_r_face_bc_;
+    ensure_zeroed_scratch(scratch_.local().r_face_bc, n_basis, n_vars);
+    DView2& R_face_bc = scratch_.local().r_face_bc;
 
     const DView2& weights = face_data.weights;
     const DView2& phi = face_data.phi;
@@ -374,6 +374,21 @@ Vec4 conserved_to_primitive(const Vec4& conserved, double gamma) {
     primitive[3] = p;
 
     return primitive;
+}
+
+void reserve_residual_scratch(const PerThreadScratch<ResidualScratch>& scratch, int n_basis,
+                              int n_vars, int n_vol_quad) {
+    scratch.for_each_slot([&](ResidualScratch& s) {
+        reserve_view(s.r_vol, n_basis, n_vars);
+        reserve_view(s.u_quad, n_vol_quad, n_vars);
+        reserve_view(s.r_face_l, n_basis, n_vars);
+        reserve_view(s.r_face_r, n_basis, n_vars);
+        reserve_view(s.r_face_bc, n_basis, n_vars);
+    });
+}
+
+void EulerWeakFormulation::reserve_thread_scratch(int n_basis, int n_vars, int n_vol_quad) const {
+    reserve_residual_scratch(scratch_, n_basis, n_vars, n_vol_quad);
 }
 
 DView2 EulerWeakFormulation::viscous_volume_residual(int /*elem_id*/, const DView2& u_coeffs_elem,

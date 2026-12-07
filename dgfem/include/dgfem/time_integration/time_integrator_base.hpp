@@ -37,6 +37,12 @@ namespace dgfem {
  * named fields everywhere -- WallShearResult and StepDiagnostics -- a registry buys generality
  * at the cost of compile-time safety that isn't needed at the rate new hooks actually get added).
  */
+/// Element-local step fraction: largest alpha in [0,1] with u_e + alpha du_e admissible, for ONE
+/// element's coefficient block (n_basis x n_vars). Opt-in fast path for FD feasibility probes
+/// (newton_detail::choose_feasible_eps): only provide it when the full-state predicate is the
+/// minimum over elements of this quantity (and equals 1 for a zero delta).
+using ElementStepFractionFunction = std::function<double(const DView2& u_e, const DView2& du_e)>;
+
 struct ResidualContext {
     /// du/dt = L(u): the COMPLETE mass-matrix-inverted residual, source terms included (an
     /// operator-split stiff-source correction hook used to live directly on step() instead of
@@ -80,6 +86,12 @@ struct ResidualContext {
     /// compute_max_physical_step for the implementation.
     std::function<double(const std::vector<DView2>& u, const std::vector<DView2>& delta)>
         max_physical_step;
+
+    /// Optional: element-local form of max_physical_step (see ElementStepFractionFunction). When
+    /// set, single-DOF FD feasibility probes evaluate it on the perturbed element only (O(1)
+    /// instead of O(n_elem)); when empty they use max_physical_step on the full state. Must be
+    /// consistent with max_physical_step; leave empty for predicates that need the full state.
+    ElementStepFractionFunction max_physical_step_element;
 
     /// Optional: element_adjacency[e] lists e's direct face-neighbor element indices (periodic
     /// wraparounds included, boundary/self entries excluded) -- the same single-hop coupling the

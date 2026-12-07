@@ -65,7 +65,9 @@ void DGMesh::initialize_dg_space(std::shared_ptr<DGSpace> dg_space, int n_variab
     element_data_.resize(n_elements_);
     face_data_.resize(n_elements_);
 
-    Kokkos::parallel_for("initialize_dg_space_element_data", n_elements_, [&](const int elem_id) {
+    // Serial on purpose: setup-only, and the body allocates Views (forbidden inside a Kokkos
+    // parallel region -- deadlocks under OpenMP).
+    for (int elem_id = 0; elem_id < n_elements_; ++elem_id) {
         // Get element vertices
         DView2 elem_vertices = get_element_vertices(elem_id);
 
@@ -104,7 +106,7 @@ void DGMesh::initialize_dg_space(std::shared_ptr<DGSpace> dg_space, int n_variab
 
             face_data_[elem_id][face_id] = fd;
         }
-    });
+    }
 
     std::cout << "Initialized DG space with order " << dg_space->get_order() << ", "
               << dg_space->get_basis()->get_n_basis() << " basis functions per element"
@@ -385,8 +387,15 @@ void DGMesh::build_precomputed_faces() {
 
             if (elem_R >= 0) {
                 // Interior face - only process once
-                const auto face_sig =
-                    std::minmax(std::make_pair(elem_L, face_L), std::make_pair(elem_R, face_R));
+                // NOTE: not std::minmax -- it returns REFERENCES to its arguments, which here are
+                // temporaries destroyed at the end of the full expression (dangling references,
+                // undefined behaviour). It happened to work with clang/libc++ and collapsed almost
+                // every key to one value with gcc/libstdc++ (2 interior faces instead of 1739).
+                const std::pair<int, int> side_L{elem_L, face_L};
+                const std::pair<int, int> side_R{elem_R, face_R};
+                const std::pair<std::pair<int, int>, std::pair<int, int>> face_sig =
+                    side_L < side_R ? std::make_pair(side_L, side_R)
+                                    : std::make_pair(side_R, side_L);
 
                 if (processed_interior_faces.find(face_sig) == processed_interior_faces.end()) {
                     processed_interior_faces.insert(face_sig);

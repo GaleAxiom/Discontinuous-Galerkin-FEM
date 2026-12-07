@@ -1,0 +1,271 @@
+/**
+ * @file sa_neg_coupled_residual.hpp
+ * @brief Five-state coupled SA-neg residual operator (rho, rho u, rho v, rho E, rho nu_tilde).
+ */
+
+#pragma once
+
+#include "dgfem/solver/dg_residual_operator.hpp"
+#include "dgfem/turbulence/sa_neg_model.hpp"
+#include "dgfem/turbulence/sa_neg_state_layout.hpp"
+#include "dgfem/weak_forms/navier_stokes_weak_formulation.hpp"
+
+#include <array>
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <vector>
+
+namespace dgfem {
+
+/**
+ * @brief Sensor-based artificial viscosity (Persson & Peraire 2006, AIAA 2006-112), smooth in the
+ *        state so it can be differentiated by the steady Newton Jacobian. scale = 0 disables it
+ *        (bit-identical residual).
+ */
+struct SANegArtificialViscosity {
+    double scale = 0.0;       ///< epsilon_0
+    double s0_offset = 4.0;   ///< c0 in s0 = -(c0 + 4 log10 p)
+    double kappa = 1.0;       ///< half-width of the sine ramp in log10 sensor units
+    int sensor_variable = 0;  ///< 0 = rho, 1 = rho u
+};
+
+/**
+ * @brief Coupled SA-neg residual, mirroring SSTCoupledResidualOperator (mean-flow parts are a
+ *        copy-adaptation of it; SST files are untouched).
+ *
+ * Mean flow (variables 0-3): NavierStokesWeakFormulation laminar residual (Rusanov + SIPG with the
+ * Hartmann--Houston penalty, h_perp), plus the turbulent stress and heat flux with mu_t from the
+ * SA-neg model (mu_t = 0 for nu_tilde < 0), kappa_t = cp mu_t / Pr_t, in the same SIPG form
+ * (consistency average, adjoint term, G_t-weighted penalty) and the laminar viscous boundary state
+ * on boundary faces.
+ *
+ * Turbulence (variable 4): d(rho nu_tilde)/dt + div(rho u nu_tilde) - div(D grad nu_tilde) = S.
+ *  - advection: continuity mass flux (laminar Rusanov, first component) times the upwinded
+ *    nu_tilde (ghost value on inflow faces);
+ *  - diffusion: SIPG on the primitive nu_tilde, D = SANegPointOutput::diffusion_coefficient,
+ *    consistency average of D grad nu_tilde, symmetric term with each side's D, penalty
+ *    sigma0 (p+1)^2 max(D_avg, 0) / min(h_perp,L, h_perp,R);
+ *  - source: SANegPointOutput::source at volume points, with the vorticity |dv/dx - du/dy|, grad
+ *    rho and grad nu_tilde from the BR2-lifted gradients G(w) = grad_h w + r(w) of rho, rho u,
+ *    rho v, rho nu_tilde (quotient rule), when use_lifted_gradients() (default); the volume
+ *    diffusion flux and all face-point model evaluations use the broken gradient (face-adjacency
+ *    stencil of the coloured FD Jacobian).
+ * nu_tilde = (rho nu_tilde)/rho is never clipped.
+ *
+ * Optional artificial viscosity (set_artificial_viscosity, off by default): per element
+ * eps_e = scale (h_e/p) (|u|+c)_mean r(s_e), s_e = log10(int (u-u_{p-1})^2 / int u^2) of the
+ * sensor variable, where u - u_{p-1} is the part of u in the modes of the highest degree: total
+ * degree i+j = p for the Dubiner (triangle) basis, max(i,j) = p for the tensor Legendre (quad)
+ * basis; h_e = sqrt(|K_e|); r is a C^1 sine ramp around s0 = -(c0 + 4 log10 p). eps_e is computed
+ * in prepare_residual and adds -div(eps grad U) to all five equations: broken-gradient volume
+ * term, SIPG on interior faces (face-average eps in the penalty, same theta and h_perp penalty as
+ * the nu_tilde diffusion), and no AV flux on boundary faces (natural condition).
+ */
+class SANegCoupledResidualOperator final : public DGResidualOperator {
+public:
+    using WallDistanceField = std::function<double(const Vec2&)>;
+
+    /** Pointwise quantities for post-processing (flat plate / channel profiles). */
+    struct PointDiagnostics {
+        double density = 0.0;
+        double velocity_x = 0.0;
+        double velocity_y = 0.0;
+        double nu_tilde = 0.0;
+        double turbulent_viscosity = 0.0;
+        double chi = 0.0;
+        double du_dy = 0.0;
+        double total_shear_xy = 0.0;
+        double production = 0.0;
+        double destruction = 0.0;
+    };
+
+    /** Face-averaged wall momentum (x) flux pieces, residual sign convention (as SST). */
+    struct WallMomentumFluxDiagnostic {
+        double laminar_consistency = 0.0;
+        double laminar_penalty = 0.0;
+        double turbulent_consistency = 0.0;
+        double turbulent_penalty = 0.0;
+        [[nodiscard]] double total() const noexcept {
+            return laminar_consistency + laminar_penalty + turbulent_consistency +
+                   turbulent_penalty;
+        }
+    };
+
+    static constexpr double kDefaultWallDistanceFloor = 1.0e-8;
+
+    /**
+     * @param wall_distance Required d(x) >= 0 (make_wall_distance_field(mesh)); values below
+     *        wall_distance_floor (d = 0 on wall faces) are raised to the floor and counted.
+     * @param boundary_provider Required nu_tilde boundary data per boundary face.
+     */
+    SANegCoupledResidualOperator(double gamma = 1.4, double molecular_viscosity = 1.0e-3,
+                                 double prandtl = 0.72, double turbulent_prandtl = 0.9,
+                                 double penalty_prefactor = 5.0,
+                                 WallDistanceField wall_distance = {},
+                                 SANegBoundaryProvider boundary_provider = {},
+                                 double turbulent_flux_scale = 1.0,
+                                 double wall_distance_floor = kDefaultWallDistanceFloor,
+                                 SANegModel model = SANegModel{});
+
+    [[nodiscard]] int get_n_vars() const noexcept override { return SANegStateLayout::N_VARIABLES; }
+
+    /** Computes the BR2 liftings of rho, rho u, rho v, rho nu_tilde (no-op if not lifted). Must be
+     *  called with the assembled state before volume_residual / source_jacobian_diag /
+     *  local_stability_rate / point_diagnostics (DGResidualAssembler::assemble does). */
+    void prepare_residual(const std::vector<DView2>& state, const DGMesh& mesh) const override;
+
+    [[nodiscard]] DView2 volume_residual(int elem_id, const DView2& state,
+                                         const ElementData& elem_data,
+                                         std::shared_ptr<DGSpace> dg_space) const override;
+
+    [[nodiscard]] std::tuple<DView2, DView2>
+    interior_face_residual(int elem_L, int elem_R, const DView2& state_L, const DView2& state_R,
+                           const FaceData& face_data_L, const FaceData& face_data_R,
+                           std::shared_ptr<DGSpace> dg_space,
+                           const IView1& permutation = IView1()) const override;
+
+    [[nodiscard]] DView2
+    boundary_face_residual(int elem_id, int face_id, const DView2& state, const FaceData& face_data,
+                           std::shared_ptr<BoundaryConditionEuler> mean_boundary,
+                           std::shared_ptr<DGSpace> dg_space) const override;
+
+    // Allocation-free variants (see DGResidualOperator); the returning APIs above wrap these.
+    void reserve_thread_scratch(int n_basis, int n_vol_quad) const override;
+    void volume_residual_into(int elem_id, const DView2& state, const ElementData& elem_data,
+                              const std::shared_ptr<DGSpace>& dg_space,
+                              const DView2& out) const override;
+    void interior_face_residual_into(int elem_L, int elem_R, const DView2& state_L,
+                                     const DView2& state_R, const FaceData& face_data_L,
+                                     const FaceData& face_data_R,
+                                     const std::shared_ptr<DGSpace>& dg_space,
+                                     const IView1& permutation, const DView2& out_L,
+                                     const DView2& out_R) const override;
+    void boundary_face_residual_into(int elem_id, int face_id, const DView2& state,
+                                     const FaceData& face_data,
+                                     const std::shared_ptr<BoundaryConditionEuler>& mean_boundary,
+                                     const std::shared_ptr<DGSpace>& dg_space,
+                                     const DView2& out) const override;
+
+    /** Non-positive diagonal estimate of d(source)/d(rho nu_tilde) per element (mean-flow
+     *  entries zero): min over volume points of -2 destruction/(rho nu_tilde). */
+    [[nodiscard]] DynVec source_jacobian_diag(int elem_id, const DView2& state,
+                                              const ElementData& elem_data,
+                                              std::shared_ptr<DGSpace> dg_space) const;
+
+    /** Explicit stability rate (1/time), same form as SSTCoupledResidualOperator's, with
+     *  nu_max = max(4/3 (mu+s mu_t)/rho, gamma (mu/Pr + s mu_t/Pr_t)/rho, D/rho). */
+    [[nodiscard]] double local_stability_rate(int elem_id, const DView2& state,
+                                              const ElementData& elem_data,
+                                              std::shared_ptr<DGSpace> dg_space,
+                                              double h_elem) const;
+
+    /** Diagnostics at volume quadrature point q (same model gradients as volume_residual). */
+    [[nodiscard]] PointDiagnostics point_diagnostics(int elem_id, const DView2& state,
+                                                     const ElementData& elem_data,
+                                                     const std::shared_ptr<DGSpace>& dg_space,
+                                                     int q) const;
+
+    /** Wall traction pieces on a NO_SLIP_WALL face (zero struct otherwise). */
+    [[nodiscard]] WallMomentumFluxDiagnostic
+    compute_wall_momentum_flux_diagnostic(int elem_id, const DView2& state,
+                                          const FaceData& face_data,
+                                          std::shared_ptr<BoundaryConditionEuler> mean_boundary,
+                                          std::shared_ptr<DGSpace> dg_space) const;
+
+    [[nodiscard]] bool use_lifted_gradients() const noexcept { return use_lifted_gradients_; }
+    void set_use_lifted_gradients(bool lifted) {
+        use_lifted_gradients_ = lifted;
+        lift_.clear();
+    }
+    [[nodiscard]] const SANegModel& model() const noexcept { return model_; }
+    void set_artificial_viscosity(const SANegArtificialViscosity& options);
+    [[nodiscard]] const SANegArtificialViscosity& artificial_viscosity() const noexcept {
+        return av_;
+    }
+    /** Per-element epsilon from the last prepare_residual (empty if AV is off). */
+    [[nodiscard]] const std::vector<double>& artificial_viscosity_field() const noexcept {
+        return av_epsilon_;
+    }
+    void set_model(const SANegModel& model) { model_ = model; }
+
+    [[nodiscard]] double gamma() const noexcept { return gamma_; }
+    [[nodiscard]] double molecular_viscosity() const noexcept { return molecular_viscosity_; }
+    [[nodiscard]] double prandtl() const noexcept { return prandtl_; }
+    [[nodiscard]] double turbulent_prandtl() const noexcept { return turbulent_prandtl_; }
+    [[nodiscard]] double penalty_prefactor() const noexcept { return penalty_prefactor_; }
+    [[nodiscard]] double turbulent_flux_scale() const noexcept { return turbulent_flux_scale_; }
+    [[nodiscard]] double wall_distance_floor() const noexcept { return wall_distance_floor_; }
+    [[nodiscard]] long wall_distance_floor_activations() const noexcept {
+        return wall_distance_floor_activations_->load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] const NavierStokesWeakFormulation& laminar_form() const noexcept {
+        return laminar_form_;
+    }
+
+private:
+    struct PointData;
+    struct TurbulentFlux;
+    struct LiftCache {
+        DView2 lift;      ///< n_basis x 8: columns 2c+d for c in {rho, rho u, rho v, rho nu_t}
+        DView2 snapshot;  ///< coefficients the lift was computed from
+    };
+    /** Lifted (or broken) model gradients at a volume point. */
+    struct ModelGradients {
+        Vec2 grad_u{0.0, 0.0};
+        Vec2 grad_v{0.0, 0.0};
+        Vec2 grad_rho{0.0, 0.0};
+        Vec2 grad_nu_tilde{0.0, 0.0};
+    };
+
+    [[nodiscard]] PointData evaluate_point(const DynVec& state, const GradUDyn& gradient,
+                                           const Vec2& x,
+                                           const ModelGradients* model_gradients = nullptr) const;
+    [[nodiscard]] TurbulentFlux turbulent_flux(const PointData& point) const;
+    [[nodiscard]] TurbulentFlux turbulent_flux(const PointData& point, const Vec2& velocity,
+                                               const Vec2& grad_u, const Vec2& grad_v,
+                                               const Vec2& grad_temperature,
+                                               bool include_heat_flux) const;
+    [[nodiscard]] const LiftCache* prepared_lift(int elem_id, const DView2& state,
+                                                 const char* caller) const;
+    [[nodiscard]] ModelGradients model_gradients_at(const LiftCache* cache, const DView2& state,
+                                                    const DView2& phi, const DView2& dphi_dx,
+                                                    int q) const;
+    [[nodiscard]] double floored_wall_distance(const Vec2& x) const;
+    [[nodiscard]] DView2 extract_mean(const DView2& state, int slot = 0) const;
+    [[nodiscard]] DynVec mean_ghost(const DynVec& state, const Vec2& normal, const Vec2& x,
+                                    const std::shared_ptr<BoundaryConditionEuler>& bc) const;
+    [[nodiscard]] SANegTurbulenceBoundaryData boundary_data(int elem_id, int face_id) const;
+    static void validate_state_shape(const DView2& state);
+    void prepare_artificial_viscosity(const std::vector<DView2>& state, const DGMesh& mesh) const;
+    [[nodiscard]] double element_av(int elem_id) const;
+
+    double gamma_;
+    double molecular_viscosity_;
+    double prandtl_;
+    double turbulent_prandtl_;
+    double penalty_prefactor_;
+    double turbulent_flux_scale_;
+    WallDistanceField wall_distance_;
+    SANegBoundaryProvider boundary_provider_;
+    double wall_distance_floor_;
+    SANegModel model_;
+    bool use_lifted_gradients_ = true;
+    std::shared_ptr<std::atomic<long>> wall_distance_floor_activations_ =
+        std::make_shared<std::atomic<long>>(0);
+    NavierStokesWeakFormulation laminar_form_;
+    SANegArtificialViscosity av_;
+    // THREADING: volume_residual / interior_face_residual / boundary_face_residual are called
+    // concurrently from Kokkos::parallel_for (DGResidualAssembler::assemble). av_epsilon_, lift_
+    // and mass_inverse_ are written ONLY in prepare_residual (called serially, once per assembly,
+    // before the loops) and are read-only inside the loops -> safely shared. mean_scratch_ is
+    // written on every kernel call -> per-thread (PerThreadScratch). The floor-activation
+    // counter is a std::atomic. model_ / laminar_form_ evaluation is const (laminar_form_ keeps
+    // its own scratch in PerThreadScratch).
+    mutable std::vector<double> av_epsilon_;
+    mutable std::vector<LiftCache> lift_;
+    mutable std::vector<DView2> mass_inverse_;
+    PerThreadScratch<std::array<DView2, 2>> mean_scratch_;
+};
+
+}  // namespace dgfem

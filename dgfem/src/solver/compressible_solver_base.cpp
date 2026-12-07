@@ -53,11 +53,13 @@ void CompressibleDGSolverBase::compute_mass_matrix_inverse_blocks() {
     // index-safe under any real parallel backend, even though it's fine on Serial.
     M_inv_blocks_.assign(n_elem, DView2{});
 
-    Kokkos::parallel_for("compute_mass_inv_blocks", n_elem, [&](const int elem_id) {
+    // Serial on purpose: setup-only, and the body allocates Views (forbidden inside a Kokkos
+    // parallel region -- deadlocks under OpenMP).
+    for (int elem_id = 0; elem_id < n_elem; ++elem_id) {
         const auto& elem_data = mesh_->get_element_data(elem_id);
         DView2 M_local = weak_form_->compute_mass_integral(elem_data, mesh_->get_dg_space());
         M_inv_blocks_[elem_id] = invert_dense(M_local);
-    });
+    }
 }
 
 CompressibleDGSolverBase::StateVector
@@ -133,6 +135,11 @@ ResidualContext CompressibleDGSolverBase::make_residual_context() const {
     };
     ctx.max_physical_step = [this](const StateVector& u, const StateVector& delta) {
         return compute_max_physical_step(u, delta);
+    };
+    // compute_max_physical_step is a minimum over elements of an element-local check (zero
+    // deltas skipped), so its one-element evaluation is exact for single-element FD probes.
+    ctx.max_physical_step_element = [this](const DView2& u_e, const DView2& du_e) {
+        return compute_max_physical_step(StateVector{u_e}, StateVector{du_e});
     };
     ctx.element_adjacency = build_element_adjacency_list();
     return ctx;

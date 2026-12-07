@@ -40,6 +40,8 @@ public:
     [[nodiscard]] std::string get_type() const override { return "NavierStokes"; }
     [[nodiscard]] bool has_viscous_terms() const noexcept override { return true; }
 
+    void reserve_thread_scratch(int n_basis, int n_vars, int n_vol_quad) const override;
+
     [[nodiscard]] DView2 viscous_volume_residual(int elem_id, const DView2& u_coeffs_elem,
                                                  const ElementData& elem_data,
                                                  std::shared_ptr<DGSpace> dg_space) const override;
@@ -163,12 +165,9 @@ private:
     double theta_ = 1.0;
 
     // Reused scratch buffers for the viscous residuals, mirroring EulerWeakFormulation's own
-    // scratch members. The same Kokkos::Serial-only caller contract applies here.
-    mutable DView2 scratch_r_visc_vol_;
-    mutable DView2 scratch_u_quad_visc_;
-    mutable DView2 scratch_r_visc_face_l_;
-    mutable DView2 scratch_r_visc_face_r_;
-    mutable DView2 scratch_r_visc_face_bc_;
+    // per-thread scratch (same caller contract: the returned DView2 is the calling thread's
+    // buffer, valid until that thread's next viscous-residual call on this instance).
+    PerThreadScratch<ResidualScratch> visc_scratch_;
 };
 
 }  // namespace dgfem

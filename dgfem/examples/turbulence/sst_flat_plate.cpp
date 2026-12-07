@@ -677,12 +677,36 @@ int main(int argc, char** argv) {
             ptc.slow_growth_tolerance =
                 config.get<double>("solver", "ptc_slow_growth_tolerance", 0.0);
             ptc.slow_growth_factor = config.get<double>("solver", "ptc_slow_growth_factor", 1.2);
+            // Default true is an intended bug fix (W33): with the floor 1, the FD probe of
+            // rho k ~ 1e-8 was ~100 % of the value (inaccurate Jacobian columns).
+            ptc.fd_variable_floor = config.get<bool>("solver", "ptc_fd_variable_floor", true);
+            ptc.fd_floor_min = config.get<double>("solver", "ptc_fd_floor_min", ptc.fd_floor_min);
             ptc.criterion.relative_tol = config.get<double>("solver", "ptc_rel_tol", 1.0e-10);
             ptc.jacobian_max_age = config.get<int>("solver", "ptc_jacobian_max_age", 1);
             ptc.time_limit_seconds = config.get<double>("solver", "ptc_time_limit", 0.0);
             ptc.max_residual_growth =
                 config.get<double>("solver", "ptc_max_residual_growth", ptc.max_residual_growth);
             ptc.verbose = config.get<bool>("solver", "ptc_verbose", true);
+            // W32b constrained PTC + line search (off by default); ptc_limited_variables is a
+            // comma-separated list of variable indices (empty = all), YamlConfig has no lists.
+            ptc.constrained = config.get<bool>("solver", "ptc_constrained", false);
+            ptc.max_relative_change =
+                config.get<double>("solver", "ptc_max_relative_change", ptc.max_relative_change);
+            ptc.line_search_max_halvings = config.get<int>("solver", "ptc_line_search_max_halvings",
+                                                           ptc.line_search_max_halvings);
+            {
+                const std::string list =
+                    config.get<std::string>("solver", "ptc_limited_variables", "");
+                size_t pos = 0;
+                while (pos < list.size()) {
+                    const size_t comma = std::min(list.find(',', pos), list.size());
+                    const std::string item = list.substr(pos, comma - pos);
+                    if (item.find_first_not_of(" \t") != std::string::npos) {
+                        ptc.limited_variables.push_back(std::stoi(item));
+                    }
+                    pos = comma + 1;
+                }
+            }
             {
                 // Linear solver of the PTC step: klu (Amesos2 KLU2, default) | gmres_ilu (Belos
                 // GMRES + Ifpack2 RILUK, level ptc_iluk_level) | gmres_block_ilu (Belos GMRES +
@@ -735,6 +759,29 @@ int main(int argc, char** argv) {
                     throw std::invalid_argument(
                         "solver.ptc_jfnk_preconditioner must be klu | block_ilu | line");
                 }
+                const std::string ilu_order =
+                    config.get<std::string>("solver", "ptc_block_ilu_ordering", "natural");
+                if (ilu_order == "natural") {
+                    ptc.block_ilu_ordering = PTCBlockIluOrdering::NATURAL;
+                } else if (ilu_order == "mdf") {
+                    ptc.block_ilu_ordering = PTCBlockIluOrdering::MDF;
+                } else {
+                    throw std::invalid_argument(
+                        "solver.ptc_block_ilu_ordering must be natural | mdf");
+                }
+                ptc.block_ilu_reorder_age = config.get<int>("solver", "ptc_block_ilu_reorder_age",
+                                                            ptc.block_ilu_reorder_age);
+                ptc.block_ilu_coarse_level = config.get<int>("solver", "ptc_block_ilu_coarse_level",
+                                                             ptc.block_ilu_coarse_level);
+                ptc.pmg = config.get<bool>("solver", "ptc_pmg", ptc.pmg);
+                ptc.pmg_pre_smooth =
+                    config.get<int>("solver", "ptc_pmg_pre_smooth", ptc.pmg_pre_smooth);
+                ptc.pmg_post_smooth =
+                    config.get<int>("solver", "ptc_pmg_post_smooth", ptc.pmg_post_smooth);
+                ptc.pmg_coarse_gmres_iters = config.get<int>("solver", "ptc_pmg_coarse_gmres_iters",
+                                                             ptc.pmg_coarse_gmres_iters);
+                ptc.pmg_coarse_tol =
+                    config.get<double>("solver", "ptc_pmg_coarse_tol", ptc.pmg_coarse_tol);
             }
             if (!restart_in.empty() && std::filesystem::exists(restart_in + ".ptc")) {
                 const sst_io::PTCContinuation previous =

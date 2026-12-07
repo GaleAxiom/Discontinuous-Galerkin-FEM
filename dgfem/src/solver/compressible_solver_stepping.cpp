@@ -11,14 +11,17 @@
 #include "dgfem/weak_forms/numeric_floors.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <optional>
 
 #include <algorithm>
 #include <chrono>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace dgfem {
@@ -259,6 +262,10 @@ PseudoTransientResult CompressibleDGSolverBase::solve_to_steady_state_ptc(
     problem.max_step = [this](const StateVector& u, const StateVector& delta) {
         return compute_max_physical_step(u, delta);
     };
+    // Element-local (exact for single-element FD probes, see compressible_solver_base.cpp).
+    problem.fd_element_feasibility = [this](const DView2& u_e, const DView2& du_e) {
+        return compute_max_physical_step(StateVector{u_e}, StateVector{du_e});
+    };
     problem.adjacency = build_element_adjacency_list();
     // Physical L2 residual norms and conserved-variable scales (momentum components share
     // ||rho |u| ||), see pseudo_transient_newton.hpp.
@@ -267,7 +274,31 @@ PseudoTransientResult CompressibleDGSolverBase::solve_to_steady_state_ptc(
         return conserved_equation_scales(u, mass, {1, 2});
     };
 
-    const PseudoTransientNewtonSolver solver(config);
+    // Diagnostic (W32): DGFEM_JACOBIAN_CHECK=1 reports FD-Jacobian consistency at u0 first.
+    if (const char* check = std::getenv("DGFEM_JACOBIAN_CHECK");
+        check && std::string(check) == "1") {
+        ptc_report_jacobian_consistency(problem, u0, config.fd_eps_rel, config.fd_variable_floor, 3,
+                                        std::cout);
+    }
+    PseudoTransientConfig run_config = config;
+    if (const char* verbose = std::getenv("DGFEM_PTC_VERBOSE");
+        verbose && std::string(verbose) == "1") {
+        run_config.verbose = true;
+    }
+    if (const char* cfl_max = std::getenv("DGFEM_PTC_CFL_MAX")) {
+        try {
+            size_t parsed = 0;
+            const double value = std::stod(cfl_max, &parsed);
+            if (parsed != std::string(cfl_max).size() || !std::isfinite(value) || !(value > 0.0)) {
+                throw std::invalid_argument("not a positive finite number");
+            }
+            run_config.cfl_max = value;
+        } catch (const std::exception&) {
+            log(Stage::TimeStep,
+                std::string("WARNING: ignoring invalid DGFEM_PTC_CFL_MAX='") + cfl_max + "'");
+        }
+    }
+    const PseudoTransientNewtonSolver solver(run_config);
     PseudoTransientResult result = solver.solve(problem, u0);
     step_stats_.rejected_steps = result.rejected_steps;
     step_stats_.steady_converged = result.converged;

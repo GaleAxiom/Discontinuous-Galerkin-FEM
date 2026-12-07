@@ -172,9 +172,9 @@ assemble_block_diagonal_jacobian(const std::vector<double>& u_flat, const StateV
                     // needs a central-difference correction for (see choose_feasible_eps's doc
                     // comment); fe.eps_fwd alone is always populated and feasible in every branch
                     // choose_feasible_eps can return.
-                    const FeasibleEps fe =
-                        choose_feasible_eps(u_state, n_elem, n_basis, n_vars, static_cast<int>(j),
-                                            eps, ctx.max_physical_step, scratch);
+                    const FeasibleEps fe = choose_feasible_eps(
+                        u_state, n_elem, n_basis, n_vars, static_cast<int>(j), eps,
+                        ctx.max_physical_step, scratch, ctx.max_physical_step_element);
                     eps_of_elem[e] = fe.eps_fwd;
                     u_pert_flat[j] += fe.eps_fwd;
                 }
