@@ -47,7 +47,8 @@ double sa_neg_eddy_viscosity(double rho, double nu_tilde, double mu, const SANeg
     return rho * nu_tilde * fv1_of(chi, c.cv1);
 }
 
-SANegModel::SANegModel(SANegConstants c, bool include_ft2) : c_(c), include_ft2_(include_ft2) {}
+SANegModel::SANegModel(SANegConstants c, bool include_ft2, SANegVariants variants)
+    : c_(c), include_ft2_(include_ft2), variants_(variants) {}
 
 SANegPointOutput SANegModel::evaluate(const SANegPointInput& in) const {
     require_positive_finite(in.rho, "rho");
@@ -116,6 +117,15 @@ SANegPointOutput SANegModel::evaluate(const SANegPointInput& in) const {
     out.destruction = rho * D;
     out.source = out.production - out.destruction + rho * c_.cb2 / c_.sigma * grad_nt2 -
                  (nu + nt * fn) / c_.sigma * grad_rho_dot_grad_nt;
+    if (variants_.compressibility_correction && nt >= 0.0) {
+        // TMR "SA-comp": - C5 rho nu~^2 (du_i/dx_j du_i/dx_j) / a^2 on the RHS.
+        require_positive_finite(in.sound_speed_sq, "sound_speed_sq");
+        require_finite(in.velocity_gradient_sq, "velocity_gradient_sq");
+        const double comp = c_.c5 * rho * nt * nt * in.velocity_gradient_sq / in.sound_speed_sq;
+        out.compressibility_destruction = comp;
+        out.destruction += comp;
+        out.source -= comp;
+    }
     return out;
 }
 

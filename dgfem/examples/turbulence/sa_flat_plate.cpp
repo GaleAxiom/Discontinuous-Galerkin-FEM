@@ -949,12 +949,23 @@ int main(int argc, char** argv) {
             }
             throw std::runtime_error("unexpected SA boundary face on the flat plate: " + tag);
         };
+        // sa.compressibility_correction: on|off (default off; TMR "SA-comp").
+        const auto on_off = [&config](const char* key) {
+            const std::string value = config.get<std::string>("sa", key, "off");
+            if (value != "on" && value != "off") {
+                throw std::invalid_argument(std::string("sa.") + key + " must be on|off");
+            }
+            return value == "on";
+        };
+        SANegVariants sa_variants;
+        sa_variants.compressibility_correction = on_off("compressibility_correction");
         auto op = std::make_shared<SANegCoupledResidualOperator>(
             inf.gamma, inf.mu, prandtl, turbulent_prandtl, penalty, wall_distance,
             std::move(turbulence_boundaries),
             // physics.turbulent_flux_scale: 1 = RANS (default); 0 = laminar mean flow.
             config.get<double>("physics", "turbulent_flux_scale", 1.0),
-            SANegCoupledResidualOperator::kDefaultWallDistanceFloor, SANegModel{});
+            SANegCoupledResidualOperator::kDefaultWallDistanceFloor,
+            SANegModel(SANegConstants{}, /*include_ft2=*/false, sa_variants));
         {
             // sa.model_gradient: lifted (default) | broken.
             const std::string gradient = config.get<std::string>("sa", "model_gradient", "lifted");

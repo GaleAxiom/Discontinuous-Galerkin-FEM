@@ -279,6 +279,13 @@ SANegCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn
     input.wall_distance = floored_wall_distance(x);
     input.grad_nu_tilde = {model_grad_nu[0], model_grad_nu[1]};
     input.grad_rho = {model_grad_rho[0], model_grad_rho[1]};
+    const SANegVariants& variants = model_.variants();
+    if (variants.compressibility_correction) {
+        // SA-comp inputs (TMR "SA-comp"): du_i/dx_j du_i/dx_j from the model gradients, a^2.
+        input.velocity_gradient_sq =
+            dot(model_grad_u, model_grad_u) + dot(model_grad_v, model_grad_v);
+        input.sound_speed_sq = gamma_ * pressure / rho;
+    }
 
     PointData result;
     result.density = rho;

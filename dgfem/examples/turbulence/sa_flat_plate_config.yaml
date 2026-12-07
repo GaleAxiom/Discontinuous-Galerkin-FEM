@@ -28,6 +28,8 @@ config:
   sa:
     # Model gradients (vorticity, grad rho, grad nu_tilde) of the SA source: lifted (default) | broken.
     model_gradient: lifted
+    # SA-comp (Spalart 2000 compressibility correction, TMR "SA-comp"): on | off (default off).
+    compressibility_correction: off
   initial:
     # Free stream everywhere; > 0 adds a linear no-slip ramp u = U_inf min(1, y/h) over the plate.
     wall_ramp_height: 0.0
