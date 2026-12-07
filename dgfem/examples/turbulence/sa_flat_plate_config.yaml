@@ -36,8 +36,16 @@ config:
     # Linear solver: jfnk + block_ilu default (as sst_flat_plate). Keys: ptc_linear_solver
     # klu|gmres_ilu|gmres_block_ilu|gmres_line|jfnk, ptc_jfnk_preconditioner klu|block_ilu|line,
     # ptc_jfnk_precond_age (5), ptc_gmres_*.
-    ptc_linear_solver: jfnk
+    # Default (2026-12-07, Phase 2): assembled GMRES + MDF-ordered block ILU solved to 1e-6.
+    # JFNK with its 60-iteration cap left every Newton direction inexact on stretched meshes
+    # (accurate y+1 4500-el run stalled at ~1e-5 for 194 steps; with this solver it converged
+    # to 2e-11 in 10 more steps, CFL doubling every step).
+    ptc_linear_solver: gmres_block_ilu
     ptc_jfnk_preconditioner: block_ilu
+    ptc_block_ilu_ordering: mdf
+    ptc_gmres_tol: 0.000001
+    ptc_gmres_max_iters: 400
+    ptc_gmres_restart: 200
     ptc_cfl0: 1.0
     ptc_max_steps: 50
     ptc_rel_tol: 0.0000000001
