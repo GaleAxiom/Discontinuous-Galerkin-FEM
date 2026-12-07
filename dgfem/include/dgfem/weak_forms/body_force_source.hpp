@@ -19,7 +19,7 @@ namespace dgfem {
 /// Adds a constant force_x per unit mass to the momentum (index 1) and its work-rate contribution
 /// to the energy (index 3) equation, at every volume quadrature point of one element. Mutates R
 /// in place; it only touches the momentum and energy equations.
-inline void add_constant_body_force_source(DView2& R, const DView2& u_coeffs_elem,
+inline void add_constant_body_force_source(const DView2& R, const DView2& u_coeffs_elem,
                                            const std::shared_ptr<DGSpace>& dg_space,
                                            const ElementData& elem_data, double force_x) {
     const int n_basis = dg_space->get_basis()->get_n_basis();

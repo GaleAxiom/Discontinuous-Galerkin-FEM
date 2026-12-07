@@ -2,9 +2,9 @@
  * @file assembler.cpp
  * @brief Implementation of DG assembler
  *
- * OpenMP SUPPORT: OpenMP builds are supported for the SA-neg path only; the Euler/laminar
- * assembler path and SSTCoupledResidualOperator still allocate inside parallel loops (use the
- * Serial build for them).
+ * OpenMP SUPPORT: OpenMP builds are supported for the SA-neg and SST paths
+ * (DGResidualAssembler); the Euler/laminar assembler path here still allocates inside parallel
+ * loops (use the Serial build for it).
  *
  * Threading model (assemble_euler_residual, the residual hot path):
  *  - Every Kokkos::parallel_for here runs on the host default execution space (Kokkos::Serial

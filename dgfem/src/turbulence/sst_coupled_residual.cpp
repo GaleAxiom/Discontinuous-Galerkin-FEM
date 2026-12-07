@@ -70,9 +70,13 @@ const GradUDyn& jump_gradient_scratch(const DynVec& jump, const Vec2& normal) {
     return buffer;
 }
 
-void zero_view(DView2& view, int n_basis, int n_vars, const char* label) {
-    view = DView2(label, n_basis, n_vars);
-    Kokkos::deep_copy(view, 0.0);
+/// Zero a preallocated buffer in place (no allocation; safe inside parallel bodies).
+void zero_in_place(const DView2& view) {
+    for (int i = 0; i < static_cast<int>(view.extent(0)); ++i) {
+        for (int j = 0; j < static_cast<int>(view.extent(1)); ++j) {
+            view(i, j) = 0.0;
+        }
+    }
 }
 
 /** Mean-flow primitive gradients from conserved gradients at a given (frozen) mean state. Only
@@ -106,7 +110,7 @@ DynVec first_four(const DynVec& state) {
     return DynVec{state[0], state[1], state[2], state[3]};
 }
 
-void add_first_four(DView2& destination, const DView2& contribution) {
+void add_first_four(const DView2& destination, const DView2& contribution) {
     for (int i = 0; i < static_cast<int>(destination.extent(0)); ++i) {
         for (int v = 0; v < 4; ++v) {
             destination(i, v) += contribution(i, v);
@@ -607,10 +611,13 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
     constexpr int kLogColumn = 0;
     constexpr int kVelocityColumn = 2;
     constexpr int kLiftColumns = 8;
-    std::vector<DView2> rhs(n_elem);
+    // SERIAL: reuse the right-hand-side buffers across calls (one View per element; allocating
+    // them on every residual evaluation was a measurable serial cost of the FD Jacobian).
+    std::vector<DView2>& rhs = lift_rhs_;
+    rhs.resize(static_cast<size_t>(n_elem));
     for (int e = 0; e < n_elem; ++e) {
-        rhs[e] = DView2("sst_lift_rhs", n_basis, kLiftColumns);
-        Kokkos::deep_copy(rhs[e], 0.0);
+        reserve_view(rhs[e], n_basis, kLiftColumns);
+        zero_in_place(rhs[e]);
     }
     const DView1& face_weights = space->get_face_quad()->weights;
     // Traces {rho, rho u, rho v, rho E, rho lw}.
@@ -688,16 +695,26 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
             }
         }
     }
-    lift_.assign(n_elem, LiftCache{});
+    // SERIAL: size (or reuse) the per-element caches; unused lifts are reset to empty Views.
+    lift_.resize(static_cast<size_t>(n_elem));
     for (int e = 0; e < n_elem; ++e) {
-        LiftCache cache;
+        LiftCache& cache = lift_[e];
         if (lift_log_omega) {
-            cache.lift = DView2("sst_lift", n_basis, 2);
+            reserve_view(cache.lift, n_basis, 2);
+        } else {
+            cache.lift = DView2();
         }
         if (lift_velocity) {
-            cache.velocity_lift = DView2("sst_velocity_lift", n_basis, 6);
+            reserve_view(cache.velocity_lift, n_basis, 6);
+        } else {
+            cache.velocity_lift = DView2();
         }
-        cache.snapshot = DView2("sst_lift_snapshot", n_basis, kSSTVariables);
+        reserve_view(cache.snapshot, n_basis, kSSTVariables);
+    }
+    // Per-element lift solve L_e = M_e^{-1} b_e: independent per element, no allocation, every
+    // entry overwritten -> parallel (same arithmetic as the serial loop).
+    Kokkos::parallel_for("sst_prepare_lift", n_elem, [&](const int e) {
+        const LiftCache& cache = lift_[e];
         for (int i = 0; i < n_basis; ++i) {
             for (int column = 0; column < kLiftColumns; ++column) {
                 if ((column < kVelocityColumn && !lift_log_omega) ||
@@ -718,8 +735,7 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
                 cache.snapshot(i, v) = state[e](i, v);
             }
         }
-        lift_[e] = cache;
-    }
+    });
 }
 
 const SSTCoupledResidualOperator::LiftCache*
@@ -777,13 +793,31 @@ std::array<Vec2, 2> SSTCoupledResidualOperator::model_velocity_gradient_at(const
             (1.0 / rho) * (grad[2] - (value[2] / rho) * grad[0])};
 }
 
+void SSTCoupledResidualOperator::reserve_thread_scratch(int n_basis, int n_vol_quad) const {
+    mean_scratch_.for_each_slot([&](std::array<DView2, 2>& slots) {
+        for (DView2& mean : slots) {
+            reserve_view(mean, n_basis, 4);
+        }
+    });
+    laminar_form_.reserve_thread_scratch(n_basis, 4, n_vol_quad);
+}
+
 DView2 SSTCoupledResidualOperator::volume_residual(int elem_id, const DView2& state,
                                                    const ElementData& elem_data,
                                                    std::shared_ptr<DGSpace> dg_space) const {
     validate_state_shape(state);
+    DView2 residual("sst_coupled_volume_residual", state.extent(0), kSSTVariables);
+    volume_residual_into(elem_id, state, elem_data, dg_space, residual);
+    return residual;
+}
+
+void SSTCoupledResidualOperator::volume_residual_into(int elem_id, const DView2& state,
+                                                      const ElementData& elem_data,
+                                                      const std::shared_ptr<DGSpace>& dg_space,
+                                                      const DView2& residual) const {
+    validate_state_shape(state);
     const int n_basis = static_cast<int>(state.extent(0));
-    DView2 residual;
-    zero_view(residual, n_basis, kSSTVariables, "sst_coupled_volume_residual");
+    zero_in_place(residual);
     const DView2 mean = extract_mean(state);
     add_first_four(residual, laminar_form_.volume_residual(elem_id, mean, elem_data, dg_space));
     add_first_four(residual,
@@ -839,7 +873,6 @@ DView2 SSTCoupledResidualOperator::volume_residual(int elem_id, const DView2& st
                  point.source_phi5 * test);
         }
     }
-    return residual;
 }
 
 std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
@@ -847,12 +880,23 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
     const FaceData& face_data_L, const FaceData& face_data_R, std::shared_ptr<DGSpace> dg_space,
     const IView1& permutation) const {
     validate_state_shape(state_L);
+    DView2 residual_L("sst_coupled_face_residual_L", state_L.extent(0), kSSTVariables);
+    DView2 residual_R("sst_coupled_face_residual_R", state_L.extent(0), kSSTVariables);
+    interior_face_residual_into(elem_L, elem_R, state_L, state_R, face_data_L, face_data_R,
+                                dg_space, permutation, residual_L, residual_R);
+    return {residual_L, residual_R};
+}
+
+void SSTCoupledResidualOperator::interior_face_residual_into(
+    int elem_L, int elem_R, const DView2& state_L, const DView2& state_R,
+    const FaceData& face_data_L, const FaceData& face_data_R,
+    const std::shared_ptr<DGSpace>& dg_space, const IView1& permutation, const DView2& residual_L,
+    const DView2& residual_R) const {
+    validate_state_shape(state_L);
     validate_state_shape(state_R);
     const int n_basis = static_cast<int>(state_L.extent(0));
-    DView2 residual_L;
-    DView2 residual_R;
-    zero_view(residual_L, n_basis, kSSTVariables, "sst_coupled_face_residual_L");
-    zero_view(residual_R, n_basis, kSSTVariables, "sst_coupled_face_residual_R");
+    zero_in_place(residual_L);
+    zero_in_place(residual_R);
     const DView2 mean_L = extract_mean(state_L);
     const DView2 mean_R = extract_mean(state_R, 1);
     auto inviscid = laminar_form_.interior_face_residual(
@@ -992,7 +1036,6 @@ std::tuple<DView2, DView2> SSTCoupledResidualOperator::interior_face_residual(
                                          0.5 * theta * weight, GJ_R.F, GJ_R.G, 1, 4);
         }
     }
-    return {residual_L, residual_R};
 }
 
 DView2 SSTCoupledResidualOperator::boundary_face_residual(
@@ -1000,14 +1043,24 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
     std::shared_ptr<BoundaryConditionEuler> mean_boundary,
     std::shared_ptr<DGSpace> dg_space) const {
     validate_state_shape(state);
+    DView2 residual("sst_coupled_boundary_residual", state.extent(0), kSSTVariables);
+    boundary_face_residual_into(elem_id, face_id, state, face_data, mean_boundary, dg_space,
+                                residual);
+    return residual;
+}
+
+void SSTCoupledResidualOperator::boundary_face_residual_into(
+    int elem_id, int face_id, const DView2& state, const FaceData& face_data,
+    const std::shared_ptr<BoundaryConditionEuler>& mean_boundary,
+    const std::shared_ptr<DGSpace>& dg_space, const DView2& residual) const {
+    validate_state_shape(state);
     if (!mean_boundary) {
         throw std::invalid_argument(
             "SST boundary residual requires a mean Euler boundary condition");
     }
     const SSTTurbulenceBoundaryData turbulence_boundary = boundary_data(elem_id, face_id);
     const int n_basis = static_cast<int>(state.extent(0));
-    DView2 residual;
-    zero_view(residual, n_basis, kSSTVariables, "sst_coupled_boundary_residual");
+    zero_in_place(residual);
     const DView2 mean = extract_mean(state);
     add_first_four(residual, laminar_form_.boundary_face_residual(elem_id, mean, face_data,
                                                                   mean_boundary, dg_space));
@@ -1139,7 +1192,6 @@ DView2 SSTCoupledResidualOperator::boundary_face_residual(
             }
         }
     }
-    return residual;
 }
 
 DynVec SSTCoupledResidualOperator::source_jacobian_diag(int elem_id, const DView2& state,

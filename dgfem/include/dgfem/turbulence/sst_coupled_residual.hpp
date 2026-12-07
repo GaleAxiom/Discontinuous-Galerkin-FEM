@@ -211,6 +211,23 @@ public:
                            std::shared_ptr<BoundaryConditionEuler> mean_boundary,
                            std::shared_ptr<DGSpace> dg_space) const override;
 
+    // Allocation-free variants (see DGResidualOperator); the returning APIs above wrap these.
+    void reserve_thread_scratch(int n_basis, int n_vol_quad) const override;
+    void volume_residual_into(int elem_id, const DView2& state, const ElementData& elem_data,
+                              const std::shared_ptr<DGSpace>& dg_space,
+                              const DView2& out) const override;
+    void interior_face_residual_into(int elem_L, int elem_R, const DView2& state_L,
+                                     const DView2& state_R, const FaceData& face_data_L,
+                                     const FaceData& face_data_R,
+                                     const std::shared_ptr<DGSpace>& dg_space,
+                                     const IView1& permutation, const DView2& out_L,
+                                     const DView2& out_R) const override;
+    void boundary_face_residual_into(int elem_id, int face_id, const DView2& state,
+                                     const FaceData& face_data,
+                                     const std::shared_ptr<BoundaryConditionEuler>& mean_boundary,
+                                     const std::shared_ptr<DGSpace>& dg_space,
+                                     const DView2& out) const override;
+
     [[nodiscard]] double gamma() const noexcept { return gamma_; }
     [[nodiscard]] double molecular_viscosity() const noexcept { return molecular_viscosity_; }
     [[nodiscard]] double prandtl() const noexcept { return prandtl_; }
@@ -365,6 +382,8 @@ private:
     // its own scratch in PerThreadScratch).
     mutable std::vector<LiftCache> lift_;
     mutable std::vector<DView2> mass_inverse_;
+    /// prepare_residual's per-element lift right-hand sides, reused across calls (serial only).
+    mutable std::vector<DView2> lift_rhs_;
     PerThreadScratch<std::array<DView2, 2>> mean_scratch_;
     /// DIAGNOSTIC ONLY: see set_diagnostic_model_velocity_gradient.
     DiagnosticVelocityGradientTable diagnostic_model_grad_uv_;

@@ -2,9 +2,9 @@
  * @file dg_residual_assembler.cpp
  * @brief Generic nonlinear DG residual assembly implementation.
  *
- * OpenMP SUPPORT: OpenMP builds are supported for the SA-neg path only; the Euler/laminar
- * assembler path and SSTCoupledResidualOperator still allocate inside parallel loops (use the
- * Serial build for them).
+ * OpenMP SUPPORT: OpenMP builds are supported for the SA-neg and SST (SSTCoupledResidualOperator,
+ * W41) paths; the Euler/laminar assembler path still allocates inside parallel loops (use the
+ * Serial build for it).
  *
  * THREADING RULE: NO Kokkos::View allocation or deallocation inside any Kokkos::parallel_for
  * (or other Kokkos parallel dispatch) body. A labelled View constructor / deep_copy dispatches a

@@ -1038,3 +1038,80 @@ TEST(SSTCoupledResidualTest, ChannelPointDataShearIncludesTheLaminarCrossDerivat
     EXPECT_DOUBLE_EQ(point.du_dy, 0.3);
     EXPECT_NEAR(point.total_shear_xy, (1.0e-3 + point.turbulent_viscosity) * (0.3 + 0.2), 1e-15);
 }
+
+// W41: DGResidualAssembler runs the SST volume / face kernels in Kokkos::parallel_for (OpenMP
+// builds) through the allocation-free *_into variants and per-thread scratch. The threaded
+// assembly must equal a plain serial loop over the allocating per-element / per-face API, summed
+// in the same order, BITWISE. Meaningful with OMP_NUM_THREADS > 1 on a Kokkos::OpenMP build;
+// under Kokkos::Serial it checks that the *_into path equals the allocating one.
+TEST(SSTCoupledResidualTest, ThreadedAssemblyMatchesSerialLoopBitwise) {
+    auto mesh = make_mesh(0.25);
+    mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 2), 6);
+    set_far_field_boundaries(mesh);
+    auto op = make_operator(0.05);
+    const int n_elem = mesh->get_n_elements();
+    ASSERT_GE(n_elem, 16);
+
+    // Admissible, element-varying state (small higher-mode perturbations of a uniform state).
+    std::vector<DView2> state(n_elem);
+    for (int e = 0; e < n_elem; ++e) {
+        state[e] = constant_state(mesh);
+        const int n_basis = static_cast<int>(state[e].extent(0));
+        for (int i = 1; i < n_basis; ++i) {
+            for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+                const double base = state[e](0, v) == 0.0 ? 0.1 : std::abs(state[e](0, v));
+                state[e](i, v) = 0.01 * base * std::sin(1.3 * e + 0.7 * i + 0.37 * v);
+            }
+        }
+        state[e](0, SSTStateLayout::MOMENTUM_X) = 0.1 + 0.01 * e;
+    }
+
+    DGResidualAssembler assembler(mesh, op);
+    const std::vector<DView2> threaded = assembler.assemble(state);
+
+    // Serial reference (same summation order as DGResidualAssembler's serial scatter).
+    op->prepare_residual(state, *mesh);
+    const auto dg_space = mesh->get_dg_space();
+    std::vector<DView2> reference(n_elem);
+    for (int e = 0; e < n_elem; ++e) {
+        reference[e] = op->volume_residual(e, state[e], mesh->get_element_data(e), dg_space);
+    }
+    for (const auto& face : mesh->get_interior_faces()) {
+        const auto [res_L, res_R] = op->interior_face_residual(
+            face.elem_L, face.elem_R, state[face.elem_L], state[face.elem_R],
+            mesh->get_element_face_data(face.elem_L, face.face_L),
+            mesh->get_element_face_data(face.elem_R, face.face_R), dg_space, face.permutation);
+        axpy(reference[face.elem_L], 1.0, res_L);
+        axpy(reference[face.elem_R], 1.0, res_R);
+    }
+    for (const auto& [elem_id, face_id] : mesh->get_boundary_faces()) {
+        const DView2 res = op->boundary_face_residual(
+            elem_id, face_id, state[elem_id], mesh->get_element_face_data(elem_id, face_id),
+            mesh->get_boundary_condition_euler(elem_id, face_id), dg_space);
+        axpy(reference[elem_id], 1.0, res);
+    }
+
+    ASSERT_EQ(threaded.size(), reference.size());
+    double largest = 0.0;
+    for (int e = 0; e < n_elem; ++e) {
+        for (int i = 0; i < static_cast<int>(reference[e].extent(0)); ++i) {
+            for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+                ASSERT_TRUE(std::isfinite(reference[e](i, v)));
+                largest = std::max(largest, std::abs(reference[e](i, v)));
+                EXPECT_EQ(threaded[e](i, v), reference[e](i, v))
+                    << "element " << e << " basis " << i << " variable " << v;
+            }
+        }
+    }
+    EXPECT_GT(largest, 1e-8);
+    // Repeated threaded assembly is reproducible (per-face buffers reused).
+    const std::vector<DView2> again = assembler.assemble(state);
+    for (int e = 0; e < n_elem; ++e) {
+        for (int i = 0; i < static_cast<int>(reference[e].extent(0)); ++i) {
+            for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+                EXPECT_EQ(again[e](i, v), threaded[e](i, v));
+            }
+        }
+    }
+    RecordProperty("host_concurrency", Kokkos::DefaultHostExecutionSpace().concurrency());
+}
