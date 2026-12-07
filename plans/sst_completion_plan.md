@@ -5,6 +5,23 @@ review, which checked the plan against the TMR pages. Those pages now live at
 tmbwg.github.io/turbmodels/ (sst.html and flatplate_sst.html). Changes from rev. 1 are marked
 **[rev2]**.
 
+## SST status at handover (2026-12-06, SST paused; work moves to SA-neg)
+
+User decision: pause k-ω SST and implement SA-neg (W32), which suits high-order DG better (linear ν̃ near the wall, a defined negative branch, no hard switches). SST stays in the code, unchanged and usable at p=1.
+
+**Works (verified):**
+- MMS gates, decaying turbulence, Couette (p=1), channel Re_τ 180.
+- **TMR flat plate at p=1:** converged to ≤5e-9 on 900/2000/4500 el. cf(0.97) −10.7/−3.7/−0.5%, C_D −9.6/−2.9/+0.04% vs TMR; observed order ≈2.
+- Flat-plate defaults: realizability off, k_clip_smoothing 1e-10, jfnk + block_ilu.
+- Laminar Blasius p=1 correct.
+
+**Does not work / open:**
+- **p≥2 turbulent:** stalls at max_rel 1e-1..1e-2. With standard quadrature, cf drifts −15%. With p+2 over-integration (branch w31/quadrature-test, an experiment) the drift is gone (cf −4%) but it still does not converge.
+- **Root cause (evidence-based):** a non-smooth residual. 1000–3000 negative-k quadrature points and switch flips change the active set every step, so Newton cannot settle. At p=1 it settles eventually; at p=2 it never does.
+- **p=1 robustness is mesh dependent:** strict family L1 (1944 el) stalled at 1.4e-3 in the first segment.
+- **Literature fixes not done:** a smooth Bassi realizability lower bound in μt and the sources, residual-based AV on k (Schoenawa & Hartmann 2014), constrained PTC (W32b, in progress, model-independent).
+- **Branches kept, pushed, not merged:** w16/bump-channel (bump, unbuilt), w21/log-k (paused, diverges), w20/w29/w30 (negative results), w31/quadrature-test (experiment), inlet_outlet_bc.
+
 ## Progress tracker (single source of truth; update on every merge, agent result or decision)
 Last updated: 2026-12-06 ~14:50, `SA` @ `6a8b4f9` (W28 chain merged: flat plate, fast steady solvers JFNK+block-ILU/line, sequencing, guard, k-scale floor, W27; ctest 645/645, 1 disabled). Open branches: w15/couette, w16/bump-channel, w21/log-k (paused), w20 (negative result). Not pushed.
 
@@ -137,6 +154,27 @@ Last updated: 2026-12-06 ~14:50, `SA` @ `6a8b4f9` (W28 chain merged: flat plate,
 - 2026-12-06 **Convergence study, step 2 (user: continue):** (a) strict nested family r=1.5, every parameter scaled: L0 (8+28)x24 gx 1.15 y+ 1; L1 (12+42)x36 gx 1.15^(2/3) y+ 0.667; L2 (18+63)x54 gx 1.15^(4/9) y+ 0.444; p=1, each level sequenced from the previous. Runner: dgfem-orchestrator-files/tools/fp_family.py; output flat_plate/family/. (b) turbulent p=2 drift test with W31 over-integration (p+2 Gauss) binary, the same setup as fine_p2 → smooth_coupled/fine_p2_oi.
 
 - 2026-12-06 **p=2 over-integration (W31, p+2 Gauss) on fine 2000 el, 74 steps:** no cf drift (cf(0.97) 2.579e-3, C_D 2.736e-3, vs baseline p=2 drifting to 2.271e-3), but it does **not** converge: max_rel 6e-2 → 5e-1, CFL stuck at ~1e3, negative-k points rising 2000 → 2500. Under-integration explains the drift, not the non-convergence. **Diagnosis from the p=1 histories:** the terminal Newton is ~10x/step (Jacobian/linear solve OK); the coarse run limit-cycled at 1e-5 while the negative-k active set changed (888→867→874) and converged in 4 steps once it froze. So the root cause is a non-smooth residual (k clip ε=1e-10 << k∞, closure min/max) vs Newton plus residual-only PTC globalisation. Literature agent launched (globalisation + SA-neg-like regularisation for k-ω).
+
+- 2026-12-06 **W32 SA-neg (branch w32/sa-neg):** pointwise model, coupled residual, constrained PTC (Ceze–Fidkowski), driver, jacobian_check. **Key finding:** the coloured FD Jacobian probed every DOF with 1e-8·max(|u|,1), i.e. ~10% of ρν̃ (and ~100% of ρk for SST). jacobian_check showed a 4.6% ν̃-column error that did not decrease with ε, in the stalled cells; exact-KLU Newton steps then failed the line search (the 1e-5 floor). Fix: per-variable floor max(|u|, max(RMS_v, 1e-4)) (fd_variable_floor, fd_floor_min). Result: SA-neg coarse p=1 from free stream **converged in 93 steps / 91 s** (SST: 259 / 230 s); cf −3.2%, C_D −3.7% vs TMR SA (2.7056e-3 / 2.8599e-3). SST fine p=2 with the fix: still fails (ln ω bursts, cf → 2.271e-3). Running: strict families p=1 for SA and SST (fixed J): family_sa/, family_sst/.
+
+- 2026-12-06 **Strict families p=1 with the fixed Jacobian.** SA-neg: L0/L1/L2 converged in 91/35/77 steps; cf(0.97) 2.612/2.654/2.683e-3 (−3.5/−1.9/−0.8% vs TMR SA); C_D 2.749/2.790/2.823e-3 (−3.9/−2.4/−1.3%); observed cf order 1.5 → 2.0. **SST:** L0 converged (275 steps); L1 and L2 FAIL (chaotic ln ω residual, rejection lockout). The fixed Jacobian does not rescue SST p=1 on finer meshes, and SA converges on the same meshes, so the cause is in the SST closure, not the shared discretisation. Next: SA p-sequence on L0 (p=2, 3).
+
+- 2026-12-06 **SA-neg p=2 investigation (L0 and LE-clustered 1300 el):** reaches cf −0.3% (L0, step 30) then the residual grows smoothly (U shape, minimum ~step 15, CFL ~1e4), concentrated in the 1–5 cells just upstream of the leading edge (the symmetry→wall singularity). Ruled out, each by a direct test: LE mesh clustering (first dx 6e-3 → 2.7e-4: p=1 converged in 67 steps, p=2 same U), over-integration p+2 (same U), Jacobian (jacobian_check at the p=2 state: consistent, smooth), linear solve (JFNK tol 1e-4 / 300 its: same growth; KLU too slow at p=2, ~250 s/step). Conclusion: the p=2 discretisation has a growing mode at the LE singularity → W32f smooth Persson–Peraire sensor AV (differentiable C¹ ramp) in the SA residual, agent in progress.
+
+- 2026-12-06 **Root causes found today (W32):** (1) FD Jacobian probe defect (fixed, b5f8a2e/98a8185). (2) p≥2 pollution from the under-resolved leading-edge singularity: laminar Blasius p=2 +22% → +1.9% (= p=1, finite-Re) on a corner-graded mesh (first dx ~ wall dy), mesh-converged; SA p=2 then no longer diverges (cf +0.45%, C_D +0.33%). (3) PTC CFL cap 1e8 versus the AR²-scaled local rate stops Newton on stretched cells (laminar MMS AR 8000: stall 1e-2 → round-off floor with the cap lifted). (4) Open: p=2 linear systems on AR ~6000 cells; JFNK (block-ILU or line) and assembled GMRES+line (400 its) do not converge → exact-KLU check running; literature fix: MDF-ordered block ILU (Persson & Peraire 2008). **Later (user):** automatic solver fallback when poor linear/PTC convergence is detected (e.g. switch to a stronger/direct solve instead of only cutting CFL).
+
+- 2026-12-06 **Linear solver for p=2 on anisotropic cells (w32/sa-neg):** natural-order block-ILU and line-Jacobi fail (GMRES 400 its); exact KLU converges smoothly (125 s/step). MDF-ordered block-ILU (e2868e5, Persson–Peraire 2008) solves every system: GMRES(200) 164–188 its; + p=0 coarse correction (7720425) 132–162; linear p-multigrid (be563e9, iterative coarsest level, no direct solver per user) 126–133, flattest growth. All three are kept as options. The FD Jacobian assembly (317 residual evaluations per step) dominates the ~55 s/step. The p=2 nonlinear PTC then creeps (line-search α=0.25 at CFL ~1e6, residual ~9e-6) although Jacobian/kink checks are clean: high-AR pseudo-time regime, open. The p=1 graded family converges at every level with MDF (L0 70, L1 42 steps). The p=2 family runs with an output-convergence stop (cf, C_D Δ<1e-5 per segment). Dashboard: run status badge (converged / time limit / killed / running).
+
+- 2026-12-07 **Session wrap-up (W32/W33).**
+  - SA-neg p=1, 900 el, from free stream: converged to **1.8e-11** in 93 steps (Mac serial 88 s; OpenMP 8 threads 32.5 s after the O(N²) fix; Linux 8 threads 38 s; identical cf/C_D everywhere).
+  - Accurate y+1 run (4500 el, sa/acc_p1_y1): cf(0.97) 2.691e-3 (−0.54% vs TMR SA), C_D ~2.837e-3 still drifting; the residual is stuck at 1e-5..1e-4 over 8 segments. **OPEN:** PTC globalisation on stretched meshes; next to test is CFL growth proportional to the accepted α (Ceze–Fidkowski) instead of 'grow only after a full step'.
+  - Convergence study (family_g3, gentle grading): p=1 L0/L1/L2 cf −2.7/−1.5/−0.6%, C_D −2.8/−1.5/−0.6%. p=2 paused (state saved). Final h/p graph still to do.
+  - Threading, branch **w33/thread-safety**, unmerged and unpushed (2a9cdcc, 7fcedb4, 0614e6f, 22a40f7, 63909dd, d65edff): per-thread scratch; parallel residual assembly; allocation-free *_into kernels (SA path); FD feasibility probe made element-local (was O(N²), 61–72% of a step); **std::minmax dangling-reference UB in mesh.cpp** (found on Linux/gcc: 2 of 1739 interior faces); thread_local Views removed. Euler/laminar and SST paths are still not allocation-free (deadlock under OpenMP).
+  - Scaling: best ~1.6× at 8 threads on both machines; ~40% of a step is still serial (FD-Jacobian bookkeeping, prepare_residual, block-ILU).
+  - Linux desktop florent-ms-7d98 (Tailscale SSH as florent; i7-12700F 12C/20T, Intel Arc Pro B60): builds under /mnt/seagate/dgfem (NTFS sda3, force-mounted rw; not in fstab, remount after a reboot); Trilinos OpenMP and dgfem built; **the desktop has no DNS** (packages fetched via the Mac). Dashboard mirror: flat_plate/linux/ (rsync loop, stopped at wrap-up).
+  - **Next:** (1) the GPU plan, phase 0: Kokkos SYCL + B60 FP64/bandwidth microbenchmark + one ported residual kernel (go/no-go ≥3× vs 8 CPU threads); (2) analytic/AD element Jacobian (also big on CPU); (3) the PTC CFL-growth rule; (4) resume p=2 for the convergence graph; (5) Linux unit tests.
+
+- 2026-12-07 **New plan approved** (copy at ~/.claude/plans/and-make-a-plan-modular-squirrel.md). No GPU and no remote machine; the Mac only. The models come first, performance later. Phases: (1) review and merge w33 (incl. w32) into SA; (2) robust convergence to 1e-10 on accurate meshes (linear-solve cap / constrained-PTC CFL rule); (3) SA-neg verification: MMS, flat-plate h/p graph, SA channel and Couette against a 1D reference; (4) variants SA-comp, QCR2000, SA-RC; (5) TMR bump with SA. Phase 2 lead: the SER continuation of the stalled accurate run showed JFNK at its 60-iteration cap on every step (lin=60) and CFL ~3e4–1e5.
 
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
