@@ -723,6 +723,18 @@ inline int run(int argc, char** argv, const WallFlowCase& wf) {
             std::move(turbulence_boundaries), 1.0,
             SSTCoupledResidualOperator::kDefaultWallDistanceFloor, SSTOmegaVariable::RHO_LOG_OMEGA,
             omega_ref, body_force);
+        // sst.realizability: on (default, spec L4) | off, as in sst_flat_plate.cpp, so the
+        // channel/Couette verification can use the same closure settings as the flat plate.
+        // Must precede the k-clip / switch smoothing setters (set_model replaces the model).
+        {
+            const std::string realiz = config.get<std::string>("sst", "realizability", "on");
+            if (realiz != "on" && realiz != "off") {
+                throw std::invalid_argument("sst.realizability must be on|off");
+            }
+            op->set_model(SSTFrozenMeanModel(op->model().production_form(),
+                                             realiz == "on" ? SSTRealizabilityLimiter::ON
+                                                            : SSTRealizabilityLimiter::OFF));
+        }
         // sst.model_velocity_gradient (W9): lifted (default) | broken.
         op->set_model_velocity_gradient(parse_sst_model_velocity_gradient(
             config.get<std::string>("sst", "model_velocity_gradient", "lifted")));
