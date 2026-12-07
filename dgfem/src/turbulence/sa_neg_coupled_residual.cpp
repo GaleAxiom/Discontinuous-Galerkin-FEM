@@ -376,6 +376,13 @@ SANegCoupledResidualOperator::mean_ghost(const DynVec& state, const Vec2& normal
                                        gamma_);
         break;
     }
+    case BCTypeEuler::SUBSONIC_INFLOW_TOTAL:
+        // Total-condition inflow (conditions.hpp); `normal` is the outward unit normal.
+        ghost =
+            primitive_to_conserved(subsonic_inflow_total_primitive(
+                                       primitive, normal, bc->get_subsonic_inflow_total(), gamma_),
+                                   gamma_);
+        break;
     case BCTypeEuler::PERIODIC:
         throw std::runtime_error("PERIODIC BC encountered in SA-neg boundary residual; periodic "
                                  "faces are interior faces");

@@ -2,6 +2,8 @@
 #include <dgfem/boundary/conditions.hpp>
 #include <dgfem/kokkos_math.hpp>
 
+#include <stdexcept>
+
 #include <gtest/gtest.h>
 
 using namespace dgfem;
@@ -183,4 +185,119 @@ TEST(BoundaryConditionEulerTest, FunctionValue) {
     EXPECT_DOUBLE_EQ(result[1], 1.5);
     EXPECT_DOUBLE_EQ(result[2], 0.0);
     EXPECT_DOUBLE_EQ(result[3], 2.0);
+}
+
+// ---------------------------------------------------------------------------
+// SUBSONIC_INFLOW_TOTAL: prescribed p0, T0, direction; outgoing Riemann invariant extrapolated
+// ---------------------------------------------------------------------------
+
+namespace {
+constexpr double kGammaInflow = 1.4;
+
+struct TotalState {
+    double p0;
+    double T0;
+};
+
+// Totals of a primitive state {rho, u, v, p} with p = rho R T.
+TotalState totals_of(const Vec4& w, double R) {
+    const double T = w[3] / (w[0] * R);
+    const double cp = kGammaInflow * R / (kGammaInflow - 1.0);
+    const double T0 = T + 0.5 * (w[1] * w[1] + w[2] * w[2]) / cp;
+    return {w[3] * std::pow(T0 / T, kGammaInflow / (kGammaInflow - 1.0)), T0};
+}
+
+// TMR bump free stream in the sa_bump units: rho = 1, a = 1, R = 1, M = 0.2 along +x.
+Vec4 tmr_freestream() {
+    return Vec4{1.0, 0.2, 0.0, 1.0 / kGammaInflow};
+}
+
+SubsonicInflowTotalData tmr_inflow_data() {
+    const Vec4 w = tmr_freestream();
+    const TotalState t = totals_of(w, 1.0);
+    SubsonicInflowTotalData data;
+    data.total_pressure = t.p0;
+    data.total_temperature = t.T0;
+    data.gas_constant = 1.0;
+    data.direction = Vec2{1.0, 0.0};
+    return data;
+}
+}  // namespace
+
+TEST(SubsonicInflowTotalTest, TmrRatios) {
+    const Vec4 w = tmr_freestream();
+    const SubsonicInflowTotalData data = tmr_inflow_data();
+    EXPECT_NEAR(data.total_pressure / w[3], 1.02828, 5e-6);
+    EXPECT_NEAR(data.total_temperature / (w[3] / w[0]), 1.008, 1e-12);
+}
+
+TEST(SubsonicInflowTotalTest, FreestreamInteriorGivesNoJump) {
+    const auto bc = make_subsonic_inflow_total_bc(tmr_inflow_data());
+    EXPECT_EQ(bc->get_type(), BCTypeEuler::SUBSONIC_INFLOW_TOTAL);
+    const SubsonicInflowTotalData& data = bc->get_subsonic_inflow_total();
+    const Vec4 interior = tmr_freestream();
+    const Vec4 boundary =
+        subsonic_inflow_total_primitive(interior, Vec2{-1.0, 0.0}, data, kGammaInflow);
+    for (int v = 0; v < 4; ++v) {
+        EXPECT_NEAR(boundary[v], interior[v], 1e-12) << "component " << v;
+    }
+    const TotalState t = totals_of(boundary, data.gas_constant);
+    EXPECT_NEAR(t.p0, data.total_pressure, 1e-12 * data.total_pressure);
+    EXPECT_NEAR(t.T0, data.total_temperature, 1e-12 * data.total_temperature);
+}
+
+TEST(SubsonicInflowTotalTest, ObliqueFreestreamGivesNoJump) {
+    // Free stream along an oblique direction on a face with normal (-1, 0).
+    const double angle = 0.3;
+    const double q = 0.35;
+    const Vec4 interior{1.2, q * std::cos(angle), q * std::sin(angle), 0.8};
+    const double R = 0.7;
+    const TotalState t = totals_of(interior, R);
+    SubsonicInflowTotalData data;
+    data.total_pressure = t.p0;
+    data.total_temperature = t.T0;
+    data.gas_constant = R;
+    data.direction = Vec2{2.0 * std::cos(angle), 2.0 * std::sin(angle)};  // normalised by the BC
+    const auto bc = make_subsonic_inflow_total_bc(data);
+    const Vec4 boundary = subsonic_inflow_total_primitive(
+        interior, Vec2{-1.0, 0.0}, bc->get_subsonic_inflow_total(), kGammaInflow);
+    for (int v = 0; v < 4; ++v) {
+        EXPECT_NEAR(boundary[v], interior[v], 1e-12) << "component " << v;
+    }
+}
+
+TEST(SubsonicInflowTotalTest, PerturbedInteriorKeepsExactTotalsAndInvariant) {
+    const SubsonicInflowTotalData data = tmr_inflow_data();
+    const Vec2 normal{-1.0, 0.0};
+    const Vec4 interior{1.03, 0.17, 0.02, 1.0 / kGammaInflow * 0.97};
+    const Vec4 boundary = subsonic_inflow_total_primitive(interior, normal, data, kGammaInflow);
+
+    const TotalState t = totals_of(boundary, data.gas_constant);
+    EXPECT_NEAR(t.p0, data.total_pressure, 1e-12 * data.total_pressure);
+    EXPECT_NEAR(t.T0, data.total_temperature, 1e-12 * data.total_temperature);
+
+    // Velocity along the prescribed direction (+x).
+    EXPECT_GT(boundary[1], 0.0);
+    EXPECT_NEAR(boundary[2], 0.0, 1e-15);
+
+    // Outgoing invariant u.n + 2c/(gamma-1) carried over from the interior.
+    const double a = 2.0 / (kGammaInflow - 1.0);
+    auto invariant = [&](const Vec4& w) {
+        return w[1] * normal[0] + w[2] * normal[1] + a * std::sqrt(kGammaInflow * w[3] / w[0]);
+    };
+    EXPECT_NEAR(invariant(boundary), invariant(interior), 1e-12);
+
+    // The perturbation actually moved the state.
+    EXPECT_GT(std::abs(boundary[1] - tmr_freestream()[1]), 1e-4);
+}
+
+TEST(SubsonicInflowTotalTest, RejectsInvalidConstruction) {
+    EXPECT_THROW(
+        BoundaryConditionEuler(BCTypeEuler::SUBSONIC_INFLOW_TOTAL, DynVec{1.0, 1.0, 1.0, 0.0}),
+        std::invalid_argument);
+    SubsonicInflowTotalData bad = tmr_inflow_data();
+    bad.direction = Vec2{0.0, 0.0};
+    EXPECT_THROW(make_subsonic_inflow_total_bc(bad), std::invalid_argument);
+    BoundaryConditionEuler far(BCTypeEuler::FAR_FIELD, DynVec{1.0, 0.2, 0.0, 0.7});
+    EXPECT_THROW((void)far.get_subsonic_inflow_total(), std::logic_error);
 }

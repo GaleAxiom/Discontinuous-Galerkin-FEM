@@ -12,9 +12,10 @@
  *     bump y = 0.05 sin^4(pi x/0.9 - pi/3) on 0.3 <= x <= 1.2 (dgfem/utils/tmr_bump_geometry.hpp).
  *   - Upper y = 5: symmetry ("Top", SLIP_WALL), as on the TMR BC figure.
  *   - Inflow x = -25 ("Left"): TMR prescribes total pressure / total temperature,
- *     p0/p_inf = (1 + 0.2 M^2)^3.5 = 1.02828, T0/T_inf = 1 + 0.2 M^2 = 1.008. The code has no
- *     subsonic total-condition inflow BC, so FAR_FIELD (Riemann) with the free stream, whose total
- *     state is exactly these ratios, is used; nu_tilde Dirichlet nu_tilde_inf.
+ *     p0/p_inf = (1 + 0.2 M^2)^3.5 = 1.02828, T0/T_inf = 1 + 0.2 M^2 = 1.008, flow along +x.
+ *     bc.inflow: total (default) = SUBSONIC_INFLOW_TOTAL with the free stream's p0, T0
+ *     (dgfem/boundary/conditions.hpp; outgoing Riemann invariant extrapolated, Blazek Sec. 8.7);
+ *     farfield = FAR_FIELD (Riemann) with the free stream. nu_tilde Dirichlet nu_tilde_inf.
  *   - Outflow x = 26.5 ("Right"): OUTFLOW with static p/p_inf = 1 (TMR); zero nu_tilde flux.
  *   - M_inf = 0.2, Re = 3e6 per unit length, T_inf = 540 R, gamma = 1.4, Pr = 0.72, Pr_t = 0.9;
  *     SA free stream nu_tilde_inf = 3 nu_inf (TMR bump_sa.html).
@@ -1003,17 +1004,37 @@ int main(int argc, char** argv) {
 
         // --- mean-flow boundaries (primitive {rho, u, v, p}) ---
         const Vec4 freestream_primitive{inf.rho, inf.u, 0.0, inf.p};
-        auto far_field =
-            std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, freestream_primitive);
+        // bc.inflow: "total" (TMR p0/T0 inflow, default) or "farfield" (Riemann free stream).
+        const std::string inflow_kind = config.get<std::string>("bc", "inflow", "total");
+        std::shared_ptr<BoundaryConditionEuler> inflow;
+        if (inflow_kind == "total") {
+            // Free-stream totals (R = 1, T_inf = p_inf/rho_inf), with f = 1 + (g-1)/2 M^2:
+            // p0 = p f^(g/(g-1)), T0 = T f -> 1.02828 p_inf, 1.008 T_inf at M = 0.2 (TMR).
+            const double total_factor = 1.0 + 0.5 * (inf.gamma - 1.0) * mach * mach;
+            SubsonicInflowTotalData total;
+            total.total_pressure = inf.p * std::pow(total_factor, inf.gamma / (inf.gamma - 1.0));
+            total.total_temperature = inf.p / inf.rho * total_factor;
+            total.gas_constant = 1.0;
+            total.direction = Vec2{1.0, 0.0};
+            inflow = make_subsonic_inflow_total_bc(total);
+            std::cout << "inflow: total p0/p_inf=" << total.total_pressure / inf.p
+                      << " T0/T_inf=" << total_factor << "\n";
+        } else if (inflow_kind == "farfield") {
+            inflow = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD,
+                                                              freestream_primitive);
+            std::cout << "inflow: farfield (Riemann free stream)\n";
+        } else {
+            throw std::invalid_argument("bc.inflow must be total or farfield, got " + inflow_kind);
+        }
         auto outflow =
             std::make_shared<BoundaryConditionEuler>(BCTypeEuler::OUTFLOW, freestream_primitive);
         auto symmetry =
             std::make_shared<BoundaryConditionEuler>(BCTypeEuler::SLIP_WALL, freestream_primitive);
         auto wall = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
                                                              Vec4{inf.rho, 0.0, 0.0, inf.p});
-        // TMR: inflow total p/T (FAR_FIELD substitute, see the file comment), outflow p_inf,
+        // TMR: inflow total p/T (bc.inflow, see the file comment), outflow p_inf,
         // top and lower off-wall boundaries symmetry.
-        mesh->set_boundary_condition_euler("Left", far_field);
+        mesh->set_boundary_condition_euler("Left", inflow);
         mesh->set_boundary_condition_euler("Top", symmetry);
         mesh->set_boundary_condition_euler("Right", outflow);
         mesh->set_boundary_condition_euler("UpstreamSymmetry", symmetry);

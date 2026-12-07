@@ -303,6 +303,15 @@ DView2 EulerWeakFormulation::boundary_face_residual(int /*elem_id*/, const DView
             U_R_q4 = primitive_to_conserved(W_bc, gamma_);
             break;
         }
+        case BCTypeEuler::SUBSONIC_INFLOW_TOTAL: {
+            // Prescribed p0, T0, flow direction; outgoing Riemann invariant from the interior
+            // (conditions.hpp, Blazek Sec. 8.7). `normal` is the outward unit normal.
+            U_R_q4 =
+                primitive_to_conserved(subsonic_inflow_total_primitive(
+                                           W_L_q, normal, bc->get_subsonic_inflow_total(), gamma_),
+                                       gamma_);
+            break;
+        }
         case BCTypeEuler::PERIODIC:
             throw std::runtime_error("PERIODIC BC encountered in boundary_face_residual - periodic "
                                      "boundaries should be treated as interior faces");

@@ -2,8 +2,8 @@ config:
   # NASA TMR 2D bump-in-channel, SA-neg (sa_bump.cpp; https://tmbwg.github.io/turbmodels/bump.html).
   # Domain [-25, 26.5] x [y_w(x), 5]; viscous adiabatic wall 0 <= x <= 1.5 with the bump
   # y = 0.05 sin^4(pi x/0.9 - pi/3) on [0.3, 1.2]; symmetry y = 0 off the wall and at y = 5.
-  # BCs (TMR bump BC figure): inflow total p0/p_inf = 1.02828, T0/T_inf = 1.008 -> FAR_FIELD
-  # free stream here (same total state; the code has no total-condition inflow), outflow
+  # BCs (TMR bump BC figure): inflow total p0/p_inf = 1.02828, T0/T_inf = 1.008, flow along +x
+  # (bc.inflow: total = SUBSONIC_INFLOW_TOTAL, default; farfield = FAR_FIELD free stream), outflow
   # p/p_inf = 1 (OUTFLOW), Top/UpstreamSymmetry/DownstreamSymmetry SLIP_WALL.
   # Non-dimensionalisation: rho_inf = 1, a_inf = 1, R = 1, L = 1 (Re per unit length), so
   # U_inf = mach, p_inf = T_inf = 1/gamma, mu_inf = U_inf/Re = 6.67e-8 (constant, no Sutherland
@@ -44,6 +44,9 @@ config:
     turbulent_prandtl: 0.9
     penalty_prefactor: 5.0
     nu_tilde_inf_over_nu_inf: 3.0
+  bc:
+    # Inflow at x = -25: total (TMR p0/T0 subsonic inflow) | farfield (Riemann free stream).
+    inflow: total
   sa:
     # Model gradients (vorticity, grad rho, grad nu_tilde) of the SA source: lifted (default) | broken.
     model_gradient: lifted
