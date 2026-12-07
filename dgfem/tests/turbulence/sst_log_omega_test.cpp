@@ -539,3 +539,138 @@ TEST(SSTLogOmegaTest, BR2LiftedGradientRequiresPrepareAndVanishesWithoutJumps) {
         static_cast<void>(lifted->volume_residual(0, changed, mesh->get_element_data(0), space)),
         std::logic_error);
 }
+
+namespace {
+
+/** Sheared log-omega state (F2 ~ 0 far from the wall) used by the W40 limited-state tests. */
+SSTLogOmegaState limited_state_shear(double omega_over_lambda) {
+    SSTLogOmegaState s;
+    s.density = 1.0;
+    s.turbulent_kinetic_energy = 0.1;
+    s.omega_ref = 2.0;
+    s.molecular_viscosity = 1.0e-5;
+    s.wall_distance = 10.0;
+    s.strain_xx = 0.3;
+    s.strain_yy = -0.1;
+    s.strain_xy = 2.0;
+    s.vorticity = 1.0;
+    s.grad_turbulent_kinetic_energy = Vec2{0.2, -0.1};
+    s.grad_log_omega = Vec2{0.3, 0.5};
+    const double lambda = SSTFrozenMeanModel::strain_lambda_max(0.3, -0.1, 2.0);
+    s.log_omega = std::log(omega_over_lambda * lambda / s.omega_ref);
+    return s;
+}
+
+/** Smallest eigenvalue of R = 2/3 rho k_bar I - 2 mu_t S* (3x3, 2D mean flow). */
+double reynolds_stress_min_eigenvalue(const SSTLogOmegaState& s, double k_bar, double mu_t) {
+    const double div = s.strain_xx + s.strain_yy;
+    const double iso = 2.0 / 3.0 * s.density * k_bar;
+    const double rxx = iso - 2.0 * mu_t * (s.strain_xx - div / 3.0);
+    const double ryy = iso - 2.0 * mu_t * (s.strain_yy - div / 3.0);
+    const double rxy = -2.0 * mu_t * s.strain_xy;
+    const double rzz = iso - 2.0 * mu_t * (-div / 3.0);
+    const double mean = 0.5 * (rxx + ryy);
+    const double radius = std::sqrt(0.25 * (rxx - ryy) * (rxx - ryy) + rxy * rxy);
+    return std::min(mean - radius, rzz);
+}
+
+}  // namespace
+
+// W40: limited_state_smoothing = 0 (default) is the hard limiter, bit for bit, and a positive
+// width never touches a state without a realizability bound (lambda_max <= 0).
+TEST(SSTLogOmegaTest, LimitedStateOffLeavesTheClosureUnchanged) {
+    const SSTFrozenMeanModel reference;
+    SSTFrozenMeanModel explicit_zero;
+    explicit_zero.set_limited_state_smoothing(0.0);
+    for (double ratio : {0.5, 2.9, 3.0, 3.1, 50.0}) {
+        const auto s = limited_state_shear(ratio);
+        const auto a = reference.evaluate_log_omega(s);
+        const auto b = explicit_zero.evaluate_log_omega(s);
+        EXPECT_EQ(a.omega_r, b.omega_r);
+        EXPECT_EQ(a.log_omega_r, b.log_omega_r);
+        EXPECT_EQ(a.sources.total(), b.sources.total());
+        EXPECT_EQ(a.closure.coefficients.turbulent_viscosity,
+                  b.closure.coefficients.turbulent_viscosity);
+        EXPECT_EQ(a.d_log_omega_r_d_log_omega, a.realizability_clipped ? 0.0 : 1.0);
+    }
+    // Limiter OFF: the smoothing width is ignored.
+    SSTFrozenMeanModel off(SSTProductionForm::STRESS, SSTRealizabilityLimiter::OFF);
+    const SSTFrozenMeanModel off_ref(SSTProductionForm::STRESS, SSTRealizabilityLimiter::OFF);
+    off.set_limited_state_smoothing(0.2);
+    const auto s = limited_state_shear(0.5);
+    EXPECT_EQ(off.evaluate_log_omega(s).sources.total(),
+              off_ref.evaluate_log_omega(s).sources.total());
+    // No bound (pure expansion-free state with S* = 0): smoothing has no effect.
+    SSTFrozenMeanModel smooth;
+    smooth.set_limited_state_smoothing(0.2);
+    auto still = limited_state_shear(1.0);
+    still.strain_xx = 0.0;
+    still.strain_yy = 0.0;
+    still.strain_xy = 0.0;
+    EXPECT_EQ(smooth.evaluate_log_omega(still).omega_r,
+              reference.evaluate_log_omega(still).omega_r);
+    EXPECT_THROW(smooth.set_limited_state_smoothing(-1.0), std::invalid_argument);
+}
+
+// W40: with the smoothed limited state, a state with omega below 3 lambda_max gets omega_r >=
+// 3 lambda_max (smax >= max) and the model normal stresses are non-negative in every frame.
+TEST(SSTLogOmegaTest, LimitedStateOnMakesTheNormalStressesNonNegative) {
+    SSTFrozenMeanModel model;
+    model.set_limited_state_smoothing(0.1);
+    const SSTFrozenMeanModel off(SSTProductionForm::STRESS, SSTRealizabilityLimiter::OFF);
+    for (double ratio : {0.01, 0.5, 1.5, 2.99}) {
+        const auto s = limited_state_shear(ratio);
+        const auto eval = model.evaluate_log_omega(s);
+        EXPECT_TRUE(eval.realizability_clipped);
+        EXPECT_GE(eval.omega_r, 3.0 * eval.lambda_max * (1.0 - 1e-14));
+        EXPECT_GE(reynolds_stress_min_eigenvalue(s, eval.closure.k_closure,
+                                                 eval.closure.coefficients.turbulent_viscosity),
+                  -1e-14);
+        const auto unlimited = off.evaluate_log_omega(s);
+        EXPECT_LT(
+            reynolds_stress_min_eigenvalue(s, unlimited.closure.k_closure,
+                                           unlimited.closure.coefficients.turbulent_viscosity),
+            0.0);
+    }
+}
+
+// W40: the smooth max is C^1 across the bound (omega_r and its derivative continuous, the
+// reported derivative matches a central difference) and tends to the exact max away from it.
+TEST(SSTLogOmegaTest, LimitedStateSmoothMaxIsContinuouslyDifferentiable) {
+    SSTFrozenMeanModel model;
+    const double delta = 0.1;
+    model.set_limited_state_smoothing(delta);
+    const auto base = limited_state_shear(3.0);
+    const double b = model.evaluate_log_omega(base).log_omega_r0;
+    double previous_value = 0.0;
+    double previous_slope = 0.0;
+    const double step = 1.0e-3;
+    for (int i = -400; i <= 400; ++i) {
+        auto s = base;
+        s.log_omega = b + step * i;
+        const auto eval = model.evaluate_log_omega(s);
+        EXPECT_GE(eval.log_omega_r, std::max(s.log_omega, b));
+        EXPECT_LE(eval.log_omega_r, std::max(s.log_omega, b) + 0.5 * delta + 1e-14);
+        if (i > -400) {
+            EXPECT_LT(std::abs(eval.log_omega_r - previous_value), 1.01 * step);
+            EXPECT_LT(std::abs(eval.d_log_omega_r_d_log_omega - previous_slope), 0.01);
+        }
+        previous_value = eval.log_omega_r;
+        previous_slope = eval.d_log_omega_r_d_log_omega;
+        const double h = 1.0e-6;
+        auto plus = s;
+        auto minus = s;
+        plus.log_omega += h;
+        minus.log_omega -= h;
+        const double fd = (model.evaluate_log_omega(plus).log_omega_r -
+                           model.evaluate_log_omega(minus).log_omega_r) /
+                          (2.0 * h);
+        EXPECT_NEAR(eval.d_log_omega_r_d_log_omega, fd, 1e-7);
+    }
+    // Far from the bound the smooth max equals the exact max to O(delta^2/|a - b|).
+    auto far = base;
+    far.log_omega = b + 5.0;
+    EXPECT_NEAR(model.evaluate_log_omega(far).log_omega_r, far.log_omega, delta * delta / 10.0);
+    far.log_omega = b - 5.0;
+    EXPECT_NEAR(model.evaluate_log_omega(far).log_omega_r, b, delta * delta / 10.0);
+}

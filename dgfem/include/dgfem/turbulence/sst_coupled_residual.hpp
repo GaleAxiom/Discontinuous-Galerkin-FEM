@@ -172,6 +172,8 @@ public:
     void set_k_clip_smoothing(double eps) { model_.set_k_clip_smoothing(eps); }
     /// Closure max/min switch smoothing (W14c), forwarded to the model; 0 = exact TMR.
     void set_switch_smoothing(double delta) { model_.set_switch_smoothing(delta); }
+    /** Bassi limited-state smooth max width (ln omega units), see SSTFrozenMeanModel. */
+    void set_limited_state_smoothing(double delta) { model_.set_limited_state_smoothing(delta); }
     void set_model_velocity_gradient(SSTModelVelocityGradient mode) {
         model_velocity_gradient_ = mode;
         lift_.clear();

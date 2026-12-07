@@ -136,6 +136,8 @@ struct SSTCoupledResidualOperator::PointData {
     /// omega used by the closure (= omega unless the log-path realizability limiter is active).
     double omega_r = 0.0;
     bool realizability_clipped = false;
+    /// d log_omega_r / d log_omega (1 or 0 for the exact limiter, smooth weight otherwise).
+    double d_log_omega_r = 1.0;
     SSTFrozenMeanEvaluation evaluation;
 };
 
@@ -282,6 +284,7 @@ SSTCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn& 
         result.grad_omega = log_evaluation.omega * grad_phi5;
         result.omega_r = log_evaluation.omega_r;
         result.realizability_clipped = log_evaluation.realizability_clipped;
+        result.d_log_omega_r = log_evaluation.d_log_omega_r_d_log_omega;
         result.source_phi5 = log_evaluation.sources.total();
         if (lifted_grad_phi5 != nullptr) {
             // O1 (BR2): Gamma_omega |grad lw|^2 with the lifted gradient; the other terms keep
@@ -1160,12 +1163,16 @@ DynVec SSTCoupledResidualOperator::source_jacobian_diag(int elem_id, const DView
             // Spec L8 (O6/O7): exact destruction derivatives at frozen rho, F1, mean state:
             // d(-beta* rho k_bar omega_r)/d(rho k) = -beta* omega_r 1[k > 0] and
             // d(-beta rho omega_r)/d(rho log_omega) = -beta omega_r 1[limiter inactive] (the
-            // clipped omega_r = 3 lambda_max does not depend on log_omega).
+            // clipped omega_r = 3 lambda_max does not depend on log_omega). With the smoothed
+            // limited state (W40) the factor is d log_omega_r/d log_omega in (0, 1); for the exact
+            // limiter it is 1 or 0 and the branch below reproduces the original expression.
             const double k_rate =
                 point.k > 0.0 ? -SSTFrozenMeanModel::beta_star() * point.omega_r : 0.0;
-            const double omega_rate = point.realizability_clipped
-                                          ? 0.0
-                                          : -point.evaluation.coefficients.beta * point.omega_r;
+            const double omega_rate =
+                model_.limited_state_smoothing() > 0.0
+                    ? -point.evaluation.coefficients.beta * point.omega_r * point.d_log_omega_r
+                : point.realizability_clipped ? 0.0
+                                              : -point.evaluation.coefficients.beta * point.omega_r;
             jacobian[SSTStateLayout::DENSITY_K] =
                 std::min(jacobian[SSTStateLayout::DENSITY_K], k_rate);
             jacobian[SSTStateLayout::DENSITY_OMEGA] =
