@@ -480,6 +480,8 @@ struct WallRow {
     double y_plus_1 = 0.0;
     double re_x = 0.0;
     double cp = 0.0;
+    double cf_viscous = 0.0;     ///< consistency + SIPG penalty part of cf
+    double cf_convective = 0.0;  ///< Rusanov (mirrored-ghost) wall dissipation part of cf
 };
 
 std::vector<WallRow> wall_rows(const State& state, const std::shared_ptr<DGMesh>& mesh,
@@ -547,6 +549,8 @@ std::vector<WallRow> wall_rows(const State& state, const std::shared_ptr<DGMesh>
         row.x = x_sum / n_face_q;
         row.length = face_data.length(0, 0);
         row.cf = tau_w / q_inf;
+        row.cf_viscous = -diagnostic.shear_viscous_only() / t_x / q_inf;
+        row.cf_convective = -diagnostic.convective_shear / t_x / q_inf;
         const double u_tau = std::sqrt(std::abs(tau_w) / density);
         row.y_plus_1 = height * u_tau * density / op->molecular_viscosity();
         row.re_x = inf.re * row.x;
@@ -585,7 +589,7 @@ void write_wall_rows(std::ostream& out, bool header, const std::string& prefix_n
                      long long prefix_value, const std::vector<WallRow>& rows) {
     if (header) {
         out << (prefix_name.empty() ? std::string() : prefix_name + ",")
-            << "x,cf,y_plus_1,re_x,cp\n";
+            << "x,cf,y_plus_1,re_x,cp,cf_viscous,cf_convective\n";
     }
     out << std::setprecision(12);
     for (const auto& row : rows) {
@@ -593,7 +597,7 @@ void write_wall_rows(std::ostream& out, bool header, const std::string& prefix_n
             out << prefix_value << ',';
         }
         out << row.x << ',' << row.cf << ',' << row.y_plus_1 << ',' << row.re_x << ',' << row.cp
-            << '\n';
+            << ',' << row.cf_viscous << ',' << row.cf_convective << '\n';
     }
 }
 
