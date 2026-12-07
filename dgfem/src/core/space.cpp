@@ -35,7 +35,17 @@ int quad_extra_points() {
         return 0;
     }
     const int extra = std::atoi(env);
-    return extra > 0 ? extra : 0;
+    const int result = extra > 0 ? extra : 0;
+    if (result > 0) {
+        // One line per process (thread-safe static init): the quadrature is non-default.
+        static const bool logged = [result] {
+            std::cout << "[dgfem] DGFEM_QUAD_EXTRA=" << result << ": using " << result
+                      << " extra quadrature point(s) per direction\n";
+            return true;
+        }();
+        (void)logged;
+    }
+    return result;
 }
 }  // namespace
 
