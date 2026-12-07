@@ -165,6 +165,7 @@ T smin(const T& a, const T& b) {
 template <class T>
 T sabs(const T& a) {
     return value_of(a) < 0.0 ? T(-a) : a;
+}
 
     template <class T>
     T pow_pos(const T& a, double e) {
@@ -633,7 +634,7 @@ double element_h(const DGMesh& mesh, int e) {
     double h = std::numeric_limits<double>::max();
     for (int i = 0; i < n_vertices; ++i) {
         for (int j = i + 1; j < n_vertices; ++j) {
-            h = std::min(h, norm(row2(vertices, i) - row2(vertices, j)));
+            h = std::min(h, std::hypot(vertices(i, 0) - vertices(j, 0), vertices(i, 1) - vertices(j, 1)));
         }
     }
     return h;
