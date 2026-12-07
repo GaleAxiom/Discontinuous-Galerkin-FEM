@@ -452,6 +452,10 @@ struct WallSummary {
     double bottom_turbulent = 0.0;
     double top_laminar = 0.0;
     double top_turbulent = 0.0;
+    // Convective (Rusanov) wall shear; tau_w = laminar + turbulent + convective (full applied
+    // boundary flux, adjoint-consistent), laminar + turbulent = the old viscous-only value.
+    double bottom_convective = 0.0;
+    double top_convective = 0.0;
     int bottom_faces = 0;
     int top_faces = 0;
     double bottom_length = 0.0;  // total wall length, the weight of the face averages
@@ -480,12 +484,14 @@ inline WallSummary wall_summary(const SSTCoupledSolver::State& state,
             summary.bottom_tau_w -= length * signed_flux;
             summary.bottom_laminar -= length * laminar;
             summary.bottom_turbulent -= length * turbulent;
+            summary.bottom_convective -= length * diagnostic.convective_shear;
             summary.bottom_length += length;
             ++summary.bottom_faces;
         } else {
             summary.top_tau_w -= length * signed_flux;
             summary.top_laminar -= length * laminar;
             summary.top_turbulent -= length * turbulent;
+            summary.top_convective -= length * diagnostic.convective_shear;
             summary.top_length += length;
             ++summary.top_faces;
         }
@@ -494,11 +500,13 @@ inline WallSummary wall_summary(const SSTCoupledSolver::State& state,
         summary.bottom_tau_w /= summary.bottom_length;
         summary.bottom_laminar /= summary.bottom_length;
         summary.bottom_turbulent /= summary.bottom_length;
+        summary.bottom_convective /= summary.bottom_length;
     }
     if (summary.top_length > 0.0) {
         summary.top_tau_w /= summary.top_length;
         summary.top_laminar /= summary.top_length;
         summary.top_turbulent /= summary.top_length;
+        summary.top_convective /= summary.top_length;
     }
     const int n_walls = (summary.bottom_faces > 0) + (summary.top_faces > 0);
     if (n_walls > 0) {
@@ -542,7 +550,7 @@ inline void write_summary(const std::string& path, int re_tau, int n_elements, d
               "final_rhs_inf,initial_normalized_rhs,final_normalized_rhs,residual_tolerance,"
               "converged,completed_steps,omega_wall,bottom_tau_w,top_tau_w,bottom_laminar,"
               "bottom_turbulent,top_laminar,top_turbulent,bottom_faces,top_faces,"
-              "total_shear_max_rel_dev\n";
+              "total_shear_max_rel_dev,bottom_convective,top_convective\n";
     output << std::setprecision(17) << re_tau << ',' << n_elements << ',' << first_y_plus << ','
            << expected_wall_shear << ',' << wall_shear << ','
            << (wall_shear - expected_wall_shear) / expected_wall_shear << ',' << cf << ','
@@ -553,7 +561,8 @@ inline void write_summary(const std::string& path, int re_tau, int n_elements, d
            << omega_wall << ',' << wall.bottom_tau_w << ',' << wall.top_tau_w << ','
            << wall.bottom_laminar << ',' << wall.bottom_turbulent << ',' << wall.top_laminar << ','
            << wall.top_turbulent << ',' << wall.bottom_faces << ',' << wall.top_faces << ','
-           << total_shear_deviation << '\n';
+           << total_shear_deviation << ',' << wall.bottom_convective << ',' << wall.top_convective
+           << '\n';
 }
 
 inline double bulk_velocity(const SSTCoupledSolver::State& state,

@@ -1,3 +1,4 @@
+#include <cmath>
 #include <dgfem/boundary/conditions.hpp>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
@@ -1324,4 +1325,86 @@ TEST(NavierStokesWeakFormulationTest,
         ++n_checked;
     }
     EXPECT_EQ(n_checked, 2);
+}
+
+TEST(NavierStokesWeakFormulationTest,
+     WallConvectiveMomentumFluxIsTheRusanovTractionAndMatchesTheAppliedResidual) {
+    // Full applied wall traction = convective (Rusanov, mirrored no-slip ghost) + viscous
+    // consistency + SIPG penalty. Two hand-derived cases on a Legendre quad, bottom wall y=0:
+    //   1. Couette u = a*y (u=0 at the wall): convective shear = 0 exactly, so the full flux is
+    //      the analytic -mu*a.
+    //   2. Slipping trace u = u0 + a*y: mirrored ghost (rho, -u0, 0, p) gives
+    //      H_x = 0.5*(Fn_L+Fn_R)_x - 0.5*c*(rho*(-u0) - rho*u0) = c*rho*u0 (n_x = 0, v = 0), i.e.
+    //      convective shear = -c*rho*u0 in residual sign, pressure part = 0.
+    // Then, testing the residual with v = 1 (mode-0 row divided by phi_0 and face length), the
+    // boundary residual rows must reproduce the diagnostic pieces exactly: this is the
+    // "same numerical flux as the scheme" (adjoint-consistent force) property.
+    const double gamma = 1.4;
+    const double mu = 1.0e-3, prandtl = 0.72, sigma0 = 5.0;
+    const double rho0 = 1.0, p0 = 1.0, a = 0.3, u0 = 0.2;
+
+    auto mesh = create_single_quad_mesh();
+    auto space = std::make_shared<DGSpace>("quad", 1);
+    mesh->initialize_dg_space(space, 4);
+    set_all_boundaries(mesh, make_no_slip_bc(rho0, p0));
+    auto weak_form = std::make_shared<NavierStokesWeakFormulation>(gamma, mu, prandtl, sigma0);
+    auto basis = space->get_basis();
+    const int n_basis = basis->get_n_basis();
+
+    auto make_state = [&](double u_at_y0, double u_at_y1) {
+        DView2 coeffs("coeffs", n_basis, 4);
+        DView1 phi_bot = basis->evaluate(Vec2{0.0, -1.0});
+        DView1 phi_top = basis->evaluate(Vec2{0.0, 1.0});
+        const double a11 = phi_bot[0], a12 = phi_bot[2], b1 = rho0 * u_at_y0;
+        const double a21 = phi_top[0], a22 = phi_top[2], b2 = rho0 * u_at_y1;
+        const double det = a11 * a22 - a12 * a21;
+        coeffs(0, 0) = rho0 / a11;
+        coeffs(0, 1) = (b1 * a22 - b2 * a12) / det;
+        coeffs(2, 1) = (a11 * b2 - a21 * b1) / det;
+        coeffs(0, 3) = (p0 / (gamma - 1.0)) / a11;
+        return coeffs;
+    };
+
+    int n_checked = 0;
+    for (const auto& face : mesh->get_boundary_face_data()) {
+        const auto& face_data = mesh->get_element_face_data(face.elem_L, face.face_L);
+        if (!(face_data.normal(1, 0) < -0.5)) {
+            continue;  // bottom wall only
+        }
+        // Case 1: Couette.
+        const DView2 couette = make_state(0.0, a);
+        const auto conv0 = weak_form->compute_wall_convective_momentum_flux_diagnostic(
+            couette, face_data, face.bc_euler, space);
+        auto [cons0, pen0] = weak_form->compute_wall_momentum_flux_diagnostic(
+            face.elem_L, couette, face_data, face.bc_euler, space);
+        EXPECT_NEAR(conv0.shear, 0.0, 1e-13);
+        EXPECT_NEAR(conv0.pressure, 0.0, 1e-13);
+        EXPECT_NEAR(cons0 + pen0 + conv0.shear, -mu * a, 1e-12) << "full Couette wall flux";
+
+        // Case 2: slipping trace u0 at the wall.
+        const DView2 slip = make_state(u0, u0 + a);
+        const auto conv = weak_form->compute_wall_convective_momentum_flux_diagnostic(
+            slip, face_data, face.bc_euler, space);
+        // E carries no kinetic energy in make_state, so p = (gamma-1)*(E - 0.5*rho*u0^2).
+        const double p_wall = p0 - (gamma - 1.0) * 0.5 * rho0 * u0 * u0;
+        const double c = std::sqrt(gamma * p_wall / rho0);
+        EXPECT_NEAR(conv.shear, -c * rho0 * u0, 1e-12) << "Rusanov wall traction -lambda rho u_t";
+        EXPECT_NEAR(conv.pressure, 0.0, 1e-13);
+
+        // Same flux as the residual: mode-0 rows tested with v = 1 (v = phi_0 / phi_0).
+        const double phi0 = basis->evaluate(Vec2{0.0, 0.0})[0];
+        const double length = face_data.length(0, 0);
+        const DView2 r_inv =
+            weak_form->boundary_face_residual(face.elem_L, slip, face_data, face.bc_euler, space);
+        const double inviscid_row = r_inv(0, 1) / (phi0 * length);
+        EXPECT_NEAR(conv.shear + conv.pressure, inviscid_row, 1e-12);
+        auto [cons, pen] = weak_form->compute_wall_momentum_flux_diagnostic(
+            face.elem_L, slip, face_data, face.bc_euler, space);
+        const DView2 r_visc = weak_form->viscous_boundary_face_residual(
+            face.elem_L, slip, face_data, face.bc_euler, space);
+        EXPECT_NEAR(cons + pen, r_visc(0, 1) / (phi0 * length), 1e-12)
+            << "viscous consistency + penalty vs residual (adjoint term vanishes for v = 1)";
+        ++n_checked;
+    }
+    EXPECT_EQ(n_checked, 1);
 }

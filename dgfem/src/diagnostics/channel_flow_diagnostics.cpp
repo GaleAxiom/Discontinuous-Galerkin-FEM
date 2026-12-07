@@ -130,11 +130,11 @@ compute_channel_wall_shear(const std::shared_ptr<DGMesh>& mesh,
             face.elem_L, u_coeffs_elem, face_data, face.bc_euler, dg_space);
         sum_visc_flux += (consistency_flux + penalty_flux);
 
-        DView2 R_inv = weak_form->boundary_face_residual(face.elem_L, u_coeffs_elem, face_data,
-                                                         face.bc_euler, dg_space);
-        const double phi0 = face_data.phi(0, 0);
-        const double face_length = face_data.length(0, 0);
-        sum_inviscid_flux += R_inv(0, 1) / (phi0 * face_length);
+        // Convective (Rusanov) wall flux from the same ghost state + numerical flux as
+        // boundary_face_residual (no longer the basis-dependent mode-0 residual row).
+        const auto convective = weak_form->compute_wall_convective_momentum_flux_diagnostic(
+            u_coeffs_elem, face_data, face.bc_euler, dg_space);
+        sum_inviscid_flux += convective.shear + convective.pressure;
         ++n_wall_faces;
     }
     result.n_wall_faces = n_wall_faces;

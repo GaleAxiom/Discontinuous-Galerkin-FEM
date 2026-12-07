@@ -424,6 +424,7 @@ struct WallRow {
     double cf = 0.0;
     double y_plus_1 = 0.0;
     double re_x = 0.0;
+    double cf_viscous_only = 0.0;  // old viscous-only cf (no convective wall flux), debug only
 };
 
 std::vector<WallRow> wall_rows(const State& state, const std::shared_ptr<DGMesh>& mesh,
@@ -470,7 +471,8 @@ std::vector<WallRow> wall_rows(const State& state, const std::shared_ptr<DGMesh>
         WallRow row;
         row.x = x_sum / n_face_q;
         row.length = face_data.length(0, 0);
-        row.cf = tau_w / q_inf;
+        row.cf = tau_w / q_inf;  // full applied boundary flux (viscous + Rusanov), cp excluded
+        row.cf_viscous_only = -diagnostic.shear_viscous_only() / q_inf;
         const double u_tau = std::sqrt(std::abs(tau_w) / density);
         row.y_plus_1 = height * u_tau * density / op->molecular_viscosity();
         row.re_x = inf.re * row.x;
@@ -500,14 +502,16 @@ WallMetrics wall_metrics(const std::vector<WallRow>& rows) {
 void write_wall_rows(std::ostream& out, bool header, const std::string& prefix_name,
                      long long prefix_value, const std::vector<WallRow>& rows) {
     if (header) {
-        out << (prefix_name.empty() ? std::string() : prefix_name + ",") << "x,cf,y_plus_1,re_x\n";
+        out << (prefix_name.empty() ? std::string() : prefix_name + ",")
+            << "x,cf,y_plus_1,re_x,cf_viscous_only\n";
     }
     out << std::setprecision(12);
     for (const auto& row : rows) {
         if (!prefix_name.empty()) {
             out << prefix_value << ',';
         }
-        out << row.x << ',' << row.cf << ',' << row.y_plus_1 << ',' << row.re_x << '\n';
+        out << row.x << ',' << row.cf << ',' << row.y_plus_1 << ',' << row.re_x << ','
+            << row.cf_viscous_only << '\n';
     }
 }
 

@@ -1127,6 +1127,8 @@ SANegCoupledResidualOperator::compute_wall_momentum_flux_diagnostic(
     const auto [laminar_consistency, laminar_penalty] =
         laminar_form_.compute_wall_momentum_flux_diagnostic(elem_id, mean, face_data, mean_boundary,
                                                             dg_space);
+    const auto convective = laminar_form_.compute_wall_convective_momentum_flux_diagnostic(
+        mean, face_data, mean_boundary, dg_space);
     const int p = dg_space->get_order();
     const Vec2 normal = to_vec2(face_data.normal);
     const double face_length = scalar_of(face_data.length);
@@ -1160,10 +1162,15 @@ SANegCoupledResidualOperator::compute_wall_momentum_flux_diagnostic(
         sum_weight += weight;
     }
     if (sum_weight <= 0.0) {
-        return {laminar_consistency, laminar_penalty, 0.0, 0.0};
+        return {laminar_consistency, laminar_penalty,    0.0, 0.0,
+                convective.shear,    convective.pressure};
     }
-    return {laminar_consistency, laminar_penalty, turbulent_consistency / sum_weight,
-            turbulent_penalty / sum_weight};
+    return {laminar_consistency,
+            laminar_penalty,
+            turbulent_consistency / sum_weight,
+            turbulent_penalty / sum_weight,
+            convective.shear,
+            convective.pressure};
 }
 
 DynVec SANegCoupledResidualOperator::source_jacobian_diag(int elem_id, const DView2& state,

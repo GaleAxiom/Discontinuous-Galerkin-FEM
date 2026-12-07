@@ -54,9 +54,9 @@ extract_channel_profile(const std::shared_ptr<DGMesh>& mesh, const DView2& sol, 
  * and the flux-based ground truth: the actual discrete wall drag the SIPG/Rusanov scheme applies,
  * summed over every NO_SLIP_WALL boundary face via
  * NavierStokesWeakFormulation::compute_wall_momentum_flux_diagnostic (viscous consistency+
- * penalty) and boundary_face_residual's mode-0 x-momentum row (inviscid Rusanov wall
- * dissipation). This is the reusable form of the discrete wall-drag calculation used by the
- * laminar channel validation code.
+ * penalty) and EulerWeakFormulation::compute_wall_convective_momentum_flux_diagnostic (inviscid
+ * Rusanov wall flux, same ghost state + numerical flux as boundary_face_residual). This is the
+ * reusable form of the discrete wall-drag calculation used by the laminar channel validation code.
  *
  * At a true discrete steady state this must equal tau_wall_expected = force_x*delta (an exact
  * discrete momentum-conservation identity, independent of any residual-normalization choice) --
