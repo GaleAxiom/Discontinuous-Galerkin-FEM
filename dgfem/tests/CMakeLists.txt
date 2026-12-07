@@ -72,6 +72,7 @@ add_executable(dgfem_tests
     turbulence/sst_frozen_mean_model_test.cpp
     turbulence/sa_neg_model_test.cpp
     turbulence/sa_neg_freestream_test.cpp
+    turbulence/sa_neg_manufactured_solution_test.cpp
     turbulence/sst_state_layout_test.cpp
     turbulence/sst_frozen_mean_transport_test.cpp
     turbulence/sst_admissibility_test.cpp
