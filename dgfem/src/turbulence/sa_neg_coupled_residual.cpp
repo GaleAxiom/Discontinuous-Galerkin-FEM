@@ -8,6 +8,7 @@
 
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
+#include "dgfem/weak_forms/body_force_source.hpp"
 #include "dgfem/weak_forms/numeric_floors.hpp"
 #include "dgfem/weak_forms/sipg_adjoint.hpp"
 
@@ -222,6 +223,13 @@ SANegCoupledResidualOperator::SANegCoupledResidualOperator(
             "SA-neg coupled residual requires an explicit wall-distance field");
     }
     require_positive(wall_distance_floor_, "wall-distance floor");
+}
+
+void SANegCoupledResidualOperator::set_body_force_x(double body_force_x) {
+    if (!is_finite_strict(body_force_x)) {
+        throw std::invalid_argument("SA-neg body_force_x must be finite");
+    }
+    body_force_x_ = body_force_x;
 }
 
 void SANegCoupledResidualOperator::validate_state_shape(const DView2& state) {
@@ -760,6 +768,10 @@ void SANegCoupledResidualOperator::volume_residual_into(int elem_id, const DView
     add_first_four(residual, laminar_form_.volume_residual(elem_id, mean, elem_data, dg_space));
     add_first_four(residual,
                    laminar_form_.viscous_volume_residual(elem_id, mean, elem_data, dg_space));
+    if (body_force_x_ != 0.0) {
+        DView2 residual_handle = residual;  // shallow handle: the helper takes a mutable ref
+        add_constant_body_force_source(residual_handle, state, dg_space, elem_data, body_force_x_);
+    }
 
     const DView1& weights = dg_space->get_volume_quad()->weights;
     const DView2& phi = dg_space->get_volume_basis_values();

@@ -188,6 +188,11 @@ public:
         return av_epsilon_;
     }
     void set_model(const SANegModel& model) { model_ = model; }
+    /** Constant streamwise body force per unit mass (periodic channel driver), mirroring
+     *  SSTCoupledResidualOperator::body_force_x: adds f to the x-momentum and f u to the energy
+     *  volume residual. Default 0 (no source; bit-identical residual). Must be finite. */
+    void set_body_force_x(double body_force_x);
+    [[nodiscard]] double body_force_x() const noexcept { return body_force_x_; }
 
     [[nodiscard]] double gamma() const noexcept { return gamma_; }
     [[nodiscard]] double molecular_viscosity() const noexcept { return molecular_viscosity_; }
@@ -250,6 +255,7 @@ private:
     SANegBoundaryProvider boundary_provider_;
     double wall_distance_floor_;
     SANegModel model_;
+    double body_force_x_ = 0.0;
     bool use_lifted_gradients_ = true;
     std::shared_ptr<std::atomic<long>> wall_distance_floor_activations_ =
         std::make_shared<std::atomic<long>>(0);
