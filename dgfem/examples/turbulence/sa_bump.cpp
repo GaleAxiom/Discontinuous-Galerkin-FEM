@@ -505,13 +505,11 @@ std::vector<WallRow> wall_rows(const State& state, const std::shared_ptr<DGMesh>
         // outward element normal, into the wall) is tau_x / t_x.
         const double tau_x = -diagnostic.total();
         double x_sum = 0.0;
-        double t_x_sum = 0.0;
         double p_sum = 0.0;
         const int n_face_q = static_cast<int>(face_data.quad_points.extent(0));
         const int n_basis = static_cast<int>(face_data.phi.extent(1));
         for (int q = 0; q < n_face_q; ++q) {
             x_sum += face_data.quad_points(q, 0);
-            t_x_sum += -face_data.normal(q, 1);
             std::array<double, kNVars> u_q{};
             for (int i = 0; i < n_basis; ++i) {
                 for (int variable = 0; variable < kNVars; ++variable) {
@@ -525,7 +523,9 @@ std::vector<WallRow> wall_rows(const State& state, const std::shared_ptr<DGMesh>
                                                u_q[Layout::MOMENTUM_Y] * u_q[Layout::MOMENTUM_Y]) /
                                               rho_q);
         }
-        const double t_x = std::max(1.0e-3, std::abs(t_x_sum / n_face_q));
+        // face_data.normal is the straight face's constant unit normal, a (2, 1) view
+        // (normal(0, 0) = n_x, normal(1, 0) = n_y); t_x = -n_y.
+        const double t_x = std::max(1.0e-3, std::abs(face_data.normal(1, 0)));
         const double tau_w = tau_x / t_x;
         const auto& element = mesh->get_element_data(face.elem_L);
         double density = 0.0;
