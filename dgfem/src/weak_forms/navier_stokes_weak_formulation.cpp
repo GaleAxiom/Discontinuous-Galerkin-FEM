@@ -182,6 +182,23 @@ NavierStokesWeakFormulation::viscous_boundary_state(
         // not a Dirichlet pin toward an arbitrary stored value: keep the interior trace so the
         // penalty and adjoint jumps are zero. (No example/test exercises a viscous SLIP_WALL.)
         break;
+    case BCTypeEuler::SUBSONIC_INFLOW_TOTAL: {
+        // Treated like FAR_FIELD: a prescribed (Dirichlet) state, here the total-condition inflow
+        // state of conditions.hpp. This signature carries no face normal, so the outward normal
+        // is taken as -direction: exact for an inflow face normal to the prescribed direction
+        // (e.g. the TMR bump inflow x = -25 with direction +x), where it equals the convective
+        // ghost state of euler_weak_formulation.cpp.
+        const SubsonicInflowTotalData& inflow = bc->get_subsonic_inflow_total();
+        const Vec4 U_L4{U_interior[0], U_interior[1], U_interior[2], U_interior[3]};
+        const Vec4 W_L4 = conserved_to_primitive(U_L4, get_gamma());
+        const Vec2 normal{-inflow.direction[0], -inflow.direction[1]};
+        const Vec4 U_in = primitive_to_conserved(
+            subsonic_inflow_total_primitive(W_L4, normal, inflow, get_gamma()), get_gamma());
+        for (int v = 0; v < 4; ++v) {
+            result.state[v] = U_in[v];
+        }
+        break;
+    }
     case BCTypeEuler::OUTFLOW:
         // Fixed back-pressure only affects the INVISCID flux (euler_weak_formulation.cpp's
         // boundary_face_residual); no viscous datum is imposed at an outflow.

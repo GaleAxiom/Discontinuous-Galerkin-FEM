@@ -27,13 +27,52 @@ enum class BCType {
  * @brief Boundary condition types for Euler equations
  */
 enum class BCTypeEuler {
-    FAR_FIELD,     ///< Far-field BC
-    SLIP_WALL,     ///< Slip wall BC
-    NO_SLIP_WALL,  ///< No-slip wall: prescribed wall velocity, rho/p extrapolated
-    PERIODIC,      ///< Periodic BC
-    OUTFLOW        ///< Subsonic outflow: fixed static back-pressure, density and velocity
-                   ///< extrapolated (zero-gradient) from the interior.
+    FAR_FIELD,             ///< Far-field BC
+    SLIP_WALL,             ///< Slip wall BC
+    NO_SLIP_WALL,          ///< No-slip wall: prescribed wall velocity, rho/p extrapolated
+    PERIODIC,              ///< Periodic BC
+    OUTFLOW,               ///< Subsonic outflow: fixed static back-pressure, density and velocity
+                           ///< extrapolated (zero-gradient) from the interior.
+    SUBSONIC_INFLOW_TOTAL  ///< Subsonic inflow: prescribed total pressure p0, total temperature
+                           ///< T0 and flow direction; outgoing Riemann invariant extrapolated
+                           ///< (see SubsonicInflowTotalData / subsonic_inflow_total_primitive).
 };
+
+/**
+ * @brief Data of a BCTypeEuler::SUBSONIC_INFLOW_TOTAL boundary (NASA TMR bump-in-channel inflow:
+ * p0/p_inf = 1.02828, T0/T_inf = 1.008 at M = 0.2, flow along +x;
+ * https://turbmodels.larc.nasa.gov/bump.html).
+ */
+struct SubsonicInflowTotalData {
+    double total_pressure = 0.0;     ///< p0
+    double total_temperature = 0.0;  ///< T0
+    double gas_constant = 1.0;       ///< R in p = rho R T (same units as T0)
+    Vec2 direction{1.0, 0.0};        ///< inflow direction (normalised on construction of the BC)
+};
+
+/**
+ * @brief Primitive boundary state {rho, u, v, p} of a subsonic total-condition inflow.
+ *
+ * Characteristic formulation (Blazek, "Computational Fluid Dynamics: Principles and
+ * Applications", 2nd/3rd ed., Sec. 8.7 (subsonic inflow); Carlson, NASA TM-2011-217181).
+ * With the OUTWARD unit normal n, k = d.n (< 0 at an inflow), a = 2/(gamma-1),
+ * c0^2 = gamma R T0:
+ *   1. The outgoing invariant is extrapolated from the interior state i:
+ *        R+ = u_i.n + a c_i            (= -(R-) of the inward-normal convention).
+ *   2. With u_b = q d and the total enthalpy relation c_b^2 + q^2/a = c0^2, R+ = q k + a c_b
+ *      gives the quadratic (k^2 + a) c_b^2 - 2 R+ c_b + (R+^2 - a k^2 c0^2)/a = 0, whose
+ *      physical (larger) root is
+ *        c_b = [R+ + |k| sqrt((k^2 + a) c0^2 - R+^2/a)] / (k^2 + a),
+ *      clamped to [c0 sqrt((gamma-1)/(gamma+1)), c0] (0 <= M_b <= 1; negative discriminant -> 0).
+ *   3. Isentropic relations: T_b = T0 c_b^2/c0^2, p_b = p0 (T_b/T0)^(gamma/(gamma-1)),
+ *      rho_b = p_b/(R T_b), q = sqrt(a (c0^2 - c_b^2)), (u_b, v_b) = q d.
+ * For an interior state equal to the free stream whose totals are (p0, T0) and whose velocity
+ * is along d, the result reproduces the interior state exactly.
+ */
+[[nodiscard]] Vec4 subsonic_inflow_total_primitive(const Vec4& interior_primitive,
+                                                   const Vec2& outward_normal,
+                                                   const SubsonicInflowTotalData& data,
+                                                   double gamma);
 
 /**
  * @brief Base boundary condition class
@@ -84,12 +123,17 @@ private:
  *     (a solid wall has no externally prescribed density/pressure).
  *   - SLIP_WALL: the value is ignored; the ghost state reflects the interior normal velocity.
  *   - OUTFLOW: only p (the static back-pressure); rho, u, v are extrapolated from the interior.
+ *   - SUBSONIC_INFLOW_TOTAL: exception to the primitive convention -- constructed from
+ *     SubsonicInflowTotalData only; evaluate() returns {p0, T0, d_x, d_y}; consumers build the
+ *     boundary state with subsonic_inflow_total_primitive(interior, normal, data, gamma).
  * Entries beyond index 3 (e.g. turbulence quantities) are consumer-specific.
  */
 class BoundaryConditionEuler {
 public:
     BoundaryConditionEuler(BCTypeEuler type, const DynVec& value);
     BoundaryConditionEuler(BCTypeEuler type, std::function<DynVec(const Vec2&)> func);
+    /// SUBSONIC_INFLOW_TOTAL boundary; evaluate() returns {p0, T0, d_x, d_y} (NOT primitive).
+    explicit BoundaryConditionEuler(const SubsonicInflowTotalData& data);
 
     virtual ~BoundaryConditionEuler() = default;
 
@@ -118,9 +162,13 @@ public:
         return wall_temperature_;
     }
 
+    /// Total-condition inflow data; throws unless type is SUBSONIC_INFLOW_TOTAL.
+    [[nodiscard]] const SubsonicInflowTotalData& get_subsonic_inflow_total() const;
+
 private:
     BCTypeEuler type_;
     DynVec constant_value_ = DynVec(4);
+    std::optional<SubsonicInflowTotalData> inflow_total_;
     std::function<DynVec(const Vec2&)> function_value_;
     bool is_function_;
     std::optional<double> wall_temperature_;
@@ -136,5 +184,7 @@ make_neumann_bc(std::function<double(const Vec2&)> func);
 [[nodiscard]] std::shared_ptr<BoundaryCondition> make_robin_bc(double value, double alpha);
 [[nodiscard]] std::shared_ptr<BoundaryCondition>
 make_robin_bc(std::function<double(const Vec2&)> func, double alpha);
+[[nodiscard]] std::shared_ptr<BoundaryConditionEuler>
+make_subsonic_inflow_total_bc(const SubsonicInflowTotalData& data);
 
 }  // namespace dgfem

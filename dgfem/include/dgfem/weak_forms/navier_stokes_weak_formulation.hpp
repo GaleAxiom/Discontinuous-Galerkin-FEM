@@ -102,6 +102,8 @@ public:
      *    (adiabatic) or rho c_v T_wall + wall kinetic energy (isothermal). The density row is
      *    never penalised, and at an adiabatic wall the heat flux is excluded (heat_flux=false).
      *  - FAR_FIELD: the prescribed state.
+     *  - SUBSONIC_INFLOW_TOTAL: the total-condition inflow state (subsonic_inflow_total_primitive
+     *    with outward normal -direction, as no face normal is passed here).
      *  - SLIP_WALL, OUTFLOW: the interior trace (no viscous data imposed; zero jump).
      */
     struct ViscousBoundaryState {
