@@ -286,7 +286,17 @@ PseudoTransientResult CompressibleDGSolverBase::solve_to_steady_state_ptc(
         run_config.verbose = true;
     }
     if (const char* cfl_max = std::getenv("DGFEM_PTC_CFL_MAX")) {
-        run_config.cfl_max = std::stod(cfl_max);
+        try {
+            size_t parsed = 0;
+            const double value = std::stod(cfl_max, &parsed);
+            if (parsed != std::string(cfl_max).size() || !std::isfinite(value) || !(value > 0.0)) {
+                throw std::invalid_argument("not a positive finite number");
+            }
+            run_config.cfl_max = value;
+        } catch (const std::exception&) {
+            log(Stage::TimeStep,
+                std::string("WARNING: ignoring invalid DGFEM_PTC_CFL_MAX='") + cfl_max + "'");
+        }
     }
     const PseudoTransientNewtonSolver solver(run_config);
     PseudoTransientResult result = solver.solve(problem, u0);
