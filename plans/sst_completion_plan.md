@@ -174,6 +174,8 @@ Last updated: 2026-12-06 ~14:50, `SA` @ `6a8b4f9` (W28 chain merged: flat plate,
   - Linux desktop florent-ms-7d98 (Tailscale SSH as florent; i7-12700F 12C/20T, Intel Arc Pro B60): builds under /mnt/seagate/dgfem (NTFS sda3, force-mounted rw; not in fstab, remount after a reboot); Trilinos OpenMP and dgfem built; **the desktop has no DNS** (packages fetched via the Mac). Dashboard mirror: flat_plate/linux/ (rsync loop, stopped at wrap-up).
   - **Next:** (1) the GPU plan, phase 0: Kokkos SYCL + B60 FP64/bandwidth microbenchmark + one ported residual kernel (go/no-go ≥3× vs 8 CPU threads); (2) analytic/AD element Jacobian (also big on CPU); (3) the PTC CFL-growth rule; (4) resume p=2 for the convergence graph; (5) Linux unit tests.
 
+- 2026-12-07 **New plan approved** (copy at ~/.claude/plans/and-make-a-plan-modular-squirrel.md). No GPU and no remote machine; the Mac only. The models come first, performance later. Phases: (1) review and merge w33 (incl. w32) into SA; (2) robust convergence to 1e-10 on accurate meshes (linear-solve cap / constrained-PTC CFL rule); (3) SA-neg verification: MMS, flat-plate h/p graph, SA channel and Couette against a 1D reference; (4) variants SA-comp, QCR2000, SA-RC; (5) TMR bump with SA. Phase 2 lead: the SER continuation of the stalled accurate run showed JFNK at its 60-iteration cap on every step (lin=60) and CFL ~3e4–1e5.
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
