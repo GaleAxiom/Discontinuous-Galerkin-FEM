@@ -86,5 +86,6 @@ dgfem_add_example(sst_channel turbulence/sst_channel.cpp)
 dgfem_add_example(sst_flat_plate turbulence/sst_flat_plate.cpp)
 # W32: TMR flat plate with SA-neg (5-state coupled), constrained PTC; same outputs as sst_flat_plate.
 dgfem_add_example(sa_flat_plate turbulence/sa_flat_plate.cpp)
+dgfem_add_example(sa_wall_flow turbulence/sa_wall_flow.cpp)
 # W15: plane Couette (moving top wall, no forcing), same driver (sst_wall_flow_common.hpp).
 dgfem_add_example(sst_couette turbulence/sst_couette.cpp)
