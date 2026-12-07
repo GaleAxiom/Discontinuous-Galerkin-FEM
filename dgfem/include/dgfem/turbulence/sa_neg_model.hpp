@@ -29,6 +29,11 @@
  *    rho nu~ equation (conservative compressible form, i.e. the kinematic term times rho)
  *        - C5 rho nu~^2 (du_i/dx_j du_i/dx_j) / a^2,   C5 = 3.5,  a = speed of sound.
  *    Applied on the positive branch (nu~ >= 0) only; reported as part of `destruction`.
+ *  - SA-QCR2000 (TMR section "SA-QCR2000", Spalart, IJHFF 21, 2000): the Boussinesq turbulent
+ *    stress tau_ij is replaced by
+ *        tau_ij,QCR = tau_ij - Ccr1 [O_ik tau_jk + O_jk tau_ik],   Ccr1 = 0.3,
+ *        O_ik = 2 W_ik / sqrt(du_m/dx_n du_m/dx_n),  W_ik = (du_i/dx_k - du_k/dx_i)/2.
+ *    Pointwise helpers below; applied by the coupled residual to the mu_t stress only.
  */
 
 #pragma once
@@ -50,7 +55,8 @@ struct SANegConstants {
     double cn1 = 16.0;
     double cv2 = 0.7;
     double cv3 = 0.9;
-    double c5 = 3.5;  ///< SA-comp (TMR "SA-comp")
+    double c5 = 3.5;    ///< SA-comp (TMR "SA-comp")
+    double ccr1 = 0.3;  ///< QCR2000 (TMR "SA-QCR2000")
     /** cw1 = cb1/kappa^2 + (1+cb2)/sigma. */
     [[nodiscard]] double cw1() const;
 };
@@ -72,6 +78,7 @@ struct SANegPointInput {
 /** Optional SA variants; all OFF by default. */
 struct SANegVariants {
     bool compressibility_correction = false;  ///< SA-comp
+    bool qcr2000 = false;                     ///< SA-QCR2000
 };
 
 struct SANegPointOutput {
@@ -105,6 +112,29 @@ private:
     bool include_ft2_;
     SANegVariants variants_;
 };
+
+/** 2-D symmetric stress (xx, xy, yy). */
+struct SAStress2 {
+    double xx;
+    double xy;
+    double yy;
+};
+
+/**
+ * QCR2000 normalized rotation tensor in 2-D: O = [[0, o_xy], [-o_xy, 0]] with
+ * o_xy = 2 W_xy / sqrt(du_m/dx_n du_m/dx_n), W_xy = (du/dy - dv/dx)/2 (TMR "SA-QCR2000").
+ * grad_u = (du/dx, du/dy), grad_v = (dv/dx, dv/dy). Returns 0 for a vanishing gradient norm.
+ */
+double sa_qcr2000_rotation(const std::array<double, 2>& grad_u,
+                           const std::array<double, 2>& grad_v);
+
+/**
+ * tau_QCR = tau - ccr1 [O_ik tau_jk + O_jk tau_ik] for the 2-D antisymmetric O(o_xy):
+ *   xx: tau_xx - 2 ccr1 o_xy tau_xy,  yy: tau_yy + 2 ccr1 o_xy tau_xy,
+ *   xy: tau_xy - ccr1 o_xy (tau_yy - tau_xx).
+ * Linear in tau for frozen o_xy. (tau_zz is unaffected in 2-D: O_z* = 0.)
+ */
+SAStress2 sa_qcr2000_correct(const SAStress2& tau, double o_xy, double ccr1);
 
 /** mu_t = rho nu~ fv1 for nu~ >= 0, else 0. */
 double sa_neg_eddy_viscosity(double rho, double nu_tilde, double mu, const SANegConstants& c = {});

@@ -949,7 +949,8 @@ int main(int argc, char** argv) {
             }
             throw std::runtime_error("unexpected SA boundary face on the flat plate: " + tag);
         };
-        // sa.compressibility_correction: on|off (default off; TMR "SA-comp").
+        // sa.compressibility_correction / sa.qcr2000: on|off (default off; TMR "SA-comp",
+        // "SA-QCR2000").
         const auto on_off = [&config](const char* key) {
             const std::string value = config.get<std::string>("sa", key, "off");
             if (value != "on" && value != "off") {
@@ -959,6 +960,7 @@ int main(int argc, char** argv) {
         };
         SANegVariants sa_variants;
         sa_variants.compressibility_correction = on_off("compressibility_correction");
+        sa_variants.qcr2000 = on_off("qcr2000");
         auto op = std::make_shared<SANegCoupledResidualOperator>(
             inf.gamma, inf.mu, prandtl, turbulent_prandtl, penalty, wall_distance,
             std::move(turbulence_boundaries),

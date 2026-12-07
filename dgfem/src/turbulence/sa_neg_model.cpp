@@ -50,6 +50,27 @@ double sa_neg_eddy_viscosity(double rho, double nu_tilde, double mu, const SANeg
 SANegModel::SANegModel(SANegConstants c, bool include_ft2, SANegVariants variants)
     : c_(c), include_ft2_(include_ft2), variants_(variants) {}
 
+double sa_qcr2000_rotation(const std::array<double, 2>& grad_u,
+                           const std::array<double, 2>& grad_v) {
+    // TMR "SA-QCR2000": O_ik = 2 W_ik / sqrt(du_m/dx_n du_m/dx_n), W_ik = (du_i/dx_k -
+    // du_k/dx_i)/2.
+    const double norm2 = grad_u[0] * grad_u[0] + grad_u[1] * grad_u[1] + grad_v[0] * grad_v[0] +
+                         grad_v[1] * grad_v[1];
+    if (!(norm2 > 0.0)) {
+        return 0.0;
+    }
+    const double w_xy = 0.5 * (grad_u[1] - grad_v[0]);
+    return 2.0 * w_xy / std::sqrt(norm2);
+}
+
+SAStress2 sa_qcr2000_correct(const SAStress2& tau, double o_xy, double ccr1) {
+    // c_ij = O_ik tau_jk + O_jk tau_ik with O_xy = o, O_yx = -o, O_xx = O_yy = 0.
+    const double c_xx = 2.0 * o_xy * tau.xy;
+    const double c_yy = -2.0 * o_xy * tau.xy;
+    const double c_xy = o_xy * (tau.yy - tau.xx);
+    return SAStress2{tau.xx - ccr1 * c_xx, tau.xy - ccr1 * c_xy, tau.yy - ccr1 * c_yy};
+}
+
 SANegPointOutput SANegModel::evaluate(const SANegPointInput& in) const {
     require_positive_finite(in.rho, "rho");
     require_positive_finite(in.mu, "mu");

@@ -190,6 +190,9 @@ struct SANegCoupledResidualOperator::PointData {
     Vec2 grad_temperature{0.0, 0.0};
     double pressure = 0.0;
     Vec2 grad_nu_tilde{0.0, 0.0};  ///< broken (SIPG diffusion)
+    /// QCR2000 normalized rotation O_xy from the point's MODEL (lifted) velocity gradient; frozen
+    /// in turbulent_flux so that the stress stays linear in the passed (possibly jump) gradient.
+    double qcr_o_xy = 0.0;
     SANegPointOutput model;
 };
 
@@ -296,6 +299,10 @@ SANegCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn
     result.grad_temperature = mean.grad_temperature;
     result.pressure = pressure;
     result.grad_nu_tilde = grad_nu_tilde;
+    if (variants.qcr2000) {
+        result.qcr_o_xy = sa_qcr2000_rotation({model_grad_u[0], model_grad_u[1]},
+                                              {model_grad_v[0], model_grad_v[1]});
+    }
     result.model = model_.evaluate(input);
     return result;
 }
@@ -314,9 +321,17 @@ SANegCoupledResidualOperator::TurbulentFlux SANegCoupledResidualOperator::turbul
     const double mu_t = turbulent_flux_scale_ * point.model.mu_t;
     const double lambda_t = -2.0 * mu_t / 3.0;
     const double divergence = grad_u[0] + grad_v[1];
-    const double tau_xx = 2.0 * mu_t * grad_u[0] + lambda_t * divergence;
-    const double tau_yy = 2.0 * mu_t * grad_v[1] + lambda_t * divergence;
-    const double tau_xy = mu_t * (grad_u[1] + grad_v[0]);
+    double tau_xx = 2.0 * mu_t * grad_u[0] + lambda_t * divergence;
+    double tau_yy = 2.0 * mu_t * grad_v[1] + lambda_t * divergence;
+    double tau_xy = mu_t * (grad_u[1] + grad_v[0]);
+    if (model_.variants().qcr2000) {
+        // TMR "SA-QCR2000" on the mu_t stress only; O frozen at the point (linear in grad).
+        const SAStress2 qcr = sa_qcr2000_correct(SAStress2{tau_xx, tau_xy, tau_yy}, point.qcr_o_xy,
+                                                 model_.constants().ccr1);
+        tau_xx = qcr.xx;
+        tau_xy = qcr.xy;
+        tau_yy = qcr.yy;
+    }
     const double conductivity = mu_t * gamma_ / (turbulent_prandtl_ * (gamma_ - 1.0));
     const Vec2 heat_flux =
         include_heat_flux ? Vec2(-conductivity * grad_temperature) : Vec2{0.0, 0.0};
