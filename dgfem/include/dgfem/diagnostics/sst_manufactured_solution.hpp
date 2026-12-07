@@ -176,11 +176,40 @@ public:
                                              std::move(mean_boundary), std::move(dg_space));
     }
 
+    // Allocation-free variants (W41): delegate to the base's *_into kernels and add the forcing in
+    // place (OpenMP-safe; the allocating fallback deadlocks under Kokkos::OpenMP).
+    void reserve_thread_scratch(int n_basis, int n_vol_quad) const override {
+        base_->reserve_thread_scratch(n_basis, n_vol_quad);
+    }
+    void volume_residual_into(int elem_id, const DView2& state, const ElementData& elem_data,
+                              const std::shared_ptr<DGSpace>& dg_space,
+                              const DView2& out) const override;
+    void interior_face_residual_into(int elem_L, int elem_R, const DView2& state_L,
+                                     const DView2& state_R, const FaceData& face_data_L,
+                                     const FaceData& face_data_R,
+                                     const std::shared_ptr<DGSpace>& dg_space,
+                                     const IView1& permutation, const DView2& out_L,
+                                     const DView2& out_R) const override {
+        base_->interior_face_residual_into(elem_L, elem_R, state_L, state_R, face_data_L,
+                                           face_data_R, dg_space, permutation, out_L, out_R);
+    }
+    void boundary_face_residual_into(int elem_id, int face_id, const DView2& state,
+                                     const FaceData& face_data,
+                                     const std::shared_ptr<BoundaryConditionEuler>& mean_boundary,
+                                     const std::shared_ptr<DGSpace>& dg_space,
+                                     const DView2& out) const override {
+        base_->boundary_face_residual_into(elem_id, face_id, state, face_data, mean_boundary,
+                                           dg_space, out);
+    }
+
     [[nodiscard]] const std::shared_ptr<SSTCoupledResidualOperator>& base() const noexcept {
         return base_;
     }
 
 private:
+    void add_forcing(const ElementData& elem_data, const std::shared_ptr<DGSpace>& dg_space,
+                     const DView2& R) const;
+
     std::shared_ptr<SSTCoupledResidualOperator> base_;
     std::shared_ptr<const SSTManufacturedSolution> solution_;
     std::shared_ptr<double> time_;

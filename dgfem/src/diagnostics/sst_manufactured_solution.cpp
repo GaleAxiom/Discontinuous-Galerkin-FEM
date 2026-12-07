@@ -464,6 +464,21 @@ DView2 SSTManufacturedResidualOperator::volume_residual(int elem_id, const DView
                                                         const ElementData& elem_data,
                                                         std::shared_ptr<DGSpace> dg_space) const {
     DView2 R = base_->volume_residual(elem_id, state, elem_data, dg_space);
+    add_forcing(elem_data, dg_space, R);
+    return R;
+}
+
+void SSTManufacturedResidualOperator::volume_residual_into(int elem_id, const DView2& state,
+                                                           const ElementData& elem_data,
+                                                           const std::shared_ptr<DGSpace>& dg_space,
+                                                           const DView2& out) const {
+    base_->volume_residual_into(elem_id, state, elem_data, dg_space, out);
+    add_forcing(elem_data, dg_space, out);
+}
+
+void SSTManufacturedResidualOperator::add_forcing(const ElementData& elem_data,
+                                                  const std::shared_ptr<DGSpace>& dg_space,
+                                                  const DView2& R) const {
     const int n_basis = static_cast<int>(R.extent(0));
     const DView1& weights = dg_space->get_volume_quad()->weights;
     const DView2& phi = dg_space->get_volume_basis_values();
@@ -476,7 +491,6 @@ DView2 SSTManufacturedResidualOperator::volume_residual(int elem_id, const DView
             }
         }
     }
-    return R;
 }
 
 // ---------------------------------------------------------------------------------------------
