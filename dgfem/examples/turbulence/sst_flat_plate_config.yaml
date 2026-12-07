@@ -42,6 +42,11 @@ config:
     model_velocity_gradient: lifted
     k_clip_smoothing: 1.0e-10  # ~k_inf/90; smooth D7 clip (k_bar >= 0)
     switch_smoothing: 0.0
+    # Bassi et al. (2005) limited state (W40): off (default; realizability above decides) | on
+    # (forces the realizability bound ON, applied with a C^1 smooth max in ln omega of width
+    # limited_state_smoothing; 0 = exact max).
+    limited_state: off
+    limited_state_smoothing: 0.1
   initial:
     # Free stream everywhere; > 0 adds a linear no-slip ramp u = U_inf min(1, y/h) over the plate.
     wall_ramp_height: 0.0

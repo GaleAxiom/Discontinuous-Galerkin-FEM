@@ -161,7 +161,12 @@ struct SSTLogOmegaEvaluation {
     /// ln(3 lambda_max/omega_ref), -infinity when lambda_max <= 0.
     double log_omega_r0 = 0.0;
     double lambda_max = 0.0;  ///< largest eigenvalue of S* = S - div(u)/3 I (3x3, 2D mean flow)
+    /// True when log_omega < log_omega_r0 with the limiter ON (counted; with the smooth max the
+    /// closure already departs from omega slightly above the bound, see limited_state_smoothing).
     bool realizability_clipped = false;
+    /// d log_omega_r / d log_omega: 1 (limiter inactive) or 0 (clipped) for the exact max, the
+    /// smooth-max weight in (0, 1) otherwise (used by the point-implicit Jacobian).
+    double d_log_omega_r_d_log_omega = 1.0;
 };
 
 /** Snapshot of how often the closure's regularizations were active. */
@@ -252,6 +257,28 @@ public:
         switch_smoothing_ = delta;
     }
 
+    /**
+     * Bassi et al. (2005) "limited state", smoothed (W40): with the realizability limiter ON the
+     * closure uses log_omega_r = smax(log_omega, log_omega_r0) with the C^1 smooth max
+     *   smax(a, b) = (a + b + sqrt((a - b)^2 + delta^2)) / 2      (a, b in ln-omega units)
+     * instead of the exact max. delta = 0 (default) is the exact max (bit-identical to the hard
+     * limiter). The width is ABSOLUTE in ln omega (a relative width delta in omega), unlike
+     * switch_smoothing's relative width: ln omega has no natural scale (it depends on omega_ref),
+     * so the switch_smoothing scaling delta*max(|a|,|b|) would make the closure omega_ref
+     * dependent. smax >= max, and smax - max <= delta/2, attained on the bound itself; for
+     * |a - b| >> delta it equals max to O(delta^2/|a - b|). When lambda_max <= 0 there is no bound
+     * (log_omega_r0 = -inf) and log_omega_r = log_omega exactly.
+     */
+    [[nodiscard]] double limited_state_smoothing() const noexcept {
+        return limited_state_smoothing_;
+    }
+    void set_limited_state_smoothing(double delta) {
+        if (!(delta >= 0.0) || !std::isfinite(delta)) {
+            throw std::invalid_argument("limited_state_smoothing must be finite and >= 0");
+        }
+        limited_state_smoothing_ = delta;
+    }
+
     [[nodiscard]] SSTRealizabilityLimiter realizability() const noexcept { return realizability_; }
     void set_realizability(SSTRealizabilityLimiter realizability) noexcept {
         realizability_ = realizability;
@@ -319,6 +346,7 @@ private:
     SSTRealizabilityLimiter realizability_ = SSTRealizabilityLimiter::ON;
     double k_clip_smoothing_ = 0.0;
     double switch_smoothing_ = 0.0;
+    double limited_state_smoothing_ = 0.0;
     std::optional<double> blending_override_;
     std::shared_ptr<SSTModelActivationCounters> counters_ =
         std::make_shared<SSTModelActivationCounters>();
