@@ -59,6 +59,10 @@ public:
     /// admissible base state, but only elements with a nonzero delta are inspected (admissibility
     /// is element-local), so a one-DOF probe costs O(1) elements instead of O(n).
     [[nodiscard]] double fd_admissible_step(const State& state, const State& delta) const;
+    /// fd_admissible_step for a single element (state_e, delta_e): the element-local FD probe
+    /// predicate (PseudoTransientProblem::fd_element_feasibility), O(1) per probe.
+    [[nodiscard]] double fd_element_admissible_step(const DView2& state_e,
+                                                    const DView2& delta_e) const;
 
     /**
      * Steady solve by pseudo-transient continuation (W5b, pseudo_transient_newton.hpp): local

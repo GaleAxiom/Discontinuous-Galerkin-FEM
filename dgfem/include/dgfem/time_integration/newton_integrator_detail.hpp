@@ -229,7 +229,8 @@ struct FeasibleEps {
 //    Jacobian was O(N^2): ~60-70 % of a PTC step on 4500 elements, W33 profile). Only valid for
 //    predicates that are a minimum over elements of an element-local quantity equal to 1 for a
 //    zero delta (CompressibleDGSolverBase::compute_max_physical_step, sa_flat_plate's
-//    admissible_fraction) -- the provider guarantees this by setting it.
+//    admissible_fraction, SSTCoupledSolver::fd_element_admissible_step) -- the provider guarantees
+//    this by setting it.
 //  - max_physical_step (full state): evaluated on the full state with the unit delta. Always
 //    correct, including predicates that require the full state (SST's validate_state throws
 //    unless state.size() == n_elements).

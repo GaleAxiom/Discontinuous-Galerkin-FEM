@@ -125,6 +125,30 @@ double SSTCoupledSolver::fd_admissible_step(const State& state, const State& del
     return alpha;
 }
 
+double SSTCoupledSolver::fd_element_admissible_step(const DView2& state_e,
+                                                    const DView2& delta_e) const {
+    // Mirrors fd_admissible_step restricted to one element: alpha = 1 for a zero delta, else
+    // min(1, max_admissible_step on that element) -- bit-identical to the full-state form.
+    bool nonzero = false;
+    for (size_t i = 0; i < delta_e.extent(0) && !nonzero; ++i) {
+        for (size_t v = 0; v < delta_e.extent(1); ++v) {
+            if (delta_e(i, v) != 0.0) {
+                nonzero = true;
+                break;
+            }
+        }
+    }
+    if (!nonzero) {
+        return 1.0;
+    }
+    SSTAdmissibilityOptions options;
+    options.gamma = residual_operator_->gamma();
+    options.omega_variable = residual_operator_->omega_variable();
+    options.omega_ref = residual_operator_->omega_ref();
+    return std::min(1.0, SSTAdmissibility::max_admissible_step({state_e}, {delta_e},
+                                                               mesh_->get_dg_space(), options));
+}
+
 double SSTCoupledSolver::max_newton_admissible_step(const State& state, const State& delta) const {
     validate_state(state, "state");
     validate_state(delta, "delta");
@@ -319,6 +343,13 @@ PseudoTransientProblem SSTCoupledSolver::make_pseudo_transient_problem() const {
     // Finite-difference probes only need rho > 0, p > 0 (no trust region for a 1e-8 probe).
     problem.fd_feasibility = [this](const State& current, const State& delta) {
         return fd_admissible_step(current, delta);
+    };
+    // Element-local form of fd_admissible_step (W41): a single-DOF FD probe inspects only the
+    // perturbed element instead of scanning all n elements for a nonzero delta (the scan made the
+    // coloured FD Jacobian O(N^2) and was the largest serial cost left once the residual
+    // assembly runs threaded). Same value as fd_admissible_step on a one-element delta.
+    problem.fd_element_feasibility = [this](const DView2& u_e, const DView2& du_e) {
+        return fd_element_admissible_step(u_e, du_e);
     };
     problem.adjacency = element_adjacency_;
     // Physical L2 residual norms; conserved-variable scales with shared momentum scale and, on

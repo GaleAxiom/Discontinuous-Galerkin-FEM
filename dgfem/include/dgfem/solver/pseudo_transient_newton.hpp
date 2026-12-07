@@ -296,7 +296,7 @@ struct PseudoTransientProblem {
     /// Optional element-local form of the FD feasibility predicate (opt-in fast path, see
     /// ElementStepFractionFunction / newton_detail::choose_feasible_eps): single-DOF probes then
     /// evaluate it on the perturbed element only. Must match fd_feasibility (or max_step) on
-    /// single-element deltas; leave empty for predicates that need the full state (SST).
+    /// single-element deltas; leave empty for predicates that need the full state.
     ElementStepFractionFunction fd_element_feasibility;
     /// Face adjacency (build_face_adjacency); required for the coloured Jacobian.
     std::vector<std::vector<int>> adjacency;
