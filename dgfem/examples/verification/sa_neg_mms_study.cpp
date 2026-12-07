@@ -10,6 +10,12 @@
  *                    [rho_amp=0.1] [vel_amp=0.1] [ft2=0|1] [distortion=0.08] [cfl=0.8]
  *                    [tol=1e-10] [penalty=5] [lifted=1|0] [check=25] [max_steps=..]
  *                    [max_seconds=540] [tag=name]
+ *                    [solver=ptc|explicit] [ptc_cfl0=10] [ptc_max_steps=200] [ptc_verbose=0|1]
+ *
+ * solver=ptc (default): Newton pseudo-transient continuation (PseudoTransientNewtonSolver, GMRES +
+ * block ILU with MDF ordering, as sa_flat_plate) from the projected exact solution; "steps" in
+ * the CSV are then Newton steps and plateau is always 0. solver=explicit: the SSPRK3 local-time-
+ * step march (cfl, check, max_steps; plateau detection).
  *
  * Output: <out_dir>/<tag>.csv (one row per mesh: L2 errors of every conserved column and of the
  * specific nu_tilde, projection errors, observed rates against the previous row of this call,
@@ -28,6 +34,7 @@
 #include <iostream>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -98,6 +105,17 @@ int run(int argc, char** argv) {
     options.max_steps = std::stoi(get("max_steps", "2000000"));
     options.max_wall_seconds = std::stod(get("max_seconds", "540"));
     options.order = std::stoi(get("order", "1"));
+    const std::string solver = get("solver", "ptc");
+    if (solver == "ptc") {
+        options.solver = SANegManufacturedSolver::PTC;
+    } else if (solver == "explicit") {
+        options.solver = SANegManufacturedSolver::EXPLICIT;
+    } else {
+        throw std::invalid_argument("solver must be ptc | explicit, got " + solver);
+    }
+    options.ptc_cfl0 = std::stod(get("ptc_cfl0", "10"));
+    options.ptc_max_steps = std::stoi(get("ptc_max_steps", "200"));
+    options.ptc_verbose = get("ptc_verbose", "0") == "1";
     const std::string tag = get("tag", "sa_" + family + "_p" + std::to_string(options.order));
 
     const std::string csv_path = out_dir + "/" + tag + ".csv";
