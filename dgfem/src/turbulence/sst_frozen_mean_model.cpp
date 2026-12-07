@@ -229,14 +229,36 @@ SSTLogOmegaEvaluation SSTFrozenMeanModel::evaluate_log_omega(const SSTLogOmegaSt
     SSTLogOmegaEvaluation result;
     result.omega = state.omega_ref * std::exp(state.log_omega);
     result.lambda_max = strain_lambda_max(state.strain_xx, state.strain_yy, state.strain_xy);
-    // Realizability (spec L4, derived bound, O3): omega_r >= 3 lambda_max(S*).
+    // Realizability / Bassi et al. (2005) limited state (spec L4, derived bound, O3).
+    // Model Reynolds stress (Boussinesq, our mu_t): R_ij = rho u_i'u_j' = 2/3 rho k_bar delta_ij -
+    // 2 mu_t S*_ij, S* = S - div(u)/3 I. Bassi's criterion: normal stresses R_ii >= 0 in EVERY
+    // frame (equivalently R positive semi-definite, which by Schwarz also bounds the shear
+    // stresses). In the eigenframe of S* this is 2/3 rho k_bar >= 2 mu_t lambda_i for all i, i.e.
+    // mu_t <= rho k_bar / (3 lambda_max). With the pre-limiter mu_t = rho k_bar/omega this holds
+    // iff omega >= 3 lambda_max(S*), so
+    //   log_omega_r0 = ln(3 lambda_max(S*) / omega_ref)   (-inf when lambda_max <= 0).
+    // The SST mu_t = a1 rho k_bar / max(a1 omega, Omega F2) <= rho k_bar/omega, so the bound is
+    // sufficient for the limited mu_t as well; k_bar cancels, so it holds for any k_bar >= 0.
+    // (Incompressible 2D: lambda_max = sqrt((S_xx - S_yy)^2/4 + S_xy^2) = |S|/sqrt(2).)
     result.log_omega_r0 = result.lambda_max > 0.0
                               ? std::log(3.0 * result.lambda_max / state.omega_ref)
                               : -std::numeric_limits<double>::infinity();
-    result.realizability_clipped =
-        realizability_ == SSTRealizabilityLimiter::ON && state.log_omega < result.log_omega_r0;
-    result.log_omega_r = result.realizability_clipped ? result.log_omega_r0 : state.log_omega;
-    result.omega_r = result.realizability_clipped ? 3.0 * result.lambda_max : result.omega;
+    const bool limiter_on = realizability_ == SSTRealizabilityLimiter::ON;
+    result.realizability_clipped = limiter_on && state.log_omega < result.log_omega_r0;
+    const double delta = limited_state_smoothing_;
+    if (limiter_on && delta > 0.0 && result.lambda_max > 0.0) {
+        // C^1 smooth max in ln-omega units (see limited_state_smoothing()).
+        const double a = state.log_omega;
+        const double b = result.log_omega_r0;
+        const double root = std::sqrt((a - b) * (a - b) + delta * delta);
+        result.log_omega_r = 0.5 * (a + b + root);
+        result.d_log_omega_r_d_log_omega = 0.5 * (1.0 + (a - b) / root);
+        result.omega_r = state.omega_ref * std::exp(result.log_omega_r);
+    } else {
+        result.log_omega_r = result.realizability_clipped ? result.log_omega_r0 : state.log_omega;
+        result.omega_r = result.realizability_clipped ? 3.0 * result.lambda_max : result.omega;
+        result.d_log_omega_r_d_log_omega = result.realizability_clipped ? 0.0 : 1.0;
+    }
     if (!is_finite_strict(result.omega) || !(result.omega > 0.0)) {
         throw std::invalid_argument("SST omega_ref exp(log omega) must be finite and positive");
     }

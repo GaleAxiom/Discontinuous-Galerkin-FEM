@@ -1,0 +1,67 @@
+config:
+  # SA-neg periodic channel (sa_wall_flow.cpp). Units: delta = 1, u_tau = 1, rho_wall = 1,
+  # mu = 1/Re_tau; p_wall = T_wall = (U_ref/mach)^2/gamma (U_ref = U_b+ for the channel, U_w+ for
+  # Couette, both from the reference CSV header) unless physics.pressure / wall_temperature are set.
+  # 1D reference (run from the repository root before the driver; optional -- without it the
+  # initial condition is Reichardt's law):
+  #   /opt/homebrew/bin/python3.13 tools/sa_channel_1d.py --re-tau 180 \
+  #     --out output/verification/sa_channel_1d/sa_channel_1d_Re180.csv
+  case:
+    type: channel
+  mesh:
+    order: 2
+    height: 2.0
+    # Bilateral bump (ratio 3): first wall cell ~ target_first_y_plus, ny = 4 Re_tau / target.
+    target_first_y_plus: 2.0
+    bilateral_bump_ratio: 3.0
+  physics:
+    re_tau: 180
+    gamma: 1.4
+    molecular_viscosity: 0.005555555555555556
+    mach: 0.1
+    prandtl: 0.72
+    turbulent_prandtl: 0.9
+    penalty_prefactor: 5.0
+    body_force_x: 1.0
+  sa:
+    model_gradient: lifted
+  reference:
+    csv: output/verification/sa_channel_1d/sa_channel_1d_Re180.csv
+  solver:
+    method: ptc
+    # Linear solver: jfnk + block_ilu default (as sst_flat_plate). Keys: ptc_linear_solver
+    # klu|gmres_ilu|gmres_block_ilu|gmres_line|jfnk, ptc_jfnk_preconditioner klu|block_ilu|line,
+    # ptc_jfnk_precond_age (5), ptc_gmres_*.
+    # Default (2026-12-07, Phase 2): assembled GMRES + MDF-ordered block ILU solved to 1e-6.
+    # JFNK with its 60-iteration cap left every Newton direction inexact on stretched meshes
+    # (accurate y+1 4500-el run stalled at ~1e-5 for 194 steps; with this solver it converged
+    # to 2e-11 in 10 more steps, CFL doubling every step).
+    ptc_linear_solver: gmres_block_ilu
+    ptc_jfnk_preconditioner: block_ilu
+    ptc_block_ilu_ordering: mdf
+    ptc_gmres_tol: 0.000001
+    ptc_gmres_max_iters: 400
+    ptc_gmres_restart: 200
+    ptc_cfl0: 1.0
+    ptc_max_steps: 200
+    ptc_rel_tol: 0.0000000001
+    ptc_jacobian_max_age: 1
+    ptc_time_limit: 0.0
+    ptc_verbose: true
+    # Constrained PTC + Armijo line search (pseudo_transient_newton.hpp). Admissible fraction:
+    # rho, p change <= ptc_max_relative_change relatively (and stay > 0), |d nu_tilde| <=
+    # max(ptc_max_relative_change |nu_tilde|, ptc_nu_tilde_change_floor nu_inf) at volume points.
+    ptc_constrained: true
+    ptc_max_relative_change: 0.2
+    ptc_nu_tilde_change_floor: 10.0
+    ptc_line_search_max_halvings: 6
+    ptc_line_search_min_fraction: 0.05
+    ptc_cfl_increase: 2.0
+    ptc_cfl_decrease: 0.1
+    live_wall_every: 1
+    # Restart (optional): restart_out / restart_in (+ .ptc continuation), as sa_flat_plate.
+  output:
+    dir: output/verification/sa_channel
+    profile_points_per_element: 5
+  av:
+    scale: 0.0

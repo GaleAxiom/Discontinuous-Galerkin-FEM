@@ -262,6 +262,7 @@ struct WallRow {
     double cf = 0.0;
     double y_plus_1 = 0.0;
     double re_x = 0.0;
+    double cf_viscous_only = 0.0;  // old viscous-only cf (no convective wall flux), debug only
 };
 
 std::vector<WallRow> wall_rows(const SSTCoupledSolver::State& state,
@@ -310,7 +311,8 @@ std::vector<WallRow> wall_rows(const SSTCoupledSolver::State& state,
         WallRow row;
         row.x = x_sum / n_face_q;
         row.length = face_data.length(0, 0);
-        row.cf = tau_w / q_inf;
+        row.cf = tau_w / q_inf;  // full applied boundary flux (viscous + Rusanov), cp excluded
+        row.cf_viscous_only = -diagnostic.shear_viscous_only() / q_inf;
         const double u_tau = std::sqrt(std::abs(tau_w) / density);
         row.y_plus_1 = height * u_tau * density / op->molecular_viscosity();
         row.re_x = inf.re * row.x;
@@ -340,14 +342,16 @@ WallMetrics wall_metrics(const std::vector<WallRow>& rows) {
 void write_wall_rows(std::ostream& out, bool header, const std::string& prefix_name,
                      long long prefix_value, const std::vector<WallRow>& rows) {
     if (header) {
-        out << (prefix_name.empty() ? std::string() : prefix_name + ",") << "x,cf,y_plus_1,re_x\n";
+        out << (prefix_name.empty() ? std::string() : prefix_name + ",")
+            << "x,cf,y_plus_1,re_x,cf_viscous_only\n";
     }
     out << std::setprecision(12);
     for (const auto& row : rows) {
         if (!prefix_name.empty()) {
             out << prefix_value << ',';
         }
-        out << row.x << ',' << row.cf << ',' << row.y_plus_1 << ',' << row.re_x << '\n';
+        out << row.x << ',' << row.cf << ',' << row.y_plus_1 << ',' << row.re_x << ','
+            << row.cf_viscous_only << '\n';
     }
 }
 
@@ -600,6 +604,24 @@ int main(int argc, char** argv) {
             config.get<std::string>("sst", "model_velocity_gradient", "lifted")));
         op->set_k_clip_smoothing(config.get<double>("sst", "k_clip_smoothing", 0.0));
         op->set_switch_smoothing(config.get<double>("sst", "switch_smoothing", 0.0));
+        {
+            // sst.limited_state: off (default, sst.realizability decides) | on (W40, Bassi et al.
+            // 2005 limited state: forces the realizability limiter ON; every closure term uses
+            // k_bar and omega_r = omega_ref exp(smax(log_omega, log_omega_r0))). The smooth-max
+            // width sst.limited_state_smoothing is in ln-omega units; 0 = exact max (then "on" is
+            // identical to sst.realizability: on). Only read when on, so "off" is bit-identical.
+            const std::string limited = config.get<std::string>("sst", "limited_state", "off");
+            if (limited != "on" && limited != "off") {
+                throw std::invalid_argument("sst.limited_state must be on|off");
+            }
+            if (limited == "on") {
+                SSTFrozenMeanModel model = op->model();
+                model.set_realizability(SSTRealizabilityLimiter::ON);
+                model.set_limited_state_smoothing(
+                    config.get<double>("sst", "limited_state_smoothing", 0.1));
+                op->set_model(model);
+            }
+        }
         SSTCoupledSolver solver(mesh, op);
 
         // --- initial state: free stream, optional linear no-slip ramp, or restart ---
@@ -1057,8 +1079,12 @@ int main(int argc, char** argv) {
             out << std::setprecision(12) << "# sst_variant=" << variant << " (must be SST-Vm)\n"
                 << "# realizability_limiter="
                 << (op->model().realizability() == SSTRealizabilityLimiter::ON ? "ON" : "OFF")
-                << "\n"
-                << "# counts are SOLVER-ONLY; *_total_incl_diagnostics adds the diagnostics\n"
+                << "\n";
+            if (op->model().limited_state_smoothing() > 0.0) {
+                out << "# limited_state_smoothing=" << op->model().limited_state_smoothing()
+                    << " (Bassi limited state, smooth max in ln omega)\n";
+            }
+            out << "# counts are SOLVER-ONLY; *_total_incl_diagnostics adds the diagnostics\n"
                 << "# model_evaluations=" << solver_counts.evaluations << "\n"
                 << "# k_clip_activations=" << solver_counts.k_clipped << " (D7)\n"
                 << "# realizability_limiter_activations="

@@ -136,6 +136,8 @@ struct SSTCoupledResidualOperator::PointData {
     /// omega used by the closure (= omega unless the log-path realizability limiter is active).
     double omega_r = 0.0;
     bool realizability_clipped = false;
+    /// d log_omega_r / d log_omega (1 or 0 for the exact limiter, smooth weight otherwise).
+    double d_log_omega_r = 1.0;
     SSTFrozenMeanEvaluation evaluation;
 };
 
@@ -282,6 +284,7 @@ SSTCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn& 
         result.grad_omega = log_evaluation.omega * grad_phi5;
         result.omega_r = log_evaluation.omega_r;
         result.realizability_clipped = log_evaluation.realizability_clipped;
+        result.d_log_omega_r = log_evaluation.d_log_omega_r_d_log_omega;
         result.source_phi5 = log_evaluation.sources.total();
         if (lifted_grad_phi5 != nullptr) {
             // O1 (BR2): Gamma_omega |grad lw|^2 with the lifted gradient; the other terms keep
@@ -405,6 +408,13 @@ SSTCoupledResidualOperator::mean_ghost(const DynVec& state, const Vec2& normal, 
                                        gamma_);
         break;
     }
+    case BCTypeEuler::SUBSONIC_INFLOW_TOTAL:
+        // Total-condition inflow (conditions.hpp); `normal` is the outward unit normal.
+        ghost =
+            primitive_to_conserved(subsonic_inflow_total_primitive(
+                                       primitive, normal, bc->get_subsonic_inflow_total(), gamma_),
+                                   gamma_);
+        break;
     case BCTypeEuler::PERIODIC:
         throw std::runtime_error(
             "PERIODIC BC encountered in SST boundary residual; periodic faces are interior faces");
@@ -476,6 +486,8 @@ SSTCoupledResidualOperator::compute_wall_momentum_flux_diagnostic(
     const auto [laminar_consistency, laminar_penalty] =
         laminar_form_.compute_wall_momentum_flux_diagnostic(elem_id, mean, face_data, mean_boundary,
                                                             dg_space);
+    const auto convective = laminar_form_.compute_wall_convective_momentum_flux_diagnostic(
+        mean, face_data, mean_boundary, dg_space);
     const int p = dg_space->get_order();
     const Vec2 normal = to_vec2(face_data.normal);
     const double face_length = scalar_of(face_data.length);
@@ -509,10 +521,15 @@ SSTCoupledResidualOperator::compute_wall_momentum_flux_diagnostic(
         sum_weight += weight;
     }
     if (sum_weight <= 0.0) {
-        return {laminar_consistency, laminar_penalty, 0.0, 0.0};
+        return {laminar_consistency, laminar_penalty,    0.0, 0.0,
+                convective.shear,    convective.pressure};
     }
-    return {laminar_consistency, laminar_penalty, turbulent_consistency / sum_weight,
-            turbulent_penalty / sum_weight};
+    return {laminar_consistency,
+            laminar_penalty,
+            turbulent_consistency / sum_weight,
+            turbulent_penalty / sum_weight,
+            convective.shear,
+            convective.pressure};
 }
 
 bool SSTCoupledResidualOperator::uses_lifted_gradient() const noexcept {
@@ -1146,12 +1163,16 @@ DynVec SSTCoupledResidualOperator::source_jacobian_diag(int elem_id, const DView
             // Spec L8 (O6/O7): exact destruction derivatives at frozen rho, F1, mean state:
             // d(-beta* rho k_bar omega_r)/d(rho k) = -beta* omega_r 1[k > 0] and
             // d(-beta rho omega_r)/d(rho log_omega) = -beta omega_r 1[limiter inactive] (the
-            // clipped omega_r = 3 lambda_max does not depend on log_omega).
+            // clipped omega_r = 3 lambda_max does not depend on log_omega). With the smoothed
+            // limited state (W40) the factor is d log_omega_r/d log_omega in (0, 1); for the exact
+            // limiter it is 1 or 0 and the branch below reproduces the original expression.
             const double k_rate =
                 point.k > 0.0 ? -SSTFrozenMeanModel::beta_star() * point.omega_r : 0.0;
-            const double omega_rate = point.realizability_clipped
-                                          ? 0.0
-                                          : -point.evaluation.coefficients.beta * point.omega_r;
+            const double omega_rate =
+                model_.limited_state_smoothing() > 0.0
+                    ? -point.evaluation.coefficients.beta * point.omega_r * point.d_log_omega_r
+                : point.realizability_clipped ? 0.0
+                                              : -point.evaluation.coefficients.beta * point.omega_r;
             jacobian[SSTStateLayout::DENSITY_K] =
                 std::min(jacobian[SSTStateLayout::DENSITY_K], k_rate);
             jacobian[SSTStateLayout::DENSITY_OMEGA] =

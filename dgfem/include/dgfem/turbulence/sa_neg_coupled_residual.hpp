@@ -86,9 +86,22 @@ public:
         double laminar_penalty = 0.0;
         double turbulent_consistency = 0.0;
         double turbulent_penalty = 0.0;
-        [[nodiscard]] double total() const noexcept {
+        /// Convective (Rusanov) wall flux minus its pressure part: the mirrored no-slip ghost
+        /// makes the dissipation add -lambda rho u_t (EulerWeakFormulation::
+        /// compute_wall_convective_momentum_flux_diagnostic, same flux as the residual).
+        double convective_shear = 0.0;
+        /// Central pressure part -{p} n_x of the convective wall flux (cp, not cf).
+        double convective_pressure = 0.0;
+
+        /// Old viscous-only (consistency + SIPG penalty) wall shear, kept for comparison.
+        [[nodiscard]] double shear_viscous_only() const noexcept {
             return laminar_consistency + laminar_penalty + turbulent_consistency +
                    turbulent_penalty;
+        }
+        /// Full applied wall shear flux (viscous + convective, pressure excluded): the
+        /// adjoint-consistent traction (Hartmann 2007) used for cf / tau_w.
+        [[nodiscard]] double total() const noexcept {
+            return shear_viscous_only() + convective_shear;
         }
     };
 
@@ -188,6 +201,11 @@ public:
         return av_epsilon_;
     }
     void set_model(const SANegModel& model) { model_ = model; }
+    /** Constant streamwise body force per unit mass (periodic channel driver), mirroring
+     *  SSTCoupledResidualOperator::body_force_x: adds f to the x-momentum and f u to the energy
+     *  volume residual. Default 0 (no source; bit-identical residual). Must be finite. */
+    void set_body_force_x(double body_force_x);
+    [[nodiscard]] double body_force_x() const noexcept { return body_force_x_; }
 
     [[nodiscard]] double gamma() const noexcept { return gamma_; }
     [[nodiscard]] double molecular_viscosity() const noexcept { return molecular_viscosity_; }
@@ -250,6 +268,7 @@ private:
     SANegBoundaryProvider boundary_provider_;
     double wall_distance_floor_;
     SANegModel model_;
+    double body_force_x_ = 0.0;
     bool use_lifted_gradients_ = true;
     std::shared_ptr<std::atomic<long>> wall_distance_floor_activations_ =
         std::make_shared<std::atomic<long>>(0);

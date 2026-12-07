@@ -1,0 +1,118 @@
+config:
+  # NASA TMR 2D bump-in-channel, SA-neg (sa_bump.cpp; https://tmbwg.github.io/turbmodels/bump.html).
+  # Domain [-25, 26.5] x [y_w(x), 5]; viscous adiabatic wall 0 <= x <= 1.5 with the bump
+  # y = 0.05 sin^4(pi x/0.9 - pi/3) on [0.3, 1.2]; symmetry y = 0 off the wall and at y = 5.
+  # BCs (TMR bump BC figure): inflow total p0/p_inf = 1.02828, T0/T_inf = 1.008, flow along +x
+  # (bc.inflow: total = SUBSONIC_INFLOW_TOTAL, default; farfield = FAR_FIELD free stream), outflow
+  # p/p_inf = 1 (OUTFLOW), Top/UpstreamSymmetry/DownstreamSymmetry SLIP_WALL.
+  # Non-dimensionalisation: rho_inf = 1, a_inf = 1, R = 1, L = 1 (Re per unit length), so
+  # U_inf = mach, p_inf = T_inf = 1/gamma, mu_inf = U_inf/Re = 6.67e-8 (constant, no Sutherland
+  # law; T_inf = 540 R not used). TMR SA free stream nu_tilde_inf = 3 nu_inf; wall nu_tilde = 0.
+  #
+  # reference: TMR SA, finest grid 1409 x 641 (CFL3D / FUN3D), full curves in
+  #   dgfem/examples/turbulence/reference/tmr_bump_sa_finest.csv. TMR (bump_sa.html) tabulates no
+  #   cf at x = 0.6321975, 0.75, 0.8678025 (only grid-convergence plots); the history/summary
+  #   columns cf_x0.6321975, cf_x0.75, cf_x0.8678025 are compared against the finest-grid curves
+  #   interpolated at those stations.
+  mesh:
+    order: 2
+    # Five structured blocks, x-cells: upstream symmetry [-25, 0] | lead [0, 0.3] | bump
+    # [0.3, 1.2] (uniform) | trail [1.2, 1.5] | downstream symmetry [1.5, 26.5].
+    # Plate-end tangential spacing first_dx_wall at x = 0 and x = 1.5; growth from it: upstream /
+    # downstream 1.78 (n = 24, must stay <= 2), lead/trail 1.225 (n = 40), lead last cell / bump dx
+    # = 0.98 (n_bump = 16). Default: (24 + 40 + 16 + 40 + 24) x 36 = 5184 quads.
+    # Finer setting (not run): n_upstream/n_downstream 28 (1.62), n_lead/n_trail 50 (1.17),
+    #   n_bump 24 (junction 1.16), ny 48.
+    n_upstream: 24
+    n_lead: 40
+    n_bump: 16
+    n_trail: 40
+    n_downstream: 24
+    ny: 36
+    first_dx_wall: 0.00002
+    # First wall-normal cell dy1 = y+ / (Re sqrt(cf/2)) with cf = cf_for_y_plus (~ bump crest SA
+    # cf 0.006 -> dy1 = 6.1e-6, y_growth 1.43 to y = 5); y+ <= ~1 elsewhere on the wall.
+    target_first_y_plus: 1.0
+    cf_for_y_plus: 0.006
+    # Points of the gmsh spline through the analytic bump.
+    bump_spline_points: 201
+  physics:
+    gamma: 1.4
+    mach: 0.2
+    reynolds_per_length: 3000000.0
+    prandtl: 0.72
+    turbulent_prandtl: 0.9
+    penalty_prefactor: 5.0
+    nu_tilde_inf_over_nu_inf: 3.0
+  bc:
+    # Inflow at x = -25: total (TMR p0/T0 subsonic inflow) | farfield (Riemann free stream).
+    inflow: total
+  sa:
+    # Model gradients (vorticity, grad rho, grad nu_tilde) of the SA source: lifted (default) | broken.
+    model_gradient: lifted
+  initial:
+    # Free stream everywhere; > 0 adds a linear no-slip ramp u = U_inf min(1, (y - y_w)/h) on the wall.
+    wall_ramp_height: 0.0
+  solver:
+    method: ptc
+    # Linear solver: jfnk + block_ilu default (as sst_flat_plate). Keys: ptc_linear_solver
+    # klu|gmres_ilu|gmres_block_ilu|gmres_line|jfnk, ptc_jfnk_preconditioner klu|block_ilu|line,
+    # ptc_jfnk_precond_age (5), ptc_gmres_*.
+    # Default (2026-12-07, Phase 2): assembled GMRES + MDF-ordered block ILU solved to 1e-6.
+    # JFNK with its 60-iteration cap left every Newton direction inexact on stretched meshes
+    # (accurate y+1 4500-el run stalled at ~1e-5 for 194 steps; with this solver it converged
+    # to 2e-11 in 10 more steps, CFL doubling every step).
+    ptc_linear_solver: gmres_block_ilu
+    ptc_jfnk_preconditioner: block_ilu
+    ptc_block_ilu_ordering: mdf
+    ptc_gmres_tol: 0.000001
+    ptc_gmres_max_iters: 400
+    ptc_gmres_restart: 200
+    ptc_cfl0: 1.0
+    ptc_max_steps: 50
+    ptc_rel_tol: 0.0000000001
+    ptc_jacobian_max_age: 1
+    ptc_time_limit: 0.0
+    ptc_verbose: true
+    # Constrained PTC + Armijo line search (pseudo_transient_newton.hpp). Admissible fraction:
+    # rho, p change <= ptc_max_relative_change relatively (and stay > 0), |d nu_tilde| <=
+    # max(ptc_max_relative_change |nu_tilde|, ptc_nu_tilde_change_floor nu_inf) at volume points.
+    ptc_constrained: true
+    ptc_max_relative_change: 0.2
+    ptc_nu_tilde_change_floor: 10.0
+    ptc_line_search_max_halvings: 6
+    ptc_line_search_min_fraction: 0.05
+    ptc_cfl_increase: 2.0
+    ptc_cfl_decrease: 0.1
+    live_wall_every: 1
+    # Restart (optional): restart_out writes the final state (+ .ptc continuation data),
+    # restart_in continues from such a file instead of the free-stream start.
+    #   restart_out: output/verification/sa_bump/restart.dat
+    #   restart_in: output/verification/sa_bump/restart.dat
+    # Mesh/order sequencing (optional, ignored if restart_in is set): L2-project a restart_out
+    # state computed on another mesh and/or order (described by the top-level sequence_mesh
+    # section, same keys as mesh) onto this mesh/order; PTC starts fresh (ptc_cfl0, new
+    # scales/reference, step 0, no .ptc sidecar) and output.dir must be a new directory.
+    #   sequence_from: output/verification/sa_bump_coarse/restart.dat
+  # sequence_mesh:
+  #   order: 1
+  #   n_upstream: 24
+  #   n_lead: 40
+  #   n_bump: 16
+  #   n_trail: 40
+  #   n_downstream: 24
+  #   ny: 36
+  #   first_dx_wall: 0.00002
+  #   target_first_y_plus: 1.0
+  #   cf_for_y_plus: 0.006
+  output:
+    dir: output/verification/sa_bump
+    # Profile station (y measured from the analytic wall); TMR stations 0.6321975, 0.75, 0.8678025.
+    profile_x: 0.75
+    profile_points_per_element: 5
+  # Persson-Peraire sensor artificial viscosity (scale = 0 -> off, bit-identical).
+  av:
+    scale: 0.0
+    s0_offset: 4.0
+    kappa: 1.0
+    sensor_variable: 0  # 0 = rho, 1 = rho u

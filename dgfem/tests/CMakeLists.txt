@@ -66,6 +66,7 @@ add_executable(dgfem_tests
     utils/vtk_writer_test.cpp
     utils/gmsh_vtk_writer_test.cpp
     utils/yaml_config_test.cpp
+    utils/tmr_bump_geometry_test.cpp
     weak_forms/numeric_floors_test.cpp
     weak_forms/euler_boundary_convention_test.cpp
     weak_forms/scalar_advection_diffusion_weak_formulation_test.cpp
@@ -73,6 +74,7 @@ add_executable(dgfem_tests
     turbulence/sa_neg_model_test.cpp
     turbulence/sa_neg_freestream_test.cpp
     turbulence/sa_neg_manufactured_solution_test.cpp
+    turbulence/sa_variants_test.cpp
     turbulence/sst_state_layout_test.cpp
     turbulence/sst_frozen_mean_transport_test.cpp
     turbulence/sst_admissibility_test.cpp

@@ -17,6 +17,7 @@
 #include "dgfem/quadrature/factory.hpp"
 #include "dgfem/reference/mapping.hpp"
 #include "dgfem/solver/dg_residual_assembler.hpp"
+#include "dgfem/solver/ptc_problem_builder.hpp"
 
 #include <cmath>
 
@@ -167,213 +168,211 @@ T sabs(const T& a) {
     return value_of(a) < 0.0 ? T(-a) : a;
 }
 
-    template <class T>
-    T pow_pos(const T& a, double e) {
+template <class T>
+T pow_pos(const T& a, double e) {
+    using std::exp;
+    using std::log;
+    return exp(e * log(a));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Manufactured fields {rho, u, v, T, nu_tilde, d} (steady; SST MMS mean flow at t = 0)
+// ---------------------------------------------------------------------------------------------
+
+enum Field : int { RHO = 0, U = 1, V = 2, TEMP = 3, NT = 4, DIST = 5, N_FIELDS = 6 };
+
+template <class T>
+std::array<T, N_FIELDS> fields(const SANegManufacturedParameters& prm, const T& x, const T& y) {
+    using std::cos;
+    using std::sin;
+    const double pi = M_PI;
+    const double T0 = 1.0 / prm.gamma;
+    std::array<T, N_FIELDS> f;
+    f[RHO] = 1.0 + prm.rho_amplitude * sin(pi * x + 0.5) * cos(pi * y + 0.25);
+    f[U] = 0.5 + prm.velocity_amplitude * cos(pi * x) * sin(pi * y + 0.3);
+    f[V] = 0.15 + prm.velocity_amplitude * sin(pi * x + 0.2) * cos(pi * y);
+    f[TEMP] = T0 * (1.0 + 0.1 * cos(pi * x + 0.1) * sin(pi * y + 0.7));
+    if (prm.family == SANegManufacturedFamily::POSITIVE) {
+        f[NT] = prm.nu_tilde0 *
+                (1.0 + prm.nu_tilde_amplitude * sin(0.9 * pi * x + 0.4) * cos(0.8 * pi * y + 0.2));
+    } else {
+        f[NT] = prm.nu_tilde0 *
+                (prm.nu_tilde_offset + sin(1.4 * pi * x - 0.5) * cos(0.8 * pi * y + 0.2));
+    }
+    f[DIST] = y + prm.wall_offset;
+    return f;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Templated SA-neg closure: a line-by-line copy of SANegModel::evaluate (sa_neg_model.cpp).
+// ---------------------------------------------------------------------------------------------
+
+template <class S>
+struct ClosureOut {
+    S mu_t;
+    S diffusion_coefficient;
+    S source;
+};
+
+template <class S>
+ClosureOut<S> sa_neg_closure(const SANegConstants& c, bool include_ft2, const S& rho, const S& nt,
+                             double mu, const S& vorticity, const S& wall_distance,
+                             const std::array<S, 2>& gn, const std::array<S, 2>& gr) {
+    constexpr double kRClip = 10.0;
+    const S nu = mu / rho;
+    const S chi = nt / nu;
+    const S chi3 = chi * chi * chi;
+    const S omega = sabs(vorticity);
+    const S d = smax(wall_distance, S(SANegModel::kMinWallDistance));
+    const double kappa2 = c.kappa * c.kappa;
+    const S kd2 = kappa2 * d * d;
+    const S nt_over_d2 = (nt / d) * (nt / d);
+    const double cv1_3 = c.cv1 * c.cv1 * c.cv1;
+
+    S fn(1.0);
+    S P(0.0);
+    S D(0.0);
+    S mu_t(0.0);
+    if (value_of(nt) >= 0.0) {
+        const S fv1 = chi3 / (chi3 + cv1_3);
+        const S fv2 = 1.0 - chi / (1.0 + chi * fv1);
         using std::exp;
-        using std::log;
-        return exp(e * log(a));
-    }
+        const S ft2 = include_ft2 ? S(c.ct3 * exp(-c.ct4 * chi * chi)) : S(0.0);
 
-    // ---------------------------------------------------------------------------------------------
-    // Manufactured fields {rho, u, v, T, nu_tilde, d} (steady; SST MMS mean flow at t = 0)
-    // ---------------------------------------------------------------------------------------------
-
-    enum Field : int { RHO = 0, U = 1, V = 2, TEMP = 3, NT = 4, DIST = 5, N_FIELDS = 6 };
-
-    template <class T>
-    std::array<T, N_FIELDS> fields(const SANegManufacturedParameters& prm, const T& x, const T& y) {
-        using std::cos;
-        using std::sin;
-        const double pi = M_PI;
-        const double T0 = 1.0 / prm.gamma;
-        std::array<T, N_FIELDS> f;
-        f[RHO] = 1.0 + prm.rho_amplitude * sin(pi * x + 0.5) * cos(pi * y + 0.25);
-        f[U] = 0.5 + prm.velocity_amplitude * cos(pi * x) * sin(pi * y + 0.3);
-        f[V] = 0.15 + prm.velocity_amplitude * sin(pi * x + 0.2) * cos(pi * y);
-        f[TEMP] = T0 * (1.0 + 0.1 * cos(pi * x + 0.1) * sin(pi * y + 0.7));
-        if (prm.family == SANegManufacturedFamily::POSITIVE) {
-            f[NT] = prm.nu_tilde0 * (1.0 + prm.nu_tilde_amplitude * sin(0.9 * pi * x + 0.4) *
-                                               cos(0.8 * pi * y + 0.2));
+        const S S_bar = nt * fv2 / kd2;
+        S S_tilde(0.0);
+        if (value_of(S_bar) >= -c.cv2 * value_of(omega)) {
+            S_tilde = omega + S_bar;
         } else {
-            f[NT] = prm.nu_tilde0 *
-                    (prm.nu_tilde_offset + sin(1.4 * pi * x - 0.5) * cos(0.8 * pi * y + 0.2));
+            S_tilde = omega + omega * (c.cv2 * c.cv2 * omega + c.cv3 * S_bar) /
+                                  ((c.cv3 - 2.0 * c.cv2) * omega - S_bar);
         }
-        f[DIST] = y + prm.wall_offset;
-        return f;
+        S r(kRClip);
+        const S denom = S_tilde * kd2;
+        if (value_of(denom) > 0.0 && value_of(nt) < kRClip * value_of(denom)) {
+            r = nt / denom;
+        }
+        const S r2 = r * r;
+        const S r6 = r2 * r2 * r2;
+        const S g = r + c.cw2 * (r6 - r);
+        const double cw3_6 = std::pow(c.cw3, 6);
+        const S g2 = g * g;
+        const S g6 = g2 * g2 * g2;
+        const S fw = g * pow_pos(S((1.0 + cw3_6) / (g6 + cw3_6)), 1.0 / 6.0);
+
+        P = c.cb1 * (1.0 - ft2) * S_tilde * nt;
+        D = (c.cw1() * fw - c.cb1 * ft2 / kappa2) * nt_over_d2;
+        mu_t = rho * nt * fv1;  // sa_neg_eddy_viscosity: 0 for nu~ <= 0 (fv1(0) = 0)
+    } else {
+        fn = (c.cn1 + chi3) / (c.cn1 - chi3);
+        P = c.cb1 * (1.0 - c.ct3) * omega * nt;
+        D = -c.cw1() * nt_over_d2;
     }
+    const S grad_nt2 = gn[0] * gn[0] + gn[1] * gn[1];
+    const S grad_rho_dot_grad_nt = gr[0] * gn[0] + gr[1] * gn[1];
 
-    // ---------------------------------------------------------------------------------------------
-    // Templated SA-neg closure: a line-by-line copy of SANegModel::evaluate (sa_neg_model.cpp).
-    // ---------------------------------------------------------------------------------------------
+    ClosureOut<S> out;
+    out.mu_t = mu_t;
+    out.diffusion_coefficient = (mu + rho * nt * fn) / c.sigma;
+    out.source = rho * P - rho * D + rho * c.cb2 / c.sigma * grad_nt2 -
+                 (nu + nt * fn) / c.sigma * grad_rho_dot_grad_nt;
+    return out;
+}
 
-    template <class S>
-    struct ClosureOut {
-        S mu_t;
-        S diffusion_coefficient;
-        S source;
+// ---------------------------------------------------------------------------------------------
+// Strong form (SANegCoupledResidualOperator: laminar NS + turbulent stress/heat flux + nu~ eq.)
+// ---------------------------------------------------------------------------------------------
+
+template <class S>
+struct StrongForm {
+    std::array<S, kVars> U;
+    std::array<S, kVars> Hx;  ///< F_inv - F_visc, x component
+    std::array<S, kVars> Hy;
+    std::array<S, kVars> source;
+    double mu_t = 0.0;
+    double vorticity = 0.0;
+};
+
+template <class S>
+StrongForm<S> strong_form(const SANegManufacturedParameters& prm, const std::array<S, N_FIELDS>& f,
+                          const std::array<S, N_FIELDS>& fx, const std::array<S, N_FIELDS>& fy) {
+    const double gamma = prm.gamma;
+    const double mu = prm.molecular_viscosity;
+    const S& rho = f[RHO];
+    const S& u = f[U];
+    const S& v = f[V];
+    const S& temperature = f[TEMP];
+    const S& nt = f[NT];
+    const S &ux = fx[U], &uy = fy[U], &vx = fx[V], &vy = fy[V];
+    const S &Tx = fx[TEMP], &Ty = fy[TEMP];
+    if (!(value_of(rho) > 0.0) || !(value_of(temperature) > 0.0)) {
+        throw std::logic_error("SA-neg manufactured solution: rho, T must be positive");
+    }
+    const S p = rho * temperature;
+    const S rhoE = p / (gamma - 1.0) + 0.5 * rho * (u * u + v * v);
+    const S vorticity = vx - uy;
+    const ClosureOut<S> cl =
+        sa_neg_closure<S>(prm.constants, prm.include_ft2, rho, nt, mu, vorticity, f[DIST],
+                          {fx[NT], fy[NT]}, {fx[RHO], fy[RHO]});
+    const S& mu_t = cl.mu_t;
+    const S div = ux + vy;
+    const S mu_eff = mu + mu_t;
+    const S tau_xx = mu_eff * (2.0 * ux - (2.0 / 3.0) * div);
+    const S tau_yy = mu_eff * (2.0 * vy - (2.0 / 3.0) * div);
+    const S tau_xy = mu_eff * (uy + vx);
+    const S conductivity =
+        (mu / prm.prandtl + mu_t / prm.turbulent_prandtl) * (gamma / (gamma - 1.0));
+    const S qx = -(conductivity * Tx);
+    const S qy = -(conductivity * Ty);
+
+    StrongForm<S> out;
+    out.U = {rho, rho * u, rho * v, rhoE, rho * nt};
+    out.Hx = {rho * u, rho * u * u + p - tau_xx, rho * u * v - tau_xy,
+              u * (rhoE + p) - (u * tau_xx + v * tau_xy - qx),
+              rho * u * nt - cl.diffusion_coefficient * fx[NT]};
+    out.Hy = {rho * v, rho * u * v - tau_xy, rho * v * v + p - tau_yy,
+              v * (rhoE + p) - (u * tau_xy + v * tau_yy - qy),
+              rho * v * nt - cl.diffusion_coefficient * fy[NT]};
+    out.source = {S(0.0), S(0.0), S(0.0), S(0.0), cl.source};
+    out.mu_t = value_of(mu_t);
+    out.vorticity = value_of(sabs(vorticity));
+    return out;
+}
+
+using D = D3<double>;
+using DD = D3<D>;
+
+StrongForm<D> evaluate_strong_form(const SANegManufacturedParameters& prm, const Vec2& xy) {
+    const auto seed = [](double value, int direction) {
+        D inner(value, {0.0, 0.0, 0.0});
+        inner.d[direction] = 1.0;
+        DD outer(inner, {D(0.0), D(0.0), D(0.0)});
+        outer.d[direction] = D(1.0);
+        return outer;
     };
-
-    template <class S>
-    ClosureOut<S> sa_neg_closure(const SANegConstants& c, bool include_ft2, const S& rho,
-                                 const S& nt, double mu, const S& vorticity, const S& wall_distance,
-                                 const std::array<S, 2>& gn, const std::array<S, 2>& gr) {
-        constexpr double kRClip = 10.0;
-        const S nu = mu / rho;
-        const S chi = nt / nu;
-        const S chi3 = chi * chi * chi;
-        const S omega = sabs(vorticity);
-        const S d = smax(wall_distance, S(SANegModel::kMinWallDistance));
-        const double kappa2 = c.kappa * c.kappa;
-        const S kd2 = kappa2 * d * d;
-        const S nt_over_d2 = (nt / d) * (nt / d);
-        const double cv1_3 = c.cv1 * c.cv1 * c.cv1;
-
-        S fn(1.0);
-        S P(0.0);
-        S D(0.0);
-        S mu_t(0.0);
-        if (value_of(nt) >= 0.0) {
-            const S fv1 = chi3 / (chi3 + cv1_3);
-            const S fv2 = 1.0 - chi / (1.0 + chi * fv1);
-            using std::exp;
-            const S ft2 = include_ft2 ? S(c.ct3 * exp(-c.ct4 * chi * chi)) : S(0.0);
-
-            const S S_bar = nt * fv2 / kd2;
-            S S_tilde(0.0);
-            if (value_of(S_bar) >= -c.cv2 * value_of(omega)) {
-                S_tilde = omega + S_bar;
-            } else {
-                S_tilde = omega + omega * (c.cv2 * c.cv2 * omega + c.cv3 * S_bar) /
-                                      ((c.cv3 - 2.0 * c.cv2) * omega - S_bar);
-            }
-            S r(kRClip);
-            const S denom = S_tilde * kd2;
-            if (value_of(denom) > 0.0 && value_of(nt) < kRClip * value_of(denom)) {
-                r = nt / denom;
-            }
-            const S r2 = r * r;
-            const S r6 = r2 * r2 * r2;
-            const S g = r + c.cw2 * (r6 - r);
-            const double cw3_6 = std::pow(c.cw3, 6);
-            const S g2 = g * g;
-            const S g6 = g2 * g2 * g2;
-            const S fw = g * pow_pos(S((1.0 + cw3_6) / (g6 + cw3_6)), 1.0 / 6.0);
-
-            P = c.cb1 * (1.0 - ft2) * S_tilde * nt;
-            D = (c.cw1() * fw - c.cb1 * ft2 / kappa2) * nt_over_d2;
-            mu_t = rho * nt * fv1;  // sa_neg_eddy_viscosity: 0 for nu~ <= 0 (fv1(0) = 0)
-        } else {
-            fn = (c.cn1 + chi3) / (c.cn1 - chi3);
-            P = c.cb1 * (1.0 - c.ct3) * omega * nt;
-            D = -c.cw1() * nt_over_d2;
-        }
-        const S grad_nt2 = gn[0] * gn[0] + gn[1] * gn[1];
-        const S grad_rho_dot_grad_nt = gr[0] * gn[0] + gr[1] * gn[1];
-
-        ClosureOut<S> out;
-        out.mu_t = mu_t;
-        out.diffusion_coefficient = (mu + rho * nt * fn) / c.sigma;
-        out.source = rho * P - rho * D + rho * c.cb2 / c.sigma * grad_nt2 -
-                     (nu + nt * fn) / c.sigma * grad_rho_dot_grad_nt;
-        return out;
+    const auto f = fields<DD>(prm, seed(xy[0], 0), seed(xy[1], 1));
+    std::array<D, N_FIELDS> value;
+    std::array<D, N_FIELDS> grad_x;
+    std::array<D, N_FIELDS> grad_y;
+    for (int i = 0; i < N_FIELDS; ++i) {
+        value[i] = f[i].v;
+        grad_x[i] = f[i].d[0];
+        grad_y[i] = f[i].d[1];
     }
+    return strong_form<D>(prm, value, grad_x, grad_y);
+}
 
-    // ---------------------------------------------------------------------------------------------
-    // Strong form (SANegCoupledResidualOperator: laminar NS + turbulent stress/heat flux + nu~ eq.)
-    // ---------------------------------------------------------------------------------------------
-
-    template <class S>
-    struct StrongForm {
-        std::array<S, kVars> U;
-        std::array<S, kVars> Hx;  ///< F_inv - F_visc, x component
-        std::array<S, kVars> Hy;
-        std::array<S, kVars> source;
-        double mu_t = 0.0;
-        double vorticity = 0.0;
-    };
-
-    template <class S>
-    StrongForm<S> strong_form(const SANegManufacturedParameters& prm,
-                              const std::array<S, N_FIELDS>& f, const std::array<S, N_FIELDS>& fx,
-                              const std::array<S, N_FIELDS>& fy) {
-        const double gamma = prm.gamma;
-        const double mu = prm.molecular_viscosity;
-        const S& rho = f[RHO];
-        const S& u = f[U];
-        const S& v = f[V];
-        const S& temperature = f[TEMP];
-        const S& nt = f[NT];
-        const S &ux = fx[U], &uy = fy[U], &vx = fx[V], &vy = fy[V];
-        const S &Tx = fx[TEMP], &Ty = fy[TEMP];
-        if (!(value_of(rho) > 0.0) || !(value_of(temperature) > 0.0)) {
-            throw std::logic_error("SA-neg manufactured solution: rho, T must be positive");
-        }
-        const S p = rho * temperature;
-        const S rhoE = p / (gamma - 1.0) + 0.5 * rho * (u * u + v * v);
-        const S vorticity = vx - uy;
-        const ClosureOut<S> cl =
-            sa_neg_closure<S>(prm.constants, prm.include_ft2, rho, nt, mu, vorticity, f[DIST],
-                              {fx[NT], fy[NT]}, {fx[RHO], fy[RHO]});
-        const S& mu_t = cl.mu_t;
-        const S div = ux + vy;
-        const S mu_eff = mu + mu_t;
-        const S tau_xx = mu_eff * (2.0 * ux - (2.0 / 3.0) * div);
-        const S tau_yy = mu_eff * (2.0 * vy - (2.0 / 3.0) * div);
-        const S tau_xy = mu_eff * (uy + vx);
-        const S conductivity =
-            (mu / prm.prandtl + mu_t / prm.turbulent_prandtl) * (gamma / (gamma - 1.0));
-        const S qx = -(conductivity * Tx);
-        const S qy = -(conductivity * Ty);
-
-        StrongForm<S> out;
-        out.U = {rho, rho * u, rho * v, rhoE, rho * nt};
-        out.Hx = {rho * u, rho * u * u + p - tau_xx, rho * u * v - tau_xy,
-                  u * (rhoE + p) - (u * tau_xx + v * tau_xy - qx),
-                  rho * u * nt - cl.diffusion_coefficient * fx[NT]};
-        out.Hy = {rho * v, rho * u * v - tau_xy, rho * v * v + p - tau_yy,
-                  v * (rhoE + p) - (u * tau_xy + v * tau_yy - qy),
-                  rho * v * nt - cl.diffusion_coefficient * fy[NT]};
-        out.source = {S(0.0), S(0.0), S(0.0), S(0.0), cl.source};
-        out.mu_t = value_of(mu_t);
-        out.vorticity = value_of(sabs(vorticity));
-        return out;
-    }
-
-    using D = D3<double>;
-    using DD = D3<D>;
-
-    StrongForm<D> evaluate_strong_form(const SANegManufacturedParameters& prm, const Vec2& xy) {
-        const auto seed = [](double value, int direction) {
-            D inner(value, {0.0, 0.0, 0.0});
-            inner.d[direction] = 1.0;
-            DD outer(inner, {D(0.0), D(0.0), D(0.0)});
-            outer.d[direction] = D(1.0);
-            return outer;
-        };
-        const auto f = fields<DD>(prm, seed(xy[0], 0), seed(xy[1], 1));
-        std::array<D, N_FIELDS> value;
-        std::array<D, N_FIELDS> grad_x;
-        std::array<D, N_FIELDS> grad_y;
-        for (int i = 0; i < N_FIELDS; ++i) {
-            value[i] = f[i].v;
-            grad_x[i] = f[i].d[0];
-            grad_y[i] = f[i].d[1];
-        }
-        return strong_form<D>(prm, value, grad_x, grad_y);
-    }
-
-    void validate(const SANegManufacturedParameters& prm) {
-        for (double value : {prm.gamma - 1.0, prm.molecular_viscosity, prm.prandtl,
-                             prm.turbulent_prandtl, prm.nu_tilde0, prm.wall_offset}) {
-            if (!(value > 0.0) || !std::isfinite(value)) {
-                throw std::invalid_argument("SA-neg manufactured solution: invalid parameters");
-            }
-        }
-        if (!(prm.nu_tilde_amplitude >= 0.0 && prm.nu_tilde_amplitude < 1.0)) {
-            throw std::invalid_argument(
-                "SA-neg manufactured solution: amplitude must be in [0, 1)");
+void validate(const SANegManufacturedParameters& prm) {
+    for (double value : {prm.gamma - 1.0, prm.molecular_viscosity, prm.prandtl,
+                         prm.turbulent_prandtl, prm.nu_tilde0, prm.wall_offset}) {
+        if (!(value > 0.0) || !std::isfinite(value)) {
+            throw std::invalid_argument("SA-neg manufactured solution: invalid parameters");
         }
     }
+    if (!(prm.nu_tilde_amplitude >= 0.0 && prm.nu_tilde_amplitude < 1.0)) {
+        throw std::invalid_argument("SA-neg manufactured solution: amplitude must be in [0, 1)");
+    }
+}
 
 }  // namespace
 
@@ -634,7 +633,8 @@ double element_h(const DGMesh& mesh, int e) {
     double h = std::numeric_limits<double>::max();
     for (int i = 0; i < n_vertices; ++i) {
         for (int j = i + 1; j < n_vertices; ++j) {
-            h = std::min(h, std::hypot(vertices(i, 0) - vertices(j, 0), vertices(i, 1) - vertices(j, 1)));
+            h = std::min(
+                h, std::hypot(vertices(i, 0) - vertices(j, 0), vertices(i, 1) - vertices(j, 1)));
         }
     }
     return h;
@@ -742,19 +742,52 @@ run_sa_neg_manufactured_steady(const SANegManufacturedSteadyOptions& opts) {
     double r_min = 1.0;
     std::vector<double> r_min_history;
     int step = 0;
-    while (true) {
+    const auto write_history = [&](int row_step, const State& U, double row_r) {
+        if (!history.is_open()) {
+            return;
+        }
+        const ErrorNorms errors = l2_errors(*mesh, U, *solution);
+        history << row_step << ',' << elapsed() << ',' << row_r;
+        for (double e : errors.conserved) {
+            history << ',' << e;
+        }
+        history << ',' << errors.nu_tilde << '\n';
+    };
+    if (opts.solver == SANegManufacturedSolver::PTC) {
+        // Newton-PTC on the forced steady problem (sa_flat_plate's gmres_block_ilu + MDF setting).
+        const auto base = setup.base;
+        PseudoTransientProblem problem = make_mass_inverted_ptc_problem(
+            mesh, setup.op,
+            [base](int e, const DView2& u_e, const ElementData& data,
+                   const std::shared_ptr<DGSpace>& space, double h_elem) {
+                return base->local_stability_rate(e, u_e, data, space, h_elem);
+            },
+            opts.solution.gamma);
+        problem.on_accepted_record = [&](const PseudoTransientStep& row, const State& U) {
+            r = normalised(l2_norms(*mesh, rhs(U)));
+            write_history(row.step, U, r);
+            history.flush();
+        };
+        PseudoTransientConfig ptc = gmres_block_ilu_ptc_config(opts.residual_tolerance);
+        ptc.cfl_initial = opts.ptc_cfl0;
+        ptc.max_steps = opts.ptc_max_steps;
+        ptc.time_limit_seconds = std::max(1.0, opts.max_wall_seconds - elapsed());
+        ptc.verbose = opts.ptc_verbose;
+        const PseudoTransientResult result = PseudoTransientNewtonSolver(ptc).solve(problem, state);
+        state = result.state;
+        r = normalised(l2_norms(*mesh, rhs(state)));
+        if (!std::isfinite(r)) {
+            throw std::runtime_error("run_sa_neg_manufactured_steady: residual is not finite");
+        }
+        out.converged = result.converged || r <= opts.residual_tolerance;
+        step = result.steps;
+    }
+    while (opts.solver == SANegManufacturedSolver::EXPLICIT) {
         if (step % opts.check_interval == 0) {
             r = normalised(l2_norms(*mesh, L));
             r_min = std::min(r_min, r);
             r_min_history.push_back(r_min);
-            if (history.is_open()) {
-                const ErrorNorms errors = l2_errors(*mesh, state, *solution);
-                history << step << ',' << elapsed() << ',' << r;
-                for (double e : errors.conserved) {
-                    history << ',' << e;
-                }
-                history << ',' << errors.nu_tilde << '\n';
-            }
+            write_history(step, state, r);
             if (!std::isfinite(r)) {
                 throw std::runtime_error("run_sa_neg_manufactured_steady: residual is not finite");
             }

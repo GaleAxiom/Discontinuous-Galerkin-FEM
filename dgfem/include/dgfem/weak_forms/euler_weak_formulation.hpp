@@ -120,6 +120,34 @@ public:
     [[nodiscard]] virtual DynVec rusanov_flux(const DynVec& U_L, const DynVec& U_R,
                                               const Vec2& normal) const;
 
+    /**
+     * @brief Conserved four-component ghost state U_R(U_L) that boundary_face_residual feeds to
+     * the Rusanov flux on a boundary face (single source of truth for the inviscid BC).
+     */
+    [[nodiscard]] Vec4 boundary_ghost_state(const DynVec& U_L, const Vec2& x, const Vec2& normal,
+                                            const BoundaryConditionEuler& bc) const;
+
+    /// Face-averaged x-momentum part of the CONVECTIVE (Rusanov) boundary flux, in residual sign
+    /// convention (residual contribution = -H . phi). pressure = -{p} n_x (central pressure part),
+    /// shear = the rest, -(H_x - {p} n_x): at a no-slip wall the mirrored ghost velocity makes
+    /// the Rusanov dissipation contribute -lambda rho u_t, a genuine part of the applied wall
+    /// traction.
+    struct WallConvectiveMomentumFlux {
+        double shear = 0.0;
+        double pressure = 0.0;
+    };
+
+    /**
+     * @brief Convective part of the applied wall x-momentum flux on a NO_SLIP_WALL face, computed
+     * from the same boundary_ghost_state + rusanov_flux as boundary_face_residual (zero for
+     * other BC types). Add compute_wall_momentum_flux_diagnostic (viscous consistency + penalty)
+     * for the full, adjoint-consistent applied wall traction (Hartmann 2007).
+     */
+    [[nodiscard]] WallConvectiveMomentumFlux compute_wall_convective_momentum_flux_diagnostic(
+        const DView2& u_coeffs, const FaceData& face_data,
+        const std::shared_ptr<BoundaryConditionEuler>& bc,
+        const std::shared_ptr<DGSpace>& dg_space) const;
+
     [[nodiscard]] virtual bool has_viscous_terms() const noexcept { return false; }
 
     /// SERIAL ONLY: pre-size every thread's residual scratch for (n_basis, n_vars) states and

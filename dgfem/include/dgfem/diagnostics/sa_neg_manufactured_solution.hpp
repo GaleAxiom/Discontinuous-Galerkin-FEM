@@ -173,6 +173,8 @@ private:
     double forcing_scale_;
 };
 
+enum class SANegManufacturedSolver { PTC, EXPLICIT };
+
 struct SANegManufacturedSteadyOptions {
     SANegManufacturedParameters solution;
     int cells_per_side = 4;
@@ -190,6 +192,14 @@ struct SANegManufacturedSteadyOptions {
     double plateau_threshold = 1.0e-6;
     /// If non-empty: CSV history (step, wall_seconds, residual, errors) of the march.
     std::string history_file;
+    /// Steady solver: PTC (default) = PseudoTransientNewtonSolver (GMRES + block ILU, MDF, as
+    /// sa_flat_plate), EXPLICIT = the SSPRK3 local-time-step march.
+    SANegManufacturedSolver solver = SANegManufacturedSolver::PTC;
+    /// PTC only: initial CFL and maximum number of Newton steps (max_wall_seconds is the PTC
+    /// time limit, residual_tolerance its relative tolerance).
+    double ptc_cfl0 = 10.0;
+    int ptc_max_steps = 200;
+    bool ptc_verbose = false;
 };
 
 struct SANegManufacturedSteadyResult {
@@ -221,7 +231,9 @@ struct SANegManufacturedSteadyResult {
  * nu~ on all sides, the coupled SA-neg operator with the analytic wall distance plus the forcing
  * wrapper; start from the L2 projection of the exact solution and march explicit SSPRK3 with local
  * time steps dt_e = cfl / SANegCoupledResidualOperator::local_stability_rate to the discrete steady
- * state (same stopping rules as run_sst_manufactured_steady).
+ * state (same stopping rules as run_sst_manufactured_steady) -- solver = EXPLICIT -- or solve it
+ * with PseudoTransientNewtonSolver (solver = PTC; n_steps = Newton steps, plateau = false,
+ * converged = PTC converged or normalised residual <= residual_tolerance).
  */
 [[nodiscard]] SANegManufacturedSteadyResult
 run_sa_neg_manufactured_steady(const SANegManufacturedSteadyOptions& options);

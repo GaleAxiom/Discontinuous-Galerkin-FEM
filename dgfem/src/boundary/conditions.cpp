@@ -5,7 +5,11 @@
 
 #include "dgfem/boundary/conditions.hpp"
 
+#include <cmath>
+
+#include <algorithm>
 #include <stdexcept>
+#include <string>
 
 namespace dgfem {
 
@@ -59,14 +63,84 @@ void check_bc_vector_size(const DynVec& v) {
 }
 }  // namespace
 
+namespace {
+void reject_total_inflow_type(BCTypeEuler type) {
+    if (type == BCTypeEuler::SUBSONIC_INFLOW_TOTAL) {
+        throw std::invalid_argument("BoundaryConditionEuler: SUBSONIC_INFLOW_TOTAL must be "
+                                    "constructed from SubsonicInflowTotalData");
+    }
+}
+
+SubsonicInflowTotalData validated(SubsonicInflowTotalData data) {
+    if (!(data.total_pressure > 0.0) || !(data.total_temperature > 0.0) ||
+        !(data.gas_constant > 0.0) || !std::isfinite(data.total_pressure) ||
+        !std::isfinite(data.total_temperature) || !std::isfinite(data.gas_constant)) {
+        throw std::invalid_argument(
+            "SubsonicInflowTotalData: p0, T0 and gas_constant must be finite and > 0");
+    }
+    const double norm = std::hypot(data.direction[0], data.direction[1]);
+    if (!(norm > 0.0) || !std::isfinite(norm)) {
+        throw std::invalid_argument("SubsonicInflowTotalData: direction must be a nonzero vector");
+    }
+    data.direction = Vec2{data.direction[0] / norm, data.direction[1] / norm};
+    return data;
+}
+}  // namespace
+
 BoundaryConditionEuler::BoundaryConditionEuler(BCTypeEuler type, const DynVec& value)
     : type_(type), constant_value_(value), is_function_(false) {
+    reject_total_inflow_type(type);
     check_bc_vector_size(constant_value_);
 }
 
 BoundaryConditionEuler::BoundaryConditionEuler(BCTypeEuler type,
                                                std::function<DynVec(const Vec2&)> func)
-    : type_(type), function_value_(func), is_function_(true) {}
+    : type_(type), function_value_(func), is_function_(true) {
+    reject_total_inflow_type(type);
+}
+
+BoundaryConditionEuler::BoundaryConditionEuler(const SubsonicInflowTotalData& data)
+    : type_(BCTypeEuler::SUBSONIC_INFLOW_TOTAL), inflow_total_(validated(data)),
+      is_function_(false) {
+    constant_value_ = DynVec{inflow_total_->total_pressure, inflow_total_->total_temperature,
+                             inflow_total_->direction[0], inflow_total_->direction[1]};
+}
+
+const SubsonicInflowTotalData& BoundaryConditionEuler::get_subsonic_inflow_total() const {
+    if (type_ != BCTypeEuler::SUBSONIC_INFLOW_TOTAL || !inflow_total_) {
+        throw std::logic_error("BoundaryConditionEuler: not a SUBSONIC_INFLOW_TOTAL boundary");
+    }
+    return *inflow_total_;
+}
+
+Vec4 subsonic_inflow_total_primitive(const Vec4& interior_primitive, const Vec2& outward_normal,
+                                     const SubsonicInflowTotalData& data, double gamma) {
+    // Formulas and reference: see the declaration in conditions.hpp (Blazek Sec. 8.7).
+    const double a = 2.0 / (gamma - 1.0);
+    const double rho_i = interior_primitive[0];
+    const double p_i = interior_primitive[3];
+    const double c_i = std::sqrt(std::max(gamma * p_i / rho_i, 0.0));
+    const double un_i =
+        interior_primitive[1] * outward_normal[0] + interior_primitive[2] * outward_normal[1];
+    const double r_plus = un_i + a * c_i;
+
+    const Vec2& d = data.direction;
+    const double k = d[0] * outward_normal[0] + d[1] * outward_normal[1];
+    const double c0_sq = gamma * data.gas_constant * data.total_temperature;
+    const double c0 = std::sqrt(c0_sq);
+    const double denom = k * k + a;
+    const double disc = std::max(denom * c0_sq - r_plus * r_plus / a, 0.0);
+    double c_b = (r_plus + std::abs(k) * std::sqrt(disc)) / denom;
+    const double c_sonic = c0 * std::sqrt((gamma - 1.0) / (gamma + 1.0));
+    c_b = std::clamp(c_b, c_sonic, c0);
+
+    const double ratio = c_b * c_b / c0_sq;  // T_b / T0
+    const double T_b = data.total_temperature * ratio;
+    const double p_b = data.total_pressure * std::pow(ratio, gamma / (gamma - 1.0));
+    const double rho_b = p_b / (data.gas_constant * T_b);
+    const double q = std::sqrt(std::max(a * (c0_sq - c_b * c_b), 0.0));
+    return Vec4{rho_b, q * d[0], q * d[1], p_b};
+}
 
 DynVec BoundaryConditionEuler::evaluate(const Vec2& x) const {
     if (is_function_) {
@@ -79,6 +153,11 @@ DynVec BoundaryConditionEuler::evaluate(const Vec2& x) const {
 }
 
 // Factory functions
+std::shared_ptr<BoundaryConditionEuler>
+make_subsonic_inflow_total_bc(const SubsonicInflowTotalData& data) {
+    return std::make_shared<BoundaryConditionEuler>(data);
+}
+
 std::shared_ptr<BoundaryCondition> make_dirichlet_bc(double value) {
     return std::make_shared<BoundaryCondition>(BCType::DIRICHLET, value);
 }

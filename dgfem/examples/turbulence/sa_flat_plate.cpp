@@ -424,6 +424,7 @@ struct WallRow {
     double cf = 0.0;
     double y_plus_1 = 0.0;
     double re_x = 0.0;
+    double cf_viscous_only = 0.0;  // old viscous-only cf (no convective wall flux), debug only
 };
 
 std::vector<WallRow> wall_rows(const State& state, const std::shared_ptr<DGMesh>& mesh,
@@ -470,7 +471,8 @@ std::vector<WallRow> wall_rows(const State& state, const std::shared_ptr<DGMesh>
         WallRow row;
         row.x = x_sum / n_face_q;
         row.length = face_data.length(0, 0);
-        row.cf = tau_w / q_inf;
+        row.cf = tau_w / q_inf;  // full applied boundary flux (viscous + Rusanov), cp excluded
+        row.cf_viscous_only = -diagnostic.shear_viscous_only() / q_inf;
         const double u_tau = std::sqrt(std::abs(tau_w) / density);
         row.y_plus_1 = height * u_tau * density / op->molecular_viscosity();
         row.re_x = inf.re * row.x;
@@ -500,14 +502,16 @@ WallMetrics wall_metrics(const std::vector<WallRow>& rows) {
 void write_wall_rows(std::ostream& out, bool header, const std::string& prefix_name,
                      long long prefix_value, const std::vector<WallRow>& rows) {
     if (header) {
-        out << (prefix_name.empty() ? std::string() : prefix_name + ",") << "x,cf,y_plus_1,re_x\n";
+        out << (prefix_name.empty() ? std::string() : prefix_name + ",")
+            << "x,cf,y_plus_1,re_x,cf_viscous_only\n";
     }
     out << std::setprecision(12);
     for (const auto& row : rows) {
         if (!prefix_name.empty()) {
             out << prefix_value << ',';
         }
-        out << row.x << ',' << row.cf << ',' << row.y_plus_1 << ',' << row.re_x << '\n';
+        out << row.x << ',' << row.cf << ',' << row.y_plus_1 << ',' << row.re_x << ','
+            << row.cf_viscous_only << '\n';
     }
 }
 
@@ -949,12 +953,25 @@ int main(int argc, char** argv) {
             }
             throw std::runtime_error("unexpected SA boundary face on the flat plate: " + tag);
         };
+        // sa.compressibility_correction / sa.qcr2000: on|off (default off; TMR "SA-comp",
+        // "SA-QCR2000").
+        const auto on_off = [&config](const char* key) {
+            const std::string value = config.get<std::string>("sa", key, "off");
+            if (value != "on" && value != "off") {
+                throw std::invalid_argument(std::string("sa.") + key + " must be on|off");
+            }
+            return value == "on";
+        };
+        SANegVariants sa_variants;
+        sa_variants.compressibility_correction = on_off("compressibility_correction");
+        sa_variants.qcr2000 = on_off("qcr2000");
         auto op = std::make_shared<SANegCoupledResidualOperator>(
             inf.gamma, inf.mu, prandtl, turbulent_prandtl, penalty, wall_distance,
             std::move(turbulence_boundaries),
             // physics.turbulent_flux_scale: 1 = RANS (default); 0 = laminar mean flow.
             config.get<double>("physics", "turbulent_flux_scale", 1.0),
-            SANegCoupledResidualOperator::kDefaultWallDistanceFloor, SANegModel{});
+            SANegCoupledResidualOperator::kDefaultWallDistanceFloor,
+            SANegModel(SANegConstants{}, /*include_ft2=*/false, sa_variants));
         {
             // sa.model_gradient: lifted (default) | broken.
             const std::string gradient = config.get<std::string>("sa", "model_gradient", "lifted");

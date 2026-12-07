@@ -8,6 +8,7 @@
 
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
+#include "dgfem/weak_forms/body_force_source.hpp"
 #include "dgfem/weak_forms/numeric_floors.hpp"
 #include "dgfem/weak_forms/sipg_adjoint.hpp"
 
@@ -190,6 +191,9 @@ struct SANegCoupledResidualOperator::PointData {
     Vec2 grad_temperature{0.0, 0.0};
     double pressure = 0.0;
     Vec2 grad_nu_tilde{0.0, 0.0};  ///< broken (SIPG diffusion)
+    /// QCR2000 normalized rotation O_xy from the point's MODEL (lifted) velocity gradient; frozen
+    /// in turbulent_flux so that the stress stays linear in the passed (possibly jump) gradient.
+    double qcr_o_xy = 0.0;
     SANegPointOutput model;
 };
 
@@ -222,6 +226,13 @@ SANegCoupledResidualOperator::SANegCoupledResidualOperator(
             "SA-neg coupled residual requires an explicit wall-distance field");
     }
     require_positive(wall_distance_floor_, "wall-distance floor");
+}
+
+void SANegCoupledResidualOperator::set_body_force_x(double body_force_x) {
+    if (!is_finite_strict(body_force_x)) {
+        throw std::invalid_argument("SA-neg body_force_x must be finite");
+    }
+    body_force_x_ = body_force_x;
 }
 
 void SANegCoupledResidualOperator::validate_state_shape(const DView2& state) {
@@ -279,6 +290,13 @@ SANegCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn
     input.wall_distance = floored_wall_distance(x);
     input.grad_nu_tilde = {model_grad_nu[0], model_grad_nu[1]};
     input.grad_rho = {model_grad_rho[0], model_grad_rho[1]};
+    const SANegVariants& variants = model_.variants();
+    if (variants.compressibility_correction) {
+        // SA-comp inputs (TMR "SA-comp"): du_i/dx_j du_i/dx_j from the model gradients, a^2.
+        input.velocity_gradient_sq =
+            dot(model_grad_u, model_grad_u) + dot(model_grad_v, model_grad_v);
+        input.sound_speed_sq = gamma_ * pressure / rho;
+    }
 
     PointData result;
     result.density = rho;
@@ -289,6 +307,10 @@ SANegCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn
     result.grad_temperature = mean.grad_temperature;
     result.pressure = pressure;
     result.grad_nu_tilde = grad_nu_tilde;
+    if (variants.qcr2000) {
+        result.qcr_o_xy = sa_qcr2000_rotation({model_grad_u[0], model_grad_u[1]},
+                                              {model_grad_v[0], model_grad_v[1]});
+    }
     result.model = model_.evaluate(input);
     return result;
 }
@@ -307,9 +329,17 @@ SANegCoupledResidualOperator::TurbulentFlux SANegCoupledResidualOperator::turbul
     const double mu_t = turbulent_flux_scale_ * point.model.mu_t;
     const double lambda_t = -2.0 * mu_t / 3.0;
     const double divergence = grad_u[0] + grad_v[1];
-    const double tau_xx = 2.0 * mu_t * grad_u[0] + lambda_t * divergence;
-    const double tau_yy = 2.0 * mu_t * grad_v[1] + lambda_t * divergence;
-    const double tau_xy = mu_t * (grad_u[1] + grad_v[0]);
+    double tau_xx = 2.0 * mu_t * grad_u[0] + lambda_t * divergence;
+    double tau_yy = 2.0 * mu_t * grad_v[1] + lambda_t * divergence;
+    double tau_xy = mu_t * (grad_u[1] + grad_v[0]);
+    if (model_.variants().qcr2000) {
+        // TMR "SA-QCR2000" on the mu_t stress only; O frozen at the point (linear in grad).
+        const SAStress2 qcr = sa_qcr2000_correct(SAStress2{tau_xx, tau_xy, tau_yy}, point.qcr_o_xy,
+                                                 model_.constants().ccr1);
+        tau_xx = qcr.xx;
+        tau_xy = qcr.xy;
+        tau_yy = qcr.yy;
+    }
     const double conductivity = mu_t * gamma_ / (turbulent_prandtl_ * (gamma_ - 1.0));
     const Vec2 heat_flux =
         include_heat_flux ? Vec2(-conductivity * grad_temperature) : Vec2{0.0, 0.0};
@@ -376,6 +406,13 @@ SANegCoupledResidualOperator::mean_ghost(const DynVec& state, const Vec2& normal
                                        gamma_);
         break;
     }
+    case BCTypeEuler::SUBSONIC_INFLOW_TOTAL:
+        // Total-condition inflow (conditions.hpp); `normal` is the outward unit normal.
+        ghost =
+            primitive_to_conserved(subsonic_inflow_total_primitive(
+                                       primitive, normal, bc->get_subsonic_inflow_total(), gamma_),
+                                   gamma_);
+        break;
     case BCTypeEuler::PERIODIC:
         throw std::runtime_error("PERIODIC BC encountered in SA-neg boundary residual; periodic "
                                  "faces are interior faces");
@@ -760,6 +797,10 @@ void SANegCoupledResidualOperator::volume_residual_into(int elem_id, const DView
     add_first_four(residual, laminar_form_.volume_residual(elem_id, mean, elem_data, dg_space));
     add_first_four(residual,
                    laminar_form_.viscous_volume_residual(elem_id, mean, elem_data, dg_space));
+    if (body_force_x_ != 0.0) {
+        DView2 residual_handle = residual;  // shallow handle: the helper takes a mutable ref
+        add_constant_body_force_source(residual_handle, state, dg_space, elem_data, body_force_x_);
+    }
 
     const DView1& weights = dg_space->get_volume_quad()->weights;
     const DView2& phi = dg_space->get_volume_basis_values();
@@ -1086,6 +1127,8 @@ SANegCoupledResidualOperator::compute_wall_momentum_flux_diagnostic(
     const auto [laminar_consistency, laminar_penalty] =
         laminar_form_.compute_wall_momentum_flux_diagnostic(elem_id, mean, face_data, mean_boundary,
                                                             dg_space);
+    const auto convective = laminar_form_.compute_wall_convective_momentum_flux_diagnostic(
+        mean, face_data, mean_boundary, dg_space);
     const int p = dg_space->get_order();
     const Vec2 normal = to_vec2(face_data.normal);
     const double face_length = scalar_of(face_data.length);
@@ -1119,10 +1162,15 @@ SANegCoupledResidualOperator::compute_wall_momentum_flux_diagnostic(
         sum_weight += weight;
     }
     if (sum_weight <= 0.0) {
-        return {laminar_consistency, laminar_penalty, 0.0, 0.0};
+        return {laminar_consistency, laminar_penalty,    0.0, 0.0,
+                convective.shear,    convective.pressure};
     }
-    return {laminar_consistency, laminar_penalty, turbulent_consistency / sum_weight,
-            turbulent_penalty / sum_weight};
+    return {laminar_consistency,
+            laminar_penalty,
+            turbulent_consistency / sum_weight,
+            turbulent_penalty / sum_weight,
+            convective.shear,
+            convective.pressure};
 }
 
 DynVec SANegCoupledResidualOperator::source_jacobian_diag(int elem_id, const DView2& state,
