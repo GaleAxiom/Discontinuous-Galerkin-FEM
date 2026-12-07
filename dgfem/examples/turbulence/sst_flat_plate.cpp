@@ -677,6 +677,8 @@ int main(int argc, char** argv) {
             ptc.slow_growth_tolerance =
                 config.get<double>("solver", "ptc_slow_growth_tolerance", 0.0);
             ptc.slow_growth_factor = config.get<double>("solver", "ptc_slow_growth_factor", 1.2);
+            // Default true is an intended bug fix (W33): with the floor 1, the FD probe of
+            // rho k ~ 1e-8 was ~100 % of the value (inaccurate Jacobian columns).
             ptc.fd_variable_floor = config.get<bool>("solver", "ptc_fd_variable_floor", true);
             ptc.fd_floor_min = config.get<double>("solver", "ptc_fd_floor_min", ptc.fd_floor_min);
             ptc.criterion.relative_tol = config.get<double>("solver", "ptc_rel_tol", 1.0e-10);
