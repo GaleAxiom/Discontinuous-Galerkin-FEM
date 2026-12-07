@@ -262,6 +262,10 @@ PseudoTransientResult CompressibleDGSolverBase::solve_to_steady_state_ptc(
     problem.max_step = [this](const StateVector& u, const StateVector& delta) {
         return compute_max_physical_step(u, delta);
     };
+    // Element-local (exact for single-element FD probes, see compressible_solver_base.cpp).
+    problem.fd_element_feasibility = [this](const DView2& u_e, const DView2& du_e) {
+        return compute_max_physical_step(StateVector{u_e}, StateVector{du_e});
+    };
     problem.adjacency = build_element_adjacency_list();
     // Physical L2 residual norms and conserved-variable scales (momentum components share
     // ||rho |u| ||), see pseudo_transient_newton.hpp.

@@ -136,6 +136,11 @@ ResidualContext CompressibleDGSolverBase::make_residual_context() const {
     ctx.max_physical_step = [this](const StateVector& u, const StateVector& delta) {
         return compute_max_physical_step(u, delta);
     };
+    // compute_max_physical_step is a minimum over elements of an element-local check (zero
+    // deltas skipped), so its one-element evaluation is exact for single-element FD probes.
+    ctx.max_physical_step_element = [this](const DView2& u_e, const DView2& du_e) {
+        return compute_max_physical_step(StateVector{u_e}, StateVector{du_e});
+    };
     ctx.element_adjacency = build_element_adjacency_list();
     return ctx;
 }

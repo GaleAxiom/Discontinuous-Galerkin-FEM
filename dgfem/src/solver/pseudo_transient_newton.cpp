@@ -1718,6 +1718,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
             return eval_rhs(probe);
         };
         FDJacobianOptions fd_options{config_.fd_eps_rel};
+        fd_options.element_step_fraction = problem.fd_element_feasibility;
         if (config_.fd_variable_floor) {
             fd_options.variable_floor = fd_variable_floor_of(u, n_vars, config_.fd_floor_min);
         }
@@ -2173,6 +2174,7 @@ ptc_fd_jacobian_matvec(const PseudoTransientProblem& problem, const std::vector<
     const ElementColoring coloring = make_distance2_coloring(problem.adjacency);
     auto jacobian = std::make_shared<ElementBlockJacobian>(problem.adjacency, n_basis, n_vars);
     FDJacobianOptions fd_options{fd_eps_rel};
+    fd_options.element_step_fraction = problem.fd_element_feasibility;
     if (variable_floor) {
         fd_options.variable_floor = fd_variable_floor_of(u_flat, n_vars, 1.0e-4);
     }
@@ -2321,6 +2323,7 @@ void ptc_report_rightmost_eigenvalues(const PseudoTransientProblem& problem,
     const ElementColoring coloring = make_distance2_coloring(problem.adjacency);
     ElementBlockJacobian jacobian(problem.adjacency, n_basis, n_vars);
     FDJacobianOptions fd_options{fd_eps_rel};
+    fd_options.element_step_fraction = problem.fd_element_feasibility;
     if (variable_floor) {
         fd_options.variable_floor = fd_variable_floor_of(u_flat, n_vars, 1.0e-4);
     }

@@ -223,9 +223,9 @@ FDJacobianStats assemble_colored_fd_jacobian(
                     const size_t j = (static_cast<size_t>(e) * n_basis + i) * n_vars + v;
                     const double eps =
                         options.fd_eps_rel * std::max(std::abs(u_flat[j]), options.floor(v));
-                    const FeasibleEps fe =
-                        choose_feasible_eps(u_state, n_elem, n_basis, n_vars, static_cast<int>(j),
-                                            eps, max_physical_step, scratch);
+                    const FeasibleEps fe = choose_feasible_eps(
+                        u_state, n_elem, n_basis, n_vars, static_cast<int>(j), eps,
+                        max_physical_step, scratch, options.element_step_fraction);
                     if (fe.central) {
                         central_dofs.emplace_back(e, i, v);
                     }
@@ -294,8 +294,9 @@ FDJacobianStats assemble_colored_fd_jacobian(
     for (const auto& [e, i, v] : central_dofs) {
         const size_t j = (static_cast<size_t>(e) * n_basis + i) * n_vars + v;
         const double eps = options.fd_eps_rel * std::max(std::abs(u_flat[j]), options.floor(v));
-        const FeasibleEps fe = choose_feasible_eps(
-            u_state, n_elem, n_basis, n_vars, static_cast<int>(j), eps, max_physical_step, scratch);
+        const FeasibleEps fe =
+            choose_feasible_eps(u_state, n_elem, n_basis, n_vars, static_cast<int>(j), eps,
+                                max_physical_step, scratch, options.element_step_fraction);
         if (!fe.central) {
             continue;  // u_state/predicate unchanged since the main pass -- shouldn't happen.
         }

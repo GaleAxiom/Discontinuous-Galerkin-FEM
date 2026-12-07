@@ -217,47 +217,66 @@ struct FeasibleEps {
 // Feasibility-aware perturbation for FD-probing DOF j (see ImplicitEulerNewtonBase's doc comment
 // for why this matters -- an epsilon-sized perturbation of a near-zero-bounded variable can
 // otherwise push the probed state unphysical and
-// corrupt that Jacobian column/matvec). Tries +eps first; if ctx.max_physical_step says that's
+// corrupt that Jacobian column/matvec). Tries +eps first; if the feasibility predicate says that's
 // not fully feasible, tries -eps; if NEITHER pure direction is feasible, a hard one-sided
 // boundary is nearby -- rather than shrinking to whichever side has more room and discarding the
 // other side's information, use the FULL feasible extent on BOTH sides and signal the caller to
-// central-difference across them. ctx.max_physical_step == nullptr means "no feasibility
-// predicate available" -- falls back to the plain +eps perturbation.
+// central-difference across them.
+//
+// Two predicate forms:
+//  - element_step_fraction (OPT-IN, fast path): an element-local predicate, evaluated on the
+//    perturbed element only ({u_e}, {delta_e}): O(1) per probe instead of O(n_elem) (the FD
+//    Jacobian was O(N^2): ~60-70 % of a PTC step on 4500 elements, W33 profile). Only valid for
+//    predicates that are a minimum over elements of an element-local quantity equal to 1 for a
+//    zero delta (CompressibleDGSolverBase::compute_max_physical_step, sa_flat_plate's
+//    admissible_fraction) -- the provider guarantees this by setting it.
+//  - max_physical_step (full state): evaluated on the full state with the unit delta. Always
+//    correct, including predicates that require the full state (SST's validate_state throws
+//    unless state.size() == n_elements).
+// Neither set means "no feasibility predicate available" -- plain +eps.
 inline FeasibleEps choose_feasible_eps(
     const StateVector& u_state, int n_elem, int n_basis, int n_vars, int global_dof, double eps,
     const std::function<double(const StateVector&, const StateVector&)>& max_physical_step,
-    NewtonScratch& scratch) {
+    NewtonScratch& scratch, const ElementStepFractionFunction& element_step_fraction = nullptr) {
+    constexpr double kFeasibleEnough = 1.0 - 1e-9;
+    if (element_step_fraction) {
+        const int n_local = n_basis * n_vars;
+        const int e = global_dof / n_local;
+        const int local = global_dof % n_local;
+        // Plain thread_local storage + UNMANAGED views (no Kokkos allocation tracking):
+        // thread_local Kokkos Views would be destroyed after Kokkos::finalize at exit (abort).
+        thread_local std::vector<double> u_buf, d_buf;
+        u_buf.assign(static_cast<size_t>(n_local), 0.0);
+        d_buf.assign(static_cast<size_t>(n_local), 0.0);
+        const DView2 u_one(u_buf.data(), n_basis, n_vars);
+        const DView2 d_one(d_buf.data(), n_basis, n_vars);
+        Kokkos::deep_copy(u_one, u_state[static_cast<size_t>(e)]);
+        d_one(local / n_vars, local % n_vars) = eps;
+        const double alpha_plus = element_step_fraction(u_one, d_one);
+        if (alpha_plus >= kFeasibleEnough) {
+            return {eps, 0.0, false};
+        }
+        d_one(local / n_vars, local % n_vars) = -eps;
+        const double alpha_minus = element_step_fraction(u_one, d_one);
+        if (alpha_minus >= kFeasibleEnough) {
+            return {-eps, 0.0, false};
+        }
+        return {eps * alpha_plus * 0.99, -eps * alpha_minus * 0.99, true};
+    }
     if (!max_physical_step) {
         return {eps, 0.0, false};
     }
-    constexpr double kFeasibleEnough = 1.0 - 1e-9;
-    (void)n_elem;
-    (void)scratch;
-    // The probe perturbs ONE DOF, hence one element e. Every feasibility predicate in the code
-    // (CompressibleDGSolverBase::compute_max_physical_step, the SST coupled solver, the SA driver's
-    // admissible_fraction) is a minimum over elements of an element-local quantity that equals 1
-    // for a zero delta. Evaluating it on the one-element sub-state {u_e}, {delta_e} is therefore
-    // exact, and turns the per-probe cost from O(n_elem) into O(1) (the FD Jacobian was O(N^2):
-    // ~60-70 % of a PTC step on 4500 elements, W33 profile).
-    const int n_local = n_basis * n_vars;
-    const int e = global_dof / n_local;
-    const int local = global_dof % n_local;
-    // Plain thread_local storage + UNMANAGED views (no Kokkos allocation tracking): thread_local
-    // Kokkos Views would be destroyed after Kokkos::finalize at program exit (abort).
-    thread_local std::vector<double> u_buf, d_buf;
-    u_buf.assign(static_cast<size_t>(n_local), 0.0);
-    d_buf.assign(static_cast<size_t>(n_local), 0.0);
-    StateVector u_one{DView2(u_buf.data(), n_basis, n_vars)};
-    StateVector d_one{DView2(d_buf.data(), n_basis, n_vars)};
-    Kokkos::deep_copy(u_one[0], u_state[static_cast<size_t>(e)]);
-    d_one[0](local / n_vars, local % n_vars) = eps;
-    const double alpha_plus = max_physical_step(u_one, d_one);
+
+    set_unit_delta_into(n_elem, n_basis, n_vars, global_dof, eps, scratch.delta_state,
+                        scratch.last_delta_dof);
+    const double alpha_plus = max_physical_step(u_state, scratch.delta_state);
     if (alpha_plus >= kFeasibleEnough) {
         return {eps, 0.0, false};
     }
 
-    d_one[0](local / n_vars, local % n_vars) = -eps;
-    const double alpha_minus = max_physical_step(u_one, d_one);
+    set_unit_delta_into(n_elem, n_basis, n_vars, global_dof, -eps, scratch.delta_state,
+                        scratch.last_delta_dof);
+    const double alpha_minus = max_physical_step(u_state, scratch.delta_state);
     if (alpha_minus >= kFeasibleEnough) {
         return {-eps, 0.0, false};
     }

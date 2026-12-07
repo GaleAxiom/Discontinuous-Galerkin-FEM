@@ -1164,6 +1164,12 @@ int main(int argc, char** argv) {
             return admissible_fraction(current, delta, *space, positivity);
         };
         problem.fd_feasibility = problem.max_step;
+        // admissible_fraction is a minimum over elements (zero deltas never restrict alpha), so
+        // its one-element evaluation is exact for the single-element FD probes (O(1) per probe).
+        problem.fd_element_feasibility = [space, positivity](const DView2& u_e,
+                                                             const DView2& du_e) {
+            return admissible_fraction(State{u_e}, State{du_e}, *space, positivity);
+        };
         problem.max_admissible_fraction = [space, constrained_limits](const State& current,
                                                                       const State& delta) {
             return admissible_fraction(current, delta, *space, constrained_limits);

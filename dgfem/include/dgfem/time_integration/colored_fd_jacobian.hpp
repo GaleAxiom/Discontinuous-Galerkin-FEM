@@ -96,6 +96,11 @@ struct FDJacobianOptions {
     /// large fraction of the value and the column is inaccurate (W32 jacobian_check: ~5% error,
     /// not decreasing with eps, in the rho nu_tilde columns).
     std::vector<double> variable_floor;
+    /// Optional element-local feasibility predicate (opt-in fast path, see
+    /// newton_detail::choose_feasible_eps): when set, probes use it on the perturbed element only
+    /// instead of the full-state max_physical_step. Leave empty for full-state-only predicates
+    /// (e.g. SST, whose validate_state needs the full state).
+    ElementStepFractionFunction element_step_fraction;
     [[nodiscard]] double floor(int v) const {
         return variable_floor.empty() ? 1.0 : variable_floor[static_cast<size_t>(v)];
     }

@@ -1,6 +1,9 @@
 #include <cmath>
 #include <dgfem/time_integration/colored_fd_jacobian.hpp>
 
+#include <algorithm>
+#include <functional>
+#include <stdexcept>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -80,4 +83,95 @@ TEST(ColoredFDJacobianTest, DistanceTwoColoringRecoversSingleHopBlockJacobian) {
     EXPECT_NEAR(rows.at(2).at(3), 5.0, fd_roundoff_tolerance);
     EXPECT_NEAR(rows.at(3).at(2), 3.0, fd_roundoff_tolerance);
     EXPECT_NEAR(rows.at(3).at(3), 2.0, fd_roundoff_tolerance);
+}
+
+namespace {
+
+// Relative-change predicate: largest alpha <= 1 with |alpha du| <= 0.5 |u| per coefficient of
+// variable 0. Element-local, equals 1 for a zero delta.
+double element_fraction(const DView2& u, const DView2& du) {
+    double alpha = 1.0;
+    for (int i = 0; i < static_cast<int>(u.extent(0)); ++i) {
+        const double d = std::abs(du(i, 0));
+        if (d > 0.0) {
+            alpha = std::min(alpha, 0.5 * std::abs(u(i, 0)) / d);
+        }
+    }
+    return alpha;
+}
+
+}  // namespace
+
+// Regression (W33 review): a full-state predicate that rejects anything but the full state (like
+// SSTCoupledSolver's validate_state) must keep working -- the one-element fast path is opt-in --
+// and the opt-in element predicate must give the same perturbations as the full-state one.
+TEST(ColoredFDJacobianTest, ChooseFeasibleEpsFullStateAndElementPredicatesAgree) {
+    constexpr int n_elem = 3;
+    constexpr int n_basis = 2;
+    constexpr int n_vars = 2;
+    std::vector<DView2> state;
+    const double values[n_elem][n_basis][n_vars] = {
+        {{1.3, -0.4}, {0.7, 2.1}}, {{1.0e-12, 0.9}, {-0.8, 0.2}}, {{2.5, -1.1}, {-3.0e-13, 0.6}}};
+    for (int e = 0; e < n_elem; ++e) {
+        DView2 block("feas_state", n_basis, n_vars);
+        for (int i = 0; i < n_basis; ++i) {
+            for (int v = 0; v < n_vars; ++v) {
+                block(i, v) = values[e][i][v];
+            }
+        }
+        state.push_back(block);
+    }
+    const std::function<double(const std::vector<DView2>&, const std::vector<DView2>&)> full_state =
+        [](const std::vector<DView2>& u, const std::vector<DView2>& du) {
+            if (u.size() != static_cast<size_t>(n_elem) || du.size() != u.size()) {
+                throw std::invalid_argument("full-state predicate called on a sub-state");
+            }
+            double alpha = 1.0;
+            for (size_t e = 0; e < u.size(); ++e) {
+                alpha = std::min(alpha, element_fraction(u[e], du[e]));
+            }
+            return alpha;
+        };
+    const ElementStepFractionFunction element = element_fraction;
+
+    newton_detail::StateVector scratch_pert;
+    newton_detail::StateVector scratch_delta;
+    int last_delta_dof = -1;
+    newton_detail::NewtonScratch scratch{scratch_pert, scratch_delta, last_delta_dof};
+    constexpr double eps = 1.0e-8;
+    int central = 0;
+    for (int j = 0; j < n_elem * n_basis * n_vars; ++j) {
+        newton_detail::FeasibleEps full;
+        ASSERT_NO_THROW(full = newton_detail::choose_feasible_eps(state, n_elem, n_basis, n_vars, j,
+                                                                  eps, full_state, scratch));
+        // Expected (pre-W33 behaviour): +eps unless the relative bound is hit on both sides.
+        const int e = j / (n_basis * n_vars);
+        const int i = (j % (n_basis * n_vars)) / n_vars;
+        const int v = j % n_vars;
+        const double bound = 0.5 * std::abs(values[e][i][v]);
+        if (v == 0 && bound < eps) {
+            const double alpha = bound / eps;
+            EXPECT_TRUE(full.central) << j;
+            EXPECT_DOUBLE_EQ(full.eps_fwd, eps * alpha * 0.99) << j;
+            EXPECT_DOUBLE_EQ(full.eps_bwd, -eps * alpha * 0.99) << j;
+            ++central;
+        } else {
+            EXPECT_FALSE(full.central) << j;
+            EXPECT_DOUBLE_EQ(full.eps_fwd, eps) << j;
+            EXPECT_DOUBLE_EQ(full.eps_bwd, 0.0) << j;
+        }
+        // Element predicate set: the full-state one must not be consulted at all.
+        const std::function<double(const std::vector<DView2>&, const std::vector<DView2>&)>
+            must_not_call = [](const std::vector<DView2>&, const std::vector<DView2>&) -> double {
+            throw std::logic_error("full-state predicate used despite element predicate");
+        };
+        newton_detail::FeasibleEps fast;
+        ASSERT_NO_THROW(fast = newton_detail::choose_feasible_eps(state, n_elem, n_basis, n_vars, j,
+                                                                  eps, must_not_call, scratch,
+                                                                  element));
+        EXPECT_EQ(fast.central, full.central) << j;
+        EXPECT_DOUBLE_EQ(fast.eps_fwd, full.eps_fwd) << j;
+        EXPECT_DOUBLE_EQ(fast.eps_bwd, full.eps_bwd) << j;
+    }
+    EXPECT_EQ(central, 2);
 }

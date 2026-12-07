@@ -32,8 +32,9 @@ assemble_jacobian_rows_uncolored(const std::vector<double>& u_flat, const StateV
     for (int j = 0; j < n_dofs; ++j) {
         const double base_val = u_flat[j];
         double eps = fd_eps_rel * std::max(std::abs(base_val), 1.0);
-        const FeasibleEps fe = choose_feasible_eps(u_state, n_elem, n_basis, n_vars, j, eps,
-                                                   ctx.max_physical_step, scratch);
+        const FeasibleEps fe =
+            choose_feasible_eps(u_state, n_elem, n_basis, n_vars, j, eps, ctx.max_physical_step,
+                                scratch, ctx.max_physical_step_element);
 
         if (!fe.central) {
             std::vector<double> u_pert_flat = u_flat;
@@ -97,10 +98,11 @@ NewtonLinearSolveResult ImplicitEulerNewtonTimeIntegrator::solve_newton_directio
                 return compute_G(probe, u_n_flat, dt, n_elem, n_basis, n_vars, ctx.rhs_func,
                                  scratch);
             };
-            assemble_colored_fd_jacobian(u_flat, u_state, G, residual, coloring,
-                                         ctx.element_adjacency, ctx.max_physical_step,
-                                         FDJacobianOptions{base_config_.fd_eps_rel}, scratch,
-                                         jacobian);
+            assemble_colored_fd_jacobian(
+                u_flat, u_state, G, residual, coloring, ctx.element_adjacency,
+                ctx.max_physical_step,
+                FDJacobianOptions{base_config_.fd_eps_rel, {}, ctx.max_physical_step_element},
+                scratch, jacobian);
             rows = jacobian.to_rows(jac_drop_tol_);
         } else {
             rows = assemble_jacobian_rows_uncolored(u_flat, u_state, u_n_flat, dt, n_elem, n_basis,

@@ -71,6 +71,7 @@
 
 #include "dgfem/kokkos_math.hpp"
 #include "dgfem/solver/steady_convergence.hpp"
+#include "dgfem/time_integration/time_integrator_base.hpp"
 
 #include <functional>
 #include <ostream>
@@ -292,6 +293,11 @@ struct PseudoTransientProblem {
     std::function<double(const State& u, const State& du)> max_admissible_fraction;
     /// Optional feasibility predicate for the finite-difference probes (default: max_step).
     std::function<double(const State&, const State&)> fd_feasibility;
+    /// Optional element-local form of the FD feasibility predicate (opt-in fast path, see
+    /// ElementStepFractionFunction / newton_detail::choose_feasible_eps): single-DOF probes then
+    /// evaluate it on the perturbed element only. Must match fd_feasibility (or max_step) on
+    /// single-element deltas; leave empty for predicates that need the full state (SST).
+    ElementStepFractionFunction fd_element_feasibility;
     /// Face adjacency (build_face_adjacency); required for the coloured Jacobian.
     std::vector<std::vector<int>> adjacency;
     /// Optional element mass matrices (n_basis x n_basis, one per element): residual norms are
