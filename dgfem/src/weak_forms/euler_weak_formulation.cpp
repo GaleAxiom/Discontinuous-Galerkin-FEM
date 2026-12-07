@@ -206,6 +206,123 @@ std::tuple<DView2, DView2> EulerWeakFormulation::interior_face_residual(
     return std::make_tuple(R_face_L, R_face_R);
 }
 
+Vec4 EulerWeakFormulation::boundary_ghost_state(const DynVec& U_L, const Vec2& x,
+                                                const Vec2& normal,
+                                                const BoundaryConditionEuler& bc) const {
+    const Vec4 W_L_q = conserved_to_primitive(Vec4{U_L[0], U_L[1], U_L[2], U_L[3]}, gamma_);
+    Vec4 U_R_q4{0.0, 0.0, 0.0, 0.0};
+    switch (bc.get_type()) {
+    case BCTypeEuler::FAR_FIELD: {
+        // PRIMITIVE {rho, u, v, p}, like every other BC type (see conditions.hpp).
+        DynVec bc_full = bc.evaluate(x);
+        U_R_q4 =
+            primitive_to_conserved(Vec4{bc_full[0], bc_full[1], bc_full[2], bc_full[3]}, gamma_);
+        break;
+    }
+    case BCTypeEuler::SLIP_WALL: {
+        // Reflect normal velocity
+        double un_L = W_L_q[1] * normal[0] + W_L_q[2] * normal[1];
+        Vec2 u_norm_L = un_L * normal;
+        Vec2 u_L{W_L_q[1], W_L_q[2]};
+        Vec2 u_tan_L = u_L - u_norm_L;
+        Vec2 u_R = u_tan_L - u_norm_L;
+
+        Vec4 W_R_q{W_L_q[0], u_R[0], u_R[1], W_L_q[3]};
+        U_R_q4 = primitive_to_conserved(W_R_q, gamma_);
+        break;
+    }
+    case BCTypeEuler::NO_SLIP_WALL: {
+        // Only velocity is a physically prescribed Dirichlet quantity at a no-slip wall;
+        // density and pressure are extrapolated from the interior (matching SLIP_WALL's
+        // treatment above), not pinned to the BC's stored value. Pinning them created a
+        // spurious mass/energy flux through the Rusanov dissipation term whenever the
+        // interior state drifted from that fixed reference -- confirmed as a real, if
+        // secondary, root cause of a growing instability in long-duration viscous
+        // wall-bounded flows.
+        //
+        // The ghost VELOCITY must be MIRRORED about the prescribed wall velocity
+        // (u_ghost = 2*u_wall - u_L), not pinned to a fixed value: the interior polynomial's
+        // own velocity at the wall face is only weakly (not pointwise-exactly) enforced to
+        // equal the wall's, so a fixed ghost velocity leaves the averaged normal mass flux
+        // 0.5*(rho_L*v_L + rho_ghost*v_wall) generically nonzero whenever the interior's own
+        // v_L happens to be slightly off the wall value -- a genuine, confirmed mass leak
+        // through a nominally solid wall (empirically: ~3%/time-unit domain-mean-density
+        // drift, present even in plain 4-variable laminar NS). The
+        // mirrored construction makes the averaged flux equal rho*v_wall exactly (0 for
+        // these BCs, which only prescribe tangential wall motion) regardless of v_L's actual
+        // value, exactly mirroring SLIP_WALL's already-correct reflection principle above,
+        // extended to both velocity components since no-slip constrains both, not just the
+        // normal one.
+        DynVec bc_full = bc.evaluate(x);
+        double u_ghost = 2.0 * bc_full[1] - W_L_q[1];
+        double v_ghost = 2.0 * bc_full[2] - W_L_q[2];
+        Vec4 W_bc{W_L_q[0], u_ghost, v_ghost, W_L_q[3]};
+        U_R_q4 = primitive_to_conserved(W_bc, gamma_);
+        break;
+    }
+    case BCTypeEuler::OUTFLOW: {
+        // Subsonic outflow: fix static pressure only (the one piece of information that
+        // must come from outside for a well-posed subsonic exit), extrapolate density and
+        // velocity from the interior.
+        DynVec bc_full = bc.evaluate(x);
+        double p_back = bc_full[3];
+        Vec4 W_bc{W_L_q[0], W_L_q[1], W_L_q[2], p_back};
+        U_R_q4 = primitive_to_conserved(W_bc, gamma_);
+        break;
+    }
+    case BCTypeEuler::PERIODIC:
+        throw std::runtime_error("PERIODIC BC encountered in boundary_face_residual - periodic "
+                                 "boundaries should be treated as interior faces");
+    default:
+        throw std::runtime_error("Unsupported BC type for Euler equations");
+    }
+    return U_R_q4;
+}
+
+EulerWeakFormulation::WallConvectiveMomentumFlux
+EulerWeakFormulation::compute_wall_convective_momentum_flux_diagnostic(
+    const DView2& u_coeffs, const FaceData& face_data,
+    const std::shared_ptr<BoundaryConditionEuler>& bc,
+    const std::shared_ptr<DGSpace>& dg_space) const {
+    if (!bc || bc->get_type() != BCTypeEuler::NO_SLIP_WALL) {
+        return {};
+    }
+    const int n_basis = dg_space->get_basis()->get_n_basis();
+    const DView2& weights = face_data.weights;
+    const DView2& phi = face_data.phi;
+    const Vec2 normal = to_vec2(face_data.normal);
+    const double hF = face_data.length(0, 0);
+    const int n_quad = static_cast<int>(weights.extent(0));
+    double shear = 0.0;
+    double pressure = 0.0;
+    double sum_weight = 0.0;
+    for (int q = 0; q < n_quad; ++q) {
+        DynVec U_L_q(4);
+        for (int i = 0; i < n_basis; ++i) {
+            for (int v = 0; v < 4; ++v) {
+                U_L_q[v] += phi(q, i) * u_coeffs(i, v);
+            }
+        }
+        const Vec4 U_R_q4 =
+            boundary_ghost_state(U_L_q, row2(face_data.quad_points, q), normal, *bc);
+        const DynVec U_R_q{U_R_q4[0], U_R_q4[1], U_R_q4[2], U_R_q4[3]};
+        // Same numerical flux the residual applies (boundary_face_residual: R -= H phi).
+        const DynVec H_q = rusanov_flux(U_L_q, U_R_q, normal);
+        const double p_L =
+            conserved_to_primitive(Vec4{U_L_q[0], U_L_q[1], U_L_q[2], U_L_q[3]}, gamma_)[3];
+        const double p_R = conserved_to_primitive(U_R_q4, gamma_)[3];
+        const double pressure_x = 0.5 * (p_L + p_R) * normal[0];
+        const double w_q = weights(q, 0) * hF * 0.5;
+        shear -= w_q * (H_q[1] - pressure_x);
+        pressure -= w_q * pressure_x;
+        sum_weight += w_q;
+    }
+    if (sum_weight <= 0.0) {
+        return {};
+    }
+    return {shear / sum_weight, pressure / sum_weight};
+}
+
 DView2 EulerWeakFormulation::boundary_face_residual(int /*elem_id*/, const DView2& u_coeffs,
                                                     const FaceData& face_data,
                                                     std::shared_ptr<BoundaryConditionEuler> bc,
@@ -236,79 +353,9 @@ DView2 EulerWeakFormulation::boundary_face_residual(int /*elem_id*/, const DView
             }
         }
 
-        Vec4 U_L_q4{U_L_q[0], U_L_q[1], U_L_q[2], U_L_q[3]};
-        Vec4 W_L_q = conserved_to_primitive(U_L_q4, gamma_);
-
         // Determine the four-component ghost state from the boundary condition.
         DynVec U_R_q(4);
-        Vec2 x_q = row2(quad_points, q);
-        Vec4 U_R_q4{0.0, 0.0, 0.0, 0.0};
-
-        switch (bc->get_type()) {
-        case BCTypeEuler::FAR_FIELD: {
-            // PRIMITIVE {rho, u, v, p}, like every other BC type (see conditions.hpp).
-            DynVec bc_full = bc->evaluate(x_q);
-            U_R_q4 = primitive_to_conserved(Vec4{bc_full[0], bc_full[1], bc_full[2], bc_full[3]},
-                                            gamma_);
-            break;
-        }
-        case BCTypeEuler::SLIP_WALL: {
-            // Reflect normal velocity
-            double un_L = W_L_q[1] * normal[0] + W_L_q[2] * normal[1];
-            Vec2 u_norm_L = un_L * normal;
-            Vec2 u_L{W_L_q[1], W_L_q[2]};
-            Vec2 u_tan_L = u_L - u_norm_L;
-            Vec2 u_R = u_tan_L - u_norm_L;
-
-            Vec4 W_R_q{W_L_q[0], u_R[0], u_R[1], W_L_q[3]};
-            U_R_q4 = primitive_to_conserved(W_R_q, gamma_);
-            break;
-        }
-        case BCTypeEuler::NO_SLIP_WALL: {
-            // Only velocity is a physically prescribed Dirichlet quantity at a no-slip wall;
-            // density and pressure are extrapolated from the interior (matching SLIP_WALL's
-            // treatment above), not pinned to the BC's stored value. Pinning them created a
-            // spurious mass/energy flux through the Rusanov dissipation term whenever the
-            // interior state drifted from that fixed reference -- confirmed as a real, if
-            // secondary, root cause of a growing instability in long-duration viscous
-            // wall-bounded flows.
-            //
-            // The ghost VELOCITY must be MIRRORED about the prescribed wall velocity
-            // (u_ghost = 2*u_wall - u_L), not pinned to a fixed value: the interior polynomial's
-            // own velocity at the wall face is only weakly (not pointwise-exactly) enforced to
-            // equal the wall's, so a fixed ghost velocity leaves the averaged normal mass flux
-            // 0.5*(rho_L*v_L + rho_ghost*v_wall) generically nonzero whenever the interior's own
-            // v_L happens to be slightly off the wall value -- a genuine, confirmed mass leak
-            // through a nominally solid wall (empirically: ~3%/time-unit domain-mean-density
-            // drift, present even in plain 4-variable laminar NS). The
-            // mirrored construction makes the averaged flux equal rho*v_wall exactly (0 for
-            // these BCs, which only prescribe tangential wall motion) regardless of v_L's actual
-            // value, exactly mirroring SLIP_WALL's already-correct reflection principle above,
-            // extended to both velocity components since no-slip constrains both, not just the
-            // normal one.
-            DynVec bc_full = bc->evaluate(x_q);
-            double u_ghost = 2.0 * bc_full[1] - W_L_q[1];
-            double v_ghost = 2.0 * bc_full[2] - W_L_q[2];
-            Vec4 W_bc{W_L_q[0], u_ghost, v_ghost, W_L_q[3]};
-            U_R_q4 = primitive_to_conserved(W_bc, gamma_);
-            break;
-        }
-        case BCTypeEuler::OUTFLOW: {
-            // Subsonic outflow: fix static pressure only (the one piece of information that
-            // must come from outside for a well-posed subsonic exit), extrapolate density and
-            // velocity from the interior.
-            DynVec bc_full = bc->evaluate(x_q);
-            double p_back = bc_full[3];
-            Vec4 W_bc{W_L_q[0], W_L_q[1], W_L_q[2], p_back};
-            U_R_q4 = primitive_to_conserved(W_bc, gamma_);
-            break;
-        }
-        case BCTypeEuler::PERIODIC:
-            throw std::runtime_error("PERIODIC BC encountered in boundary_face_residual - periodic "
-                                     "boundaries should be treated as interior faces");
-        default:
-            throw std::runtime_error("Unsupported BC type for Euler equations");
-        }
+        const Vec4 U_R_q4 = boundary_ghost_state(U_L_q, row2(quad_points, q), normal, *bc);
         for (int v = 0; v < n_vars; ++v) {
             U_R_q[v] = U_R_q4[v];
         }

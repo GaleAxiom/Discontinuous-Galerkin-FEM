@@ -96,10 +96,22 @@ public:
         double laminar_penalty = 0.0;
         double turbulent_consistency = 0.0;
         double turbulent_penalty = 0.0;
+        /// Convective (Rusanov) wall flux minus its pressure part: the mirrored no-slip ghost
+        /// makes the dissipation add -lambda rho u_t (EulerWeakFormulation::
+        /// compute_wall_convective_momentum_flux_diagnostic, same flux as the residual).
+        double convective_shear = 0.0;
+        /// Central pressure part -{p} n_x of the convective wall flux (cp, not cf).
+        double convective_pressure = 0.0;
 
-        [[nodiscard]] double total() const noexcept {
+        /// Old viscous-only (consistency + SIPG penalty) wall shear, kept for comparison.
+        [[nodiscard]] double shear_viscous_only() const noexcept {
             return laminar_consistency + laminar_penalty + turbulent_consistency +
                    turbulent_penalty;
+        }
+        /// Full applied wall shear flux (viscous + convective, pressure excluded): the
+        /// adjoint-consistent traction (Hartmann 2007) used for cf / tau_w.
+        [[nodiscard]] double total() const noexcept {
+            return shear_viscous_only() + convective_shear;
         }
     };
 
