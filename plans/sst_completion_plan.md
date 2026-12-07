@@ -176,6 +176,8 @@ Last updated: 2026-12-06 ~14:50, `SA` @ `6a8b4f9` (W28 chain merged: flat plate,
 
 - 2026-12-07 **New plan approved** (copy at ~/.claude/plans/and-make-a-plan-modular-squirrel.md). No GPU and no remote machine; the Mac only. The models come first, performance later. Phases: (1) review and merge w33 (incl. w32) into SA; (2) robust convergence to 1e-10 on accurate meshes (linear-solve cap / constrained-PTC CFL rule); (3) SA-neg verification: MMS, flat-plate h/p graph, SA channel and Couette against a 1D reference; (4) variants SA-comp, QCR2000, SA-RC; (5) TMR bump with SA. Phase 2 lead: the SER continuation of the stalled accurate run showed JFNK at its 60-iteration cap on every step (lin=60) and CFL ~3e4–1e5.
 
+- 2026-12-07 **SST (TMR SST-Vm, unchanged; realizability off, smooth k clip) CONVERGES AT p=2** on a corner-graded 1900-el flat plate mesh (16+60 cells, x growth 1.2, ny 25, y+ 1). Solver: gmres_block_ilu + MDF, tol 1e-6, fd_variable_floor. p=1: 9.6e-11 in 126 steps, cf(0.97) 2.423e-3 (−10.0% vs TMR SST), C_D 2.580e-3 (−9.6%). p=2 (sequenced from p=1): 5.5e-11 in 70 steps, zero rejections, cf 2.656e-3 (−1.3%), C_D 2.809e-3 (−1.5%). The 2026-12-06 p≥2 failures were solver artefacts: the FD probe on ρk, JFNK capped at 60 iterations, and an ungraded leading-edge corner. The Bassi limited-state option (w40) is not needed; it stays off. Output: flat_plate/sst_retest/.
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
