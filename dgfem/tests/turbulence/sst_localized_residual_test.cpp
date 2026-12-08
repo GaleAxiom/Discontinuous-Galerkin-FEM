@@ -1,0 +1,272 @@
+/**
+ * @file sst_localized_residual_test.cpp
+ * @brief W55 performance paths must be bitwise the reference ones on a small SST mesh:
+ *        DGResidualAssembler::assemble_localized (via SSTCoupledSolver::compute_rhs_localized)
+ *        vs the full evaluation, the base invalidation on setting / boundary changes, and the
+ *        coloured FD Jacobian with the DSATUR colouring vs the index-order greedy colouring.
+ */
+
+#include <cmath>
+#include <cstring>
+#include <dgfem/core/mesh.hpp>
+#include <dgfem/core/space.hpp>
+#include <dgfem/time_integration/colored_fd_jacobian.hpp>
+#include <dgfem/time_integration/newton_integrator_detail.hpp>
+#include <dgfem/turbulence/sst_coupled_solver.hpp>
+#include <dgfem/turbulence/sst_state_layout.hpp>
+#include <dgfem/utils/mesh_creation.hpp>
+
+#include <algorithm>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <gmsh.h>
+#include <gtest/gtest.h>
+
+using namespace dgfem;
+
+namespace {
+
+struct Case {
+    std::shared_ptr<DGMesh> mesh;
+    std::shared_ptr<SSTCoupledResidualOperator> op;
+    std::unique_ptr<SSTCoupledSolver> solver;
+    SSTCoupledSolver::State state;
+};
+
+/** 5 x 5 p = 1 box, far field everywhere; k/omega Dirichlet except Neumann on the right side;
+ *  log-omega path with every lifted option (lifted velocity gradient, BR2 log-omega gradient,
+ *  lifted_consistent CD_kw incl. the Neumann correction), so the localized pre-pass is used. */
+Case make_case() {
+    try {
+        gmsh::clear();
+        gmsh::finalize();
+    } catch (...) {}
+    gmsh::initialize();
+    Case c;
+    c.mesh = MeshCreator::create_rectangular_mesh(0.2, false, 0.0, 1.0, 0.0, 1.0);
+    c.mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 1), 6);
+    const Vec4 primitive{1.0, 0.3, 0.0, 1.0};
+    const auto bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, primitive);
+    for (const auto& [name, unused] : c.mesh->get_boundary_tags()) {
+        (void)unused;
+        c.mesh->set_boundary_condition_euler(name, bc);
+    }
+    const auto mesh = c.mesh;
+    SSTBoundaryProvider turbulence_boundaries = [mesh](int e, int f) {
+        SSTTurbulenceBoundaryData data;
+        data.k_value = [](const Vec2&) { return 0.01; };
+        data.omega_value = [](const Vec2&) { return 2.0; };
+        if (mesh->get_face_boundary_tag(e, f) == "Right") {
+            data.k_diffusion_type = ScalarDiffusionBoundaryType::NEUMANN;
+            data.omega_diffusion_type = ScalarDiffusionBoundaryType::NEUMANN;
+            data.k_value = [](const Vec2&) { return 0.0; };
+            data.omega_value = [](const Vec2&) { return 0.0; };
+            data.k_advective_inflow = [](const Vec2&) { return 0.01; };
+            data.omega_advective_inflow = [](const Vec2&) { return 2.0; };
+        }
+        return data;
+    };
+    c.op = std::make_shared<SSTCoupledResidualOperator>(
+        1.4, 1.0e-2, 0.72, 0.9, 5.0, [](const Vec2& x) { return 0.05 + x[1]; },
+        std::move(turbulence_boundaries), 1.0,
+        SSTCoupledResidualOperator::kDefaultWallDistanceFloor, SSTOmegaVariable::RHO_LOG_OMEGA);
+    c.op->set_model_velocity_gradient(SSTModelVelocityGradient::LIFTED);
+    c.op->set_cross_diffusion_gradient(SSTCrossDiffusionGradient::LIFTED_CONSISTENT);
+    c.solver = std::make_unique<SSTCoupledSolver>(c.mesh, c.op);
+    const int n_basis = c.mesh->get_dg_space()->get_basis()->get_n_basis();
+    for (int e = 0; e < c.mesh->get_n_elements(); ++e) {
+        DView2 u("sst_localized_state", n_basis, SSTStateLayout::N_VARIABLES);
+        const double s = 0.01 * static_cast<double>((e * 7) % 11);
+        u(0, SSTStateLayout::DENSITY) = 1.0 + s;
+        u(0, SSTStateLayout::MOMENTUM_X) = 0.3 * (1.0 - s);
+        u(0, SSTStateLayout::MOMENTUM_Y) = 0.02 * s;
+        u(0, SSTStateLayout::MEAN_TOTAL_ENERGY) = 1.0 / 0.4 + 0.5 * 0.09;
+        u(0, SSTStateLayout::DENSITY_K) = 0.01 * (1.0 + s);
+        u(0, SSTStateLayout::DENSITY_LOG_OMEGA) = std::log(2.0) + 3.0 * s;
+        for (int i = 1; i < n_basis; ++i) {
+            for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+                u(i, v) = 1.0e-3 * std::sin(0.7 * (e + 1) + 1.3 * i + 0.4 * v) *
+                          (v == SSTStateLayout::DENSITY_K ? 0.01 : 1.0);
+            }
+        }
+        c.state.push_back(u);
+    }
+    return c;
+}
+
+SSTCoupledSolver::State copy_state(const SSTCoupledSolver::State& state) {
+    SSTCoupledSolver::State out;
+    for (const DView2& u : state) {
+        DView2 v("sst_localized_copy", u.extent(0), u.extent(1));
+        Kokkos::deep_copy(v, u);
+        out.push_back(v);
+    }
+    return out;
+}
+
+/** Number of entries whose bits differ. */
+long long bit_differences(const SSTCoupledSolver::State& a, const SSTCoupledSolver::State& b) {
+    long long n = 0;
+    for (size_t e = 0; e < a.size(); ++e) {
+        for (size_t i = 0; i < a[e].extent(0); ++i) {
+            for (size_t v = 0; v < a[e].extent(1); ++v) {
+                const double x = a[e](i, v);
+                const double y = b[e](i, v);
+                n += std::memcmp(&x, &y, sizeof(double)) != 0 ? 1 : 0;
+            }
+        }
+    }
+    return n;
+}
+
+}  // namespace
+
+TEST(SSTLocalizedResidualTest, LocalizedEvaluationIsBitwiseTheFullEvaluation) {
+    Case c = make_case();
+    const auto base = c.solver->compute_rhs_localized(c.state);  // no base yet: full
+    const long long full0 = c.solver->assembler().full_evaluations();
+    const int n_elem = c.mesh->get_n_elements();
+    // Perturbation patterns: one interior element, one corner (boundary) element, a scattered
+    // group, and a pair of face neighbours.
+    const std::vector<std::vector<int>> patterns = {
+        {12}, {0}, {1, 8, 15, 22}, {6, 7}, {n_elem - 1, 3}};
+    for (const auto& pattern : patterns) {
+        SSTCoupledSolver::State perturbed = copy_state(c.state);
+        for (int e : pattern) {
+            perturbed[e](0, SSTStateLayout::DENSITY_K) *= 1.0 + 1.0e-6;
+            perturbed[e](1, SSTStateLayout::MOMENTUM_X) += 1.0e-7;
+            perturbed[e](2, SSTStateLayout::DENSITY_LOG_OMEGA) -= 1.0e-6;
+        }
+        const long long local_before = c.solver->assembler().localized_evaluations();
+        const auto localized = c.solver->compute_rhs_localized(perturbed);
+        EXPECT_EQ(c.solver->assembler().localized_evaluations(), local_before + 1);
+        const auto full = c.solver->compute_rhs(perturbed);  // full (becomes the base)
+        EXPECT_EQ(bit_differences(localized, full), 0);
+        // Restore the base at the reference state (full evaluation).
+        EXPECT_EQ(bit_differences(c.solver->compute_rhs(c.state), base), 0);
+    }
+    EXPECT_GT(c.solver->assembler().full_evaluations(), full0);
+}
+
+TEST(SSTLocalizedResidualTest, SettingAndBoundaryChangesDiscardTheBase) {
+    Case c = make_case();
+    (void)c.solver->compute_rhs_localized(c.state);  // base at the reference state
+    // An operator setting changes the residual: the unchanged state must not get the stale base.
+    c.op->set_k_clip_smoothing(1.0e-3);
+    const auto after_setting = c.solver->compute_rhs_localized(c.state);
+    const auto full_setting = c.solver->compute_rhs(c.state);
+    EXPECT_EQ(bit_differences(after_setting, full_setting), 0);
+    // A boundary-condition change on the mesh likewise.
+    const auto bc =
+        std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, Vec4{1.0, 0.25, 0.0, 1.0});
+    c.mesh->set_boundary_condition_euler("Left", bc);
+    const auto after_bc = c.solver->compute_rhs_localized(c.state);
+    const auto full_bc = c.solver->compute_rhs(c.state);
+    EXPECT_EQ(bit_differences(after_bc, full_bc), 0);
+    EXPECT_GT(bit_differences(after_bc, after_setting), 0);  // the BC change is visible
+}
+
+TEST(SSTLocalizedResidualTest, DsaturColouringIsValidAndGivesTheGreedyJacobianBitwise) {
+    Case c = make_case();
+    const PseudoTransientProblem problem = c.solver->make_pseudo_transient_problem();
+    const int n_elem = c.mesh->get_n_elements();
+    const int n_basis = c.mesh->get_dg_space()->get_basis()->get_n_basis();
+    const int n_vars = SSTStateLayout::N_VARIABLES;
+
+    // Reference: the index-order greedy distance-2 colouring.
+    ElementColoring greedy;
+    greedy.color = newton_detail::compute_greedy_coloring(problem.adjacency, 2);
+    int n_greedy = 0;
+    for (int col : greedy.color) {
+        n_greedy = std::max(n_greedy, col + 1);
+    }
+    greedy.groups.resize(n_greedy);
+    for (int e = 0; e < n_elem; ++e) {
+        greedy.groups[greedy.color[e]].push_back(e);
+    }
+    // A different valid grouping: greedy in reverse element order.
+    ElementColoring reverse;
+    reverse.color.assign(static_cast<size_t>(n_elem), -1);
+    for (int e = n_elem - 1; e >= 0; --e) {
+        std::vector<char> used(static_cast<size_t>(n_elem), 0);
+        for (int a : problem.adjacency[e]) {
+            if (reverse.color[a] >= 0) {
+                used[reverse.color[a]] = 1;
+            }
+            for (int b : problem.adjacency[a]) {
+                if (reverse.color[b] >= 0) {
+                    used[reverse.color[b]] = 1;
+                }
+            }
+        }
+        int col = 0;
+        while (used[col] != 0) {
+            ++col;
+        }
+        reverse.color[e] = col;
+    }
+    int n_reverse = 0;
+    for (int col : reverse.color) {
+        n_reverse = std::max(n_reverse, col + 1);
+    }
+    reverse.groups.resize(n_reverse);
+    for (int e = 0; e < n_elem; ++e) {
+        reverse.groups[reverse.color[e]].push_back(e);
+    }
+    const ElementColoring chosen = make_distance2_coloring(problem.adjacency);
+    EXPECT_LE(chosen.n_colors(), n_greedy);
+    // Valid distance-2 colouring (make_distance2_coloring also checks this itself).
+    for (int e = 0; e < n_elem; ++e) {
+        for (int a : problem.adjacency[e]) {
+            EXPECT_NE(chosen.color[a], chosen.color[e]);
+            for (int b : problem.adjacency[a]) {
+                if (b != e) {
+                    EXPECT_NE(chosen.color[b], chosen.color[e]);
+                }
+            }
+        }
+    }
+
+    using namespace newton_detail;
+    const std::vector<double> u = flatten(c.state, n_basis, n_vars);
+    SSTCoupledSolver::State pert;
+    SSTCoupledSolver::State delta;
+    int last = -1;
+    NewtonScratch scratch{pert, delta, last};
+    const FlatResidualFunction F = [&](const std::vector<double>& flat) {
+        unflatten_into(flat, n_elem, n_basis, n_vars, scratch.pert_state);
+        return flatten(problem.rhs(scratch.pert_state), n_basis, n_vars);
+    };
+    FDJacobianOptions options{1.0e-7};
+    options.element_step_fraction = problem.fd_element_feasibility;
+    const auto assemble = [&](const ElementColoring& coloring, ElementBlockJacobian& jacobian) {
+        const std::vector<double> F0 = F(u);
+        return assemble_colored_fd_jacobian(u, c.state, F0, F, coloring, problem.adjacency,
+                                            problem.fd_feasibility, options, scratch, jacobian);
+    };
+    ElementBlockJacobian j_greedy(problem.adjacency, n_basis, n_vars);
+    ElementBlockJacobian j_chosen(problem.adjacency, n_basis, n_vars);
+    const FDJacobianStats s_greedy = assemble(greedy, j_greedy);
+    const FDJacobianStats s_chosen = assemble(chosen, j_chosen);
+    ElementBlockJacobian j_reverse(problem.adjacency, n_basis, n_vars);
+    (void)assemble(reverse, j_reverse);
+    EXPECT_EQ(s_greedy.residual_evaluations, n_basis * n_vars * n_greedy);
+    EXPECT_EQ(s_chosen.residual_evaluations, n_basis * n_vars * chosen.n_colors());
+    long long differ = 0;
+    for (int e = 0; e < n_elem; ++e) {
+        for (size_t s = 0; s < j_greedy.column_elements(e).size(); ++s) {
+            for (int r = 0; r < j_greedy.n_local(); ++r) {
+                for (int k = 0; k < j_greedy.n_local(); ++k) {
+                    const double a = j_greedy.at(e, static_cast<int>(s), r, k);
+                    const double b = j_chosen.at(e, static_cast<int>(s), r, k);
+                    const double d = j_reverse.at(e, static_cast<int>(s), r, k);
+                    differ += std::memcmp(&a, &b, sizeof(double)) != 0 ? 1 : 0;
+                    differ += std::memcmp(&a, &d, sizeof(double)) != 0 ? 1 : 0;
+                }
+            }
+        }
+    }
+    EXPECT_EQ(differ, 0);
+}
