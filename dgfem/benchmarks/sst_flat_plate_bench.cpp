@@ -31,6 +31,7 @@
 #include <Kokkos_Core.hpp>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <dgfem/boundary/conditions.hpp>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
@@ -457,6 +458,30 @@ int main(int argc, char** argv) {
             r1 += std::abs(F0[j]) * (1.0 + (j % 5));
         }
         std::printf("  fingerprint: sum(J)=%.17e wsum|J|=%.17e wsum|F0|=%.17e\n", s1, s2, r1);
+        // DGFEM_BENCH_DUMP=<prefix>: raw doubles of F0 (flat rhs at the state) and of every
+        // Jacobian block entry, for exact before/after comparisons.
+        if (const char* dump = std::getenv("DGFEM_BENCH_DUMP")) {
+            const auto write = [](const std::string& path, const std::vector<double>& v) {
+                std::FILE* f = std::fopen(path.c_str(), "wb");
+                if (f != nullptr) {
+                    std::fwrite(v.data(), sizeof(double), v.size(), f);
+                    std::fclose(f);
+                }
+            };
+            std::vector<double> jv;
+            for (int e = 0; e < n_elem; ++e) {
+                for (size_t s = 0; s < jacobian.column_elements(e).size(); ++s) {
+                    for (int r = 0; r < jacobian.n_local(); ++r) {
+                        for (int k = 0; k < jacobian.n_local(); ++k) {
+                            jv.push_back(jacobian.at(e, static_cast<int>(s), r, k));
+                        }
+                    }
+                }
+            }
+            write(std::string(dump) + ".F0.bin", F0);
+            write(std::string(dump) + ".J.bin", jv);
+            std::printf("  dumped F0 and J to %s.{F0,J}.bin\n", dump);
+        }
     }
 
     // ---------------- (c) FD feasibility per DOF ----------------
