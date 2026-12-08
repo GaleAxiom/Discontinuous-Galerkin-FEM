@@ -28,9 +28,13 @@ config:
   bc:
     # Inflow at x = -0.33333 ("Left"): farfield (default; FAR_FIELD free-stream ghost, as Top) |
     # total (TMR BC figure: SUBSONIC_INFLOW_TOTAL, p0/p_inf = 1.02828, T0/T_inf = 1.008 = the
-    # M = 0.2 isentropic totals, flow along +x, one quantity from the interior). Top stays
-    # FAR_FIELD, Right OUTFLOW p/p_inf = 1; the turbulence inflow data are the same for both.
+    # M = 0.2 isentropic totals, flow along +x, one quantity from the interior). Right is
+    # OUTFLOW p/p_inf = 1; the turbulence inflow data are the same for all options.
     inflow: farfield
+    # Top (y = 1): farfield (default; FAR_FIELD free-stream ghost) | riemann (TMR "farfield
+    # Riemann": FAR_FIELD_RIEMANN, boundary state from the normal Riemann invariants -- outgoing
+    # from the interior, incoming from the free stream; entropy and tangential velocity upwind).
+    top: farfield
   sa:
     # Model gradients (vorticity, grad rho, grad nu_tilde) of the SA source: lifted (default) | broken.
     model_gradient: lifted

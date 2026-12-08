@@ -17,8 +17,10 @@
  *  - Left, Top: FAR_FIELD; Dirichlet nu_tilde_inf (also the advective inflow datum).
  *    bc.inflow: farfield (default, as above) | total = TMR inflow on Left: SUBSONIC_INFLOW_TOTAL
  *    with the free stream's isentropic totals p0/p_inf = 1.02828, T0/T_inf = 1.008 at M = 0.2,
- *    flow along +x, one characteristic from the interior. Top stays FAR_FIELD; nu_tilde data
- *    unchanged.
+ *    flow along +x, one characteristic from the interior; nu_tilde data unchanged.
+ *    bc.top: farfield (default, as above) | riemann = TMR "farfield Riemann" on Top:
+ *    FAR_FIELD_RIEMANN (free-stream data, boundary state from the normal Riemann invariants;
+ *    far_field_riemann_primitive); nu_tilde data unchanged.
  *  - Right: OUTFLOW (p_inf); zero diffusive flux, nu_tilde_inf on local backflow.
  *  - Symmetry (y = 0, x < 0): SLIP_WALL; zero diffusive flux.
  *  - Wall (y = 0, x >= 0): NO_SLIP_WALL, adiabatic; nu_tilde = 0 (weak, SIPG).
@@ -950,7 +952,22 @@ int main(int argc, char** argv) {
         auto wall = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
                                                              Vec4{inf.rho, 0.0, 0.0, inf.p});
         mesh->set_boundary_condition_euler("Left", inflow);
-        mesh->set_boundary_condition_euler("Top", far_field);
+        // bc.top (Top, y = 1): farfield (default, free-stream FAR_FIELD ghost) | riemann
+        // (TMR "farfield Riemann": FAR_FIELD_RIEMANN, characteristic state from the normal
+        // Riemann invariants, conditions.hpp).
+        const std::string top_kind = config.get<std::string>("bc", "top", "farfield");
+        std::shared_ptr<BoundaryConditionEuler> top;
+        if (top_kind == "farfield") {
+            top = far_field;
+            std::cout << "top: farfield (free-stream ghost)\n";
+        } else if (top_kind == "riemann") {
+            top = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD_RIEMANN,
+                                                           freestream_primitive);
+            std::cout << "top: riemann (characteristic far field)\n";
+        } else {
+            throw std::invalid_argument("bc.top must be farfield or riemann, got " + top_kind);
+        }
+        mesh->set_boundary_condition_euler("Top", top);
         mesh->set_boundary_condition_euler("Right", outflow);
         mesh->set_boundary_condition_euler("Symmetry", symmetry);
         mesh->set_boundary_condition_euler("Wall", wall);  // adiabatic: no isothermal target
