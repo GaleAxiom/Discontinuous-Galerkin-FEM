@@ -25,6 +25,12 @@ config:
     turbulent_prandtl: 0.9
     penalty_prefactor: 5.0
     nu_tilde_inf_over_nu_inf: 3.0
+  bc:
+    # Inflow at x = -0.33333 ("Left"): farfield (default; FAR_FIELD free-stream ghost, as Top) |
+    # total (TMR BC figure: SUBSONIC_INFLOW_TOTAL, p0/p_inf = 1.02828, T0/T_inf = 1.008 = the
+    # M = 0.2 isentropic totals, flow along +x, one quantity from the interior). Top stays
+    # FAR_FIELD, Right OUTFLOW p/p_inf = 1; the turbulence inflow data are the same for both.
+    inflow: farfield
   sa:
     # Model gradients (vorticity, grad rho, grad nu_tilde) of the SA source: lifted (default) | broken.
     model_gradient: lifted

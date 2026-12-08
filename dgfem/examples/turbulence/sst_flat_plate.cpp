@@ -16,6 +16,10 @@
  * Boundaries (gmsh tags):
  *  - Left (x = -0.333) and Top (y = 1): FAR_FIELD, ghost = free-stream primitive state through the
  *    interface flux; Dirichlet k_inf, omega_inf (also the advective inflow data).
+ *    bc.inflow: farfield (default, as above) | total = TMR inflow on Left: SUBSONIC_INFLOW_TOTAL
+ *    with the free stream's isentropic totals p0/p_inf = (1 + 0.2 M^2)^3.5 = 1.02828,
+ *    T0/T_inf = 1 + 0.2 M^2 = 1.008 at M = 0.2, flow along +x, one characteristic from the
+ *    interior (TMR flat-plate BC figure). Top stays FAR_FIELD; the k, omega data are unchanged.
  *  - Right (x = 2): OUTFLOW, static back-pressure p_inf; zero-gradient (Neumann 0) k, omega with
  *    free-stream advective inflow data in case of local backflow.
  *  - Symmetry (y = 0, x < 0): SLIP_WALL; zero-gradient k, omega (free-stream inflow data).
@@ -530,13 +534,28 @@ int main(int argc, char** argv) {
         const Vec4 freestream_primitive{inf.rho, inf.u, 0.0, inf.p};
         auto far_field =
             std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, freestream_primitive);
+        // bc.inflow (Left): farfield (default, free-stream FAR_FIELD ghost) | total (TMR p0/T0).
+        const std::string inflow_kind = config.get<std::string>("bc", "inflow", "farfield");
+        std::shared_ptr<BoundaryConditionEuler> inflow;
+        if (inflow_kind == "farfield") {
+            inflow = far_field;
+            std::cout << "inflow: farfield (free-stream ghost)\n";
+        } else if (inflow_kind == "total") {
+            const SubsonicInflowTotalData total =
+                freestream_total_inflow_data(inf.rho, inf.p, mach, inf.gamma);
+            inflow = make_subsonic_inflow_total_bc(total);
+            std::cout << "inflow: total p0/p_inf=" << total.total_pressure / inf.p
+                      << " T0/T_inf=" << total.total_temperature / (inf.p / inf.rho) << "\n";
+        } else {
+            throw std::invalid_argument("bc.inflow must be farfield or total, got " + inflow_kind);
+        }
         auto outflow =
             std::make_shared<BoundaryConditionEuler>(BCTypeEuler::OUTFLOW, freestream_primitive);
         auto symmetry =
             std::make_shared<BoundaryConditionEuler>(BCTypeEuler::SLIP_WALL, freestream_primitive);
         auto wall = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
                                                              Vec4{inf.rho, 0.0, 0.0, inf.p});
-        mesh->set_boundary_condition_euler("Left", far_field);
+        mesh->set_boundary_condition_euler("Left", inflow);
         mesh->set_boundary_condition_euler("Top", far_field);
         mesh->set_boundary_condition_euler("Right", outflow);
         mesh->set_boundary_condition_euler("Symmetry", symmetry);
@@ -563,6 +582,7 @@ int main(int argc, char** argv) {
                 data.k_value = [](const Vec2&) { return 0.0; };
                 data.omega_value = omega_wall;
             } else if (tag == "Left" || tag == "Top") {
+                // Same k_inf, omega_inf inflow data for both bc.inflow options.
                 data.k_value = k_free;
                 data.omega_value = omega_free;
             } else if (tag == "Right" || tag == "Symmetry") {

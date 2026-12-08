@@ -33,6 +33,12 @@ config:
     # D6 wall omega: Delta_d1+ = 0.1 with u_tau(x) from cf = 0.0592 Re_x^-0.2 at max(x, x_min).
     delta_d1_plus: 0.1
     wall_omega_x_min: 0.01
+  bc:
+    # Inflow at x = -0.33333 ("Left"): farfield (default; FAR_FIELD free-stream ghost, as Top) |
+    # total (TMR BC figure: SUBSONIC_INFLOW_TOTAL, p0/p_inf = 1.02828, T0/T_inf = 1.008 = the
+    # M = 0.2 isentropic totals, flow along +x, one quantity from the interior). Top stays
+    # FAR_FIELD, Right OUTFLOW p/p_inf = 1; the turbulence inflow data are the same for both.
+    inflow: farfield
   sst:
     # Convergence (2026-12-06): the hard realizability bound (spec L4, not part of TMR SST) and the
     # hard D7 clip make the k-omega residual non-smooth here (~800 points); with both smooth/off the
