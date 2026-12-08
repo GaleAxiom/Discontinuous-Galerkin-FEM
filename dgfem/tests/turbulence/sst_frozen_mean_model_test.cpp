@@ -1,6 +1,7 @@
 #include <cmath>
 #include <dgfem/turbulence/sst_frozen_mean_model.hpp>
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 
@@ -363,4 +364,71 @@ TEST(SSTFrozenMeanModelTest, SwitchSmoothingIsExactAwayFromSwitchesAndSmoothAcro
     };
     EXPECT_LT(kink(smooth), 1e-2);
     EXPECT_GT(kink(exact), 0.1);
+}
+
+// W14c fix: at the CD_kw floor (grad k . grad omega <= 0) arg1's CD branch is ~1e20, so the
+// outer smooth min must return the inner branch to O(delta^2). Before the fix the min width was
+// relative to the huge branch and the naive form cancelled, giving arg1 ~ -3e12 and F1 = 1
+// instead of ~0.909.
+TEST(SSTFrozenMeanModelTest, SwitchSmoothingKeepsF1AtTheCrossDiffusionFloor) {
+    SSTFrozenMeanState state;
+    state.density = 1.0;
+    state.turbulent_kinetic_energy = 0.04;
+    state.specific_dissipation_rate = 2.0;
+    state.molecular_viscosity = 1.0e-3;
+    state.wall_distance = 1.0;
+    state.strain_rate = 4.0;
+    state.vorticity = 3.0;
+    state.grad_turbulent_kinetic_energy = Vec2{0.5, 0.0};
+    state.grad_specific_dissipation_rate = Vec2{-0.25, 0.0};  // grad k . grad omega < 0
+
+    SSTFrozenMeanModel exact;
+    SSTFrozenMeanModel smooth;
+    smooth.set_switch_smoothing(1.0e-3);
+    const auto a = exact.evaluate(state);
+    const auto b = smooth.evaluate(state);
+
+    // The floor is active and F1 sits in its sensitive range (not saturated at 1).
+    EXPECT_NE(a.switch_mask & 64u, 0u);
+    EXPECT_DOUBLE_EQ(a.cross_diffusion_kw, 1.0e-20);
+    const double omega = state.specific_dissipation_rate;
+    const double d = state.wall_distance;
+    const double arg1 = std::max(
+        std::sqrt(state.turbulent_kinetic_energy) / (SSTFrozenMeanModel::beta_star() * omega * d),
+        500.0 * state.molecular_viscosity / (state.density * d * d * omega));
+    EXPECT_DOUBLE_EQ(a.coefficients.F1, std::tanh(std::pow(arg1, 4.0)));
+    EXPECT_GT(a.coefficients.F1, 0.5);
+    EXPECT_LT(a.coefficients.F1, 0.99);
+
+    EXPECT_TRUE(std::isfinite(b.coefficients.F1));
+    EXPECT_NEAR(b.coefficients.F1, a.coefficients.F1, 1e-6 * a.coefficients.F1);
+}
+
+// switch_smoothing = 0 (the default, exact TMR max/min) is bit-identical to a model that never
+// had smoothing set, including after toggling it on and back off.
+TEST(SSTFrozenMeanModelTest, ZeroSwitchSmoothingIsBitIdenticalToDefault) {
+    SSTFrozenMeanModel reference;
+    SSTFrozenMeanModel toggled;
+    EXPECT_EQ(reference.switch_smoothing(), 0.0);
+    toggled.set_switch_smoothing(1.0e-3);
+    toggled.set_switch_smoothing(0.0);
+    auto floor_state = reference_state();
+    floor_state.grad_specific_dissipation_rate = Vec2{-0.25, 0.0};
+    auto limited_state = reference_state();
+    limited_state.strain_rate = 1.0e6;
+    limited_state.vorticity = 1.0e3;
+    for (const auto& state : {reference_state(), floor_state, limited_state}) {
+        const auto a = reference.evaluate(state);
+        const auto b = toggled.evaluate(state);
+        EXPECT_EQ(a.coefficients.F1, b.coefficients.F1);
+        EXPECT_EQ(a.coefficients.F2, b.coefficients.F2);
+        EXPECT_EQ(a.coefficients.turbulent_viscosity, b.coefficients.turbulent_viscosity);
+        EXPECT_EQ(a.coefficients.diffusion_k, b.coefficients.diffusion_k);
+        EXPECT_EQ(a.coefficients.diffusion_omega, b.coefficients.diffusion_omega);
+        EXPECT_EQ(a.sources.production_k, b.sources.production_k);
+        EXPECT_EQ(a.sources.production_omega, b.sources.production_omega);
+        EXPECT_EQ(a.sources.destruction_omega, b.sources.destruction_omega);
+        EXPECT_EQ(a.sources.cross_diffusion_omega, b.sources.cross_diffusion_omega);
+        EXPECT_EQ(a.switch_mask, b.switch_mask);
+    }
 }
