@@ -39,6 +39,21 @@ public:
     virtual void prepare_residual(const std::vector<DView2>& /*state*/,
                                   const DGMesh& /*mesh*/) const {}
 
+    /**
+     * Optional local form of prepare_residual, used by DGResidualAssembler's localized
+     * re-evaluation (coloured FD Jacobian probes). It refreshes the pre-pass data of the listed
+     * elements only (ascending, unique) from `state`. Afterwards every listed element's data must
+     * be bitwise what prepare_residual(state, mesh) would produce. An element's pre-pass data may
+     * depend only on its own state and its face neighbours' states. Called only after a full
+     * prepare_residual on the same mesh. Returns false when unsupported (the default); the
+     * assembler then evaluates the full residual.
+     */
+    [[nodiscard]] virtual bool prepare_residual_local(const std::vector<DView2>& /*state*/,
+                                                      const DGMesh& /*mesh*/,
+                                                      const std::vector<int>& /*elements*/) const {
+        return false;
+    }
+
     [[nodiscard]] virtual DView2 volume_residual(int elem_id, const DView2& state,
                                                  const ElementData& elem_data,
                                                  std::shared_ptr<DGSpace> dg_space) const = 0;

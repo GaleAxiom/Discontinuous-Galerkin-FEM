@@ -256,7 +256,10 @@ NavierStokesWeakFormulation::viscous_volume_residual(int elem_id, const DView2& 
     accumulate_volume_residual(
         u_coeffs_elem, phi, dphi_dx, weights, detJ, /*sign=*/-1.0,
         [this, elem_id, &dphi_dx, &u_coeffs_elem, n_basis, n_vars](int q, const DynVec& U_q) {
-            GradUDyn grad_U(n_vars, Vec2{0.0, 0.0});
+            // Reused per-thread buffer (no heap allocation per quadrature point; same values).
+            static thread_local GradUDyn grad_U_buffer;
+            grad_U_buffer.assign(static_cast<size_t>(n_vars), Vec2{0.0, 0.0});
+            GradUDyn& grad_U = grad_U_buffer;
             for (int i = 0; i < n_basis; ++i) {
                 Vec2 grad_phi_i{dphi_dx(q * n_basis + i, 0), dphi_dx(q * n_basis + i, 1)};
                 for (int v = 0; v < n_vars; ++v) {
@@ -311,8 +314,14 @@ std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_re
             }
         }
 
-        GradUDyn grad_UL(n_vars, Vec2{0.0, 0.0});
-        GradUDyn grad_UR(n_vars, Vec2{0.0, 0.0});
+        // Reused per-thread buffer (no heap allocation per quadrature point; same values).
+        static thread_local GradUDyn grad_UL_buffer;
+        grad_UL_buffer.assign(static_cast<size_t>(n_vars), Vec2{0.0, 0.0});
+        GradUDyn& grad_UL = grad_UL_buffer;
+        // Reused per-thread buffer (no heap allocation per quadrature point; same values).
+        static thread_local GradUDyn grad_UR_buffer;
+        grad_UR_buffer.assign(static_cast<size_t>(n_vars), Vec2{0.0, 0.0});
+        GradUDyn& grad_UR = grad_UR_buffer;
 
         for (int i = 0; i < n_basis; ++i) {
             Vec2 grad_phi_i_L = row2(grad_phi_L, q * n_basis + i);
@@ -354,7 +363,9 @@ std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_re
         // inviscid flux. The former scalar sigma [U] acted on the density jump with strength
         // sigma0 mu (p+1)^2/h: for mu = O(1) that forced a continuous-Galerkin-like density
         // (checkerboard error, suboptimal rates in the box MMS). sigma / mu is C_IP (p+1)^2/h.
-        const GradUDyn jump_n = jump_gradient(U_L_q - U_R_q, normal);
+        static thread_local GradUDyn jump_n_buffer;
+        jump_gradient_into(U_L_q - U_R_q, normal, jump_n_buffer);
+        const GradUDyn& jump_n = jump_n_buffer;
         const auto [GJ_L_x, GJ_L_y] = compute_viscous_fluxes(elem_L, U_L_q, jump_n);
         const auto [GJ_R_x, GJ_R_y] = compute_viscous_fluxes(elem_R, U_R_q, jump_n);
         const DynVec penalty =
@@ -427,7 +438,10 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
             }
         }
 
-        GradUDyn grad_UL(n_vars, Vec2{0.0, 0.0});
+        // Reused per-thread buffer (no heap allocation per quadrature point; same values).
+        static thread_local GradUDyn grad_UL_buffer;
+        grad_UL_buffer.assign(static_cast<size_t>(n_vars), Vec2{0.0, 0.0});
+        GradUDyn& grad_UL = grad_UL_buffer;
         for (int i = 0; i < n_basis; ++i) {
             Vec2 grad_phi_i = row2(grad_phi, q * n_basis + i);
             for (int v = 0; v < n_vars; ++v) {
@@ -448,7 +462,9 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
         // adiabatic wall the full vector is kept (W3b): without the heat flux its energy row is
         // the work u_wall . (momentum penalty), zero on a stationary wall; zeroing it broke the
         // symmetry with the adjoint term's energy row on a moving wall.
-        const GradUDyn jump_n = jump_gradient(U_L_q - U_bc, normal);
+        static thread_local GradUDyn jump_n_buffer;
+        jump_gradient_into(U_L_q - U_bc, normal, jump_n_buffer);
+        const GradUDyn& jump_n = jump_n_buffer;
         const auto [GJ_x, GJ_y] = compute_viscous_fluxes(elem_id, U_bc, jump_n, boundary.heat_flux);
         const DynVec penalty = (-sigma / mu_) * (GJ_x * normal[0] + GJ_y * normal[1]);
         // Consistency flux at the boundary state on every boundary (Hartmann & Houston's
@@ -516,7 +532,10 @@ std::pair<double, double> NavierStokesWeakFormulation::compute_wall_momentum_flu
                 U_L_q[v] += p * u_coeffs_elem(i, v);
             }
         }
-        GradUDyn grad_UL(n_vars, Vec2{0.0, 0.0});
+        // Reused per-thread buffer (no heap allocation per quadrature point; same values).
+        static thread_local GradUDyn grad_UL_buffer;
+        grad_UL_buffer.assign(static_cast<size_t>(n_vars), Vec2{0.0, 0.0});
+        GradUDyn& grad_UL = grad_UL_buffer;
         for (int i = 0; i < n_basis; ++i) {
             Vec2 grad_phi_i = row2(grad_phi, q * n_basis + i);
             for (int v = 0; v < n_vars; ++v) {
@@ -574,7 +593,10 @@ double NavierStokesWeakFormulation::compute_local_stability_rate(int elem_id,
     double max_nu_eff = 0.0;
     for (int q = 0; q < n_quad; ++q) {
         DynVec U_q(n_vars);
-        GradUDyn grad_U(n_vars, Vec2{0.0, 0.0});
+        // Reused per-thread buffer (no heap allocation per quadrature point; same values).
+        static thread_local GradUDyn grad_U_buffer;
+        grad_U_buffer.assign(static_cast<size_t>(n_vars), Vec2{0.0, 0.0});
+        GradUDyn& grad_U = grad_U_buffer;
         for (int i = 0; i < n_basis; ++i) {
             const double phi_val = phi(q, i);
             const Vec2 grad_phi_i{dphi_dx(q * n_basis + i, 0), dphi_dx(q * n_basis + i, 1)};

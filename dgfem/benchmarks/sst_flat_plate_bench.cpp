@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <dgfem/boundary/conditions.hpp>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
@@ -438,6 +439,46 @@ int main(int argc, char** argv) {
     std::printf("  -> per residual evaluation inside the Jacobian: %.3f ms (full compute_rhs "
                 "%.3f ms)\n",
                 1e3 * t_jac.best / stats.residual_evaluations, 1e3 * t_rhs.best);
+#ifdef DGFEM_BENCH_LOCALIZED
+    std::printf("  assembler evaluations so far: full %lld, localized %lld\n",
+                solver.assembler().full_evaluations(), solver.assembler().localized_evaluations());
+    if (std::getenv("DGFEM_BENCH_CHECK_LOCAL") != nullptr) {
+        // Same Jacobian with every probe evaluated in full (compute_rhs): must match bitwise.
+        ElementBlockJacobian jacobian_full(problem.adjacency, n_basis, n_vars);
+        const FlatResidualFunction F_full = [&](const std::vector<double>& flat) {
+            unflatten_into(flat, n_elem, n_basis, n_vars, scratch.pert_state);
+            return flatten(solver.compute_rhs(scratch.pert_state), n_basis, n_vars);
+        };
+        const std::vector<double> F0_full = F_full(u);
+        (void)assemble_colored_fd_jacobian(u, state, F0_full, F_full, coloring, problem.adjacency,
+                                           feasibility, fd_options, scratch, jacobian_full);
+        long long differ = 0;
+        long long total = 0;
+        for (int e = 0; e < n_elem; ++e) {
+            for (size_t s = 0; s < jacobian.column_elements(e).size(); ++s) {
+                for (int r = 0; r < jacobian.n_local(); ++r) {
+                    for (int k = 0; k < jacobian.n_local(); ++k) {
+                        const double a = jacobian.at(e, static_cast<int>(s), r, k);
+                        const double b = jacobian_full.at(e, static_cast<int>(s), r, k);
+                        ++total;
+                        if (std::memcmp(&a, &b, sizeof(double)) != 0) {
+                            ++differ;
+                        }
+                    }
+                }
+            }
+        }
+        long long f_differ = 0;
+        for (size_t j = 0; j < F0.size(); ++j) {
+            if (std::memcmp(&F0[j], &F0_full[j], sizeof(double)) != 0) {
+                ++f_differ;
+            }
+        }
+        std::printf("  localized vs full: Jacobian entries differing bitwise %lld / %lld, F0 "
+                    "entries differing %lld\n",
+                    differ, total, f_differ);
+    }
+#endif
     // Bit-identity fingerprint of the Jacobian (compare before/after optimisations).
     {
         double s1 = 0.0;
@@ -523,7 +564,9 @@ int main(int argc, char** argv) {
         Teuchos::Array<double> dots(kBasis);
         const Timing t_gs = time_it(reps * 4, [&] {
             // Classical Gram-Schmidt step against kBasis vectors (dots + one update each).
-            V.dot(w, dots());
+            for (int j = 0; j < kBasis; ++j) {
+                dots[j] = V.getVector(j)->dot(*w.getVector(0));
+            }
             for (int j = 0; j < kBasis; ++j) {
                 w.update(-1e-3 * dots[j], *V.getVector(j), 1.0);
             }

@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 
 namespace dgfem {
 
@@ -202,6 +203,9 @@ public:
      * throw std::logic_error otherwise. No-op (cache cleared) when neither lifting is used.
      */
     void prepare_residual(const std::vector<DView2>& state, const DGMesh& mesh) const override;
+    /// Local prepare_residual (BR2 lifts of the listed elements only; see DGResidualOperator).
+    [[nodiscard]] bool prepare_residual_local(const std::vector<DView2>& state, const DGMesh& mesh,
+                                              const std::vector<int>& elements) const override;
 
     [[nodiscard]] SSTLogOmegaGradientSource log_omega_gradient_source() const noexcept {
         return gradient_source_;
@@ -400,7 +404,14 @@ private:
     clip_consistent_cd_gradients(const Vec2& grad_k, const Vec2& grad_phi5, double k) const;
     /** W48 (ii): weak zero-normal-gradient correction of the CD_kw liftings on Neumann
      *  (zero-datum) boundary faces (LIFTED_CONSISTENT; serial, end of prepare_residual). */
-    void apply_cd_neumann_correction(const std::vector<DView2>& state, const DGMesh& mesh) const;
+    /// only != nullptr: correct only the boundary faces of elements with only[e] != 0.
+    void apply_cd_neumann_correction(const std::vector<DView2>& state, const DGMesh& mesh,
+                                     const std::vector<char>* only) const;
+    void add_interior_face_lift_rhs(const std::vector<DView2>& state, const DGMesh& mesh,
+                                    int face_index, bool add_L, bool add_R) const;
+    void add_boundary_face_lift_rhs(const std::vector<DView2>& state, const DGMesh& mesh,
+                                    int boundary_index) const;
+    void solve_element_lift(int e, const DView2& state_e) const;
     /** Lifted {grad k, grad phi5} at volume point q from the cache's cd_lift (requires
      *  uses_lifted_cross_diffusion() and a prepared cache). Allocation-free. */
     [[nodiscard]] std::array<Vec2, 2>
@@ -411,7 +422,14 @@ private:
         const LiftCache& cache, const DView2& state, const DView2& phi, const DView2& dphi_dx,
         int q, const DynVec& state_q, const GradUDyn& gradient_q, const Vec2& x,
         const Vec2* lifted_grad_phi5, const std::array<Vec2, 2>& model_grad_uv) const;
+    /// Wall distance (floored); quadrature points of the last prepared mesh come from a cache.
     [[nodiscard]] double floored_wall_distance(const Vec2& x) const;
+    using PointKey = std::array<std::uint64_t, 2>;
+    struct PointKeyHash {
+        [[nodiscard]] std::size_t operator()(const PointKey& key) const noexcept;
+    };
+    [[nodiscard]] static PointKey point_key(const Vec2& x);
+    void cache_wall_distances(const DGMesh& mesh) const;
     [[nodiscard]] TurbulentFlux turbulent_flux(const PointData& point) const;
     /** Turbulent stress/heat flux with mu_t frozen at `point` and the given mean-flow velocity
      *  and gradients (linear in the gradients; used for wall-state fluxes and G_t(U)(J x n)). */
@@ -469,6 +487,17 @@ private:
     mutable std::vector<DView2> mass_inverse_;
     /// prepare_residual's per-element lift right-hand sides, reused across calls (serial only).
     mutable std::vector<DView2> lift_rhs_;
+    /// Raw wall distance per quadrature point (exact coordinate bits) of wall_distance_mesh_;
+    /// written only in prepare_residual (serial), read-only in the kernels.
+    mutable std::unordered_map<PointKey, double, PointKeyHash> wall_distance_cache_;
+    mutable const DGMesh* wall_distance_mesh_ = nullptr;
+    /// Mesh of the last full prepare_residual (prepare_residual_local requires the same mesh).
+    mutable const DGMesh* lift_mesh_ = nullptr;
+    /// prepare_residual_local's element -> face lists (ascending) and serial work buffers.
+    mutable std::vector<std::vector<int>> element_interior_faces_;
+    mutable std::vector<std::vector<int>> element_boundary_faces_;
+    mutable std::vector<char> local_mark_;
+    mutable std::vector<int> local_faces_;
     PerThreadScratch<std::array<DView2, 2>> mean_scratch_;
     /// DIAGNOSTIC ONLY: see set_diagnostic_model_velocity_gradient.
     DiagnosticVelocityGradientTable diagnostic_model_grad_uv_;

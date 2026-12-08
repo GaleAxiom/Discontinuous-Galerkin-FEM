@@ -51,6 +51,15 @@ inline constexpr double kSIPGSymmetry = 1.0;
     return result;
 }
 
+/** jump_gradient written into a caller-owned (reused) buffer: same values, no allocation once
+ *  the buffer has grown to jump.size(). */
+inline void jump_gradient_into(const DynVec& jump, const Vec2& normal, std::vector<Vec2>& out) {
+    out.assign(static_cast<size_t>(jump.size()), Vec2{0.0, 0.0});
+    for (int v = 0; v < static_cast<int>(jump.size()); ++v) {
+        out[v] = jump[v] * normal;
+    }
+}
+
 /**
  * Adds scale * (dphi_i/dx flux_x[v] + dphi_i/dy flux_y[v]) to R(i, v) for every basis function i
  * and v in [var_begin, var_end). {flux_x, flux_y} must be G(U)(J (x) n), i.e. the viscous flux of

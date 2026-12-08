@@ -42,6 +42,9 @@ public:
                      std::shared_ptr<SSTCoupledResidualOperator> residual_operator);
 
     [[nodiscard]] State compute_rhs(const State& state) const;
+    /// compute_rhs via DGResidualAssembler::assemble_localized (bitwise the same result; used by
+    /// make_pseudo_transient_problem's rhs so FD Jacobian probes re-evaluate locally).
+    [[nodiscard]] State compute_rhs_localized(const State& state) const;
     [[nodiscard]] State advance(const State& state, const std::vector<double>& dt) const;
     [[nodiscard]] State advance_point_implicit(const State& state,
                                                const std::vector<double>& dt) const;
@@ -106,6 +109,8 @@ public:
     void reset_step_control_stats() const;
 
     [[nodiscard]] std::shared_ptr<DGMesh> mesh() const noexcept { return mesh_; }
+    /// The residual assembler (evaluation counters, diagnostics).
+    [[nodiscard]] const DGResidualAssembler& assembler() const noexcept { return assembler_; }
     [[nodiscard]] std::shared_ptr<SSTCoupledResidualOperator> residual_operator() const noexcept {
         return residual_operator_;
     }
@@ -118,6 +123,9 @@ private:
 
     std::shared_ptr<DGMesh> mesh_;
     std::shared_ptr<SSTCoupledResidualOperator> residual_operator_;
+    /// SERIAL (KokkosBlas gemm per element): rhs = M^-1 R in place. Not re-entrant (scratch).
+    [[nodiscard]] State apply_mass_inverse(State residual) const;
+    mutable DView2 rhs_scratch_;
     DGResidualAssembler assembler_;
     std::vector<DView2> mass_inverse_blocks_;
     std::vector<std::vector<int>> element_adjacency_;

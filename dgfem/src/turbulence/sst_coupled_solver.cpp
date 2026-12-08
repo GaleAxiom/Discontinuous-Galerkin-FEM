@@ -60,14 +60,39 @@ void SSTCoupledSolver::validate_timesteps(const State& state, const std::vector<
 
 SSTCoupledSolver::State SSTCoupledSolver::compute_rhs(const State& state) const {
     validate_state(state, "state");
-    const State residual = assembler_.assemble(state);
-    State rhs(residual.size());
-    for (size_t elem_id = 0; elem_id < residual.size(); ++elem_id) {
-        rhs[elem_id] =
-            DView2("sst_coupled_rhs", residual[elem_id].extent(0), residual[elem_id].extent(1));
-        gemm('N', 'N', 1.0, mass_inverse_blocks_[elem_id], residual[elem_id], 0.0, rhs[elem_id]);
+    return apply_mass_inverse(assembler_.assemble(state));
+}
+
+SSTCoupledSolver::State SSTCoupledSolver::compute_rhs_localized(const State& state) const {
+    validate_state(state, "state");
+    return apply_mass_inverse(assembler_.assemble_localized(state));
+}
+
+SSTCoupledSolver::State SSTCoupledSolver::apply_mass_inverse(State residual) const {
+    // rhs_e = M_e^{-1} R_e written back into the residual Views (fresh, owned by the caller): no
+    // second View per element. Still the same KokkosBlas gemm per element, so the result is
+    // bit-identical to the former gemm into a new View (a hand-written loop differs by ~1 ulp).
+    const int n_elem = static_cast<int>(residual.size());
+    if (n_elem == 0) {
+        return residual;
     }
-    return rhs;
+    const int n_basis = static_cast<int>(residual[0].extent(0));
+    const int n_vars = static_cast<int>(residual[0].extent(1));
+    DView2& scratch = rhs_scratch_;
+    if (static_cast<int>(scratch.extent(0)) != n_basis ||
+        static_cast<int>(scratch.extent(1)) != n_vars) {
+        scratch = DView2("sst_coupled_rhs_scratch", n_basis, n_vars);
+    }
+    for (int e = 0; e < n_elem; ++e) {
+        gemm('N', 'N', 1.0, mass_inverse_blocks_[e], residual[e], 0.0, scratch);
+        DView2& r = residual[e];
+        for (int i = 0; i < n_basis; ++i) {
+            for (int v = 0; v < n_vars; ++v) {
+                r(i, v) = scratch(i, v);
+            }
+        }
+    }
+    return residual;
 }
 
 std::vector<DynVec> SSTCoupledSolver::source_jacobian_diag(const State& state) const {
@@ -328,7 +353,11 @@ std::vector<double> floor_turbulent_kinetic_energy_scale(std::vector<double> sca
 
 PseudoTransientProblem SSTCoupledSolver::make_pseudo_transient_problem() const {
     PseudoTransientProblem problem;
-    problem.rhs = [this](const State& current) { return compute_rhs(current); };
+    // Localized re-evaluation (bitwise the full residual): the coloured FD Jacobian probes perturb
+    // one colour's elements of the last fully evaluated state, so only their neighbourhood is
+    // recomputed. The base is reset here: operator/mesh settings may have changed since.
+    assembler_.invalidate_base();
+    problem.rhs = [this](const State& current) { return compute_rhs_localized(current); };
     problem.stability_rates = [this](const State& current) {
         return local_stability_rates(current);
     };

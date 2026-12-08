@@ -13,6 +13,7 @@
 #include "dgfem/weak_forms/sipg_adjoint.hpp"
 
 #include <cmath>
+#include <cstring>
 
 #include <algorithm>
 #include <stdexcept>
@@ -236,8 +237,67 @@ void SSTCoupledResidualOperator::validate_state_shape(const DView2& state) {
     }
 }
 
+std::size_t
+SSTCoupledResidualOperator::PointKeyHash::operator()(const PointKey& key) const noexcept {
+    const std::uint64_t h = key[0] * 0x9E3779B97F4A7C15ULL ^
+                            (key[1] + 0x632BE59BD9B4E019ULL + (key[0] << 6) + (key[0] >> 2));
+    return static_cast<std::size_t>(h ^ (h >> 29));
+}
+
+SSTCoupledResidualOperator::PointKey SSTCoupledResidualOperator::point_key(const Vec2& x) {
+    PointKey key{};
+    std::memcpy(&key[0], &x[0], sizeof(double));
+    std::memcpy(&key[1], &x[1], sizeof(double));
+    return key;
+}
+
+void SSTCoupledResidualOperator::cache_wall_distances(const DGMesh& mesh) const {
+    // SERIAL: the raw wall distance of every volume and face quadrature point of the mesh, keyed
+    // by the exact coordinates (floored_wall_distance looks the point up first; the residual
+    // kernels only ever pass these points). Same values as calling the field -- it is pure.
+    if (wall_distance_mesh_ == &mesh || !wall_distance_) {
+        return;
+    }
+    wall_distance_cache_.clear();
+    const auto add = [&](const Vec2& x) {
+        const PointKey key = point_key(x);
+        if (wall_distance_cache_.find(key) == wall_distance_cache_.end()) {
+            wall_distance_cache_.emplace(key, wall_distance_(x));
+        }
+    };
+    const auto space = mesh.get_dg_space();
+    const int n_vq = static_cast<int>(space->get_volume_quad()->weights.extent(0));
+    const int n_fq = static_cast<int>(space->get_face_quad()->weights.extent(0));
+    for (int e = 0; e < mesh.get_n_elements(); ++e) {
+        const auto& elem = mesh.get_element_data(e);
+        for (int q = 0; q < n_vq; ++q) {
+            add(row2(elem.quad_points_vol, q));
+        }
+    }
+    const auto add_face = [&](int e, int f) {
+        const FaceData& fd = mesh.get_element_face_data(e, f);
+        for (int q = 0; q < n_fq; ++q) {
+            add(row2(fd.quad_points, q));
+        }
+    };
+    for (const auto& face : mesh.get_interior_faces()) {
+        add_face(face.elem_L, face.face_L);
+        add_face(face.elem_R, face.face_R);
+    }
+    for (const auto& [e, f] : mesh.get_boundary_faces()) {
+        add_face(e, f);
+    }
+    wall_distance_mesh_ = &mesh;
+}
+
 double SSTCoupledResidualOperator::floored_wall_distance(const Vec2& x) const {
-    const double raw = wall_distance_(x);
+    double raw = 0.0;
+    const auto cached = wall_distance_cache_.find(point_key(x));
+    if (cached != wall_distance_cache_.end()) {
+        raw = cached->second;
+    } else {
+        raw = wall_distance_(x);
+    }
     if (!is_finite_strict(raw) || raw < 0.0) {
         throw std::invalid_argument(
             "SST wall-distance field must return finite, non-negative values");
@@ -591,11 +651,213 @@ bool SSTCoupledResidualOperator::uses_lifted_gradient() const noexcept {
            gradient_source_ == SSTLogOmegaGradientSource::BR2_LIFTED;
 }
 
+namespace {
+// prepare_residual's lift right-hand-side columns: 0-1 log_omega (log path BR2 only; Dirichlet
+// omega faces), 2-7 rho, rho u, rho v (LIFTED), 8-11 k and phi5 for CD_kw (cross-diffusion
+// LIFTED, W47).
+constexpr int kLogColumn = 0;
+constexpr int kVelocityColumn = 2;
+constexpr int kCdColumn = 8;
+constexpr int kLiftColumns = 12;
+
+// Traces {rho, rho u, rho v, rho E, rho lw}.
+std::array<double, 5> lift_trace_at(const DView2& coefficients, const DView2& phi, int q) {
+    const int nb = static_cast<int>(coefficients.extent(0));
+    std::array<double, 5> value{};
+    for (int i = 0; i < nb; ++i) {
+        for (int c = 0; c < 4; ++c) {
+            value[c] += phi(q, i) * coefficients(i, c);
+        }
+        value[4] += phi(q, i) * coefficients(i, SSTStateLayout::DENSITY_LOG_OMEGA);
+    }
+    return value;
+}
+
+// Trace of rho k (cross-diffusion LIFTED only).
+double lift_trace_rho_k(const DView2& coefficients, const DView2& phi, int q) {
+    double value = 0.0;
+    for (int i = 0; i < static_cast<int>(coefficients.extent(0)); ++i) {
+        value += phi(q, i) * coefficients(i, SSTStateLayout::DENSITY_K);
+    }
+    return value;
+}
+
+void lift_add_face(const DView2& rhs, const FaceData& fd, int q, int column, double jump_to_hat,
+                   double weight) {
+    const int n_basis = static_cast<int>(rhs.extent(0));
+    const Vec2 normal = to_vec2(fd.normal);
+    for (int i = 0; i < n_basis; ++i) {
+        const double value = -weight * jump_to_hat * fd.phi(q, i);
+        rhs(i, column) += value * normal[0];
+        rhs(i, column + 1) += value * normal[1];
+    }
+}
+}  // namespace
+
+// Right-hand sides b_i = -sum_f int_f (w_K - w_hat) phi_i n_K (one column per (w, d)), with
+// w_hat the trace average on interior (and periodic) faces and the boundary datum on boundary
+// faces. The viscous boundary state U_Gamma on every boundary face is the interior trace -- no
+// jump -- at slip walls and outflows and for a missing BC; the boundary value of k and phi5 is
+// the one its SIPG diffusion flux uses: the Dirichlet datum on Dirichlet faces, the interior
+// trace -- no jump -- on Neumann/Robin faces, e.g. the zero-gradient symmetry plane.
+// One face's contribution, added to the selected sides only. Out of line so the full and the
+// local prepare_residual run the same machine code (bitwise-identical lifts under -ffast-math).
+[[gnu::noinline]] void
+SSTCoupledResidualOperator::add_interior_face_lift_rhs(const std::vector<DView2>& state,
+                                                       const DGMesh& mesh, int face_index,
+                                                       bool add_L, bool add_R) const {
+    const bool lift_log_omega = uses_lifted_gradient();
+    const bool lift_velocity = uses_lifted_velocity_gradient();
+    const bool lift_cd = uses_lifted_cross_diffusion();
+    std::vector<DView2>& rhs = lift_rhs_;
+    const DView1& face_weights = mesh.get_dg_space()->get_face_quad()->weights;
+    const auto& face = mesh.get_interior_faces()[static_cast<size_t>(face_index)];
+    const FaceData& fL = mesh.get_element_face_data(face.elem_L, face.face_L);
+    const FaceData& fR = mesh.get_element_face_data(face.elem_R, face.face_R);
+    const double length = scalar_of(fL.length);
+    for (int q = 0; q < static_cast<int>(face_weights.extent(0)); ++q) {
+        const int q_R = face.permutation.extent(0) > 0 ? face.permutation(q) : q;
+        const auto tL = lift_trace_at(state[face.elem_L], fL.phi, q);
+        const auto tR = lift_trace_at(state[face.elem_R], fR.phi, q_R);
+        const double weight = face_weights[q] * length * 0.5;
+        if (lift_log_omega) {
+            const double lw_L = tL[4] / tL[0];
+            const double lw_R = tR[4] / tR[0];
+            if (add_L) {
+                lift_add_face(rhs[face.elem_L], fL, q, kLogColumn, 0.5 * (lw_L - lw_R), weight);
+            }
+            if (add_R) {
+                lift_add_face(rhs[face.elem_R], fR, q_R, kLogColumn, 0.5 * (lw_R - lw_L), weight);
+            }
+        }
+        if (lift_velocity) {
+            for (int c = 0; c < 3; ++c) {
+                if (add_L) {
+                    lift_add_face(rhs[face.elem_L], fL, q, kVelocityColumn + 2 * c,
+                                  0.5 * (tL[c] - tR[c]), weight);
+                }
+                if (add_R) {
+                    lift_add_face(rhs[face.elem_R], fR, q_R, kVelocityColumn + 2 * c,
+                                  0.5 * (tR[c] - tL[c]), weight);
+                }
+            }
+        }
+        if (lift_cd) {
+            const double k_L = lift_trace_rho_k(state[face.elem_L], fL.phi, q) / tL[0];
+            const double k_R = lift_trace_rho_k(state[face.elem_R], fR.phi, q_R) / tR[0];
+            const double phi5_L = tL[4] / tL[0];
+            const double phi5_R = tR[4] / tR[0];
+            if (add_L) {
+                lift_add_face(rhs[face.elem_L], fL, q, kCdColumn, 0.5 * (k_L - k_R), weight);
+            }
+            if (add_R) {
+                lift_add_face(rhs[face.elem_R], fR, q_R, kCdColumn, 0.5 * (k_R - k_L), weight);
+            }
+            if (add_L) {
+                lift_add_face(rhs[face.elem_L], fL, q, kCdColumn + 2, 0.5 * (phi5_L - phi5_R),
+                              weight);
+            }
+            if (add_R) {
+                lift_add_face(rhs[face.elem_R], fR, q_R, kCdColumn + 2, 0.5 * (phi5_R - phi5_L),
+                              weight);
+            }
+        }
+    }
+}
+
+[[gnu::noinline]] void SSTCoupledResidualOperator::add_boundary_face_lift_rhs(
+    const std::vector<DView2>& state, const DGMesh& mesh, int boundary_index) const {
+    const bool lift_log_omega = uses_lifted_gradient();
+    const bool lift_velocity = uses_lifted_velocity_gradient();
+    const bool lift_cd = uses_lifted_cross_diffusion();
+    const DView1& face_weights = mesh.get_dg_space()->get_face_quad()->weights;
+    const auto& [elem_id, face_id] = mesh.get_boundary_faces()[static_cast<size_t>(boundary_index)];
+    const DView2& rhs = lift_rhs_[static_cast<size_t>(elem_id)];
+    const FaceData& fd = mesh.get_element_face_data(elem_id, face_id);
+    const double length = scalar_of(fd.length);
+    const SSTTurbulenceBoundaryData data =
+        (lift_log_omega || lift_cd) ? boundary_data(elem_id, face_id) : SSTTurbulenceBoundaryData{};
+    const bool log_dirichlet =
+        lift_log_omega && data.omega_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET;
+    const bool cd_k_dirichlet =
+        lift_cd && data.k_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET;
+    const bool cd_phi5_dirichlet =
+        lift_cd && data.omega_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET;
+    const auto mean_boundary =
+        lift_velocity ? mesh.get_boundary_condition_euler(elem_id, face_id) : nullptr;
+    for (int q = 0; q < static_cast<int>(face_weights.extent(0)); ++q) {
+        const Vec2 x = row2(fd.quad_points, q);
+        const auto t = lift_trace_at(state[elem_id], fd.phi, q);
+        const double weight = face_weights[q] * length * 0.5;
+        if (log_dirichlet) {
+            // Dirichlet omega datum; flux data: the trace is the interior one, no lifting.
+            const double lw_b = transported_omega(data.evaluate_omega(x));
+            lift_add_face(rhs, fd, q, kLogColumn, t[4] / t[0] - lw_b, weight);
+        }
+        if (cd_k_dirichlet) {
+            // The k datum of the SIPG k flux (k = 0 at walls, k_inf at Dirichlet far field).
+            lift_add_face(rhs, fd, q, kCdColumn,
+                          lift_trace_rho_k(state[elem_id], fd.phi, q) / t[0] - data.evaluate_k(x),
+                          weight);
+        }
+        if (cd_phi5_dirichlet) {
+            const double phi5_b = transported_omega(data.evaluate_omega(x));
+            lift_add_face(rhs, fd, q, kCdColumn + 2, t[4] / t[0] - phi5_b, weight);
+        }
+        if (lift_velocity) {
+            const NavierStokesWeakFormulation::ViscousBoundaryState boundary =
+                laminar_form_.viscous_boundary_state(DynVec{t[0], t[1], t[2], t[3]}, x,
+                                                     mean_boundary, to_vec2(fd.normal));
+            for (int c = 0; c < 3; ++c) {
+                lift_add_face(rhs, fd, q, kVelocityColumn + 2 * c, t[c] - boundary.state[c],
+                              weight);
+            }
+        }
+    }
+}
+
+// Lift solve L_e = M_e^{-1} b_e of one element and its state snapshot (no allocation; every
+// entry overwritten). Out of line: shared by the full and the local prepare_residual.
+[[gnu::noinline]] void SSTCoupledResidualOperator::solve_element_lift(int e,
+                                                                      const DView2& state_e) const {
+    const bool lift_log_omega = uses_lifted_gradient();
+    const bool lift_velocity = uses_lifted_velocity_gradient();
+    const bool lift_cd = uses_lifted_cross_diffusion();
+    const int n_basis = static_cast<int>(state_e.extent(0));
+    const LiftCache& cache = lift_[static_cast<size_t>(e)];
+    const DView2& rhs = lift_rhs_[static_cast<size_t>(e)];
+    const DView2& m_inv = mass_inverse_[static_cast<size_t>(e)];
+    for (int i = 0; i < n_basis; ++i) {
+        for (int column = 0; column < kLiftColumns; ++column) {
+            if ((column < kVelocityColumn && !lift_log_omega) ||
+                (column >= kVelocityColumn && column < kCdColumn && !lift_velocity) ||
+                (column >= kCdColumn && !lift_cd)) {
+                continue;
+            }
+            double value = 0.0;
+            for (int j = 0; j < n_basis; ++j) {
+                value += m_inv(i, j) * rhs(j, column);
+            }
+            if (column < kVelocityColumn) {
+                cache.lift(i, column - kLogColumn) = value;
+            } else if (column < kCdColumn) {
+                cache.velocity_lift(i, column - kVelocityColumn) = value;
+            } else {
+                cache.cd_lift(i, column - kCdColumn) = value;
+            }
+        }
+        for (int v = 0; v < kSSTVariables; ++v) {
+            cache.snapshot(i, v) = state_e(i, v);
+        }
+    }
+}
+
 void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& state,
                                                   const DGMesh& mesh) const {
     const bool lift_log_omega = uses_lifted_gradient();
     const bool lift_velocity = uses_lifted_velocity_gradient();
     const bool lift_cd = uses_lifted_cross_diffusion();
+    cache_wall_distances(mesh);  // SERIAL, once per mesh
     if (!lift_log_omega && !lift_velocity && !lift_cd) {
         lift_.clear();
         return;
@@ -654,19 +916,6 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
         }
     }
 
-    // Right-hand sides b_i = -sum_f int_f (w_K - w_hat) phi_i n_K (one column per (w, d)), with
-    // w_hat the trace average on interior (and periodic) faces and the boundary datum on
-    // boundary faces. Columns: 0-1 log_omega (log path BR2 only; Dirichlet omega faces), 2-7
-    // rho, rho u, rho v (LIFTED; the viscous boundary state U_Gamma on every boundary face, which
-    // is the interior trace -- no jump -- at slip walls and outflows and for a missing BC), 8-11
-    // k and phi5 for CD_kw (cross-diffusion LIFTED, W47; the boundary value of each scalar is
-    // the one its SIPG diffusion flux uses: the Dirichlet datum on Dirichlet faces, the interior
-    // trace -- no jump -- on Neumann/Robin faces, e.g. the zero-gradient symmetry plane, whose
-    // mirrored ghost scalar equals the interior trace).
-    constexpr int kLogColumn = 0;
-    constexpr int kVelocityColumn = 2;
-    constexpr int kCdColumn = 8;
-    constexpr int kLiftColumns = 12;
     // SERIAL: reuse the right-hand-side buffers across calls (one View per element; allocating
     // them on every residual evaluation was a measurable serial cost of the FD Jacobian).
     std::vector<DView2>& rhs = lift_rhs_;
@@ -675,115 +924,13 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
         reserve_view(rhs[e], n_basis, kLiftColumns);
         zero_in_place(rhs[e]);
     }
-    const DView1& face_weights = space->get_face_quad()->weights;
-    // Traces {rho, rho u, rho v, rho E, rho lw}.
-    const auto trace_at = [](const DView2& coefficients, const DView2& phi, int q) {
-        const int nb = static_cast<int>(coefficients.extent(0));
-        std::array<double, 5> value{};
-        for (int i = 0; i < nb; ++i) {
-            for (int c = 0; c < 4; ++c) {
-                value[c] += phi(q, i) * coefficients(i, c);
-            }
-            value[4] += phi(q, i) * coefficients(i, SSTStateLayout::DENSITY_LOG_OMEGA);
-        }
-        return value;
-    };
-    // Trace of rho k (cross-diffusion LIFTED only; kept separate from trace_at so the default
-    // path's code is unchanged under -ffast-math).
-    const auto trace_rho_k = [](const DView2& coefficients, const DView2& phi, int q) {
-        double value = 0.0;
-        for (int i = 0; i < static_cast<int>(coefficients.extent(0)); ++i) {
-            value += phi(q, i) * coefficients(i, SSTStateLayout::DENSITY_K);
-        }
-        return value;
-    };
-    const auto add_face = [&](int elem, const FaceData& fd, int q, int column, double jump_to_hat,
-                              double weight) {
-        const Vec2 normal = to_vec2(fd.normal);
-        for (int i = 0; i < n_basis; ++i) {
-            const double value = -weight * jump_to_hat * fd.phi(q, i);
-            rhs[elem](i, column) += value * normal[0];
-            rhs[elem](i, column + 1) += value * normal[1];
-        }
-    };
-    for (const auto& face : mesh.get_interior_faces()) {
-        const FaceData& fL = mesh.get_element_face_data(face.elem_L, face.face_L);
-        const FaceData& fR = mesh.get_element_face_data(face.elem_R, face.face_R);
-        const double length = scalar_of(fL.length);
-        for (int q = 0; q < static_cast<int>(face_weights.extent(0)); ++q) {
-            const int q_R = face.permutation.extent(0) > 0 ? face.permutation(q) : q;
-            const auto tL = trace_at(state[face.elem_L], fL.phi, q);
-            const auto tR = trace_at(state[face.elem_R], fR.phi, q_R);
-            const double weight = face_weights[q] * length * 0.5;
-            if (lift_log_omega) {
-                const double lw_L = tL[4] / tL[0];
-                const double lw_R = tR[4] / tR[0];
-                add_face(face.elem_L, fL, q, kLogColumn, 0.5 * (lw_L - lw_R), weight);
-                add_face(face.elem_R, fR, q_R, kLogColumn, 0.5 * (lw_R - lw_L), weight);
-            }
-            if (lift_velocity) {
-                for (int c = 0; c < 3; ++c) {
-                    add_face(face.elem_L, fL, q, kVelocityColumn + 2 * c, 0.5 * (tL[c] - tR[c]),
-                             weight);
-                    add_face(face.elem_R, fR, q_R, kVelocityColumn + 2 * c, 0.5 * (tR[c] - tL[c]),
-                             weight);
-                }
-            }
-            if (lift_cd) {
-                const double k_L = trace_rho_k(state[face.elem_L], fL.phi, q) / tL[0];
-                const double k_R = trace_rho_k(state[face.elem_R], fR.phi, q_R) / tR[0];
-                const double phi5_L = tL[4] / tL[0];
-                const double phi5_R = tR[4] / tR[0];
-                add_face(face.elem_L, fL, q, kCdColumn, 0.5 * (k_L - k_R), weight);
-                add_face(face.elem_R, fR, q_R, kCdColumn, 0.5 * (k_R - k_L), weight);
-                add_face(face.elem_L, fL, q, kCdColumn + 2, 0.5 * (phi5_L - phi5_R), weight);
-                add_face(face.elem_R, fR, q_R, kCdColumn + 2, 0.5 * (phi5_R - phi5_L), weight);
-            }
-        }
+    const int n_interior = static_cast<int>(mesh.get_interior_faces().size());
+    for (int f = 0; f < n_interior; ++f) {
+        add_interior_face_lift_rhs(state, mesh, f, true, true);
     }
-    for (const auto& [elem_id, face_id] : mesh.get_boundary_faces()) {
-        const FaceData& fd = mesh.get_element_face_data(elem_id, face_id);
-        const double length = scalar_of(fd.length);
-        const SSTTurbulenceBoundaryData data = (lift_log_omega || lift_cd)
-                                                   ? boundary_data(elem_id, face_id)
-                                                   : SSTTurbulenceBoundaryData{};
-        const bool log_dirichlet =
-            lift_log_omega && data.omega_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET;
-        const bool cd_k_dirichlet =
-            lift_cd && data.k_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET;
-        const bool cd_phi5_dirichlet =
-            lift_cd && data.omega_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET;
-        const auto mean_boundary =
-            lift_velocity ? mesh.get_boundary_condition_euler(elem_id, face_id) : nullptr;
-        for (int q = 0; q < static_cast<int>(face_weights.extent(0)); ++q) {
-            const Vec2 x = row2(fd.quad_points, q);
-            const auto t = trace_at(state[elem_id], fd.phi, q);
-            const double weight = face_weights[q] * length * 0.5;
-            if (log_dirichlet) {
-                // Dirichlet omega datum; flux data: the trace is the interior one, no lifting.
-                const double lw_b = transported_omega(data.evaluate_omega(x));
-                add_face(elem_id, fd, q, kLogColumn, t[4] / t[0] - lw_b, weight);
-            }
-            if (cd_k_dirichlet) {
-                // The k datum of the SIPG k flux (k = 0 at walls, k_inf at Dirichlet far field).
-                add_face(elem_id, fd, q, kCdColumn,
-                         trace_rho_k(state[elem_id], fd.phi, q) / t[0] - data.evaluate_k(x),
-                         weight);
-            }
-            if (cd_phi5_dirichlet) {
-                const double phi5_b = transported_omega(data.evaluate_omega(x));
-                add_face(elem_id, fd, q, kCdColumn + 2, t[4] / t[0] - phi5_b, weight);
-            }
-            if (lift_velocity) {
-                const NavierStokesWeakFormulation::ViscousBoundaryState boundary =
-                    laminar_form_.viscous_boundary_state(DynVec{t[0], t[1], t[2], t[3]}, x,
-                                                         mean_boundary, to_vec2(fd.normal));
-                for (int c = 0; c < 3; ++c) {
-                    add_face(elem_id, fd, q, kVelocityColumn + 2 * c, t[c] - boundary.state[c],
-                             weight);
-                }
-            }
-        }
+    const int n_boundary = static_cast<int>(mesh.get_boundary_faces().size());
+    for (int b = 0; b < n_boundary; ++b) {
+        add_boundary_face_lift_rhs(state, mesh, b);
     }
     // SERIAL: size (or reuse) the per-element caches; unused lifts are reset to empty Views.
     lift_.resize(static_cast<size_t>(n_elem));
@@ -806,41 +953,94 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
         }
         reserve_view(cache.snapshot, n_basis, kSSTVariables);
     }
-    // Per-element lift solve L_e = M_e^{-1} b_e: independent per element, no allocation, every
-    // entry overwritten -> parallel (same arithmetic as the serial loop).
-    Kokkos::parallel_for("sst_prepare_lift", n_elem, [&](const int e) {
-        const LiftCache& cache = lift_[e];
-        for (int i = 0; i < n_basis; ++i) {
-            for (int column = 0; column < kLiftColumns; ++column) {
-                if ((column < kVelocityColumn && !lift_log_omega) ||
-                    (column >= kVelocityColumn && column < kCdColumn && !lift_velocity) ||
-                    (column >= kCdColumn && !lift_cd)) {
-                    continue;
-                }
-                double value = 0.0;
-                for (int j = 0; j < n_basis; ++j) {
-                    value += mass_inverse_[e](i, j) * rhs[e](j, column);
-                }
-                if (column < kVelocityColumn) {
-                    cache.lift(i, column - kLogColumn) = value;
-                } else if (column < kCdColumn) {
-                    cache.velocity_lift(i, column - kVelocityColumn) = value;
-                } else {
-                    cache.cd_lift(i, column - kCdColumn) = value;
-                }
-            }
-            for (int v = 0; v < kSSTVariables; ++v) {
-                cache.snapshot(i, v) = state[e](i, v);
+    // Per-element lift solve: independent per element, no allocation -> parallel.
+    Kokkos::parallel_for("sst_prepare_lift", n_elem,
+                         [&](const int e) { solve_element_lift(e, state[e]); });
+    if (lift_cd && uses_consistent_cross_diffusion()) {
+        apply_cd_neumann_correction(state, mesh, nullptr);
+    }
+    lift_mesh_ = &mesh;
+}
+
+bool SSTCoupledResidualOperator::prepare_residual_local(const std::vector<DView2>& state,
+                                                        const DGMesh& mesh,
+                                                        const std::vector<int>& elements) const {
+    const bool lift_log_omega = uses_lifted_gradient();
+    const bool lift_velocity = uses_lifted_velocity_gradient();
+    const bool lift_cd = uses_lifted_cross_diffusion();
+    if (!lift_log_omega && !lift_velocity && !lift_cd) {
+        return true;  // no pre-pass data
+    }
+    const int n_elem = mesh.get_n_elements();
+    // Requires the full prepare_residual's buffers on this mesh (and the same lift switches).
+    if (lift_mesh_ != &mesh || static_cast<int>(state.size()) != n_elem ||
+        static_cast<int>(lift_.size()) != n_elem || static_cast<int>(lift_rhs_.size()) != n_elem ||
+        static_cast<int>(mass_inverse_.size()) != n_elem ||
+        (lift_log_omega && lift_[0].lift.extent(0) == 0) ||
+        (lift_velocity && lift_[0].velocity_lift.extent(0) == 0) ||
+        (lift_cd && lift_[0].cd_lift.extent(0) == 0)) {
+        return false;
+    }
+    // Element -> faces (ascending face index), built once per mesh.
+    if (static_cast<int>(element_interior_faces_.size()) != n_elem) {
+        element_interior_faces_.assign(static_cast<size_t>(n_elem), {});
+        element_boundary_faces_.assign(static_cast<size_t>(n_elem), {});
+        const auto& interior = mesh.get_interior_faces();
+        for (int f = 0; f < static_cast<int>(interior.size()); ++f) {
+            element_interior_faces_[interior[f].elem_L].push_back(f);
+            if (interior[f].elem_R != interior[f].elem_L) {
+                element_interior_faces_[interior[f].elem_R].push_back(f);
             }
         }
+        const auto& boundary = mesh.get_boundary_faces();
+        for (int b = 0; b < static_cast<int>(boundary.size()); ++b) {
+            element_boundary_faces_[boundary[b].first].push_back(b);
+        }
+    }
+    local_mark_.assign(static_cast<size_t>(n_elem), 0);
+    for (int e : elements) {
+        local_mark_[e] = 1;
+        zero_in_place(lift_rhs_[e]);
+    }
+    // Faces touching the listed elements, in ascending (global loop) order, so each listed
+    // element accumulates its right-hand side in the same order as the full pass.
+    local_faces_.clear();
+    for (int e : elements) {
+        for (int f : element_interior_faces_[e]) {
+            local_faces_.push_back(f);
+        }
+    }
+    std::sort(local_faces_.begin(), local_faces_.end());
+    local_faces_.erase(std::unique(local_faces_.begin(), local_faces_.end()), local_faces_.end());
+    const auto& interior = mesh.get_interior_faces();
+    for (int f : local_faces_) {
+        add_interior_face_lift_rhs(state, mesh, f, local_mark_[interior[f].elem_L] != 0,
+                                   local_mark_[interior[f].elem_R] != 0);
+    }
+    local_faces_.clear();
+    for (int e : elements) {
+        for (int b : element_boundary_faces_[e]) {
+            local_faces_.push_back(b);
+        }
+    }
+    std::sort(local_faces_.begin(), local_faces_.end());
+    for (int b : local_faces_) {
+        add_boundary_face_lift_rhs(state, mesh, b);
+    }
+    const int n_list = static_cast<int>(elements.size());
+    Kokkos::parallel_for("sst_prepare_lift_local", n_list, [&](const int k) {
+        const int e = elements[static_cast<size_t>(k)];
+        solve_element_lift(e, state[e]);
     });
     if (lift_cd && uses_consistent_cross_diffusion()) {
-        apply_cd_neumann_correction(state, mesh);
+        apply_cd_neumann_correction(state, mesh, &local_mark_);
     }
+    return true;
 }
 
 void SSTCoupledResidualOperator::apply_cd_neumann_correction(const std::vector<DView2>& state,
-                                                             const DGMesh& mesh) const {
+                                                             const DGMesh& mesh,
+                                                             const std::vector<char>* only) const {
     // W48 (ii): weak zero-normal-gradient condition of Neumann (zero datum) faces in the
     // corrected gradients of k and phi5 used by CD_kw (see SSTCrossDiffusionGradient). The BR2
     // lifting of Bassi et al. (2005) carries boundary VALUES only, so on a symmetry plane (whose
@@ -858,6 +1058,9 @@ void SSTCoupledResidualOperator::apply_cd_neumann_correction(const std::vector<D
     const DView1& face_weights = space->get_face_quad()->weights;
     const int n_fq = static_cast<int>(face_weights.extent(0));
     for (const auto& [elem_id, face_id] : mesh.get_boundary_faces()) {
+        if (only != nullptr && (*only)[static_cast<size_t>(elem_id)] == 0) {
+            continue;  // local pass: element not refreshed
+        }
         const FaceData& fd = mesh.get_element_face_data(elem_id, face_id);
         const SSTTurbulenceBoundaryData data = boundary_data(elem_id, face_id);
         const double length = scalar_of(fd.length);
