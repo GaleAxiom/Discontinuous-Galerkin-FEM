@@ -746,6 +746,21 @@ inline int run(int argc, char** argv, const WallFlowCase& wf) {
             config.get<std::string>("sst", "cross_diffusion_gradient", "broken")));
         // sst.k_clip_smoothing (W14): smooth D7 clip width in k units; 0 = hard max(k, 0).
         op->set_k_clip_smoothing(config.get<double>("sst", "k_clip_smoothing", 0.0));
+        {
+            // sst.negative_k (W52): clip (default, bit-identical) | sa_neg_style (see
+            // SSTNegativeK). There is no free-stream k here, so sa_neg_style requires an explicit
+            // ABSOLUTE sst.k_delta (k units, e.g. 1e-3 u_tau^2).
+            const SSTNegativeK negative_k =
+                parse_sst_negative_k(config.get<std::string>("sst", "negative_k", "clip"));
+            if (negative_k == SSTNegativeK::SA_NEG_STYLE) {
+                SSTFrozenMeanModel model = op->model();
+                model.set_negative_k(
+                    negative_k,
+                    config.get<double>("sst", "k_delta", std::numeric_limits<double>::quiet_NaN()));
+                op->set_model(model);
+                std::cout << "sst.negative_k=sa_neg_style k_delta=" << model.k_delta() << "\n";
+            }
+        }
         // sst.switch_smoothing (W14c): relative width of the smoothed closure max/min; 0 = exact.
         op->set_switch_smoothing(config.get<double>("sst", "switch_smoothing", 0.0));
         SSTCoupledSolver solver(mesh, op);

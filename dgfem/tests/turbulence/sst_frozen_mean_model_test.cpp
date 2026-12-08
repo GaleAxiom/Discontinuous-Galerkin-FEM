@@ -2,6 +2,7 @@
 #include <dgfem/turbulence/sst_frozen_mean_model.hpp>
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <stdexcept>
 
@@ -431,4 +432,232 @@ TEST(SSTFrozenMeanModelTest, ZeroSwitchSmoothingIsBitIdenticalToDefault) {
         EXPECT_EQ(a.sources.cross_diffusion_omega, b.sources.cross_diffusion_omega);
         EXPECT_EQ(a.switch_mask, b.switch_mask);
     }
+}
+
+// W52 sst.negative_k = sa_neg_style: k_plus(k) = s(k)^2, s = sqrt(delta) q(k/delta) on
+// (0, delta) with q(t) = 5/2 t^2 - 3/2 t^3. Analytic C^1 check at both junctions:
+//   k = 0:     s = q(0) = 0, ds/dk = q'(0)/sqrt(delta) = 0 (left: 0, 0);
+//   k = delta: s = sqrt(delta) q(1) = sqrt(delta), ds/dk = q'(1)/sqrt(delta) = 1/(2 sqrt(delta))
+//              = d sqrt(k)/dk at delta; k_plus = delta q(1)^2 = delta, dk_plus/dk = 2 q(1) q'(1)
+//              = 1.
+TEST(SSTFrozenMeanModelTest, SaNegKPlusIsC1AnalyticallyAndNumerically) {
+    const auto q = [](double t) { return 2.5 * t * t - 1.5 * t * t * t; };
+    const auto dq = [](double t) { return 5.0 * t - 4.5 * t * t; };
+    EXPECT_EQ(q(0.0), 0.0);
+    EXPECT_EQ(dq(0.0), 0.0);
+    EXPECT_EQ(q(1.0), 1.0);
+    EXPECT_EQ(dq(1.0), 0.5);                 // = d sqrt(t)/dt at t = 1
+    EXPECT_EQ(2.0 * q(1.0) * dq(1.0), 1.0);  // dk_plus/dk at k = delta
+    EXPECT_EQ(2.0 * q(0.0) * dq(0.0), 0.0);  // dk_plus/dk at k = 0
+
+    const double delta = 9.0e-12;  // 1e-3 k_inf of the flat plate
+    using M = SSTFrozenMeanModel;
+    // Values at and around the junctions.
+    EXPECT_EQ(M::smooth_k_plus(0.0, delta), 0.0);
+    EXPECT_EQ(M::smooth_k_plus(-1.0, delta), 0.0);
+    EXPECT_EQ(M::smooth_k_plus(delta, delta), delta);
+    EXPECT_EQ(M::smooth_k_plus(3.0 * delta, delta), 3.0 * delta);  // exactly k above delta
+    EXPECT_NEAR(M::smooth_k_plus(delta * (1.0 - 1e-12), delta), delta, 1e-11 * delta);
+    EXPECT_NEAR(M::smooth_sqrt_k_plus(delta * (1.0 - 1e-12), delta), std::sqrt(delta),
+                1e-11 * std::sqrt(delta));
+    // One-sided slopes agree at both junctions (k_plus and s = sqrt(k_plus)).
+    const double h = 1e-7 * delta;
+    for (double k0 : {0.0, delta}) {
+        const double left_k = (M::smooth_k_plus(k0, delta) - M::smooth_k_plus(k0 - h, delta)) / h;
+        const double right_k = (M::smooth_k_plus(k0 + h, delta) - M::smooth_k_plus(k0, delta)) / h;
+        EXPECT_NEAR(left_k, right_k, 1e-5) << "k0=" << k0;
+        const double left_s =
+            (M::smooth_sqrt_k_plus(k0, delta) - M::smooth_sqrt_k_plus(k0 - h, delta)) / h;
+        const double right_s =
+            (M::smooth_sqrt_k_plus(k0 + h, delta) - M::smooth_sqrt_k_plus(k0, delta)) / h;
+        EXPECT_NEAR(left_s * std::sqrt(delta), right_s * std::sqrt(delta), 1e-5) << "k0=" << k0;
+    }
+    // Analytic derivative matches central differences; 0 <= k_plus <= k, monotone, and
+    // |ds/dk| sqrt(delta) <= max q' = 25/18 (bounded, unlike d sqrt(k)/dk at 0).
+    double previous = 0.0;
+    for (int i = 1; i < 200; ++i) {
+        const double k = delta * i / 200.0;
+        const double hk = 1e-6 * delta;
+        const double fd =
+            (M::smooth_k_plus(k + hk, delta) - M::smooth_k_plus(k - hk, delta)) / (2.0 * hk);
+        EXPECT_NEAR(M::smooth_k_plus_derivative(k, delta), fd, 1e-6) << "k/delta=" << k / delta;
+        const double kp = M::smooth_k_plus(k, delta);
+        EXPECT_GE(kp, previous);
+        EXPECT_LE(kp, k * (1.0 + 1e-15));
+        previous = kp;
+        const double ds =
+            (M::smooth_sqrt_k_plus(k + hk, delta) - M::smooth_sqrt_k_plus(k - hk, delta)) /
+            (2.0 * hk);
+        EXPECT_LE(ds * std::sqrt(delta), 25.0 / 18.0 + 1e-6);
+    }
+    EXPECT_EQ(M::smooth_k_plus_derivative(-delta, delta), 0.0);
+    EXPECT_EQ(M::smooth_k_plus_derivative(2.0 * delta, delta), 1.0);
+}
+
+// W52: the option is validated and parsed; CLIP (the default) keeps the D7 k_bar derivative.
+TEST(SSTFrozenMeanModelTest, NegativeKOptionParsingAndDefaults) {
+    EXPECT_EQ(parse_sst_negative_k("clip"), SSTNegativeK::CLIP);
+    EXPECT_EQ(parse_sst_negative_k("sa_neg_style"), SSTNegativeK::SA_NEG_STYLE);
+    EXPECT_THROW(static_cast<void>(parse_sst_negative_k("neg")), std::invalid_argument);
+    SSTFrozenMeanModel model;
+    EXPECT_EQ(model.negative_k(), SSTNegativeK::CLIP);
+    EXPECT_THROW(model.set_negative_k(SSTNegativeK::SA_NEG_STYLE, 0.0), std::invalid_argument);
+    EXPECT_THROW(model.set_negative_k(SSTNegativeK::SA_NEG_STYLE, -1.0), std::invalid_argument);
+    EXPECT_EQ(model.closure_k_derivative(1e-3), 1.0);
+    EXPECT_EQ(model.closure_k_derivative(-1e-3), 0.0);
+    model.set_k_clip_smoothing(1e-3);
+    EXPECT_EQ(model.closure_k_derivative(0.0), 0.5);
+    model.set_negative_k(SSTNegativeK::SA_NEG_STYLE, 1e-2);
+    EXPECT_EQ(model.closure_k_derivative(0.0), 0.0);
+    EXPECT_EQ(model.closure_k_derivative(2e-2), 1.0);
+}
+
+namespace {
+SSTLogOmegaState log_state(double k) {
+    SSTLogOmegaState s;
+    s.density = 1.1;
+    s.turbulent_kinetic_energy = k;
+    s.log_omega = std::log(50.0);
+    s.omega_ref = 1.0;
+    s.molecular_viscosity = 1.0e-3;
+    s.wall_distance = 0.02;
+    s.strain_xy = 1.5;
+    s.vorticity = 3.0;
+    s.grad_turbulent_kinetic_energy = Vec2{0.3, -0.2};
+    s.grad_log_omega = Vec2{-1.0, 0.5};
+    return s;
+}
+}  // namespace
+
+// W52: for k >= k_delta, sa_neg_style is bit-identical to the default closure (both closures,
+// both production forms); destruction included, since k_plus = k there.
+TEST(SSTFrozenMeanModelTest, SaNegStyleIsBitIdenticalToClipForKAboveDelta) {
+    for (SSTProductionForm form : {SSTProductionForm::STRESS, SSTProductionForm::VORTICITY}) {
+        SSTFrozenMeanModel clip(form);
+        SSTFrozenMeanModel neg(form);
+        neg.set_negative_k(SSTNegativeK::SA_NEG_STYLE, 1e-4);
+        for (double k : {1e-4, 2e-4, 0.04, 3.0}) {
+            auto state = reference_state();
+            state.velocity_divergence = 0.3;
+            state.turbulent_kinetic_energy = k;
+            const auto a = clip.evaluate(state);
+            const auto b = neg.evaluate(state);
+            EXPECT_EQ(a.coefficients.F1, b.coefficients.F1);
+            EXPECT_EQ(a.coefficients.F2, b.coefficients.F2);
+            EXPECT_EQ(a.coefficients.turbulent_viscosity, b.coefficients.turbulent_viscosity);
+            EXPECT_EQ(a.sources.production_k, b.sources.production_k);
+            EXPECT_EQ(a.sources.destruction_k, b.sources.destruction_k);
+            EXPECT_EQ(a.sources.source_omega(), b.sources.source_omega());
+            const auto la = clip.evaluate_log_omega(log_state(k));
+            const auto lb = neg.evaluate_log_omega(log_state(k));
+            EXPECT_EQ(la.sources.total(), lb.sources.total());
+            EXPECT_EQ(la.closure.sources.source_k(), lb.closure.sources.source_k());
+            EXPECT_EQ(la.closure.coefficients.diffusion_k, lb.closure.coefficients.diffusion_k);
+        }
+    }
+}
+
+// W52: k < 0 with sa_neg_style: P = 0, mu_t = 0 (diffusion_k = mu > 0), destruction linear in
+// the raw k and restoring (source_k = -beta* rho omega k > 0), omega production independent of k.
+TEST(SSTFrozenMeanModelTest, SaNegStyleNegativeKIsLinearAndRestoring) {
+    SSTFrozenMeanModel model(SSTProductionForm::VORTICITY);
+    const double delta = 1e-6;
+    model.set_negative_k(SSTNegativeK::SA_NEG_STYLE, delta);
+    for (double k : {-1e-9, -1e-6, -0.04}) {
+        const auto e = model.evaluate_log_omega(log_state(k));
+        const double rho = 1.1;
+        EXPECT_TRUE(e.closure.k_clipped);
+        EXPECT_EQ(e.closure.k_closure, 0.0);
+        EXPECT_EQ(e.closure.coefficients.turbulent_viscosity, 0.0);
+        EXPECT_EQ(e.closure.coefficients.diffusion_k, 1.0e-3);
+        EXPECT_EQ(e.closure.sources.production_k, 0.0);
+        EXPECT_DOUBLE_EQ(e.closure.sources.destruction_k,
+                         SSTFrozenMeanModel::beta_star() * rho * k * e.omega_r);
+        EXPECT_GT(e.closure.sources.source_k(), 0.0);
+        // Omega production gamma rho Omega^2: no k (only gamma(F1) could vary; F1 = 1 here).
+        const auto pos = model.evaluate_log_omega(log_state(1e-6 * delta));
+        EXPECT_DOUBLE_EQ(e.closure.sources.production_omega / e.closure.coefficients.gamma,
+                         pos.closure.sources.production_omega / pos.closure.coefficients.gamma);
+    }
+    // Linear: source_k(2k) = 2 source_k(k) for k < 0.
+    const double s1 = model.evaluate_log_omega(log_state(-1e-5)).closure.sources.source_k();
+    const double s2 = model.evaluate_log_omega(log_state(-2e-5)).closure.sources.source_k();
+    EXPECT_NEAR(s2, 2.0 * s1, 1e-14 * std::abs(s2));
+    // The default CLIP closure instead has zero destruction for k < 0 (no restoring force).
+    const SSTFrozenMeanModel clip(SSTProductionForm::VORTICITY);
+    EXPECT_EQ(clip.evaluate_log_omega(log_state(-1e-5)).closure.sources.source_k(), 0.0);
+}
+
+// W52: the full closure (mu_t, source_k, F1, the log-omega source) is C^1 through k = 0 and
+// k = k_delta with sa_neg_style: one-sided difference quotients agree.
+TEST(SSTFrozenMeanModelTest, SaNegStyleClosureIsC1ThroughZeroAndDelta) {
+    SSTFrozenMeanModel model(SSTProductionForm::VORTICITY);
+    const double delta = 1e-4;
+    model.set_negative_k(SSTNegativeK::SA_NEG_STYLE, delta);
+    const auto eval = [&](double k) { return model.evaluate_log_omega(log_state(k)); };
+    const std::array<double (*)(const SSTLogOmegaEvaluation&), 4> quantities = {
+        [](const SSTLogOmegaEvaluation& e) { return e.closure.coefficients.turbulent_viscosity; },
+        [](const SSTLogOmegaEvaluation& e) { return e.closure.sources.source_k(); },
+        [](const SSTLogOmegaEvaluation& e) { return e.closure.coefficients.F1; },
+        [](const SSTLogOmegaEvaluation& e) { return e.sources.total(); }};
+    const double h = 1e-6 * delta;
+    for (double k0 : {0.0, delta}) {
+        for (std::size_t i = 0; i < quantities.size(); ++i) {
+            const auto f = quantities[i];
+            const double f0 = f(eval(k0));
+            const double left = (f0 - f(eval(k0 - h))) / h;
+            const double right = (f(eval(k0 + h)) - f0) / h;
+            const double scale = std::max({std::abs(left), std::abs(right), 1e-12});
+            EXPECT_NEAR(left, right, 1e-4 * scale) << "k0=" << k0 << " quantity " << i;
+        }
+    }
+}
+
+// W52: arg1's CD branch uses the floored k_cd (C^1, >= delta/2, = k for k >= delta), so a
+// near-wall k <= 0 point keeps F1 = 1 (inner coefficients) instead of the k_plus == 0 artefact
+// F1 = 0; the analytic C^1 conditions r(0) = 1/2, r'(0) = 0, r(1) = 1, r'(1) = 1 hold.
+TEST(SSTFrozenMeanModelTest, SaNegStyleCrossDiffusionFloorKeepsWallF1) {
+    using M = SSTFrozenMeanModel;
+    const auto r = [](double t) { return 0.5 * (1.0 + t * t); };
+    EXPECT_EQ(r(0.0), 0.5);
+    EXPECT_EQ(r(1.0), 1.0);  // r'(t) = t: r'(0) = 0, r'(1) = 1
+    const double delta = 9.0e-12;
+    EXPECT_EQ(M::smooth_k_cd(-1.0, delta), 0.5 * delta);
+    EXPECT_EQ(M::smooth_k_cd(0.0, delta), 0.5 * delta);
+    EXPECT_EQ(M::smooth_k_cd(delta, delta), delta);
+    EXPECT_EQ(M::smooth_k_cd(5.0 * delta, delta), 5.0 * delta);
+    const double h = 1e-7 * delta;
+    for (double k0 : {0.0, delta}) {
+        const double left = (M::smooth_k_cd(k0, delta) - M::smooth_k_cd(k0 - h, delta)) / h;
+        const double right = (M::smooth_k_cd(k0 + h, delta) - M::smooth_k_cd(k0, delta)) / h;
+        EXPECT_NEAR(left, right, 1e-5) << "k0=" << k0;
+    }
+    for (int i = 0; i <= 100; ++i) {
+        const double k = delta * (i / 50.0 - 0.5);
+        EXPECT_GE(M::smooth_k_cd(k, delta), std::max(k, 0.5 * delta));
+    }
+
+    // Near-wall point of the flat plate (nondimensional): d = 1e-6, mu = 4e-8, omega = 1e6,
+    // grad k . grad ln(omega) < 0 (CD_kw at its 1e-20 floor), k < 0.
+    SSTLogOmegaState s;
+    s.density = 1.0;
+    s.turbulent_kinetic_energy = -1e-9;
+    s.log_omega = std::log(1e6);
+    s.omega_ref = 1.0;
+    s.molecular_viscosity = 4e-8;
+    s.wall_distance = 1e-6;
+    s.strain_xy = 1e3;
+    s.vorticity = 2e3;
+    s.grad_turbulent_kinetic_energy = Vec2{0.0, 1e-3};
+    s.grad_log_omega = Vec2{0.0, -1e5};
+    SSTFrozenMeanModel neg(SSTProductionForm::VORTICITY, SSTRealizabilityLimiter::OFF);
+    neg.set_negative_k(SSTNegativeK::SA_NEG_STYLE, delta);
+    const SSTFrozenMeanModel hard(SSTProductionForm::VORTICITY, SSTRealizabilityLimiter::OFF);
+    for (double k : {-1e-6, -1e-9, 0.0, 0.5 * delta, delta, 1e-10}) {
+        s.turbulent_kinetic_energy = k;
+        EXPECT_NEAR(neg.evaluate_log_omega(s).closure.coefficients.F1, 1.0, 1e-12) << "k=" << k;
+    }
+    // The hard clip (k_bar = 0) shows the artefact this floor removes.
+    s.turbulent_kinetic_energy = -1e-9;
+    EXPECT_EQ(hard.evaluate_log_omega(s).closure.coefficients.F1, 0.0);
 }

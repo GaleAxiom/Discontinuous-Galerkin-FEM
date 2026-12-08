@@ -651,6 +651,22 @@ int main(int argc, char** argv) {
         op->set_cross_diffusion_gradient(parse_sst_cross_diffusion_gradient(
             config.get<std::string>("sst", "cross_diffusion_gradient", "broken")));
         op->set_k_clip_smoothing(config.get<double>("sst", "k_clip_smoothing", 0.0));
+        {
+            // sst.negative_k (W52): clip (default, D7 k_bar, bit-identical) | sa_neg_style
+            // (Allmaras, Johnson & Spalart 2012 rules transferred to k: raw-k destruction, C^1
+            // k_plus elsewhere; see SSTNegativeK). sst.k_delta: ABSOLUTE blend width in k units
+            // (k/a_inf^2 here), default 1e-3 k_inf. Only read for sa_neg_style.
+            const SSTNegativeK negative_k =
+                parse_sst_negative_k(config.get<std::string>("sst", "negative_k", "clip"));
+            if (negative_k == SSTNegativeK::SA_NEG_STYLE) {
+                SSTFrozenMeanModel model = op->model();
+                model.set_negative_k(negative_k,
+                                     config.get<double>("sst", "k_delta", 1.0e-3 * inf.k));
+                op->set_model(model);
+                std::cout << "sst.negative_k=sa_neg_style k_delta=" << model.k_delta()
+                          << " (k_inf=" << inf.k << ")\n";
+            }
+        }
         op->set_switch_smoothing(config.get<double>("sst", "switch_smoothing", 0.0));
         {
             // sst.limited_state: off (default, sst.realizability decides) | on (W40, Bassi et al.

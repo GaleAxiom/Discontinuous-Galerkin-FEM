@@ -14,6 +14,7 @@
 #include <atomic>
 #include <memory>
 #include <stdexcept>
+#include <string>
 
 namespace dgfem {
 
@@ -61,6 +62,43 @@ struct SSTFrozenMeanState {
  * SSTFrozenMeanModel::evaluate_log_omega applies it (the rho*omega path is exact TMR SST).
  */
 enum class SSTRealizabilityLimiter { ON, OFF };
+
+/**
+ * Treatment of k < 0 in the closure (W52, option sst.negative_k).
+ *  - CLIP (default, decision D7, bit-identical to the pre-W52 code): every closure term uses
+ *    k_bar = max(k, 0), or its smooth form (k + sqrt(k^2 + eps^2))/2 with
+ *    eps = sst.k_clip_smoothing, INCLUDING the destruction beta* rho k_bar omega.
+ *  - SA_NEG_STYLE: the design rules of SA-neg (Allmaras, Johnson & Spalart 2012, ICCFD7-1902)
+ *    transferred to k. k < 0 is a legal solution value:
+ *      * destruction of k uses the RAW k: D_k = beta* rho omega k (linear in k, restoring for
+ *        k < 0: -D_k > 0, smooth through k = 0);
+ *      * mu_t, P_k, the production limiter 20 beta* rho omega k_plus, the -2/3 rho k div(u)
+ *        term (STRESS form), the arg1 CD branch 4 rho sigma_w2 k/(CD_kw d^2) and the sqrt(k)
+ *        of arg1/arg2 use the C^1 continuation k_plus(k) (see smooth_k_plus()), which is
+ *        0 for k <= 0 and exactly k for k >= k_delta (so the model is unchanged there),
+ *        except the arg1 CD branch, which uses the floored k_cd >= k_delta/2 (smooth_k_cd(),
+ *        keeps F1 = 1 at the wall where k <= 0);
+ *      * with lifted_consistent cross diffusion, grad k_plus = (dk_plus/dk) grad k enters CD_kw.
+ *    For k < 0: k_plus = 0, so mu_t = 0, P_k = 0, D_k = beta* rho omega k < 0 (a source
+ *    -D_k > 0 pushing k back to 0) and the k diffusion coefficient is mu + sigma_k mu_t = mu > 0:
+ *    the k equation is linear, dissipative and restoring in the k < 0 region (the SA-neg
+ *    energy-stability argument). sst.k_clip_smoothing is ignored in this mode.
+ *    The omega equation does not see k_plus except through mu_t (in Gamma_omega) and F1: its
+ *    production gamma rho Omega^2 (SST-Vm) or gamma rho (2 S^2 - 2/3 div^2 - 2/3 div
+ *    max(a1 omega, Omega F2)/a1) (SST) has k cancelled analytically.
+ */
+enum class SSTNegativeK { CLIP, SA_NEG_STYLE };
+
+/** Parses sst.negative_k: "clip" | "sa_neg_style". */
+[[nodiscard]] inline SSTNegativeK parse_sst_negative_k(const std::string& text) {
+    if (text == "clip") {
+        return SSTNegativeK::CLIP;
+    }
+    if (text == "sa_neg_style") {
+        return SSTNegativeK::SA_NEG_STYLE;
+    }
+    throw std::invalid_argument("sst.negative_k must be clip|sa_neg_style, got '" + text + "'");
+}
 
 /**
  * Inputs of the log-omega closure (W4, spec L3): log_omega = ln(omega/omega_ref), its broken
@@ -129,9 +167,9 @@ struct SSTFrozenMeanEvaluation {
     double cross_diffusion_coefficient = 0.0;
     /** CD_kw = max(2 rho sigma_omega2 grad k . grad omega / omega, 1e-20), as used in F1. */
     double cross_diffusion_kw = 0.0;
-    /** k_bar = max(k, 0) actually used by the closure (decision D7). */
+    /** k actually used by the closure: k_bar (D7, CLIP) or k_plus (SA_NEG_STYLE). */
     double k_closure = 0.0;
-    /** True when the input k was negative and was clipped to k_bar = 0 (D7). */
+    /** True when the input k was negative (CLIP: clipped to k_bar; SA_NEG: k_plus = 0). */
     bool k_clipped = false;
     /** True when min(P, 20 beta* rho omega k_bar) cut the k production. */
     bool production_limited = false;
@@ -242,6 +280,103 @@ public:
     }
 
     /**
+     * Negative-k treatment (W52, see SSTNegativeK). k_delta (ABSOLUTE, in the units of k, like
+     * k_clip_smoothing) is the width of the C^1 blend of k_plus; it must be finite and > 0 for
+     * SA_NEG_STYLE and is ignored for CLIP. The drivers default it to 1e-3 k_inf (flat plate).
+     */
+    [[nodiscard]] SSTNegativeK negative_k() const noexcept { return negative_k_; }
+    [[nodiscard]] double k_delta() const noexcept { return k_delta_; }
+    void set_negative_k(SSTNegativeK mode, double k_delta) {
+        if (mode == SSTNegativeK::SA_NEG_STYLE && (!(k_delta > 0.0) || !std::isfinite(k_delta))) {
+            throw std::invalid_argument("sst.k_delta must be finite and > 0 for sa_neg_style");
+        }
+        negative_k_ = mode;
+        k_delta_ = mode == SSTNegativeK::SA_NEG_STYLE ? k_delta : 0.0;
+    }
+
+    /**
+     * C^1 continuation of max(k, 0) used by SA_NEG_STYLE (delta = k_delta > 0, t = k/delta):
+     *   s(k) = 0                                  k <= 0
+     *        = sqrt(delta) (5/2 t^2 - 3/2 t^3)    0 < k < delta
+     *        = sqrt(k)                            k >= delta
+     *   k_plus(k) = s(k)^2  (= k exactly for k >= delta).
+     * s is the blended SQUARE ROOT: q(t) = 5/2 t^2 - 3/2 t^3 is the cubic with q(0) = q'(0) = 0,
+     * q(1) = 1, q'(1) = 1/2 = d sqrt(t)/dt at t = 1, so s is C^1 at k = 0 (slope 0) and at
+     * k = delta (slope 1/(2 sqrt(delta))), and |ds/dk| <= (25/18)/sqrt(delta) is bounded, unlike
+     * d sqrt(k)/dk. Defining k_plus = s^2 (rather than blending k and taking sqrt) makes the
+     * arg1/arg2 sqrt(k_plus) = s C^1 too: a C^1 blend of k that starts like t^2 would give
+     * sqrt(k_plus) ~ t, a kink at k = 0. k_plus = delta q^2 = delta t^4 (5 - 3t)^2/4 has
+     * dk_plus/dk = 2 q q'(t) = 0 at t = 0 and 1 at t = 1 (C^1; only C^0 in the second
+     * derivative at k = delta). On [0, delta]: q is increasing (q' = t (5 - 9t/2) > 0) and
+     * q <= sqrt(t), so 0 <= k_plus <= k: the blend only reduces mu_t, P_k.
+     */
+    [[nodiscard]] static double smooth_sqrt_k_plus(double k, double delta) noexcept {
+        if (k <= 0.0) {
+            return 0.0;
+        }
+        if (k >= delta) {
+            return std::sqrt(k);
+        }
+        const double t = k / delta;
+        return std::sqrt(delta) * t * t * (2.5 - 1.5 * t);
+    }
+    [[nodiscard]] static double smooth_k_plus(double k, double delta) noexcept {
+        if (k >= delta) {
+            return k;
+        }
+        const double s = smooth_sqrt_k_plus(k, delta);
+        return s * s;
+    }
+    /**
+     * k of arg1's cross-diffusion branch 4 rho sigma_w2 k_cd/(CD_kw d^2) under SA_NEG_STYLE: a
+     * C^1 floored continuation (t = k/delta)
+     *   k_cd(k) = delta/2                  k <= 0
+     *           = delta (1 + t^2)/2        0 < k < delta
+     *           = k                        k >= delta
+     * (r(t) = (1 + t^2)/2: r(0) = 1/2, r'(0) = 0, r(1) = 1, r'(1) = 1, so C^1 at both ends;
+     * k_cd >= max(k, delta/2) since r(t) - t = (1 - t)^2/2 >= 0). With k_plus itself the branch
+     * collapses to exactly 0 in k <= 0 pockets, which forces F1 = 0 (outer coefficients) at
+     * the wall, an artefact of k_plus == 0: in the continuous model k ~ y^2 > 0 there, so
+     * with the 1e-20 CD_kw floor the branch is huge and F1 = 1. The floor keeps the branch
+     * inactive where k ~ 0 and removes the ~1/CD_kw-floor amplification of dk_plus/dk; it is
+     * passive for k >= delta (model unchanged). Only arg1's CD branch uses k_cd.
+     */
+    [[nodiscard]] static double smooth_k_cd(double k, double delta) noexcept {
+        if (k >= delta) {
+            return k;
+        }
+        if (k <= 0.0) {
+            return 0.5 * delta;
+        }
+        const double t = k / delta;
+        return 0.5 * delta * (1.0 + t * t);
+    }
+    /** dk_plus/dk = 2 q(t) q'(t) on (0, delta), 0 for k <= 0, 1 for k >= delta. */
+    [[nodiscard]] static double smooth_k_plus_derivative(double k, double delta) noexcept {
+        if (k <= 0.0) {
+            return 0.0;
+        }
+        if (k >= delta) {
+            return 1.0;
+        }
+        const double t = k / delta;
+        const double q = t * t * (2.5 - 1.5 * t);
+        const double dq = t * (5.0 - 4.5 * t);
+        return 2.0 * q * dq;
+    }
+    /**
+     * d k_closure / dk of the k actually used by the closure (both modes): CLIP -> d k_bar/dk
+     * (1[k > 0] or 0.5 (1 + k/sqrt(k^2 + eps^2))), SA_NEG_STYLE -> dk_plus/dk.
+     */
+    [[nodiscard]] double closure_k_derivative(double k) const noexcept {
+        if (negative_k_ == SSTNegativeK::SA_NEG_STYLE) {
+            return smooth_k_plus_derivative(k, k_delta_);
+        }
+        const double eps = k_clip_smoothing_;
+        return eps > 0.0 ? 0.5 * (1.0 + k / std::sqrt(k * k + eps * eps)) : (k > 0.0 ? 1.0 : 0.0);
+    }
+
+    /**
      * Smoothing of the closure's max/min switches (W14c): mu_t denominator max(a1 omega,
      * Omega F2), arg1 = min(max(.,.), CD term), arg2 = max(.,.) and the production limiter use
      * smax(a,b) = (a + b + sqrt((a-b)^2 + (delta max(|a|,|b|))^2))/2 (smin likewise). delta = 0
@@ -345,6 +480,8 @@ private:
     SSTProductionForm production_form_ = SSTProductionForm::STRESS;
     SSTRealizabilityLimiter realizability_ = SSTRealizabilityLimiter::ON;
     double k_clip_smoothing_ = 0.0;
+    SSTNegativeK negative_k_ = SSTNegativeK::CLIP;
+    double k_delta_ = 0.0;
     double switch_smoothing_ = 0.0;
     double limited_state_smoothing_ = 0.0;
     std::optional<double> blending_override_;

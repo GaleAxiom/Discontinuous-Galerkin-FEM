@@ -1307,9 +1307,9 @@ std::array<Vec2, 2> SSTCoupledResidualOperator::cross_diffusion_gradients_at(con
 [[gnu::noinline]] std::array<Vec2, 2>
 SSTCoupledResidualOperator::clip_consistent_cd_gradients(const Vec2& grad_k, const Vec2& grad_phi5,
                                                          double k) const {
-    const double eps = model_.k_clip_smoothing();
-    const double dk_bar =
-        eps > 0.0 ? 0.5 * (1.0 + k / std::sqrt(k * k + eps * eps)) : (k > 0.0 ? 1.0 : 0.0);
+    // W52: closure_k_derivative is this same d k_bar/dk for sst.negative_k = clip and
+    // dk_plus/dk (C^1 continuation) for sa_neg_style.
+    const double dk_bar = model_.closure_k_derivative(k);
     return {dk_bar * grad_k, grad_phi5};
 }
 
@@ -1772,8 +1772,11 @@ DynVec SSTCoupledResidualOperator::source_jacobian_diag(int elem_id, const DView
             // clipped omega_r = 3 lambda_max does not depend on log_omega). With the smoothed
             // limited state (W40) the factor is d log_omega_r/d log_omega in (0, 1); for the exact
             // limiter it is 1 or 0 and the branch below reproduces the original expression.
-            const double k_rate =
-                point.k > 0.0 ? -SSTFrozenMeanModel::beta_star() * point.omega_r : 0.0;
+            // W52 sa_neg_style: destruction beta* rho omega_r k is linear in the raw k, so the
+            // rate is -beta* omega_r for every k.
+            const double k_rate = point.k > 0.0 || model_.negative_k() == SSTNegativeK::SA_NEG_STYLE
+                                      ? -SSTFrozenMeanModel::beta_star() * point.omega_r
+                                      : 0.0;
             const double omega_rate =
                 model_.limited_state_smoothing() > 0.0
                     ? -point.evaluation.coefficients.beta * point.omega_r * point.d_log_omega_r

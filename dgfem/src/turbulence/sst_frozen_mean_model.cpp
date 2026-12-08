@@ -97,10 +97,23 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate_closure(double rho, double 
     // untouched by the caller, so conservation holds, and every clip is counted. W14: optional
     // smooth form (k + sqrt(k^2 + eps^2))/2 (differentiable at k = 0; equals max(k,0) for
     // |k|>>eps).
+    // W52 sst.negative_k = sa_neg_style: k (below) is the C^1 continuation k_plus = s^2 and
+    // sqrt_k = s (smooth_sqrt_k_plus); the destruction uses the raw k_input (SSTNegativeK).
+    const bool sa_neg = negative_k_ == SSTNegativeK::SA_NEG_STYLE;
     const bool k_clipped = k_input < 0.0;
     const double eps = k_clip_smoothing_;
-    const double k = eps > 0.0 ? 0.5 * (k_input + std::sqrt(k_input * k_input + eps * eps))
-                               : std::max(k_input, 0.0);
+    double k = 0.0;
+    double sqrt_k = 0.0;
+    if (sa_neg) {
+        k = smooth_k_plus(k_input, k_delta_);
+        sqrt_k = smooth_sqrt_k_plus(k_input, k_delta_);
+    } else {
+        k = eps > 0.0 ? 0.5 * (k_input + std::sqrt(k_input * k_input + eps * eps))
+                      : std::max(k_input, 0.0);
+        sqrt_k = std::sqrt(k);
+    }
+    // k of arg1's CD branch: k_cd (floored at k_delta/2, see smooth_k_cd) for SA_NEG_STYLE.
+    const double k_cd = sa_neg ? smooth_k_cd(k_input, k_delta_) : k;
     const double nu = mu / rho;
 
     const double delta = switch_smoothing_;
@@ -131,11 +144,10 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate_closure(double rho, double 
         return std::min(a, b) - smooth_offset(a - b, w);
     };
     const double cd_kw = std::max(cd_kw_raw, 1.0e-20);
-    const double arg1 =
-        smin(smax(std::sqrt(k) / (beta_star() * omega * d), 500.0 * nu / (d * d * omega)),
-             4.0 * rho * sigma_omega2() * k / (cd_kw * d * d));
+    const double arg1 = smin(smax(sqrt_k / (beta_star() * omega * d), 500.0 * nu / (d * d * omega)),
+                             4.0 * rho * sigma_omega2() * k_cd / (cd_kw * d * d));
     const double arg2 =
-        smax(2.0 * std::sqrt(k) / (beta_star() * omega * d), 500.0 * nu / (d * d * omega));
+        smax(2.0 * sqrt_k / (beta_star() * omega * d), 500.0 * nu / (d * d * omega));
 
     SSTFrozenMeanEvaluation evaluation;
     evaluation.k_closure = k;
@@ -174,7 +186,8 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate_closure(double rho, double 
     // SST-2003 form, 10 beta* and the limited P in omega, is a different model variant.)
     evaluation.sources.production_k = smin(
         evaluation.production_k_raw, production_limiter_factor() * beta_star() * rho * k * omega);
-    evaluation.sources.destruction_k = beta_star() * rho * k * omega;
+    // SA_NEG_STYLE: linear in the raw k (restoring for k < 0); CLIP: beta* rho k_bar omega (D7).
+    evaluation.sources.destruction_k = beta_star() * rho * (sa_neg ? k_input : k) * omega;
     // P_omega = gamma rho P/mu_t with the unlimited P, written with k cancelled
     // (rho k/mu_t = max(a1 omega, Omega F2)/a1) so that it keeps its finite k -> 0+ limit when
     // the D7 clip gives k_bar = 0 and mu_t = 0. Algebraically identical for k > 0.
@@ -190,10 +203,10 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate_closure(double rho, double 
     }
     evaluation.production_limited = evaluation.production_k_raw > evaluation.sources.production_k;
     {
-        const double sqrt_branch = std::sqrt(k) / (beta_star() * omega * d);
+        const double sqrt_branch = sqrt_k / (beta_star() * omega * d);
         const double visc_branch = 500.0 * nu / (d * d * omega);
         const double inner = std::max(sqrt_branch, visc_branch);
-        const double cd_branch = 4.0 * rho * sigma_omega2() * k / (cd_kw * d * d);
+        const double cd_branch = 4.0 * rho * sigma_omega2() * k_cd / (cd_kw * d * d);
         const double limiter_cap = production_limiter_factor() * beta_star() * rho * k * omega;
         std::uint8_t mask = 0;
         mask |= k_clipped ? 1u : 0u;
