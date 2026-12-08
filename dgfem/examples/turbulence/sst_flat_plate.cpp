@@ -640,7 +640,8 @@ int main(int argc, char** argv) {
         }
         op->set_model_velocity_gradient(parse_sst_model_velocity_gradient(
             config.get<std::string>("sst", "model_velocity_gradient", "lifted")));
-        // sst.cross_diffusion_gradient (W47): broken (default, bit-identical) | lifted -- CD_kw in
+        // sst.cross_diffusion_gradient (W47/W48): broken (default, bit-identical) | lifted |
+        // lifted_consistent (W48: + grad k_bar and zero-normal-gradient Neumann faces) -- CD_kw in
         // F1/arg1 and in the (1 - F1) source from the lifted grad k, grad ln(omega) (Bassi,
         // Crivellini, Rebay & Savini 2005, Comput. Fluids 34; see SSTCrossDiffusionGradient).
         op->set_cross_diffusion_gradient(parse_sst_cross_diffusion_gradient(

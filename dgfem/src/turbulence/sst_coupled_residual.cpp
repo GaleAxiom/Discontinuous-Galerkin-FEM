@@ -205,12 +205,22 @@ SSTCrossDiffusionGradient parse_sst_cross_diffusion_gradient(const std::string& 
     if (text == "lifted") {
         return SSTCrossDiffusionGradient::LIFTED;
     }
-    throw std::invalid_argument("sst.cross_diffusion_gradient must be broken|lifted, got '" + text +
-                                "'");
+    if (text == "lifted_consistent") {
+        return SSTCrossDiffusionGradient::LIFTED_CONSISTENT;
+    }
+    throw std::invalid_argument(
+        "sst.cross_diffusion_gradient must be broken|lifted|lifted_consistent, got '" + text + "'");
 }
 
 std::string to_string(SSTCrossDiffusionGradient mode) {
-    return mode == SSTCrossDiffusionGradient::LIFTED ? "lifted" : "broken";
+    switch (mode) {
+    case SSTCrossDiffusionGradient::LIFTED:
+        return "lifted";
+    case SSTCrossDiffusionGradient::LIFTED_CONSISTENT:
+        return "lifted_consistent";
+    default:
+        return "broken";
+    }
 }
 
 double SSTCoupledResidualOperator::transported_omega(double omega) const {
@@ -824,6 +834,119 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
             }
         }
     });
+    if (lift_cd && uses_consistent_cross_diffusion()) {
+        apply_cd_neumann_correction(state, mesh);
+    }
+}
+
+void SSTCoupledResidualOperator::apply_cd_neumann_correction(const std::vector<DView2>& state,
+                                                             const DGMesh& mesh) const {
+    // W48 (ii): weak zero-normal-gradient condition of Neumann (zero datum) faces in the
+    // corrected gradients of k and phi5 used by CD_kw (see SSTCrossDiffusionGradient). The BR2
+    // lifting of Bassi et al. (2005) carries boundary VALUES only, so on a symmetry plane (whose
+    // mirrored ghost equals the interior trace: no jump, no lifting) the corrected gradient kept
+    // the broken normal slope. Face F of element K gets the lifting of a constant value offset
+    // delta_F of the boundary value, delta_F L_F with L_F = M_K^{-1} int_F phi n (the lifting
+    // operator of this code applied to a unit jump on F), chosen so that int_F G . n ds = 0 for
+    // G = grad_h w + r (all other liftings, and earlier corrections of K, included).
+    // Neumann faces of k/omega on the flat plate: the symmetry plane (dk/dn = domega/dn = 0 by
+    // symmetry) and the outflow (zero-gradient extrapolation; the diffusion flux there is zero by
+    // definition of the BC, so dw/dn = 0 is the BC's own statement). Serial (cheap: boundary
+    // faces only), after the parallel lift solve.
+    const auto space = mesh.get_dg_space();
+    const int n_basis = space->get_basis()->get_n_basis();
+    const DView1& face_weights = space->get_face_quad()->weights;
+    const int n_fq = static_cast<int>(face_weights.extent(0));
+    for (const auto& [elem_id, face_id] : mesh.get_boundary_faces()) {
+        const FaceData& fd = mesh.get_element_face_data(elem_id, face_id);
+        const SSTTurbulenceBoundaryData data = boundary_data(elem_id, face_id);
+        const double length = scalar_of(fd.length);
+        const auto zero_neumann = [&](ScalarDiffusionBoundaryType type, bool is_k) {
+            if (type != ScalarDiffusionBoundaryType::NEUMANN) {
+                return false;
+            }
+            for (int q = 0; q < n_fq; ++q) {
+                const Vec2 x = row2(fd.quad_points, q);
+                const double g = is_k ? data.evaluate_k_diffusion_data(x)
+                                      : data.evaluate_omega_diffusion_data(x);
+                if (g != 0.0) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const bool fix_k = zero_neumann(data.k_diffusion_type, true);
+        const bool fix_phi5 = zero_neumann(data.omega_diffusion_type, false);
+        if (!fix_k && !fix_phi5) {
+            continue;
+        }
+        const DView2& u = state[elem_id];
+        LiftCache& cache = lift_[elem_id];
+        const DView2& m_inv = mass_inverse_[elem_id];
+        // c_j = int_F phi_j n ds; L_F = M^{-1} c (coefficients, 2 components).
+        std::vector<double> lx(static_cast<size_t>(n_basis), 0.0);
+        std::vector<double> ly(static_cast<size_t>(n_basis), 0.0);
+        {
+            std::vector<double> cx(static_cast<size_t>(n_basis), 0.0);
+            std::vector<double> cy(static_cast<size_t>(n_basis), 0.0);
+            for (int q = 0; q < n_fq; ++q) {
+                const Vec2 normal = to_vec2(fd.normal);
+                const double w = face_weights[q] * length * 0.5;
+                for (int j = 0; j < n_basis; ++j) {
+                    cx[j] += w * fd.phi(q, j) * normal[0];
+                    cy[j] += w * fd.phi(q, j) * normal[1];
+                }
+            }
+            for (int i = 0; i < n_basis; ++i) {
+                for (int j = 0; j < n_basis; ++j) {
+                    lx[i] += m_inv(i, j) * cx[j];
+                    ly[i] += m_inv(i, j) * cy[j];
+                }
+            }
+        }
+        for (const int scalar : {0, 1}) {  // 0: k (cd_lift columns 0-1), 1: phi5 (2-3)
+            if ((scalar == 0 && !fix_k) || (scalar == 1 && !fix_phi5)) {
+                continue;
+            }
+            const int column =
+                scalar == 0 ? SSTStateLayout::DENSITY_K : SSTStateLayout::DENSITY_OMEGA;
+            double numerator = 0.0;
+            double denominator = 0.0;
+            for (int q = 0; q < n_fq; ++q) {
+                const Vec2 normal = to_vec2(fd.normal);
+                const double w = face_weights[q] * length * 0.5;
+                double rho = 0.0;
+                double rho_s = 0.0;
+                Vec2 grad_rho{0.0, 0.0};
+                Vec2 grad_rho_s{0.0, 0.0};
+                Vec2 lift{0.0, 0.0};
+                Vec2 unit{0.0, 0.0};
+                for (int i = 0; i < n_basis; ++i) {
+                    const double value = fd.phi(q, i);
+                    const Vec2 grad_phi = row2(fd.dphi_dx_face, q * n_basis + i);
+                    rho += value * u(i, SSTStateLayout::DENSITY);
+                    rho_s += value * u(i, column);
+                    grad_rho += u(i, SSTStateLayout::DENSITY) * grad_phi;
+                    grad_rho_s += u(i, column) * grad_phi;
+                    lift += value *
+                            Vec2{cache.cd_lift(i, 2 * scalar), cache.cd_lift(i, 2 * scalar + 1)};
+                    unit += value * Vec2{lx[i], ly[i]};
+                }
+                // Broken gradient of the primitive scalar, as in cross_diffusion_gradients_at.
+                const Vec2 broken = (1.0 / rho) * (grad_rho_s - (rho_s / rho) * grad_rho);
+                numerator += w * dot(broken + lift, normal);
+                denominator += w * dot(unit, normal);
+            }
+            if (!(denominator > 0.0)) {
+                continue;  // degenerate face (cannot happen for an SPD mass matrix)
+            }
+            const double delta = -numerator / denominator;
+            for (int i = 0; i < n_basis; ++i) {
+                cache.cd_lift(i, 2 * scalar) += delta * lx[i];
+                cache.cd_lift(i, 2 * scalar + 1) += delta * ly[i];
+            }
+        }
+    }
 }
 
 const SSTCoupledResidualOperator::LiftCache*
@@ -912,7 +1035,18 @@ std::array<Vec2, 2> SSTCoupledResidualOperator::cross_diffusion_gradients_at(con
         lift_k += value * Vec2{cache.cd_lift(i, 0), cache.cd_lift(i, 1)};
         lift_phi5 += value * Vec2{cache.cd_lift(i, 2), cache.cd_lift(i, 3)};
     }
-    const Vec2 grad_k = (1.0 / rho) * (grad_rho_k - (rho_k / rho) * grad_rho) + lift_k;
+    Vec2 grad_k = (1.0 / rho) * (grad_rho_k - (rho_k / rho) * grad_rho) + lift_k;
+    if (uses_consistent_cross_diffusion()) {
+        // W48 (i), D7 clip (Bassi et al. 2005: k_bar = max(k, 0) everywhere in the closure, here
+        // its C^1 form k_bar = (k + sqrt(k^2 + eps^2))/2 of sst.k_clip_smoothing): CD_kw from
+        // grad k_bar = (dk_bar/dk) grad k, so the clipped (k <= 0) part of a sub-resolved
+        // near-wall cell contributes no cross-diffusion.
+        const double k = rho_k / rho;
+        const double eps = model_.k_clip_smoothing();
+        const double dk_bar =
+            eps > 0.0 ? 0.5 * (1.0 + k / std::sqrt(k * k + eps * eps)) : (k > 0.0 ? 1.0 : 0.0);
+        grad_k = dk_bar * grad_k;
+    }
     const Vec2 grad_phi5 = (1.0 / rho) * (grad_rho_phi5 - (rho_phi5 / rho) * grad_rho) + lift_phi5;
     return {grad_k, grad_phi5};
 }

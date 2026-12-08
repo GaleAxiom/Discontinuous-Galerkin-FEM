@@ -70,10 +70,27 @@ enum class SSTModelVelocityGradient { LIFTED, BROKEN };
  * Volume quadrature points only (residual sources and closure, source_jacobian_diag, stability
  * rate, channel_point_data element overload); face-point closures keep the broken gradient, as
  * for SSTModelVelocityGradient and the log-omega BR2 source.
+ *  - LIFTED_CONSISTENT (W48): LIFTED plus two consistency corrections of the gradients that
+ *    enter CD_kw (volume points only, as LIFTED):
+ *    (i) D7 clip: the closure uses k_bar = max(k, 0) (Bassi et al. 2005; its C^1 form with
+ *        sst.k_clip_smoothing) everywhere, so CD_kw is built from grad k_bar = (dk_bar/dk) grad k.
+ *        In the laminar near-wall cells at the leading edge the p = 1 k undershoots (k < 0 at
+ *        the wall-side points): grad k there is noise of the clipped region, whose sign made
+ *        CD_kw > 0 and, through 1/d^2, F1 an O(1) switch (W47 flat-plate diagnosis). The
+ *        continuous near-wall limit (k ~ y^2 >= 0, grad k . grad omega < 0) has F1 = 1.
+ *    (ii) Zero-normal-gradient (Neumann, zero datum) faces for k / column 5: BR2 imposes only
+ *        boundary VALUES, so the lifted gradient left the broken normal slope of a symmetry
+ *        plane in CD_kw. Each such face F of element K gets the BR2 lifting of an effective
+ *        boundary value w_hat = w_K + delta_F (delta_F constant on F), with delta_F chosen so
+ *        that the corrected gradient satisfies int_F G . n ds = 0, i.e. the Neumann condition
+ *        weakly (face mean): delta_F = -int_F (grad_h w + r) . n / int_F L_F . n, L_F =
+ *        M_K^{-1} int_F phi n. On smooth data with dw/dn = 0 the numerator is O(h^p)|F|, so the
+ *        correction is O(h^p) (consistent); it is exact (G . n mean = 0) on the discrete field.
+ *        Faces with a non-zero Neumann datum or Robin data are left uncorrected.
  */
-enum class SSTCrossDiffusionGradient { BROKEN, LIFTED };
+enum class SSTCrossDiffusionGradient { BROKEN, LIFTED, LIFTED_CONSISTENT };
 
-/** "broken" | "lifted" (throws std::invalid_argument otherwise). */
+/** "broken" | "lifted" | "lifted_consistent" (throws std::invalid_argument otherwise). */
 [[nodiscard]] SSTCrossDiffusionGradient parse_sst_cross_diffusion_gradient(const std::string& text);
 [[nodiscard]] std::string to_string(SSTCrossDiffusionGradient mode);
 
@@ -363,7 +380,11 @@ private:
         return model_velocity_gradient_ == SSTModelVelocityGradient::LIFTED;
     }
     [[nodiscard]] bool uses_lifted_cross_diffusion() const noexcept {
-        return cross_diffusion_gradient_ == SSTCrossDiffusionGradient::LIFTED;
+        return cross_diffusion_gradient_ == SSTCrossDiffusionGradient::LIFTED ||
+               cross_diffusion_gradient_ == SSTCrossDiffusionGradient::LIFTED_CONSISTENT;
+    }
+    [[nodiscard]] bool uses_consistent_cross_diffusion() const noexcept {
+        return cross_diffusion_gradient_ == SSTCrossDiffusionGradient::LIFTED_CONSISTENT;
     }
     struct LiftCache;
     /** The prepared liftings of elem_id if any lifting is in use (nullptr otherwise); throws
@@ -374,6 +395,9 @@ private:
     [[nodiscard]] std::array<Vec2, 2>
     model_velocity_gradient_at(const LiftCache* cache, const DView2& state, const DView2& phi,
                                const DView2& dphi_dx, int q) const;
+    /** W48 (ii): weak zero-normal-gradient correction of the CD_kw liftings on Neumann
+     *  (zero-datum) boundary faces (LIFTED_CONSISTENT; serial, end of prepare_residual). */
+    void apply_cd_neumann_correction(const std::vector<DView2>& state, const DGMesh& mesh) const;
     /** Lifted {grad k, grad phi5} at volume point q from the cache's cd_lift (requires
      *  uses_lifted_cross_diffusion() and a prepared cache). Allocation-free. */
     [[nodiscard]] std::array<Vec2, 2>

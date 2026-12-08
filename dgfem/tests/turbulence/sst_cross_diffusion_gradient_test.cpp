@@ -5,6 +5,9 @@
  * corrected (lifted) gradients of k and ln omega (Bassi, Crivellini, Rebay & Savini 2005,
  * Comput. Fluids 34). On a smooth state the trace jumps are O(h^{p+1}), so the lifting -- and the
  * change of CD_kw -- is O(h^p); BROKEN is the previous behaviour.
+ * W48: LIFTED_CONSISTENT adds grad k_bar (D7 clip) and the weak zero-normal-gradient correction
+ * of Neumann faces; it is consistent (O(h^p) error against the exact CD_kw of a smooth field
+ * whose normal derivatives vanish on the Neumann boundary).
  */
 
 #include <cmath>
@@ -172,6 +175,9 @@ TEST(SSTCrossDiffusionGradientTest, DefaultIsBrokenAndTheConfigValuesParse) {
     EXPECT_EQ(parse_sst_cross_diffusion_gradient("lifted"), SSTCrossDiffusionGradient::LIFTED);
     EXPECT_EQ(to_string(SSTCrossDiffusionGradient::BROKEN), "broken");
     EXPECT_EQ(to_string(SSTCrossDiffusionGradient::LIFTED), "lifted");
+    EXPECT_EQ(parse_sst_cross_diffusion_gradient("lifted_consistent"),
+              SSTCrossDiffusionGradient::LIFTED_CONSISTENT);
+    EXPECT_EQ(to_string(SSTCrossDiffusionGradient::LIFTED_CONSISTENT), "lifted_consistent");
     EXPECT_THROW(static_cast<void>(parse_sst_cross_diffusion_gradient("br2")),
                  std::invalid_argument);
 }
@@ -187,7 +193,7 @@ TEST(SSTCrossDiffusionGradientTest, ExplicitBrokenIsBitIdenticalToTheDefault) {
             auto broken = make_operator(variable);
             reference->set_model_velocity_gradient(velocity);
             broken->set_model_velocity_gradient(velocity);
-            broken->set_cross_diffusion_gradient(SSTCrossDiffusionGradient::LIFTED);
+            broken->set_cross_diffusion_gradient(SSTCrossDiffusionGradient::LIFTED_CONSISTENT);
             broken->set_cross_diffusion_gradient(SSTCrossDiffusionGradient::BROKEN);
             const auto state = project(*mesh, variable);
             const auto a = DGResidualAssembler(mesh, reference).assemble(state);
@@ -275,4 +281,167 @@ TEST(SSTCrossDiffusionGradientTest, LiftedCrossDiffusionDiffersOnlyAtOrderHp) {
             }
         }
     }
+}
+
+namespace {
+
+/** Primitive {rho, u, v, p, k, omega} with dk/dn = domega/dn = 0 on all four sides of the unit
+ *  square (cosine modes), grad k . grad omega of both signs. */
+std::array<double, 6> neumann_field(const Vec2& x) {
+    const double cx = std::cos(M_PI * x[0]);
+    const double cy = std::cos(M_PI * x[1]);
+    return {1.0 + 0.1 * cx * cy,
+            0.3,
+            0.05,
+            1.0 / kGamma,
+            1.0 + 0.5 * cx * cy + 0.2 * std::cos(2.0 * M_PI * x[0]),
+            5.0 * std::exp(0.4 * cx * cy + 0.3 * std::cos(2.0 * M_PI * x[1]))};
+}
+
+/** Exact CD_kw = 2 rho sigma_w2 grad k . grad ln(omega) of neumann_field (floored as the model). */
+double exact_cd(const Vec2& x) {
+    const double sx = std::sin(M_PI * x[0]);
+    const double sy = std::sin(M_PI * x[1]);
+    const double cx = std::cos(M_PI * x[0]);
+    const double cy = std::cos(M_PI * x[1]);
+    const Vec2 grad_k{-0.5 * M_PI * sx * cy - 0.4 * M_PI * std::sin(2.0 * M_PI * x[0]),
+                      -0.5 * M_PI * cx * sy};
+    const Vec2 grad_lw{-0.4 * M_PI * sx * cy,
+                       -0.4 * M_PI * cx * sy - 0.6 * M_PI * std::sin(2.0 * M_PI * x[1])};
+    const double rho = neumann_field(x)[0];
+    return std::max(2.0 * rho * SSTFrozenMeanModel::sigma_omega2() * dot(grad_k, grad_lw), 1.0e-20);
+}
+
+/** Volume-point CD_kw of `mode` on the all-Neumann (zero datum) square with neumann_field. */
+std::vector<double> neumann_cd(int n, int order, SSTOmegaVariable variable,
+                               SSTCrossDiffusionGradient mode, std::vector<double>* exact) {
+    auto mesh = make_unit_square_quad_mesh(n, 0.1);
+    mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", order),
+                              SSTStateLayout::N_VARIABLES);
+    const auto slip = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::SLIP_WALL,
+                                                               DynVec{1.0, 0.0, 0.0, 1.0 / kGamma});
+    for (const auto& [name, unused] : mesh->get_boundary_tags()) {
+        (void)unused;
+        mesh->set_boundary_condition_euler(name, slip);
+    }
+    auto op = make_operator(variable, true);
+    op->set_cross_diffusion_gradient(mode);
+    const int n_basis = mesh->get_dg_space()->get_basis()->get_n_basis();
+    std::vector<DView2> state;
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        DView2 coefficients("w48_state", n_basis, SSTStateLayout::N_VARIABLES);
+        for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+            const auto projected = sst_project_scalar(*mesh, e, [&, v](const Vec2& x) {
+                return conserved(neumann_field(x), variable)[v];
+            });
+            for (int i = 0; i < n_basis; ++i) {
+                coefficients(i, v) = projected[i];
+            }
+        }
+        state.push_back(coefficients);
+    }
+    op->prepare_residual(state, *mesh);
+    const auto space = mesh->get_dg_space();
+    const int n_q = static_cast<int>(space->get_volume_basis_values().extent(0));
+    std::vector<double> cd;
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        const auto& elem = mesh->get_element_data(e);
+        for (int q = 0; q < n_q; ++q) {
+            const Vec2 x{elem.quad_points_vol(q, 0), elem.quad_points_vol(q, 1)};
+            cd.push_back(op->channel_point_data(e, state[e], elem, space, q).cross_diffusion_kw);
+            if (exact != nullptr) {
+                exact->push_back(exact_cd(x));
+            }
+        }
+    }
+    return cd;
+}
+
+/** max |a - b| / max |reference|. */
+double relative_max_difference(const std::vector<double>& a, const std::vector<double>& b,
+                               const std::vector<double>& reference) {
+    double m = 0.0;
+    double r = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        m = std::max(m, std::abs(a[i] - b[i]));
+        r = std::max(r, std::abs(reference[i]));
+    }
+    return m / r;
+}
+
+/** max |CD_h - CD_exact| / max |CD_exact| over volume points, all-Neumann (zero datum) square. */
+double neumann_cd_error(int n, int order, SSTOmegaVariable variable,
+                        SSTCrossDiffusionGradient mode) {
+    std::vector<double> exact;
+    const std::vector<double> cd = neumann_cd(n, order, variable, mode, &exact);
+    return relative_max_difference(cd, exact, exact);
+}
+
+}  // namespace
+
+// LIFTED_CONSISTENT on a smooth field with zero normal derivatives on the (all-Neumann,
+// symmetry-type) boundary: CD_kw converges to the exact CD_kw at rate p, like LIFTED.
+TEST(SSTCrossDiffusionGradientTest, ConsistentCrossDiffusionConvergesAtOrderHp) {
+    for (const auto variable : kVariables) {
+        for (const int order : {1, 2}) {
+            double errors[3];
+            const int sizes[3] = {8, 16, 32};
+            for (int i = 0; i < 3; ++i) {
+                errors[i] = neumann_cd_error(sizes[i], order, variable,
+                                             SSTCrossDiffusionGradient::LIFTED_CONSISTENT);
+            }
+            const double lifted_fine =
+                neumann_cd_error(32, order, variable, SSTCrossDiffusionGradient::LIFTED);
+            const double rate = std::log2(errors[1] / errors[2]);
+            std::printf("%s p=%d consistent rel |CD - CD_exact| %.3e %.3e %.3e (rate %.2f); "
+                        "lifted (no Neumann correction) n=32 %.3e\n",
+                        name_of(variable).c_str(), order, errors[0], errors[1], errors[2], rate,
+                        lifted_fine);
+            EXPECT_LT(errors[2], errors[0]);
+            EXPECT_GT(rate, order - 0.35) << name_of(variable) << " p=" << order;
+            // The Neumann correction is active and itself O(h^p).
+            double shift[2];
+            for (int i = 0; i < 2; ++i) {
+                std::vector<double> exact;
+                const auto a = neumann_cd(sizes[i + 1], order, variable,
+                                          SSTCrossDiffusionGradient::LIFTED_CONSISTENT, &exact);
+                const auto b = neumann_cd(sizes[i + 1], order, variable,
+                                          SSTCrossDiffusionGradient::LIFTED, nullptr);
+                shift[i] = relative_max_difference(a, b, exact);
+            }
+            std::printf("  |CD_consistent - CD_lifted| rel %.3e %.3e (rate %.2f)\n", shift[0],
+                        shift[1], std::log2(shift[0] / shift[1]));
+            EXPECT_GT(shift[1], 0.0);
+            EXPECT_GT(std::log2(shift[0] / shift[1]), order - 0.35);
+        }
+    }
+}
+
+// D7: with k < 0 everywhere (fully clipped, k_clip_smoothing 0) grad k_bar = 0, so CD_kw is at
+// its floor under LIFTED_CONSISTENT while LIFTED still sees grad k.
+TEST(SSTCrossDiffusionGradientTest, ConsistentUsesTheGradientOfTheClippedK) {
+    auto mesh = square_mesh(4, 1);
+    const auto variable = SSTOmegaVariable::RHO_LOG_OMEGA;
+    auto state = project(*mesh, variable);
+    for (auto& block : state) {  // rho k -> rho (k - 100): negative everywhere, same gradient
+        for (int i = 0; i < static_cast<int>(block.extent(0)); ++i) {
+            block(i, SSTStateLayout::DENSITY_K) -= 100.0 * block(i, SSTStateLayout::DENSITY);
+        }
+    }
+    auto consistent = make_operator(variable);
+    consistent->set_cross_diffusion_gradient(SSTCrossDiffusionGradient::LIFTED_CONSISTENT);
+    auto lifted = make_operator(variable);
+    lifted->set_cross_diffusion_gradient(SSTCrossDiffusionGradient::LIFTED);
+    consistent->prepare_residual(state, *mesh);
+    lifted->prepare_residual(state, *mesh);
+    const auto space = mesh->get_dg_space();
+    double max_lifted = 0.0;
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        const auto& elem = mesh->get_element_data(e);
+        const auto a = consistent->channel_point_data(e, state[e], elem, space, 0);
+        const auto b = lifted->channel_point_data(e, state[e], elem, space, 0);
+        EXPECT_EQ(a.cross_diffusion_kw, 1.0e-20);
+        max_lifted = std::max(max_lifted, b.cross_diffusion_kw);
+    }
+    EXPECT_GT(max_lifted, 1.0e-20);
 }
