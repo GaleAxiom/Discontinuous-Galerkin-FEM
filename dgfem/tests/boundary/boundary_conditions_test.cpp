@@ -3,6 +3,7 @@
 #include <dgfem/kokkos_math.hpp>
 
 #include <stdexcept>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -341,4 +342,122 @@ TEST(SubsonicInflowTotalTest, FreestreamTotalInflowDataGeneralGasConstant) {
     EXPECT_THROW((void)freestream_total_inflow_data(0.0, p, mach, gamma), std::invalid_argument);
     EXPECT_THROW((void)freestream_total_inflow_data(rho, p, mach, 1.0), std::invalid_argument);
     EXPECT_THROW((void)freestream_total_inflow_data(rho, p, -0.1, gamma), std::invalid_argument);
+}
+
+// ---------------------------------------------------------------------------
+// FAR_FIELD_RIEMANN: characteristic far field via the normal Riemann invariants
+// ---------------------------------------------------------------------------
+
+namespace {
+constexpr double kGammaRiemann = 1.4;
+
+double sound_speed(const Vec4& w) {
+    return std::sqrt(kGammaRiemann * w[3] / w[0]);
+}
+double normal_velocity(const Vec4& w, const Vec2& n) {
+    return w[1] * n[0] + w[2] * n[1];
+}
+double tangential_velocity(const Vec4& w, const Vec2& n) {
+    return -w[1] * n[1] + w[2] * n[0];
+}
+double entropy(const Vec4& w) {
+    return w[3] / std::pow(w[0], kGammaRiemann);
+}
+double r_plus(const Vec4& w, const Vec2& n) {
+    return normal_velocity(w, n) + 2.0 * sound_speed(w) / (kGammaRiemann - 1.0);
+}
+double r_minus(const Vec4& w, const Vec2& n) {
+    return normal_velocity(w, n) - 2.0 * sound_speed(w) / (kGammaRiemann - 1.0);
+}
+
+// Unit normals: tangential (flat-plate Top), inflow/outflow faces, oblique.
+std::vector<Vec2> riemann_test_normals() {
+    return {Vec2{0.0, 1.0},  Vec2{0.0, -1.0},  Vec2{-1.0, 0.0}, Vec2{1.0, 0.0},  Vec2{0.6, 0.8},
+            Vec2{-0.6, 0.8}, Vec2{-0.8, -0.6}, Vec2{0.8, -0.6}, Vec2{0.28, 0.96}};
+}
+}  // namespace
+
+TEST(FarFieldRiemannTest, ConstructsAsPrimitiveFarField) {
+    const DynVec state{1.0, 0.2, 0.0, 1.0 / kGammaRiemann};
+    BoundaryConditionEuler bc(BCTypeEuler::FAR_FIELD_RIEMANN, state);
+    EXPECT_EQ(bc.get_type(), BCTypeEuler::FAR_FIELD_RIEMANN);
+    const DynVec value = bc.evaluate(Vec2{0.0, 1.0});
+    for (int v = 0; v < 4; ++v) {
+        EXPECT_EQ(value[v], state[v]);
+    }
+}
+
+TEST(FarFieldRiemannTest, FreestreamInteriorGivesFreestream) {
+    // (a) interior = free stream -> boundary state = free stream for every normal (inflow,
+    // outflow and tangential faces), in flat-plate (M = 0.2, rho = 1, c = 1) and dimensional units.
+    const std::vector<Vec4> freestreams = {Vec4{1.0, 0.2, 0.0, 1.0 / kGammaRiemann},
+                                           Vec4{1.225, 50.0, -12.0, 101325.0},
+                                           Vec4{0.8, -0.3, 0.45, 0.6}};
+    for (const Vec4& w_inf : freestreams) {
+        for (const Vec2& n : riemann_test_normals()) {
+            const Vec4 b = far_field_riemann_primitive(w_inf, n, w_inf, kGammaRiemann);
+            const double speed_scale = std::hypot(w_inf[1], w_inf[2]) + sound_speed(w_inf);
+            EXPECT_NEAR(b[0], w_inf[0], 1e-14 * w_inf[0]) << "n=(" << n[0] << "," << n[1] << ")";
+            EXPECT_NEAR(b[1], w_inf[1], 1e-14 * speed_scale);
+            EXPECT_NEAR(b[2], w_inf[2], 1e-14 * speed_scale);
+            EXPECT_NEAR(b[3], w_inf[3], 1e-14 * w_inf[3]);
+        }
+    }
+}
+
+TEST(FarFieldRiemannTest, PerturbedInteriorPreservesInvariants) {
+    // (b) the outgoing invariant comes from the interior, the incoming one from the free stream;
+    // entropy and tangential velocity from the upwind side (free stream at inflow faces).
+    const Vec4 w_inf{1.0, 0.2, 0.0, 1.0 / kGammaRiemann};
+    const std::vector<Vec4> interiors = {Vec4{1.03, 0.17, 0.02, 0.74},
+                                         Vec4{0.97, 0.23, -0.03, 0.69},
+                                         Vec4{1.0, 0.2, 0.06, 1.0 / kGammaRiemann}};
+    int n_inflow = 0;
+    int n_outflow = 0;
+    for (const Vec4& w_i : interiors) {
+        for (const Vec2& n : riemann_test_normals()) {
+            const Vec4 b = far_field_riemann_primitive(w_i, n, w_inf, kGammaRiemann);
+            ASSERT_LT(std::abs(normal_velocity(w_i, n)), sound_speed(w_i));  // subsonic
+            EXPECT_NEAR(r_plus(b, n), r_plus(w_i, n), 1e-13);
+            EXPECT_NEAR(r_minus(b, n), r_minus(w_inf, n), 1e-13);
+            const double un_b = normal_velocity(b, n);
+            const Vec4& upwind = (un_b < 0.0) ? w_inf : w_i;
+            (un_b < 0.0 ? n_inflow : n_outflow)++;
+            EXPECT_NEAR(entropy(b), entropy(upwind), 1e-13 * entropy(upwind));
+            EXPECT_NEAR(tangential_velocity(b, n), tangential_velocity(upwind, n), 1e-14);
+            EXPECT_NEAR(b[3], b[0] * std::pow(sound_speed(b), 2) / kGammaRiemann, 1e-14);
+        }
+    }
+    EXPECT_GT(n_inflow, 0);
+    EXPECT_GT(n_outflow, 0);
+}
+
+TEST(FarFieldRiemannTest, SupersonicLimits) {
+    // (c) |u_n,i| >= c_i: full free stream at a supersonic inflow face, full interior at a
+    // supersonic outflow face.
+    const Vec4 w_inf{1.0, 2.0, 0.1, 1.0 / kGammaRiemann};  // M ~ 2
+    const Vec4 w_i{0.9, 1.8, -0.2, 0.6};                   // c_i ~ 0.97
+    const Vec2 inflow_face{-1.0, 0.0};
+    const Vec2 outflow_face{1.0, 0.0};
+    const Vec4 b_in = far_field_riemann_primitive(w_i, inflow_face, w_inf, kGammaRiemann);
+    const Vec4 b_out = far_field_riemann_primitive(w_i, outflow_face, w_inf, kGammaRiemann);
+    for (int v = 0; v < 4; ++v) {
+        EXPECT_EQ(b_in[v], w_inf[v]) << "component " << v;
+        EXPECT_EQ(b_out[v], w_i[v]) << "component " << v;
+    }
+    // Exactly sonic normal velocity (u_n = -c) counts as supersonic inflow.
+    const double c = sound_speed(w_inf);
+    const Vec4 sonic{1.0, c, 0.0, 1.0 / kGammaRiemann};
+    const Vec4 b_sonic = far_field_riemann_primitive(sonic, Vec2{-1.0, 0.0}, w_inf, kGammaRiemann);
+    for (int v = 0; v < 4; ++v) {
+        EXPECT_EQ(b_sonic[v], w_inf[v]);
+    }
+    // Just below sonic the subsonic formulas apply and stay continuous with the limit.
+    const Vec4 near_sonic{1.0, 0.999 * c, 0.0, 1.0 / kGammaRiemann};
+    const Vec4 w_inf_sonic{1.0, c, 0.0, 1.0 / kGammaRiemann};
+    const Vec4 b_near =
+        far_field_riemann_primitive(near_sonic, Vec2{-1.0, 0.0}, w_inf_sonic, kGammaRiemann);
+    for (int v = 0; v < 4; ++v) {
+        EXPECT_NEAR(b_near[v], w_inf_sonic[v], 2e-3) << "component " << v;
+    }
 }

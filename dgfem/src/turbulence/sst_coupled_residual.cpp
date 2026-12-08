@@ -419,6 +419,15 @@ SSTCoupledResidualOperator::mean_ghost(const DynVec& state, const Vec2& normal, 
                                        primitive, normal, bc->get_subsonic_inflow_total(), gamma_),
                                    gamma_);
         break;
+    case BCTypeEuler::FAR_FIELD_RIEMANN: {
+        // Characteristic far field (conditions.hpp); `normal` is the outward unit normal.
+        const DynVec value = bc->evaluate(x);
+        ghost = primitive_to_conserved(
+            far_field_riemann_primitive(primitive, normal,
+                                        Vec4{value[0], value[1], value[2], value[3]}, gamma_),
+            gamma_);
+        break;
+    }
     case BCTypeEuler::PERIODIC:
         throw std::runtime_error(
             "PERIODIC BC encountered in SST boundary residual; periodic faces are interior faces");
@@ -507,7 +516,7 @@ SSTCoupledResidualOperator::compute_wall_momentum_flux_diagnostic(
         const GradUDyn& gradient_q = gradient(state, face_data.dphi_dx_face, q);
         const PointData point = evaluate_point(state_q, gradient_q, x);
         const NavierStokesWeakFormulation::ViscousBoundaryState boundary =
-            laminar_form_.viscous_boundary_state(first_four(state_q), x, mean_boundary);
+            laminar_form_.viscous_boundary_state(first_four(state_q), x, mean_boundary, normal);
         const MeanGradients boundary_gradients = mean_gradients(boundary.state, gradient_q, gamma_);
         const TurbulentFlux physical = turbulent_flux(
             point, boundary_gradients.velocity, boundary_gradients.grad_u,
@@ -687,7 +696,7 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
             if (lift_velocity) {
                 const NavierStokesWeakFormulation::ViscousBoundaryState boundary =
                     laminar_form_.viscous_boundary_state(DynVec{t[0], t[1], t[2], t[3]}, x,
-                                                         mean_boundary);
+                                                         mean_boundary, to_vec2(fd.normal));
                 for (int c = 0; c < 3; ++c) {
                     add_face(elem_id, fd, q, kVelocityColumn + 2 * c, t[c] - boundary.state[c],
                              weight);
@@ -1093,7 +1102,7 @@ void SSTCoupledResidualOperator::boundary_face_residual_into(
         //  * SIPG adjoint term G_t(U_b)^T grad v : (U_L - U_b) (x) n.
         // This matches NavierStokesWeakFormulation::viscous_boundary_face_residual term by term.
         const NavierStokesWeakFormulation::ViscousBoundaryState boundary =
-            laminar_form_.viscous_boundary_state(first_four(U_L), x, mean_boundary);
+            laminar_form_.viscous_boundary_state(first_four(U_L), x, mean_boundary, normal);
         const DynVec& U_b = boundary.state;
         const MeanGradients boundary_gradients = mean_gradients(U_b, gradient_L, gamma_);
         const TurbulentFlux turbulent = turbulent_flux(

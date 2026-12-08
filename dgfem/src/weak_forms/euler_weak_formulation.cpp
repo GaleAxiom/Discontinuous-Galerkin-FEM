@@ -278,6 +278,16 @@ Vec4 EulerWeakFormulation::boundary_ghost_state(const DynVec& U_L, const Vec2& x
             gamma_);
         break;
     }
+    case BCTypeEuler::FAR_FIELD_RIEMANN: {
+        // Characteristic far field: normal Riemann invariants (conditions.hpp, Blazek Sec. 8.7);
+        // data = free-stream PRIMITIVE {rho, u, v, p}; `normal` is the outward unit normal.
+        const DynVec bc_full = bc.evaluate(x);
+        U_R_q4 = primitive_to_conserved(
+            far_field_riemann_primitive(
+                W_L_q, normal, Vec4{bc_full[0], bc_full[1], bc_full[2], bc_full[3]}, gamma_),
+            gamma_);
+        break;
+    }
     case BCTypeEuler::PERIODIC:
         throw std::runtime_error("PERIODIC BC encountered in boundary_face_residual - periodic "
                                  "boundaries should be treated as interior faces");

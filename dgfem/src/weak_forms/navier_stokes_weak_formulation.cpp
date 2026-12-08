@@ -129,8 +129,8 @@ std::pair<DynVec, DynVec> NavierStokesWeakFormulation::viscous_flux(const DynVec
 
 NavierStokesWeakFormulation::ViscousBoundaryState
 NavierStokesWeakFormulation::viscous_boundary_state(
-    const DynVec& U_interior, const Vec2& x,
-    const std::shared_ptr<BoundaryConditionEuler>& bc) const {
+    const DynVec& U_interior, const Vec2& x, const std::shared_ptr<BoundaryConditionEuler>& bc,
+    const std::optional<Vec2>& outward_normal) const {
     ViscousBoundaryState result;
     for (int v = 0; v < 4; ++v) {
         result.state[v] = U_interior[v];
@@ -196,6 +196,23 @@ NavierStokesWeakFormulation::viscous_boundary_state(
             subsonic_inflow_total_primitive(W_L4, normal, inflow, get_gamma()), get_gamma());
         for (int v = 0; v < 4; ++v) {
             result.state[v] = U_in[v];
+        }
+        break;
+    }
+    case BCTypeEuler::FAR_FIELD_RIEMANN: {
+        // Treated like FAR_FIELD: a prescribed (Dirichlet) state, here the characteristic
+        // far-field state of conditions.hpp -- identical to the convective ghost state of
+        // euler_weak_formulation.cpp (needs the face's outward normal).
+        if (!outward_normal) {
+            throw std::invalid_argument(
+                "viscous_boundary_state: FAR_FIELD_RIEMANN requires the face's outward normal");
+        }
+        const Vec4 U_L4{U_interior[0], U_interior[1], U_interior[2], U_interior[3]};
+        const Vec4 W_L4 = conserved_to_primitive(U_L4, get_gamma());
+        const Vec4 U_ff = primitive_to_conserved(
+            far_field_riemann_primitive(W_L4, *outward_normal, bc_data4, get_gamma()), get_gamma());
+        for (int v = 0; v < 4; ++v) {
+            result.state[v] = U_ff[v];
         }
         break;
     }
@@ -422,7 +439,7 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
         // Use the same shape-robust h_perp length scale as the interior-face version.
         const double sigma = compute_penalty_parameter(order, penalty_length_scale(face_data));
         const ViscousBoundaryState boundary =
-            viscous_boundary_state(U_L_q, row2(quad_points, q), bc);
+            viscous_boundary_state(U_L_q, row2(quad_points, q), bc, normal);
         const DynVec& U_bc = boundary.state;
 
         // Same Hartmann--Houston penalty as the interior faces, with G at the boundary state
@@ -512,7 +529,7 @@ std::pair<double, double> NavierStokesWeakFormulation::compute_wall_momentum_flu
         // wall flux evaluated at the wall state.
         const double sigma = compute_penalty_parameter(order, penalty_length_scale(face_data));
         const ViscousBoundaryState boundary =
-            viscous_boundary_state(U_L_q, row2(quad_points, q), bc);
+            viscous_boundary_state(U_L_q, row2(quad_points, q), bc, normal);
         auto [Fv_wall, Gv_wall] =
             compute_viscous_fluxes(elem_id, boundary.state, grad_UL, boundary.heat_flux);
 

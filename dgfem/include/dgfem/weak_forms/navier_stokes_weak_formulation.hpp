@@ -7,6 +7,8 @@
 
 #include "dgfem/weak_forms/euler_weak_formulation.hpp"
 
+#include <optional>
+
 #include <algorithm>
 #include <array>
 
@@ -104,6 +106,8 @@ public:
      *  - FAR_FIELD: the prescribed state.
      *  - SUBSONIC_INFLOW_TOTAL: the total-condition inflow state (subsonic_inflow_total_primitive
      *    with outward normal -direction, as no face normal is passed here).
+     *  - FAR_FIELD_RIEMANN: the characteristic far-field state (far_field_riemann_primitive);
+     *    requires `outward_normal` (throws otherwise).
      *  - SLIP_WALL, OUTFLOW: the interior trace (no viscous data imposed; zero jump).
      */
     struct ViscousBoundaryState {
@@ -113,7 +117,8 @@ public:
     };
     [[nodiscard]] ViscousBoundaryState
     viscous_boundary_state(const DynVec& U_interior, const Vec2& x,
-                           const std::shared_ptr<BoundaryConditionEuler>& bc) const;
+                           const std::shared_ptr<BoundaryConditionEuler>& bc,
+                           const std::optional<Vec2>& outward_normal = std::nullopt) const;
 
     /**
      * @brief Laminar viscous flux {F_x, F_y}(U, grad_U). Linear in grad_U at fixed U, so with

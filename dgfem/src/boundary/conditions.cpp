@@ -142,6 +142,38 @@ Vec4 subsonic_inflow_total_primitive(const Vec4& interior_primitive, const Vec2&
     return Vec4{rho_b, q * d[0], q * d[1], p_b};
 }
 
+Vec4 far_field_riemann_primitive(const Vec4& interior_primitive, const Vec2& outward_normal,
+                                 const Vec4& freestream_primitive, double gamma) {
+    // Formulas and reference: see the declaration in conditions.hpp (Blazek Sec. 8.7).
+    const Vec2& n = outward_normal;
+    const double rho_i = interior_primitive[0];
+    const double p_i = interior_primitive[3];
+    const double c_i = std::sqrt(std::max(gamma * p_i / rho_i, 0.0));
+    const double un_i = interior_primitive[1] * n[0] + interior_primitive[2] * n[1];
+    if (un_i <= -c_i) {
+        return freestream_primitive;  // supersonic inflow: all characteristics enter
+    }
+    if (un_i >= c_i) {
+        return interior_primitive;  // supersonic outflow: all characteristics leave
+    }
+    const double rho_inf = freestream_primitive[0];
+    const double p_inf = freestream_primitive[3];
+    const double c_inf = std::sqrt(gamma * p_inf / rho_inf);
+    const double un_inf = freestream_primitive[1] * n[0] + freestream_primitive[2] * n[1];
+    const double a = 2.0 / (gamma - 1.0);
+    const double r_plus = un_i + a * c_i;
+    const double r_minus = un_inf - a * c_inf;
+    const double un_b = 0.5 * (r_plus + r_minus);
+    const double c_b = std::max(0.25 * (gamma - 1.0) * (r_plus - r_minus), 1e-8 * c_inf);
+    // Inflow face: entropy and tangential velocity are carried in from the free stream.
+    const Vec4& ref = (un_b < 0.0) ? freestream_primitive : interior_primitive;
+    const double un_ref = ref[1] * n[0] + ref[2] * n[1];
+    const double entropy = ref[3] / std::pow(ref[0], gamma);
+    const double rho_b = std::pow(c_b * c_b / (gamma * entropy), 1.0 / (gamma - 1.0));
+    const double p_b = rho_b * c_b * c_b / gamma;
+    return Vec4{rho_b, ref[1] + (un_b - un_ref) * n[0], ref[2] + (un_b - un_ref) * n[1], p_b};
+}
+
 SubsonicInflowTotalData freestream_total_inflow_data(double rho, double p, double mach,
                                                      double gamma, double gas_constant,
                                                      const Vec2& direction) {

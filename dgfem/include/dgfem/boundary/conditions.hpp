@@ -27,15 +27,18 @@ enum class BCType {
  * @brief Boundary condition types for Euler equations
  */
 enum class BCTypeEuler {
-    FAR_FIELD,             ///< Far-field BC
-    SLIP_WALL,             ///< Slip wall BC
-    NO_SLIP_WALL,          ///< No-slip wall: prescribed wall velocity, rho/p extrapolated
-    PERIODIC,              ///< Periodic BC
-    OUTFLOW,               ///< Subsonic outflow: fixed static back-pressure, density and velocity
-                           ///< extrapolated (zero-gradient) from the interior.
-    SUBSONIC_INFLOW_TOTAL  ///< Subsonic inflow: prescribed total pressure p0, total temperature
-                           ///< T0 and flow direction; outgoing Riemann invariant extrapolated
-                           ///< (see SubsonicInflowTotalData / subsonic_inflow_total_primitive).
+    FAR_FIELD,              ///< Far-field BC
+    SLIP_WALL,              ///< Slip wall BC
+    NO_SLIP_WALL,           ///< No-slip wall: prescribed wall velocity, rho/p extrapolated
+    PERIODIC,               ///< Periodic BC
+    OUTFLOW,                ///< Subsonic outflow: fixed static back-pressure, density and velocity
+                            ///< extrapolated (zero-gradient) from the interior.
+    SUBSONIC_INFLOW_TOTAL,  ///< Subsonic inflow: prescribed total pressure p0, total temperature
+                            ///< T0 and flow direction; outgoing Riemann invariant extrapolated
+                            ///< (see SubsonicInflowTotalData / subsonic_inflow_total_primitive).
+    FAR_FIELD_RIEMANN       ///< Characteristic far field: data = free-stream primitive state;
+                            ///< boundary state from the normal Riemann invariants
+                            ///< (see far_field_riemann_primitive).
 };
 
 /**
@@ -85,6 +88,28 @@ freestream_total_inflow_data(double rho, double p, double mach, double gamma,
                                                    const Vec2& outward_normal,
                                                    const SubsonicInflowTotalData& data,
                                                    double gamma);
+
+/**
+ * @brief Primitive boundary state {rho, u, v, p} of a characteristic (Riemann-invariant) far field.
+ *
+ * Standard subsonic far-field treatment via the 1D Riemann invariants normal to the face
+ * (Blazek, "Computational Fluid Dynamics: Principles and Applications", Sec. 8.7 (far field);
+ * Carlson, NASA TM-2011-217181, Sec. "Farfield Riemann"; the NASA TMR "farfield Riemann" BC).
+ * With the OUTWARD unit normal n, interior state i, free stream inf, a = 2/(gamma-1):
+ *   - Supersonic (|u_n,i| >= c_i): u_n,i < 0 -> the free stream; u_n,i > 0 -> the interior.
+ *   - Subsonic:
+ *       R+ = u_n,i + a c_i         (outgoing, from the interior),
+ *       R- = u_n,inf - a c_inf     (incoming, from the free stream),
+ *       u_n,b = (R+ + R-)/2,  c_b = (R+ - R-)/(2a)  (= (gamma-1)(R+ - R-)/4),
+ *     entropy s = p/rho^gamma and tangential velocity from the free stream if u_n,b < 0
+ *     (inflow face), else from the interior; rho_b = (c_b^2/(gamma s))^(1/(gamma-1)),
+ *     p_b = rho_b c_b^2/gamma, u_b = u_t,ref + u_n,b n.
+ *     c_b is floored at 1e-8 c_inf (R+ <= R-, i.e. a vacuum-forming expansion, only).
+ * For an interior state equal to the free stream the result is the free stream (to round-off).
+ */
+[[nodiscard]] Vec4 far_field_riemann_primitive(const Vec4& interior_primitive,
+                                               const Vec2& outward_normal,
+                                               const Vec4& freestream_primitive, double gamma);
 
 /**
  * @brief Base boundary condition class
@@ -138,6 +163,8 @@ private:
  *   - SUBSONIC_INFLOW_TOTAL: exception to the primitive convention -- constructed from
  *     SubsonicInflowTotalData only; evaluate() returns {p0, T0, d_x, d_y}; consumers build the
  *     boundary state with subsonic_inflow_total_primitive(interior, normal, data, gamma).
+ *   - FAR_FIELD_RIEMANN: all four entries (the free stream); consumers build the boundary state
+ *     with far_field_riemann_primitive(interior, normal, free_stream, gamma).
  * Entries beyond index 3 (e.g. turbulence quantities) are consumer-specific.
  */
 class BoundaryConditionEuler {
