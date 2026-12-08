@@ -51,6 +51,18 @@ struct SubsonicInflowTotalData {
 };
 
 /**
+ * @brief SUBSONIC_INFLOW_TOTAL data whose totals are the isentropic totals of a free stream.
+ *
+ * With f = 1 + (gamma-1)/2 M^2: p0 = p f^(gamma/(gamma-1)), T0 = p/(rho R) f. At M = 0.2,
+ * gamma = 1.4 this gives the NASA TMR flat-plate / bump inflow p0/p_inf = 1.02828,
+ * T0/T_inf = 1.008 (https://tmbwg.github.io/turbmodels/flatplate.html, BC figure). For the
+ * free-stream interior state along `direction`, subsonic_inflow_total_primitive returns it exactly.
+ */
+[[nodiscard]] SubsonicInflowTotalData
+freestream_total_inflow_data(double rho, double p, double mach, double gamma,
+                             double gas_constant = 1.0, const Vec2& direction = Vec2{1.0, 0.0});
+
+/**
  * @brief Primitive boundary state {rho, u, v, p} of a subsonic total-condition inflow.
  *
  * Characteristic formulation (Blazek, "Computational Fluid Dynamics: Principles and

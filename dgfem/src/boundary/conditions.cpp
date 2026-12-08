@@ -142,6 +142,22 @@ Vec4 subsonic_inflow_total_primitive(const Vec4& interior_primitive, const Vec2&
     return Vec4{rho_b, q * d[0], q * d[1], p_b};
 }
 
+SubsonicInflowTotalData freestream_total_inflow_data(double rho, double p, double mach,
+                                                     double gamma, double gas_constant,
+                                                     const Vec2& direction) {
+    if (!(rho > 0.0) || !(p > 0.0) || !(mach >= 0.0) || !(gamma > 1.0) || !(gas_constant > 0.0)) {
+        throw std::invalid_argument(
+            "freestream_total_inflow_data: rho, p, gas_constant > 0, mach >= 0, gamma > 1");
+    }
+    const double total_factor = 1.0 + 0.5 * (gamma - 1.0) * mach * mach;
+    SubsonicInflowTotalData data;
+    data.total_pressure = p * std::pow(total_factor, gamma / (gamma - 1.0));
+    data.total_temperature = p / (rho * gas_constant) * total_factor;
+    data.gas_constant = gas_constant;
+    data.direction = direction;
+    return data;
+}
+
 DynVec BoundaryConditionEuler::evaluate(const Vec2& x) const {
     if (is_function_) {
         DynVec result = function_value_(x);

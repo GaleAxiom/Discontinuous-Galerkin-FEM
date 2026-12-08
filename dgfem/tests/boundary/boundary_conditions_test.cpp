@@ -301,3 +301,44 @@ TEST(SubsonicInflowTotalTest, RejectsInvalidConstruction) {
     BoundaryConditionEuler far(BCTypeEuler::FAR_FIELD, DynVec{1.0, 0.2, 0.0, 0.7});
     EXPECT_THROW((void)far.get_subsonic_inflow_total(), std::logic_error);
 }
+
+TEST(SubsonicInflowTotalTest, FreestreamTotalInflowDataMatchesTmrAndPreservesFreestream) {
+    // Flat-plate / bump free stream in the driver units: rho = 1, p = 1/gamma, M = 0.2, R = 1.
+    const double mach = 0.2;
+    const Vec4 w = tmr_freestream();
+    const SubsonicInflowTotalData data =
+        freestream_total_inflow_data(w[0], w[3], mach, kGammaInflow);
+    // TMR flat-plate BC figure: Pt/Pref = 1.02828, Tt/Tref = 1.008.
+    EXPECT_NEAR(data.total_pressure / w[3], 1.02828, 5e-6);
+    EXPECT_NEAR(data.total_temperature / (w[3] / w[0]), 1.008, 1e-14);
+    EXPECT_EQ(data.gas_constant, 1.0);
+    EXPECT_EQ(data.direction[0], 1.0);
+    EXPECT_EQ(data.direction[1], 0.0);
+    // Same totals as the direct computation from the free-stream state.
+    const SubsonicInflowTotalData reference = tmr_inflow_data();
+    EXPECT_NEAR(data.total_pressure, reference.total_pressure, 1e-14 * reference.total_pressure);
+    EXPECT_NEAR(data.total_temperature, reference.total_temperature,
+                1e-14 * reference.total_temperature);
+    // The ghost of the free-stream interior on the Left face (outward normal -x) is the free
+    // stream.
+    const auto bc = make_subsonic_inflow_total_bc(data);
+    const Vec4 boundary = subsonic_inflow_total_primitive(
+        w, Vec2{-1.0, 0.0}, bc->get_subsonic_inflow_total(), kGammaInflow);
+    for (int v = 0; v < 4; ++v) {
+        EXPECT_NEAR(boundary[v], w[v], 1e-12) << "component " << v;
+    }
+}
+
+TEST(SubsonicInflowTotalTest, FreestreamTotalInflowDataGeneralGasConstant) {
+    const double rho = 1.3, p = 0.9, R = 0.6, gamma = 1.3, mach = 0.45;
+    const SubsonicInflowTotalData data =
+        freestream_total_inflow_data(rho, p, mach, gamma, R, Vec2{0.0, 1.0});
+    const double f = 1.0 + 0.5 * (gamma - 1.0) * mach * mach;
+    EXPECT_NEAR(data.total_pressure, p * std::pow(f, gamma / (gamma - 1.0)), 1e-14);
+    EXPECT_NEAR(data.total_temperature, p / (rho * R) * f, 1e-14);
+    EXPECT_EQ(data.gas_constant, R);
+    EXPECT_EQ(data.direction[1], 1.0);
+    EXPECT_THROW((void)freestream_total_inflow_data(0.0, p, mach, gamma), std::invalid_argument);
+    EXPECT_THROW((void)freestream_total_inflow_data(rho, p, mach, 1.0), std::invalid_argument);
+    EXPECT_THROW((void)freestream_total_inflow_data(rho, p, -0.1, gamma), std::invalid_argument);
+}

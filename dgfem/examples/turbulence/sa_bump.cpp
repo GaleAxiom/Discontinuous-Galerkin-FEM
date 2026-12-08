@@ -1014,15 +1014,11 @@ int main(int argc, char** argv) {
         if (inflow_kind == "total") {
             // Free-stream totals (R = 1, T_inf = p_inf/rho_inf), with f = 1 + (g-1)/2 M^2:
             // p0 = p f^(g/(g-1)), T0 = T f -> 1.02828 p_inf, 1.008 T_inf at M = 0.2 (TMR).
-            const double total_factor = 1.0 + 0.5 * (inf.gamma - 1.0) * mach * mach;
-            SubsonicInflowTotalData total;
-            total.total_pressure = inf.p * std::pow(total_factor, inf.gamma / (inf.gamma - 1.0));
-            total.total_temperature = inf.p / inf.rho * total_factor;
-            total.gas_constant = 1.0;
-            total.direction = Vec2{1.0, 0.0};
+            const SubsonicInflowTotalData total =
+                freestream_total_inflow_data(inf.rho, inf.p, mach, inf.gamma);
             inflow = make_subsonic_inflow_total_bc(total);
             std::cout << "inflow: total p0/p_inf=" << total.total_pressure / inf.p
-                      << " T0/T_inf=" << total_factor << "\n";
+                      << " T0/T_inf=" << total.total_temperature / (inf.p / inf.rho) << "\n";
         } else if (inflow_kind == "farfield") {
             inflow = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD,
                                                               freestream_primitive);
