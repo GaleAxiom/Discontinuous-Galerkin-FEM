@@ -29,6 +29,7 @@ message(STATUS "GMSH include dir: ${GMSH_INCLUDE_DIR}")
 # Options for building examples and tests
 option(BUILD_EXAMPLES "Build example programs" ON)
 option(BUILD_TESTS "Build test programs" ON)
+option(DGFEM_BUILD_BENCHMARKS "Build the opt-in micro-benchmarks (benchmarks/, not run by ctest)" OFF)
 # Compile-time (not runtime) toggle for dgfem/profiling.hpp's DGFEM_SCOPED_TIMER instrumentation
 # -- OFF by default so it's zero-overhead (the macro expands to nothing) in normal builds; flip
 # on with -DDGFEM_ENABLE_PROFILING=ON to get a wall-clock breakdown report from any instrumented
@@ -124,6 +125,11 @@ target_include_directories(dgfem
 if(BUILD_EXAMPLES)
     include(cmake/DgfemExample.cmake)
     add_subdirectory(examples)
+endif()
+
+# Opt-in micro-benchmarks (not part of ctest)
+if(DGFEM_BUILD_BENCHMARKS)
+    add_subdirectory(benchmarks)
 endif()
 
 # Add tests (optional)
