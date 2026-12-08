@@ -104,19 +104,31 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate_closure(double rho, double 
     const double nu = mu / rho;
 
     const double delta = switch_smoothing_;
-    const auto smax = [delta](double a, double b) {
+    // C^1 smooth max/min (W14c), width relative to the ACTIVE branch (the larger for smax, the
+    // smaller for smin), written in the cancellation-free form
+    //   smax = max(a,b) + (sqrt(d^2+w^2) - |d|)/2 = max(a,b) + w^2/(2 (sqrt(d^2+w^2) + |d|)),
+    // d = a - b (smin mirrored). The naive (a + b -+ sqrt(d^2 + w^2))/2 loses the small branch
+    // entirely when the other is huge (arg1's CD branch 4 rho sigma k/(CD_kw d^2) ~ 1e20 at the
+    // CD_kw floor), returning 0 and flipping F1; and a width relative to the larger branch made
+    // smin ~ a - delta^2 b/4, hugely negative.
+    const auto smooth_offset = [](double d, double w) {
+        const double ad = std::abs(d);
+        const double root = std::sqrt(d * d + w * w);
+        return root + ad > 0.0 ? 0.5 * w * w / (root + ad) : 0.0;
+    };
+    const auto smax = [delta, smooth_offset](double a, double b) {
         if (delta <= 0.0) {
             return std::max(a, b);
         }
         const double w = delta * std::max(std::abs(a), std::abs(b));
-        return 0.5 * (a + b + std::sqrt((a - b) * (a - b) + w * w));
+        return std::max(a, b) + smooth_offset(a - b, w);
     };
-    const auto smin = [delta](double a, double b) {
+    const auto smin = [delta, smooth_offset](double a, double b) {
         if (delta <= 0.0) {
             return std::min(a, b);
         }
-        const double w = delta * std::max(std::abs(a), std::abs(b));
-        return 0.5 * (a + b - std::sqrt((a - b) * (a - b) + w * w));
+        const double w = delta * std::min(std::abs(a), std::abs(b));
+        return std::min(a, b) - smooth_offset(a - b, w);
     };
     const double cd_kw = std::max(cd_kw_raw, 1.0e-20);
     const double arg1 =
