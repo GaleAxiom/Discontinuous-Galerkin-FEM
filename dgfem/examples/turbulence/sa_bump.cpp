@@ -3,8 +3,8 @@
  * @brief NASA TMR 2D bump-in-channel with SA-neg (steady PTC).
  *
  * Copy-adaptation of sa_flat_plate.cpp (same operator, PTC options incl. constrained PTC,
- * restart / mesh-order sequencing, live outputs live/history.csv, live/wall.csv,
- * live/profile.csv with the flat-plate column names). Mesh topology and tags follow
+ * restart (incl. solver.restart_every) / mesh-order sequencing, live outputs live/history.csv,
+ * live/wall.csv, live/profile.csv with the flat-plate column names). Mesh topology and tags follow
  * w16/bump-channel sst_bump_channel.cpp. Case (https://tmbwg.github.io/turbmodels/bump.html):
  *   - Domain x in [-25, 26.5], lower boundary y_w(x), upper boundary y = 5.
  *   - Lower: symmetry (SLIP_WALL) for -25 <= x < 0 ("UpstreamSymmetry") and 1.5 < x <= 26.5
@@ -1090,6 +1090,11 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("solver.method must be ptc (sa_bump)");
         }
         const std::string restart_out = config.get<std::string>("solver", "restart_out", "");
+        const int restart_every = config.get<int>("solver", "restart_every", 0);
+        if (restart_every < 0 || (restart_every > 0 && restart_out.empty())) {
+            throw std::invalid_argument(
+                "solver.restart_every must be >= 0 and needs solver.restart_out");
+        }
         const double ramp_height = config.get<double>("initial", "wall_ramp_height", 0.0);
         State state;
         long long step_offset = 0;
@@ -1365,6 +1370,25 @@ int main(int argc, char** argv) {
                 live_history.flush();
             }
         };
+        // solver.restart_every: every N accepted steps, the end-of-run restart write (same writer,
+        // same continuation content), atomically overwriting restart_out.
+        if (restart_every > 0) {
+            problem.on_checkpoint = [&](int step, const State& s,
+                                        const PseudoTransientContinuation& c) {
+                if (step % restart_every != 0) {
+                    return;
+                }
+                sst_io::PTCContinuation checkpoint;
+                checkpoint.step = step_offset + step;
+                checkpoint.next_cfl = c.next_cfl;
+                checkpoint.trust = c.trust;
+                checkpoint.reference = c.reference;
+                checkpoint.equation_scales = c.equation_scales;
+                sst_io::write_restart_atomic(restart_out, s, checkpoint.step, &checkpoint);
+                std::cout << "restart checkpoint " << restart_out << " (global step "
+                          << checkpoint.step << ")" << std::endl;
+            };
+        }
         const PseudoTransientResult r = PseudoTransientNewtonSolver(ptc).solve(problem, state);
         state = r.state;
         completed = r.steps;
@@ -1401,8 +1425,7 @@ int main(int argc, char** argv) {
                   << " next_cfl=" << r.next_cfl << " rejected=" << r.rejected_steps
                   << " jacobian_refreshes=" << r.jacobian_refreshes << "\n";
         if (!restart_out.empty()) {
-            sst_io::write_state(restart_out, state, continuation.step);
-            sst_io::write_continuation(restart_out + ".ptc", continuation);
+            sst_io::write_restart_atomic(restart_out, state, continuation.step, &continuation);
         }
 
         // --- final outputs ---

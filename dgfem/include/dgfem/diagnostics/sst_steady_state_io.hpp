@@ -104,6 +104,25 @@ inline void write_continuation(const std::filesystem::path& path, const PTCConti
     }
 }
 
+/**
+ * Restart file (+ PTC sidecar if c != nullptr): write_state(path, s, step) and
+ * write_continuation(path + ".ptc", *c), both written to "<file>.tmp" first and then renamed over
+ * their targets (state, then sidecar), so an interrupted write never leaves a truncated file;
+ * only between the two renames is the new state paired with the old sidecar.
+ */
+inline void write_restart_atomic(const std::string& path, const ModalState& s, long long step,
+                                 const PTCContinuation* c) {
+    const std::string ptc = path + ".ptc";
+    write_state(path + ".tmp", s, step);
+    if (c != nullptr) {
+        write_continuation(ptc + ".tmp", *c);
+    }
+    std::filesystem::rename(path + ".tmp", path);
+    if (c != nullptr) {
+        std::filesystem::rename(ptc + ".tmp", ptc);
+    }
+}
+
 inline PTCContinuation read_continuation(const std::filesystem::path& path) {
     std::ifstream f(path);
     if (!f) {

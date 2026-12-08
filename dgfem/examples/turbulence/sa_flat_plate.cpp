@@ -36,7 +36,7 @@
  * volume quadrature point, rho and p change by at most max_relative_change relatively (and stay
  * positive) and |d nu_tilde| <= max(max_relative_change |nu_tilde|, nu_tilde_change_floor nu_inf).
  * Restart (solver.restart_in / restart_out + .ptc) and mesh/order sequencing (solver.sequence_from
- * + sequence_mesh) exactly as sst_flat_plate.
+ * + sequence_mesh) exactly as sst_flat_plate, including the periodic solver.restart_every.
  * Live output (flushed every accepted step and at step 0): <out>/live/history.csv,
  * live/wall.csv (global_step + wall columns every solver.live_wall_every steps). Final: wall.csv,
  * profile_x0.97.csv (y, u, nu_tilde, mu_t_over_mu), element_residual.csv, field_points.csv,
@@ -1033,6 +1033,11 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("solver.method must be ptc (sa_flat_plate)");
         }
         const std::string restart_out = config.get<std::string>("solver", "restart_out", "");
+        const int restart_every = config.get<int>("solver", "restart_every", 0);
+        if (restart_every < 0 || (restart_every > 0 && restart_out.empty())) {
+            throw std::invalid_argument(
+                "solver.restart_every must be >= 0 and needs solver.restart_out");
+        }
         const double ramp_height = config.get<double>("initial", "wall_ramp_height", 0.0);
         State state;
         long long step_offset = 0;
@@ -1308,6 +1313,25 @@ int main(int argc, char** argv) {
                 live_history.flush();
             }
         };
+        // solver.restart_every: every N accepted steps, the end-of-run restart write (same writer,
+        // same continuation content), atomically overwriting restart_out.
+        if (restart_every > 0) {
+            problem.on_checkpoint = [&](int step, const State& s,
+                                        const PseudoTransientContinuation& c) {
+                if (step % restart_every != 0) {
+                    return;
+                }
+                sst_io::PTCContinuation checkpoint;
+                checkpoint.step = step_offset + step;
+                checkpoint.next_cfl = c.next_cfl;
+                checkpoint.trust = c.trust;
+                checkpoint.reference = c.reference;
+                checkpoint.equation_scales = c.equation_scales;
+                sst_io::write_restart_atomic(restart_out, s, checkpoint.step, &checkpoint);
+                std::cout << "restart checkpoint " << restart_out << " (global step "
+                          << checkpoint.step << ")" << std::endl;
+            };
+        }
         const PseudoTransientResult r = PseudoTransientNewtonSolver(ptc).solve(problem, state);
         state = r.state;
         completed = r.steps;
@@ -1344,8 +1368,7 @@ int main(int argc, char** argv) {
                   << " next_cfl=" << r.next_cfl << " rejected=" << r.rejected_steps
                   << " jacobian_refreshes=" << r.jacobian_refreshes << "\n";
         if (!restart_out.empty()) {
-            sst_io::write_state(restart_out, state, continuation.step);
-            sst_io::write_continuation(restart_out + ".ptc", continuation);
+            sst_io::write_restart_atomic(restart_out, state, continuation.step, &continuation);
         }
 
         // --- final outputs ---

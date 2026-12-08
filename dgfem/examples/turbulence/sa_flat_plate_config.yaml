@@ -81,6 +81,9 @@ config:
     # restart_in continues from such a file instead of the free-stream start.
     #   restart_out: output/verification/sa_flat_plate/restart.dat
     #   restart_in: output/verification/sa_flat_plate/restart.dat
+    # restart_every: N (> 0) also writes restart_out (+ .ptc) every N accepted PTC steps
+    # (atomic overwrite, same content as the final write); 0 (default) = off.
+    #   restart_every: 50
     # Mesh/order sequencing (optional, ignored if restart_in is set): L2-project a restart_out
     # state computed on another mesh and/or order (described by the top-level sequence_mesh
     # section, all six keys required) onto this mesh/order; PTC starts fresh (ptc_cfl0, new

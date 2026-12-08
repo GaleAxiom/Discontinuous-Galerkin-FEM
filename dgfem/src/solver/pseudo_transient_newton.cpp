@@ -2026,6 +2026,14 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         if (problem.on_accepted_record) {
             problem.on_accepted_record(result.history.back(), u_state);
         }
+        if (problem.on_checkpoint) {
+            PseudoTransientContinuation c;
+            c.next_cfl = cfl;
+            c.trust = trust;
+            c.equation_scales = criterion.equation_scales;
+            c.reference = monitor.measured_reference();
+            problem.on_checkpoint(step, u_state, c);
+        }
         if (rec->converged) {
             result.converged = true;
             result.status = PTCStatus::CONVERGED;

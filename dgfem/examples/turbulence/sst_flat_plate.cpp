@@ -43,6 +43,10 @@
  *
  * Solver: solver.method ptc (PseudoTransientNewtonSolver; options as in sst_channel) or implicit
  * (fixed-dt advance_implicit). Restart: solver.restart_in / solver.restart_out (+ .ptc data).
+ * Periodic restart: solver.restart_every N (> 0; PTC, needs restart_out) also writes
+ * restart_out (+ .ptc) every N accepted steps (written to <file>.tmp, then renamed; same content
+ * as the end-of-run write, so a restart from it continues like one from the final file);
+ * 0 (default) = off.
  * Mesh/order sequencing: solver.sequence_from (a restart_out state of a run on another mesh
  * and/or order, described by the top-level sequence_mesh section with the mesh keys order,
  * nx_upstream, nx_plate, ny, x_growth_plate, target_first_y_plus) L2-projects that state onto
@@ -674,6 +678,11 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("solver.method must be implicit or ptc");
         }
         const std::string restart_out = config.get<std::string>("solver", "restart_out", "");
+        const int restart_every = config.get<int>("solver", "restart_every", 0);
+        if (restart_every < 0 || (restart_every > 0 && (restart_out.empty() || method != "ptc"))) {
+            throw std::invalid_argument(
+                "solver.restart_every must be >= 0 and needs solver.restart_out and method ptc");
+        }
         const double ramp_height = config.get<double>("initial", "wall_ramp_height", 0.0);
         SSTCoupledSolver::State state;
         long long step_offset = 0;
@@ -999,6 +1008,25 @@ int main(int argc, char** argv) {
                     live_history.flush();
                 }
             };
+            // solver.restart_every: every N accepted steps, the end-of-run restart write (same
+            // writer, same continuation content), atomically overwriting restart_out.
+            if (restart_every > 0) {
+                problem.on_checkpoint = [&](int step, const SSTCoupledSolver::State& s,
+                                            const PseudoTransientContinuation& c) {
+                    if (step % restart_every != 0) {
+                        return;
+                    }
+                    sst_io::PTCContinuation checkpoint;
+                    checkpoint.step = step_offset + step;
+                    checkpoint.next_cfl = c.next_cfl;
+                    checkpoint.trust = c.trust;
+                    checkpoint.reference = c.reference;
+                    checkpoint.equation_scales = c.equation_scales;
+                    sst_io::write_restart_atomic(restart_out, s, checkpoint.step, &checkpoint);
+                    std::cout << "restart checkpoint " << restart_out << " (global step "
+                              << checkpoint.step << ")" << std::endl;
+                };
+            }
             const PseudoTransientResult r = PseudoTransientNewtonSolver(ptc).solve(problem, state);
             state = r.state;
             completed = r.steps;
@@ -1038,10 +1066,8 @@ int main(int argc, char** argv) {
             if (method == "implicit") {
                 continuation.step = step_offset + completed;
             }
-            sst_io::write_state(restart_out, state, continuation.step);
-            if (method == "ptc") {
-                sst_io::write_continuation(restart_out + ".ptc", continuation);
-            }
+            sst_io::write_restart_atomic(restart_out, state, continuation.step,
+                                         method == "ptc" ? &continuation : nullptr);
         }
 
         // --- final outputs (solver-only counts snapshot first: diagnostics evaluate the model) ---

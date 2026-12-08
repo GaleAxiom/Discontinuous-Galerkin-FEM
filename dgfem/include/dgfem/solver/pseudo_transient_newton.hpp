@@ -278,6 +278,20 @@ struct PseudoTransientConfig {
 
 struct PseudoTransientStep;
 
+/// Continuation data valid after an accepted pseudo-step: what a continued solve from that
+/// step's state needs (PseudoTransientConfig::cfl_initial = next_cfl, initial_trust = trust,
+/// criterion.equation_scales / preset_reference); identical to PseudoTransientResult::next_cfl /
+/// trust / equation_scales / reference had the solve stopped after that step. Not carried over
+/// (a continued solve can then differ from the uninterrupted one): a reused Jacobian
+/// (jacobian_max_age > 1) or JFNK preconditioner (jfnk_precond_age > 1), the best residual of
+/// the max_cumulative_growth guard and the stagnation-window history.
+struct PseudoTransientContinuation {
+    double next_cfl = 0.0;
+    std::vector<double> trust;
+    std::vector<double> equation_scales;
+    std::vector<double> reference;
+};
+
 struct PseudoTransientProblem {
     using State = std::vector<DView2>;
     /// du/dt = L(u) (mass-inverted, complete right-hand side).
@@ -312,6 +326,11 @@ struct PseudoTransientProblem {
     /// Optional observer like on_accepted_step (called right after it), that also receives the
     /// step's history row (CFL, residual record, ...): live per-step output.
     std::function<void(const PseudoTransientStep& row, const State& state)> on_accepted_record;
+    /// Optional checkpoint observer (periodic restart files), called right after
+    /// on_accepted_record after every accepted pseudo-step (not at step 0) with the step's
+    /// continuation data (PseudoTransientContinuation). Not set: nothing is assembled.
+    std::function<void(int step, const State& state, const PseudoTransientContinuation& c)>
+        on_checkpoint;
 };
 
 struct PseudoTransientStep {
