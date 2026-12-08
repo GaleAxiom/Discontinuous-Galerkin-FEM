@@ -3,8 +3,8 @@
  * @brief Generic nonlinear DG residual assembly implementation.
  *
  * OpenMP SUPPORT: OpenMP builds are supported for the SA-neg and SST (SSTCoupledResidualOperator,
- * W41) paths; the Euler/laminar assembler path still allocates inside parallel loops (use the
- * Serial build for it).
+ * W41) paths and, via the same allocation-free discipline, for the Euler/laminar assembler path
+ * (DGAssembler::assemble_euler_residual).
  *
  * THREADING RULE: NO Kokkos::View allocation or deallocation inside any Kokkos::parallel_for
  * (or other Kokkos parallel dispatch) body. A labelled View constructor / deep_copy dispatches a
@@ -33,6 +33,7 @@
 
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
+#include "dgfem/solver/first_error.hpp"
 
 #include <cstddef>
 #include <cstring>
@@ -66,33 +67,6 @@ void copy_block(const DView2& dst, const DView2& src) {
         }
     }
 }
-
-/// Exceptions must not escape an OpenMP parallel region (std::terminate). Each loop body
-/// captures here; the exception of the LOWEST iteration index is kept (deterministic, and the
-/// same exception the old sequential loop threw first), then rethrown after the loop.
-class FirstError {
-public:
-    void capture(std::size_t idx) {
-        const std::lock_guard<std::mutex> lock(mutex_);
-        if (idx < idx_) {
-            idx_ = idx;
-            error_ = std::current_exception();
-        }
-    }
-    void rethrow() {
-        if (error_) {
-            std::exception_ptr e = error_;
-            error_ = nullptr;
-            idx_ = std::numeric_limits<std::size_t>::max();
-            std::rethrow_exception(e);
-        }
-    }
-
-private:
-    std::mutex mutex_;
-    std::size_t idx_ = std::numeric_limits<std::size_t>::max();
-    std::exception_ptr error_;
-};
 
 }  // namespace
 

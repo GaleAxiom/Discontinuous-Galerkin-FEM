@@ -23,6 +23,7 @@ add_executable(dgfem_tests
     core/solution_test.cpp
     core/periodic_mesh_test.cpp
     solver/assembler_test.cpp
+    solver/assembler_kokkos_kernel_test.cpp
     solver/weak_form_test.cpp
     solver/dg_solver_test.cpp
     solver/convergence_test.cpp

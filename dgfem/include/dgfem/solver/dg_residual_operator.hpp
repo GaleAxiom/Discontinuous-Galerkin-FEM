@@ -6,10 +6,17 @@
 #pragma once
 
 #include "dgfem/core/mesh_data.hpp"
+#include "dgfem/kokkos_math.hpp"
+
+#if defined(KOKKOS_ENABLE_OPENMP) && defined(_OPENMP)
+#include <omp.h>
+#endif
 
 #include <cstdint>
 
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -83,7 +90,8 @@ public:
     // body (a labelled View allocation dispatches a nested fill kernel -> deadlock under
     // Kokkos::OpenMP). The *_into variants OVERWRITE caller-preallocated `out` buffers of shape
     // (n_basis, n_vars). The defaults below fall back to the allocating API (Serial-correct but
-    // NOT OpenMP-safe); operators used with a threaded backend must override them and keep all
+    // NOT OpenMP-safe: they throw inside a parallel region instead of deadlocking); operators
+    // used with a threaded backend must override them and keep all
     // temporaries in scratch pre-sized by reserve_thread_scratch.
 
     /// SERIAL ONLY: pre-size per-thread scratch (called by DGResidualAssembler before the loops).
@@ -93,6 +101,7 @@ public:
                                       const ElementData& elem_data,
                                       const std::shared_ptr<DGSpace>& dg_space,
                                       const DView2& out) const {
+        require_serial_context("volume_residual_into");
         copy_into(out, volume_residual(elem_id, state, elem_data, dg_space));
     }
 
@@ -102,6 +111,7 @@ public:
                                              const std::shared_ptr<DGSpace>& dg_space,
                                              const IView1& permutation, const DView2& out_L,
                                              const DView2& out_R) const {
+        require_serial_context("interior_face_residual_into");
         const auto local = interior_face_residual(elem_L, elem_R, state_L, state_R, face_data_L,
                                                   face_data_R, dg_space, permutation);
         copy_into(out_L, std::get<0>(local));
@@ -113,10 +123,32 @@ public:
                                              const std::shared_ptr<BoundaryConditionEuler>& bc,
                                              const std::shared_ptr<DGSpace>& dg_space,
                                              const DView2& out) const {
+        require_serial_context("boundary_face_residual_into");
         copy_into(out, boundary_face_residual(elem_id, face_id, state, face_data, bc, dg_space));
     }
 
 protected:
+    /// True inside a Kokkos::OpenMP kernel body (Kokkos::Serial has no parallel region).
+    static bool in_host_parallel_region() {
+#if defined(KOKKOS_ENABLE_OPENMP) && defined(_OPENMP)
+        return omp_in_parallel() != 0;
+#else
+        return false;
+#endif
+    }
+
+    /// The allocating fallbacks above must not run inside a Kokkos parallel region (a View
+    /// allocation there deadlocks silently under Kokkos::OpenMP): fail loudly instead.
+    static void require_serial_context(const char* what) {
+        if (in_host_parallel_region()) {
+            throw std::logic_error(
+                std::string("DGResidualOperator::") + what +
+                ": the default fallback allocates Views and cannot run inside a Kokkos parallel "
+                "region (it would deadlock under Kokkos::OpenMP). Override the *_into variants "
+                "with allocation-free implementations.");
+        }
+    }
+
     /// out <- src element-wise (shapes must match; no allocation).
     static void copy_into(const DView2& out, const DView2& src) {
         for (int i = 0; i < static_cast<int>(out.extent(0)); ++i) {

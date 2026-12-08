@@ -72,11 +72,21 @@ double CompressibleDGSolverBase::compute_max_cfl(const StateVector& u_coeffs, do
     int n_quad = static_cast<int>(phi.extent(0));
     int invalid_found = 0;
 
+    // Per-thread U_quad scratch, pre-sized SERIALLY: a View allocation/deallocation inside a
+    // Kokkos::parallel_reduce body deadlocks under Kokkos::OpenMP (the kernel holds the instance
+    // mutex that the View's fence takes).
+    PerThreadScratch<DView2> u_quad_scratch;
+    if (n_elem > 0) {
+        const int n_vars = static_cast<int>(u_coeffs[0].extent(1));
+        u_quad_scratch.for_each_slot([&](DView2& s) { reserve_view(s, n_quad, n_vars); });
+    }
+
     Kokkos::parallel_reduce(
         "compute_max_cfl_validity", n_elem,
         [&](const int elem_id, int& local_invalid) {
             const DView2& u_elem = u_coeffs[elem_id];
-            DView2 U_quad("U_quad", n_quad, static_cast<int>(u_elem.extent(1)));
+            DView2& U_quad = u_quad_scratch.local();
+            reserve_view(U_quad, n_quad, static_cast<int>(u_elem.extent(1)));
             gemm('N', 'N', 1.0, phi, u_elem, 0.0, U_quad);
             for (int q = 0; q < n_quad; ++q) {
                 double rho = U_quad(q, 0);
@@ -117,11 +127,20 @@ CompressibleDGSolverBase::compute_density_range(const StateVector& u_coeffs) con
     double rho_min = std::numeric_limits<double>::infinity();
     double rho_max = std::numeric_limits<double>::lowest();
 
+    // Per-thread U_quad scratch, pre-sized serially (no View allocation inside the reduce body;
+    // see compute_max_cfl).
+    PerThreadScratch<DView2> u_quad_scratch;
+    if (!u_coeffs.empty()) {
+        const int n_vars = static_cast<int>(u_coeffs[0].extent(1));
+        u_quad_scratch.for_each_slot([&](DView2& s) { reserve_view(s, n_quad, n_vars); });
+    }
+
     Kokkos::parallel_reduce(
         "compute_density_range", u_coeffs.size(),
         [&](const size_t idx, double& local_min, double& local_max) {
             const auto& elem_coeffs = u_coeffs[idx];
-            DView2 U_quad("U_quad", n_quad, static_cast<int>(elem_coeffs.extent(1)));
+            DView2& U_quad = u_quad_scratch.local();
+            reserve_view(U_quad, n_quad, static_cast<int>(elem_coeffs.extent(1)));
             gemm('N', 'N', 1.0, phi, elem_coeffs, 0.0, U_quad);
             for (int q = 0; q < n_quad; ++q) {
                 double rho = U_quad(q, 0);

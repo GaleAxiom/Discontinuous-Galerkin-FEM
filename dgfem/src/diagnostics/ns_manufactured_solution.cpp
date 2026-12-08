@@ -235,11 +235,33 @@ public:
     [[nodiscard]] std::string get_type() const override { return "NSManufacturedFrozenSST"; }
     [[nodiscard]] bool has_viscous_terms() const noexcept override { return false; }
 
+    // THREADING: these overrides run inside Kokkos::parallel_for (DGAssembler), where no View may
+    // be allocated or freed. All six-state / six-row temporaries live in per-thread scratch
+    // pre-sized by reserve_thread_scratch (serial), and the SST operator's allocation-free *_into
+    // kernels are used. As for every weak form, the returned View is the calling thread's scratch
+    // (valid until its next call on this instance).
+    void reserve_thread_scratch(int n_basis, int n_vars, int n_vol_quad) const override {
+        NSManufacturedWeakFormulation::reserve_thread_scratch(n_basis, n_vars, n_vol_quad);
+        sst_.reserve_thread_scratch(n_basis, n_vol_quad);
+        scratch_.for_each_slot([&](Scratch& s) {
+            for (DView2* v : {&s.state_l, &s.state_r, &s.r6_l, &s.r6_r}) {
+                reserve_view(*v, n_basis, SSTStateLayout::N_VARIABLES);
+            }
+            for (DView2* v : {&s.mean_l, &s.mean_r}) {
+                reserve_view(*v, n_basis, 4);
+            }
+        });
+    }
+
     [[nodiscard]] DView2 volume_residual(int elem_id, const DView2& u, const ElementData& elem_data,
                                          std::shared_ptr<DGSpace> dg_space) const override {
-        DView2 R = mean_rows(sst_.volume_residual(elem_id, six(u), elem_data, dg_space));
-        add_manufactured_source(R, *solution_, elem_data, dg_space);
-        return R;
+        Scratch& s = scratch_.local();
+        six_into(u, s.state_l);
+        reserve_view(s.r6_l, static_cast<int>(u.extent(0)), SSTStateLayout::N_VARIABLES);
+        sst_.volume_residual_into(elem_id, s.state_l, elem_data, dg_space, s.r6_l);
+        mean_rows_into(s.r6_l, s.mean_l);
+        add_manufactured_source(s.mean_l, *solution_, elem_data, dg_space);
+        return s.mean_l;
     }
 
     [[nodiscard]] std::tuple<DView2, DView2>
@@ -247,48 +269,67 @@ public:
                            const FaceData& face_data_L, const FaceData& face_data_R,
                            std::shared_ptr<DGSpace> dg_space,
                            const IView1& permutation) const override {
-        const auto [R_L, R_R] = sst_.interior_face_residual(
-            elem_L, elem_R, six(u_L), six(u_R), face_data_L, face_data_R, dg_space, permutation);
-        return {mean_rows(R_L), mean_rows(R_R)};
+        Scratch& s = scratch_.local();
+        six_into(u_L, s.state_l);
+        six_into(u_R, s.state_r);
+        reserve_view(s.r6_l, static_cast<int>(u_L.extent(0)), SSTStateLayout::N_VARIABLES);
+        reserve_view(s.r6_r, static_cast<int>(u_R.extent(0)), SSTStateLayout::N_VARIABLES);
+        sst_.interior_face_residual_into(elem_L, elem_R, s.state_l, s.state_r, face_data_L,
+                                         face_data_R, dg_space, permutation, s.r6_l, s.r6_r);
+        mean_rows_into(s.r6_l, s.mean_l);
+        mean_rows_into(s.r6_r, s.mean_r);
+        return {s.mean_l, s.mean_r};
     }
 
     [[nodiscard]] DView2 boundary_face_residual(int elem_id, const DView2& u,
                                                 const FaceData& face_data,
                                                 std::shared_ptr<BoundaryConditionEuler> bc,
                                                 std::shared_ptr<DGSpace> dg_space) const override {
+        Scratch& s = scratch_.local();
+        six_into(u, s.state_l);
+        reserve_view(s.r6_l, static_cast<int>(u.extent(0)), SSTStateLayout::N_VARIABLES);
         // face_id only selects the (constant) turbulence boundary data.
-        return mean_rows(sst_.boundary_face_residual(elem_id, 0, six(u), face_data, bc, dg_space));
+        sst_.boundary_face_residual_into(elem_id, 0, s.state_l, face_data, bc, dg_space, s.r6_l);
+        mean_rows_into(s.r6_l, s.mean_l);
+        return s.mean_l;
     }
 
 private:
+    /// Per-thread six-state inputs, six-row SST residual outputs and four-row mean outputs.
+    struct Scratch {
+        DView2 state_l, state_r, r6_l, r6_r, mean_l, mean_r;
+    };
+
     /** rho k = mu_t0 omega0 (mode 0 of the quad Legendre basis is the constant 1), rho omega =
-     *  omega0 rho: mu_t = rho k / omega = mu_t0 for every mean state. */
-    [[nodiscard]] DView2 six(const DView2& u) const {
+     *  omega0 rho: mu_t = rho k / omega = mu_t0 for every mean state. Writes into `state`
+     *  (pre-sized by reserve_thread_scratch; reallocated only if the shape differs, i.e. never
+     *  inside a kernel after reservation). */
+    void six_into(const DView2& u, DView2& state) const {
         const int n_basis = static_cast<int>(u.extent(0));
-        DView2 state("frozen_sst_state", n_basis, SSTStateLayout::N_VARIABLES);
+        reserve_view(state, n_basis, SSTStateLayout::N_VARIABLES);
         for (int i = 0; i < n_basis; ++i) {
             for (int v = 0; v < 4; ++v) {
                 state(i, v) = u(i, v);
             }
+            state(i, SSTStateLayout::DENSITY_K) = 0.0;
             state(i, SSTStateLayout::DENSITY_OMEGA) = omega0_ * u(i, 0);
         }
         state(0, SSTStateLayout::DENSITY_K) = mu_t0_ * omega0_;
-        return state;
     }
-    [[nodiscard]] static DView2 mean_rows(const DView2& R6) {
-        DView2 R("frozen_sst_mean_residual", R6.extent(0), 4);
+    static void mean_rows_into(const DView2& R6, DView2& R) {
+        reserve_view(R, static_cast<int>(R6.extent(0)), 4);
         for (int i = 0; i < static_cast<int>(R6.extent(0)); ++i) {
             for (int v = 0; v < 4; ++v) {
                 R(i, v) = R6(i, v);
             }
         }
-        return R;
     }
 
     std::shared_ptr<const NSManufacturedSolution> solution_;
     double mu_t0_;
     double omega0_;
     SSTCoupledResidualOperator sst_;
+    mutable PerThreadScratch<Scratch> scratch_;
 };
 
 }  // namespace

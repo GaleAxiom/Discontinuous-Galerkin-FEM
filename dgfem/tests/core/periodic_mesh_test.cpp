@@ -68,6 +68,37 @@ public:
         }
         return DView2("bnd", state.extent(0), 1);
     }
+    // Allocation-free variants: DGResidualAssembler calls these inside Kokkos::parallel_for,
+    // where the allocating defaults would deadlock under Kokkos::OpenMP.
+    void volume_residual_into(int, const DView2&, const ElementData&,
+                              const std::shared_ptr<DGSpace>&, const DView2& out) const override {
+        zero(out);
+    }
+    void interior_face_residual_into(int, int, const DView2&, const DView2&, const FaceData&,
+                                     const FaceData&, const std::shared_ptr<DGSpace>&,
+                                     const IView1&, const DView2& out_L,
+                                     const DView2& out_R) const override {
+        zero(out_L);
+        zero(out_R);
+    }
+    void boundary_face_residual_into(int, int, const DView2&, const FaceData&,
+                                     const std::shared_ptr<BoundaryConditionEuler>& bc,
+                                     const std::shared_ptr<DGSpace>&,
+                                     const DView2& out) const override {
+        if (bc && bc->get_type() == BCTypeEuler::PERIODIC) {
+            throw std::runtime_error("PERIODIC face reached the boundary loop");
+        }
+        zero(out);
+    }
+
+private:
+    static void zero(const DView2& out) {
+        for (int i = 0; i < static_cast<int>(out.extent(0)); ++i) {
+            for (int j = 0; j < static_cast<int>(out.extent(1)); ++j) {
+                out(i, j) = 0.0;
+            }
+        }
+    }
 };
 
 double integrate_mean(const std::shared_ptr<DGMesh>& mesh, const DView1& coeffs) {
