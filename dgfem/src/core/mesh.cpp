@@ -9,12 +9,18 @@
 #include "dgfem/core/space.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <iostream>
 #include <limits>
 #include <set>
 #include <stdexcept>
 
 namespace dgfem {
+
+std::uint64_t DGMesh::next_generation() noexcept {
+    static std::atomic<std::uint64_t> counter{0};
+    return counter.fetch_add(1, std::memory_order_relaxed) + 1;
+}
 
 DGMesh::DGMesh(const DView2& vertices, const IView2& elements, const IView1& element_tags,
                const std::map<std::string, int>& boundary_tags,
@@ -52,6 +58,7 @@ DGMesh::DGMesh(const DView2& vertices, const IView2& elements, const IView1& ele
 }
 
 void DGMesh::initialize_dg_space(std::shared_ptr<DGSpace> dg_space, int n_variables) {
+    generation_ = next_generation();
     if (!dg_space) {
         throw std::invalid_argument("DG space cannot be null");
     }
@@ -169,6 +176,7 @@ const FaceData& DGMesh::get_element_face_data(int elem_id, int face_id) const {
 
 void DGMesh::set_boundary_condition(std::string_view tag_name,
                                     std::shared_ptr<BoundaryCondition> bc) {
+    generation_ = next_generation();
     std::string tag_str(tag_name);
     if (boundary_tags_.find(tag_str) == boundary_tags_.end()) {
         throw std::invalid_argument("Unknown boundary tag: " + tag_str);
@@ -195,6 +203,7 @@ std::shared_ptr<BoundaryCondition> DGMesh::get_boundary_condition(int elem_id, i
 
 void DGMesh::set_boundary_condition_euler(std::string_view tag_name,
                                           std::shared_ptr<BoundaryConditionEuler> bc) {
+    generation_ = next_generation();
     std::string tag_str(tag_name);
     if (boundary_tags_.find(tag_str) == boundary_tags_.end()) {
         throw std::invalid_argument("Unknown boundary tag: " + tag_str);
@@ -359,6 +368,7 @@ void DGMesh::identify_boundary_faces(
 }
 
 void DGMesh::build_precomputed_faces() {
+    generation_ = next_generation();
     if (!dg_space_) {
         throw std::runtime_error("DG space must be initialized before building precomputed faces");
     }
@@ -441,6 +451,7 @@ void DGMesh::build_precomputed_faces() {
 }
 
 void DGMesh::set_periodic_boundaries(std::string_view tag_name_1, std::string_view tag_name_2) {
+    generation_ = next_generation();
     std::string tag_str_1(tag_name_1);
     std::string tag_str_2(tag_name_2);
 

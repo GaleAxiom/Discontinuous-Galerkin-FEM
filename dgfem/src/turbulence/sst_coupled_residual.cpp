@@ -255,7 +255,7 @@ void SSTCoupledResidualOperator::cache_wall_distances(const DGMesh& mesh) const 
     // SERIAL: the raw wall distance of every volume and face quadrature point of the mesh, keyed
     // by the exact coordinates (floored_wall_distance looks the point up first; the residual
     // kernels only ever pass these points). Same values as calling the field -- it is pure.
-    if (wall_distance_mesh_ == &mesh || !wall_distance_) {
+    if (wall_distance_generation_ == mesh.generation() || !wall_distance_) {
         return;
     }
     wall_distance_cache_.clear();
@@ -287,7 +287,7 @@ void SSTCoupledResidualOperator::cache_wall_distances(const DGMesh& mesh) const 
     for (const auto& [e, f] : mesh.get_boundary_faces()) {
         add_face(e, f);
     }
-    wall_distance_mesh_ = &mesh;
+    wall_distance_generation_ = mesh.generation();
 }
 
 double SSTCoupledResidualOperator::floored_wall_distance(const Vec2& x) const {
@@ -869,7 +869,9 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
         throw std::invalid_argument("SST prepare_residual: state element count mismatch");
     }
     // Element mass inverses (the mesh is fixed; rebuilt when the element count changes).
-    if (static_cast<int>(mass_inverse_.size()) != n_elem) {
+    if (static_cast<int>(mass_inverse_.size()) != n_elem ||
+        mass_inverse_generation_ != mesh.generation()) {
+        mass_inverse_generation_ = mesh.generation();
         mass_inverse_.assign(n_elem, DView2());
         const DView1& weights = space->get_volume_quad()->weights;
         const DView2& phi = space->get_volume_basis_values();
@@ -971,13 +973,15 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
     if (lift_cd && uses_consistent_cross_diffusion()) {
         apply_cd_neumann_correction(state, mesh, nullptr);
     }
-    lift_mesh_ = &mesh;
+    lift_generation_ = mesh.generation();
+    lift_settings_generation_ = settings_generation_;
 }
 
 void SSTCoupledResidualOperator::build_element_face_lists(const DGMesh& mesh) const {
     // Element -> faces (ascending face index), built once per mesh (serial).
     const int n_elem = mesh.get_n_elements();
-    if (face_lists_mesh_ == &mesh && static_cast<int>(element_interior_faces_.size()) == n_elem) {
+    if (face_lists_generation_ == mesh.generation() &&
+        static_cast<int>(element_interior_faces_.size()) == n_elem) {
         return;
     }
     element_interior_faces_.assign(static_cast<size_t>(n_elem), {});
@@ -993,7 +997,7 @@ void SSTCoupledResidualOperator::build_element_face_lists(const DGMesh& mesh) co
     for (int b = 0; b < static_cast<int>(boundary.size()); ++b) {
         element_boundary_faces_[boundary[b].first].push_back(b);
     }
-    face_lists_mesh_ = &mesh;
+    face_lists_generation_ = mesh.generation();
 }
 
 void SSTCoupledResidualOperator::accumulate_lift_rhs(const std::vector<DView2>& state,
@@ -1029,8 +1033,10 @@ bool SSTCoupledResidualOperator::prepare_residual_local(const std::vector<DView2
     }
     const int n_elem = mesh.get_n_elements();
     // Requires the full prepare_residual's buffers on this mesh (and the same lift switches).
-    if (lift_mesh_ != &mesh || static_cast<int>(state.size()) != n_elem ||
-        static_cast<int>(lift_.size()) != n_elem || static_cast<int>(lift_rhs_.size()) != n_elem ||
+    if (lift_generation_ != mesh.generation() ||
+        lift_settings_generation_ != settings_generation_ ||
+        static_cast<int>(state.size()) != n_elem || static_cast<int>(lift_.size()) != n_elem ||
+        static_cast<int>(lift_rhs_.size()) != n_elem ||
         static_cast<int>(mass_inverse_.size()) != n_elem ||
         (lift_log_omega && lift_[0].lift.extent(0) == 0) ||
         (lift_velocity && lift_[0].velocity_lift.extent(0) == 0) ||

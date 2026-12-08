@@ -7,6 +7,8 @@
 
 #include "dgfem/core/mesh_data.hpp"
 
+#include <cstdint>
+
 #include <memory>
 #include <tuple>
 #include <vector>
@@ -48,6 +50,13 @@ public:
      * prepare_residual on the same mesh. Returns false when unsupported (the default); the
      * assembler then evaluates the full residual.
      */
+    /**
+     * Changes whenever a setting that alters the residual changes (operators bump it in their
+     * setters). DGResidualAssembler::assemble_localized re-uses a base evaluation only while it
+     * is unchanged. The default 0 suits operators without such setters.
+     */
+    [[nodiscard]] virtual std::uint64_t settings_generation() const noexcept { return 0; }
+
     [[nodiscard]] virtual bool prepare_residual_local(const std::vector<DView2>& /*state*/,
                                                       const DGMesh& /*mesh*/,
                                                       const std::vector<int>& /*elements*/) const {

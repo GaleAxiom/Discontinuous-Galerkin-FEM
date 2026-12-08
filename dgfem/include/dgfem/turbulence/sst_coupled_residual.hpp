@@ -189,6 +189,11 @@ public:
 
     [[nodiscard]] int get_n_vars() const noexcept override { return 6; }
 
+    /// Bumped by every setter (see DGResidualOperator::settings_generation).
+    [[nodiscard]] std::uint64_t settings_generation() const noexcept override {
+        return settings_generation_;
+    }
+
     /**
      * Computes the per-element liftings needed by the volume terms (DGResidualAssembler calls
      * this before every assembly):
@@ -211,6 +216,7 @@ public:
         return gradient_source_;
     }
     void set_log_omega_gradient_source(SSTLogOmegaGradientSource source) {
+        ++settings_generation_;
         gradient_source_ = source;
         lift_.clear();
     }
@@ -220,12 +226,22 @@ public:
         return model_velocity_gradient_;
     }
     /// D7 smooth k clip width (W14), forwarded to the model; 0 = hard clip.
-    void set_k_clip_smoothing(double eps) { model_.set_k_clip_smoothing(eps); }
+    void set_k_clip_smoothing(double eps) {
+        model_.set_k_clip_smoothing(eps);
+        ++settings_generation_;
+    }
     /// Closure max/min switch smoothing (W14c), forwarded to the model; 0 = exact TMR.
-    void set_switch_smoothing(double delta) { model_.set_switch_smoothing(delta); }
+    void set_switch_smoothing(double delta) {
+        model_.set_switch_smoothing(delta);
+        ++settings_generation_;
+    }
     /** Bassi limited-state smooth max width (ln omega units), see SSTFrozenMeanModel. */
-    void set_limited_state_smoothing(double delta) { model_.set_limited_state_smoothing(delta); }
+    void set_limited_state_smoothing(double delta) {
+        model_.set_limited_state_smoothing(delta);
+        ++settings_generation_;
+    }
     void set_model_velocity_gradient(SSTModelVelocityGradient mode) {
+        ++settings_generation_;
         model_velocity_gradient_ = mode;
         lift_.clear();
     }
@@ -234,6 +250,7 @@ public:
         return cross_diffusion_gradient_;
     }
     void set_cross_diffusion_gradient(SSTCrossDiffusionGradient mode) {
+        ++settings_generation_;
         cross_diffusion_gradient_ = mode;
         lift_.clear();
     }
@@ -248,12 +265,16 @@ public:
      */
     using DiagnosticVelocityGradientTable = std::vector<std::vector<std::array<Vec2, 2>>>;
     void set_diagnostic_model_velocity_gradient(DiagnosticVelocityGradientTable table) {
+        ++settings_generation_;
         diagnostic_model_grad_uv_ = std::move(table);
     }
 
     /** Closure used for mu_t and the sources (W3a: SST or SST-Vm production form, D1). */
     [[nodiscard]] const SSTFrozenMeanModel& model() const noexcept { return model_; }
-    void set_model(const SSTFrozenMeanModel& model) { model_ = model; }
+    void set_model(const SSTFrozenMeanModel& model) {
+        model_ = model;
+        ++settings_generation_;
+    }
 
     [[nodiscard]] DView2 volume_residual(int elem_id, const DView2& state,
                                          const ElementData& elem_data,
@@ -489,19 +510,24 @@ private:
     mutable std::vector<LiftCache> lift_;
     mutable std::vector<DView2> mass_inverse_;
     /// prepare_residual's per-element lift right-hand sides, reused across calls (serial only).
+    std::uint64_t settings_generation_ = 0;
     mutable std::vector<DView2> lift_rhs_;
-    /// Raw wall distance per quadrature point (exact coordinate bits) of wall_distance_mesh_;
-    /// written only in prepare_residual (serial), read-only in the kernels.
+    /// Raw wall distance per quadrature point (exact coordinate bits) of the mesh generation
+    /// wall_distance_generation_; written only in prepare_residual (serial), read-only in the
+    /// kernels.
     mutable std::unordered_map<PointKey, double, PointKeyHash> wall_distance_cache_;
-    mutable const DGMesh* wall_distance_mesh_ = nullptr;
-    /// Mesh of the last full prepare_residual (prepare_residual_local requires the same mesh).
-    mutable const DGMesh* lift_mesh_ = nullptr;
+    mutable std::uint64_t wall_distance_generation_ = 0;  ///< DGMesh::generation() cached
+    /// Mesh generation and settings of the last full prepare_residual (prepare_residual_local
+    /// requires both unchanged).
+    mutable std::uint64_t lift_generation_ = 0;
+    mutable std::uint64_t mass_inverse_generation_ = 0;
+    mutable std::uint64_t lift_settings_generation_ = 0;
     /// prepare_residual_local's element -> face lists (ascending) and serial work buffers.
     mutable std::vector<std::vector<int>> element_interior_faces_;
     mutable std::vector<std::vector<int>> element_boundary_faces_;
     mutable std::vector<char> local_mark_;
     mutable std::vector<int> local_faces_;
-    mutable const DGMesh* face_lists_mesh_ = nullptr;
+    mutable std::uint64_t face_lists_generation_ = 0;
     mutable std::vector<int> all_elements_;
     PerThreadScratch<std::array<DView2, 2>> mean_scratch_;
     /// DIAGNOSTIC ONLY: see set_diagnostic_model_velocity_gradient.

@@ -23,6 +23,8 @@
 #include "dgfem/time_integration/newton_integrator_detail.hpp"
 #include "dgfem/trilinos_types.hpp"
 
+#include <cstdint>
+
 #include <functional>
 #include <map>
 #include <vector>
@@ -94,8 +96,8 @@ private:
     std::vector<std::vector<int>> columns_;
     std::vector<int> offsets_;
     std::vector<std::vector<double>> values_;
-    /// fill_shifted_negative's cached CRS value positions (per matrix from make_crs_pattern).
-    mutable const TpetraCrsMatrix* fill_matrix_ = nullptr;
+    /// fill_shifted_negative's cached CRS value positions, keyed by a hash of the matrix graph.
+    mutable std::uint64_t fill_key_ = 0;
     mutable std::vector<long long> fill_position_;
 };
 

@@ -8,6 +8,7 @@
 #include "dgfem/core/mesh_data.hpp"
 #include "dgfem/kokkos_math.hpp"
 
+#include <cstdint>
 #include <optional>
 
 #include <map>
@@ -44,6 +45,14 @@ public:
      * @brief Initialize DG space and allocate solution storage
      */
     void initialize_dg_space(std::shared_ptr<DGSpace> dg_space, int n_variables = 1);
+
+    /**
+     * @brief Identity of this mesh's current configuration: unique across DGMesh objects of the
+     *        process, renewed by every public mutator (DG space, boundary conditions, periodic
+     *        boundaries, face precomputation). Caches keyed on the mesh compare it instead of the
+     *        object address (which can be reused) or the element count.
+     */
+    [[nodiscard]] std::uint64_t generation() const noexcept { return generation_; }
 
     /**
      * @brief Get element neighbors for given element
@@ -194,6 +203,10 @@ private:
      */
     void
     identify_boundary_faces(const std::map<int, std::vector<std::pair<int, int>>>& boundary_edges);
+
+    /// Process-unique configuration id (see generation()).
+    static std::uint64_t next_generation() noexcept;
+    std::uint64_t generation_ = next_generation();
 
     // Mesh data
     DView2 vertices_;

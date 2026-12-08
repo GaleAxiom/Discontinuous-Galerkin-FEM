@@ -123,7 +123,8 @@ void DGResidualAssembler::validate_state(const std::vector<DView2>& state) const
 
 void DGResidualAssembler::build_element_face_lists() const {
     const int n_elem = mesh_->get_n_elements();
-    if (static_cast<int>(element_interior_faces_.size()) == n_elem) {
+    if (face_lists_generation_ == mesh_->generation() &&
+        static_cast<int>(element_interior_faces_.size()) == n_elem) {
         return;
     }
     element_interior_faces_.assign(static_cast<size_t>(n_elem), {});
@@ -139,6 +140,7 @@ void DGResidualAssembler::build_element_face_lists() const {
     for (int b = 0; b < static_cast<int>(boundary_faces.size()); ++b) {
         element_boundary_faces_[boundary_faces[b].first].push_back(b);
     }
+    face_lists_generation_ = mesh_->generation();
 }
 
 std::vector<DView2> DGResidualAssembler::assemble(const std::vector<DView2>& state) const {
@@ -243,6 +245,8 @@ std::vector<DView2> DGResidualAssembler::assemble_full(const std::vector<DView2>
         copy_block(base_state_[e], state[e]);
     });
     base_valid_ = true;
+    base_mesh_generation_ = mesh_->generation();
+    base_settings_generation_ = op_->settings_generation();
     return residual;
 }
 
@@ -250,7 +254,11 @@ std::vector<DView2>
 DGResidualAssembler::assemble_localized(const std::vector<DView2>& state) const {
     validate_state(state);
     const int n_elem = mesh_->get_n_elements();
-    if (!base_valid_ || static_cast<int>(base_state_.size()) != n_elem) {
+    // The base is reusable only for the same mesh configuration (boundary conditions included)
+    // and the same operator settings.
+    if (!base_valid_ || static_cast<int>(base_state_.size()) != n_elem ||
+        base_mesh_generation_ != mesh_->generation() ||
+        base_settings_generation_ != op_->settings_generation()) {
         return assemble_full(state);
     }
     // Elements whose coefficients differ (bitwise) from the base evaluation's state.

@@ -181,9 +181,32 @@ void ElementBlockJacobian::fill_shifted_negative(TpetraCrsMatrix& matrix,
     // once per matrix (the pattern of make_crs_pattern is static). Per-row entry order:
     // slots ascending, k ascending (the column order replaceGlobalValues received before).
     const size_t nnz = static_cast<size_t>(row_map(n_rows));
-    if (fill_matrix_ != &matrix || fill_position_.size() != nnz) {
+    const auto col_map = matrix.getColMap();
+    // Cache key: the matrix's graph itself (row pointers, local column indices, column map's
+    // global ids), hashed on every call (O(nnz) integer pass, small next to the fill), so a
+    // different matrix -- even one reallocated at the same address with the same nnz -- never
+    // reuses stale positions.
+    std::uint64_t key = 1469598103934665603ULL;
+    const auto mix = [&key](std::uint64_t v) {
+        key ^= v;
+        key *= 1099511628211ULL;
+    };
+    mix(nnz);
+    for (int row = 0; row <= n_rows; ++row) {
+        mix(static_cast<std::uint64_t>(row_map(row)));
+    }
+    for (size_t p = 0; p < nnz; ++p) {
+        mix(static_cast<std::uint64_t>(entries(p)));
+    }
+    {
+        const auto gids = col_map->getMyGlobalIndices();
+        mix(static_cast<std::uint64_t>(gids.extent(0)));
+        for (size_t i = 0; i < gids.extent(0); ++i) {
+            mix(static_cast<std::uint64_t>(gids(i)));
+        }
+    }
+    if (fill_key_ != key || fill_position_.size() != nnz) {
         fill_position_.assign(nnz, -1);
-        const auto col_map = matrix.getColMap();
         for (int e = 0; e < n_elements(); ++e) {
             for (int r = 0; r < n_local_; ++r) {
                 const int row = e * n_local_ + r;
@@ -210,7 +233,7 @@ void ElementBlockJacobian::fill_shifted_negative(TpetraCrsMatrix& matrix,
                 throw std::runtime_error("ElementBlockJacobian: matrix pattern mismatch");
             }
         }
-        fill_matrix_ = &matrix;
+        fill_key_ = key;
     }
     matrix.resumeFill();
     {
@@ -347,10 +370,24 @@ ElementColoring make_distance2_coloring(const std::vector<std::vector<int>>& adj
     // number of residual evaluations (n_basis * n_vars * n_colours) changes.
     ElementColoring coloring;
     coloring.color = compute_greedy_coloring(adjacency, /*distance=*/2);
+    const std::vector<std::vector<int>> d2 = distance2_neighbours(adjacency);
     {
-        std::vector<int> dsatur = dsatur_coloring(distance2_neighbours(adjacency));
+        std::vector<int> dsatur = dsatur_coloring(d2);
         if (count_colors(dsatur) < count_colors(coloring.color)) {
             coloring.color = std::move(dsatur);
+        }
+    }
+    // Validity (cheap, always on): no two elements of one colour within distance 2, every
+    // element coloured.
+    for (int e = 0; e < static_cast<int>(d2.size()); ++e) {
+        if (coloring.color[e] < 0) {
+            throw std::logic_error("make_distance2_coloring: uncoloured element");
+        }
+        for (const int w : d2[e]) {
+            if (coloring.color[w] == coloring.color[e]) {
+                throw std::logic_error(
+                    "make_distance2_coloring: two elements within distance 2 share a colour");
+            }
         }
     }
     const int n_colors = count_colors(coloring.color);

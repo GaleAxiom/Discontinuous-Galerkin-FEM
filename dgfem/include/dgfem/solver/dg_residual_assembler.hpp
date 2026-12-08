@@ -7,6 +7,8 @@
 
 #include "dgfem/solver/dg_residual_operator.hpp"
 
+#include <cstdint>
+
 #include <memory>
 #include <vector>
 
@@ -28,8 +30,13 @@ public:
      * Falls back to a full evaluation (which becomes the new base) when there is no base, more
      * than half of the elements changed, or the operator has no prepare_residual_local. For FD
      * Jacobian probes, which perturb a few elements of the base state at a time.
-     * Precondition: the operator's settings and the mesh (boundary conditions included) are
-     * unchanged since the base evaluation -- call invalidate_base() after changing them.
+     * "Bitwise" covers the returned residual only. Diagnostic counters incremented per point
+     * evaluation (SST model activation counts / k_clip activations, k_clipped_solver,
+     * wall-distance floor activations) count only the re-evaluated points, so their totals
+     * differ from a run with full evaluations; wall-clock times differ too.
+     * The base is discarded automatically when the mesh configuration (DGMesh::generation(),
+     * boundary conditions included) or the operator settings
+     * (DGResidualOperator::settings_generation()) changed since it was taken.
      */
     [[nodiscard]] std::vector<DView2> assemble_localized(const std::vector<DView2>& state) const;
 
@@ -60,6 +67,9 @@ private:
     [[nodiscard]] std::vector<DView2> assemble_full(const std::vector<DView2>& state) const;
     void build_element_face_lists() const;
     mutable bool base_valid_ = false;
+    mutable std::uint64_t base_mesh_generation_ = 0;
+    mutable std::uint64_t base_settings_generation_ = 0;
+    mutable std::uint64_t face_lists_generation_ = 0;
     mutable long long n_full_ = 0;
     mutable long long n_localized_ = 0;
     mutable std::vector<DView2> base_state_;
