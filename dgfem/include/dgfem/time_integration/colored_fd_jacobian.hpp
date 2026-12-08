@@ -10,8 +10,9 @@
  *
  * Cost: one residual evaluation per (basis function, variable, colour), i.e.
  * n_basis * n_vars * n_colours evaluations (plus two per DOF that needs a central difference next
- * to a realizability bound), instead of one per DOF. The colouring is a greedy distance-2
- * colouring of the face-adjacency graph (newton_detail::compute_greedy_coloring): two elements of
+ * to a realizability bound), instead of one per DOF. The colouring is a distance-2 colouring of
+ * the face-adjacency graph (the fewer colours of the index-order greedy
+ * newton_detail::compute_greedy_coloring and DSATUR, see make_distance2_coloring): two elements of
  * one colour share neither a face nor a face neighbour, so every changed residual row is
  * attributable to exactly one perturbed element.
  */

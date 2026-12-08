@@ -10,6 +10,7 @@
 #include <cmath>
 
 #include <algorithm>
+#include <set>
 #include <stdexcept>
 #include <tuple>
 
@@ -166,13 +167,117 @@ void ElementBlockJacobian::fill_shifted_negative(TpetraCrsMatrix& matrix,
     matrix.fillComplete();
 }
 
-ElementColoring make_distance2_coloring(const std::vector<std::vector<int>>& adjacency) {
-    ElementColoring coloring;
-    coloring.color = compute_greedy_coloring(adjacency, /*distance=*/2);
+namespace {
+
+/// Distance-2 neighbour lists (sorted, unique, without e itself) of the face-adjacency graph.
+std::vector<std::vector<int>> distance2_neighbours(const std::vector<std::vector<int>>& adjacency) {
+    const int n = static_cast<int>(adjacency.size());
+    std::vector<std::vector<int>> d2(static_cast<size_t>(n));
+    for (int e = 0; e < n; ++e) {
+        std::vector<int>& list = d2[e];
+        for (const int nbr : adjacency[e]) {
+            if (nbr < 0 || nbr >= n) {
+                continue;
+            }
+            list.push_back(nbr);
+            for (const int nbr2 : adjacency[nbr]) {
+                if (nbr2 >= 0 && nbr2 < n) {
+                    list.push_back(nbr2);
+                }
+            }
+        }
+        std::sort(list.begin(), list.end());
+        list.erase(std::unique(list.begin(), list.end()), list.end());
+        list.erase(std::remove(list.begin(), list.end(), e), list.end());
+    }
+    return d2;
+}
+
+/**
+ * DSATUR (Brelaz 1979) on the distance-2 graph: colour next the uncoloured vertex with the most
+ * distinct neighbour colours (ties: most uncoloured neighbours, then lowest index), with the
+ * smallest free colour. Deterministic. On structured quad meshes it typically reaches the
+ * 5-colour lower bound of the 5-point closed neighbourhood where the index-order greedy needs 7.
+ */
+std::vector<int> dsatur_coloring(const std::vector<std::vector<int>>& d2) {
+    const int n = static_cast<int>(d2.size());
+    std::vector<int> color(static_cast<size_t>(n), -1);
+    std::vector<std::vector<char>> seen(static_cast<size_t>(n));
+    std::vector<int> saturation(static_cast<size_t>(n), 0);
+    std::vector<int> uncoloured_degree(static_cast<size_t>(n), 0);
+    for (int e = 0; e < n; ++e) {
+        uncoloured_degree[e] = static_cast<int>(d2[e].size());
+    }
+    // Buckets keyed by (saturation, uncoloured degree): an ordered set gives the max in O(log n).
+    struct Key {
+        int saturation;
+        int degree;
+        int vertex;
+        bool operator<(const Key& o) const {
+            if (saturation != o.saturation) {
+                return saturation > o.saturation;
+            }
+            if (degree != o.degree) {
+                return degree > o.degree;
+            }
+            return vertex < o.vertex;
+        }
+    };
+    std::set<Key> queue;
+    for (int e = 0; e < n; ++e) {
+        queue.insert({0, uncoloured_degree[e], e});
+    }
+    while (!queue.empty()) {
+        const int v = queue.begin()->vertex;
+        queue.erase(queue.begin());
+        int c = 0;
+        while (c < static_cast<int>(seen[v].size()) && seen[v][c] != 0) {
+            ++c;
+        }
+        color[v] = c;
+        for (const int w : d2[v]) {
+            if (color[w] >= 0) {
+                continue;
+            }
+            queue.erase({saturation[w], uncoloured_degree[w], w});
+            if (static_cast<int>(seen[w].size()) <= c) {
+                seen[w].resize(static_cast<size_t>(c) + 1, 0);
+            }
+            if (seen[w][c] == 0) {
+                seen[w][c] = 1;
+                ++saturation[w];
+            }
+            --uncoloured_degree[w];
+            queue.insert({saturation[w], uncoloured_degree[w], w});
+        }
+    }
+    return color;
+}
+
+int count_colors(const std::vector<int>& color) {
     int n_colors = 0;
-    for (int c : coloring.color) {
+    for (const int c : color) {
         n_colors = std::max(n_colors, c + 1);
     }
+    return n_colors;
+}
+
+}  // namespace
+
+ElementColoring make_distance2_coloring(const std::vector<std::vector<int>>& adjacency) {
+    // Index-order greedy (the original colouring) and DSATUR; keep the one with fewer colours
+    // (the greedy one on a tie). Any distance-2 colouring gives the same Jacobian entries: each
+    // changed row is attributed to its unique perturbed element whatever the grouping; only the
+    // number of residual evaluations (n_basis * n_vars * n_colours) changes.
+    ElementColoring coloring;
+    coloring.color = compute_greedy_coloring(adjacency, /*distance=*/2);
+    {
+        std::vector<int> dsatur = dsatur_coloring(distance2_neighbours(adjacency));
+        if (count_colors(dsatur) < count_colors(coloring.color)) {
+            coloring.color = std::move(dsatur);
+        }
+    }
+    const int n_colors = count_colors(coloring.color);
     coloring.groups.resize(n_colors);
     for (int e = 0; e < static_cast<int>(coloring.color.size()); ++e) {
         coloring.groups[coloring.color[e]].push_back(e);
