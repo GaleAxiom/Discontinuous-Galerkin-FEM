@@ -18,6 +18,7 @@
 
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace dgfem {
@@ -42,6 +43,27 @@ namespace dgfem {
 /// (newton_detail::choose_feasible_eps): only provide it when the full-state predicate is the
 /// minimum over elements of this quantity (and equals 1 for a zero delta).
 using ElementStepFractionFunction = std::function<double(const DView2& u_e, const DView2& du_e)>;
+
+/**
+ * Opt-in marker: an ElementStepFractionFunction holding this wrapper (see
+ * thread_safe_element_step_fraction) declares the predicate safe to call concurrently from a
+ * Kokkos parallel region -- no Kokkos::View allocation, deep_copy, fence or nested dispatch, no
+ * shared mutable state. assemble_colored_fd_jacobian then evaluates a colour group's probes in
+ * parallel; any other ElementStepFractionFunction is called serially.
+ */
+struct ThreadSafeElementStepFraction {
+    std::function<double(const DView2&, const DView2&)> predicate;
+    double operator()(const DView2& u_e, const DView2& du_e) const { return predicate(u_e, du_e); }
+};
+
+[[nodiscard]] inline ElementStepFractionFunction
+thread_safe_element_step_fraction(std::function<double(const DView2&, const DView2&)> predicate) {
+    return ThreadSafeElementStepFraction{std::move(predicate)};
+}
+
+[[nodiscard]] inline bool is_thread_safe(const ElementStepFractionFunction& f) noexcept {
+    return f && f.target<ThreadSafeElementStepFraction>() != nullptr;
+}
 
 struct ResidualContext {
     /// du/dt = L(u): the COMPLETE mass-matrix-inverted residual, source terms included (an

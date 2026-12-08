@@ -377,9 +377,12 @@ PseudoTransientProblem SSTCoupledSolver::make_pseudo_transient_problem() const {
     // perturbed element instead of scanning all n elements for a nonzero delta (the scan made the
     // coloured FD Jacobian O(N^2) and was the largest serial cost left once the residual
     // assembly runs threaded). Same value as fd_admissible_step on a one-element delta.
-    problem.fd_element_feasibility = [this](const DView2& u_e, const DView2& du_e) {
-        return fd_element_admissible_step(u_e, du_e);
-    };
+    // Thread-safe (SSTAdmissibility on DynVec point states; no View allocation or dispatch), so
+    // the coloured FD Jacobian may evaluate a colour group's probes in parallel.
+    problem.fd_element_feasibility =
+        thread_safe_element_step_fraction([this](const DView2& u_e, const DView2& du_e) {
+            return fd_element_admissible_step(u_e, du_e);
+        });
     problem.adjacency = element_adjacency_;
     // Physical L2 residual norms; conserved-variable scales with shared momentum scale and, on
     // the log path, ||rho|| for rho ln(omega/omega_ref) (pseudo_transient_newton.hpp).

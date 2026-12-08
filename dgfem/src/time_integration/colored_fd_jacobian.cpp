@@ -392,6 +392,9 @@ FDJacobianStats assemble_colored_fd_jacobian(
     std::vector<char> in_group(n_elem, 0);
     std::vector<char> visited(n_elem, 0);
     std::vector<FeasibleEps> group_eps;
+    // Parallel feasibility probes only for predicates marked thread-safe (see
+    // ThreadSafeElementStepFraction); others may allocate Views / dispatch kernels.
+    const bool parallel_probes = is_thread_safe(options.element_step_fraction);
     std::mutex error_mutex;
     std::size_t error_index = std::numeric_limits<std::size_t>::max();
     std::exception_ptr error;
@@ -403,7 +406,7 @@ FDJacobianStats assemble_colored_fd_jacobian(
                     continue;
                 }
                 std::vector<double> u_pert_flat = u_flat;
-                if (options.element_step_fraction) {
+                if (parallel_probes) {
                     // Element-local feasibility probes are independent (thread_local buffers in
                     // choose_feasible_eps, no shared scratch): evaluate the group in parallel,
                     // then apply them in group order below (same values, same order).
@@ -439,7 +442,7 @@ FDJacobianStats assemble_colored_fd_jacobian(
                     in_group[e] = 1;
                     const size_t j = (static_cast<size_t>(e) * n_basis + i) * n_vars + v;
                     FeasibleEps fe;
-                    if (options.element_step_fraction) {
+                    if (parallel_probes) {
                         fe = group_eps[k];
                     } else {
                         const double eps =
