@@ -64,6 +64,11 @@ public:
     /// type (a present-but-wrong-type value is a real config mistake, not an absent one).
     template <typename T>
     [[nodiscard]] T get(const std::string& section, const std::string& key, T fallback) const {
+        // A missing section is an absent value too (optional sections such as `bc:` added
+        // after older configs were written must not break them).
+        if (!params_->isSublist(section)) {
+            return fallback;
+        }
         try {
             return params_->sublist(section, true).get<T>(key, fallback);
         } catch (const Teuchos::Exceptions::InvalidParameter& e) {
