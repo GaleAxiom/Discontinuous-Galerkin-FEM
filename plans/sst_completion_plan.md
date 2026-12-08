@@ -185,6 +185,10 @@ Last updated: 2026-12-06 ~14:50, `SA` @ `6a8b4f9` (W28 chain merged: flat plate,
 - 2026-12-08 SST p=2 on L0 x-mesh (first dx 2.7e-5) + ny 40: growing discrete mode at the leading-edge corner (cells x in [-1e-4, 0], first row). Same as the SA p=2 corner finding: p=2 needs the finer corner grading (g60: first dx 7.1e-6). Rerun on g60 x + ny 40.
 - 2026-12-08 SA bump, default mesh (ny 36 to y=5, growth 1.43): cf 1.8-2x TMR upstream, nu_tilde<0 inside the BL: under-resolved BL (2 cells). Refined mesh 15840 el (ny 72 growth 1.18, n_bump 28, n_lead/trail 64, junction ratio 1.04) running.
 
+- 2026-12-08 **SST strict p=1 family converges to <=1e-11 at every level, errors monotone toward TMR SST-Vm** (independently verified): L0 2320 el y+1: cf(0.97) -3.43 %, C_D -3.24 %; L1 5220 el y+0.667: -1.83 / -1.85 %; L2 11790 el y+0.444: 6.4e-15, -0.69 / -0.80 %. Observed order 0.7-0.8 from 3 levels (verifier: not yet asymptotic; L3 26.6k el running). First-cell y+ moves cf ~2 % at p=1 (y+1 vs 0.44). Family rule: scale first-cell height with r too.
+- 2026-12-08 SST p=2 mesh rules: LE corner cells dx/dy ~1-2 (dx/dy ~5 -> growing LE mode); BL-edge resolution (ny 40 -> residual floor ~1e-6 from k-clip kinks at the k undershoot). g60 x + ny 60 (4560 el) running: cf(0.97) ~+0.1 %, C_D ~-0.65 % vs TMR at residual 1e-4.
+- 2026-12-08 sa_bump cf/y+/C_D were exactly 2x (out-of-bounds read of the (2,1) face normal view): fixed f3b8db0. Refined bump (15840 el p=1): cf within 0.3-0.7 % of TMR upstream; -3/-7/-14 % at x=0.63/0.75/0.87; near-wake stagnation at 5e-4 (open). Optional SST switch smoothing: width + cancellation bugs fixed with tests (651be02).
+
 **Decisions log:**
 - 2026-09-27 09:02 (orchestrator `bdae91d7`): W7b sweeps use the handover's fallback (n ≤ 16, 4 meshes per sweep, p=1–3) instead of waiting for W5b's PTC solver.
 - D1–D5 approved.
