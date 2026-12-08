@@ -395,6 +395,9 @@ private:
     [[nodiscard]] std::array<Vec2, 2>
     model_velocity_gradient_at(const LiftCache* cache, const DView2& state, const DView2& phi,
                                const DView2& dphi_dx, int q) const;
+    /** W48 (i): {(dk_bar/dk) grad k, grad phi5} (LIFTED_CONSISTENT; non-inlined). */
+    [[nodiscard]] std::array<Vec2, 2>
+    clip_consistent_cd_gradients(const Vec2& grad_k, const Vec2& grad_phi5, double k) const;
     /** W48 (ii): weak zero-normal-gradient correction of the CD_kw liftings on Neumann
      *  (zero-datum) boundary faces (LIFTED_CONSISTENT; serial, end of prepare_residual). */
     void apply_cd_neumann_correction(const std::vector<DView2>& state, const DGMesh& mesh) const;

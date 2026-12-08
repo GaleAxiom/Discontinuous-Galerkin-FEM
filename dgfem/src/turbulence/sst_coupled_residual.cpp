@@ -1035,20 +1035,25 @@ std::array<Vec2, 2> SSTCoupledResidualOperator::cross_diffusion_gradients_at(con
         lift_k += value * Vec2{cache.cd_lift(i, 0), cache.cd_lift(i, 1)};
         lift_phi5 += value * Vec2{cache.cd_lift(i, 2), cache.cd_lift(i, 3)};
     }
-    Vec2 grad_k = (1.0 / rho) * (grad_rho_k - (rho_k / rho) * grad_rho) + lift_k;
-    if (uses_consistent_cross_diffusion()) {
-        // W48 (i), D7 clip (Bassi et al. 2005: k_bar = max(k, 0) everywhere in the closure, here
-        // its C^1 form k_bar = (k + sqrt(k^2 + eps^2))/2 of sst.k_clip_smoothing): CD_kw from
-        // grad k_bar = (dk_bar/dk) grad k, so the clipped (k <= 0) part of a sub-resolved
-        // near-wall cell contributes no cross-diffusion.
-        const double k = rho_k / rho;
-        const double eps = model_.k_clip_smoothing();
-        const double dk_bar =
-            eps > 0.0 ? 0.5 * (1.0 + k / std::sqrt(k * k + eps * eps)) : (k > 0.0 ? 1.0 : 0.0);
-        grad_k = dk_bar * grad_k;
-    }
+    const Vec2 grad_k = (1.0 / rho) * (grad_rho_k - (rho_k / rho) * grad_rho) + lift_k;
     const Vec2 grad_phi5 = (1.0 / rho) * (grad_rho_phi5 - (rho_phi5 / rho) * grad_rho) + lift_phi5;
+    if (uses_consistent_cross_diffusion()) {
+        return clip_consistent_cd_gradients(grad_k, grad_phi5, rho_k / rho);
+    }
     return {grad_k, grad_phi5};
+}
+
+// W48 (i), D7 clip (Bassi et al. 2005: k_bar = max(k, 0) everywhere in the closure, here its C^1
+// form k_bar = (k + sqrt(k^2 + eps^2))/2 of sst.k_clip_smoothing): CD_kw from grad k_bar =
+// (dk_bar/dk) grad k, so the clipped (k <= 0) part of a sub-resolved near-wall cell contributes no
+// cross-diffusion. Separate non-inlined function: the LIFTED path's code generation is unchanged.
+[[gnu::noinline]] std::array<Vec2, 2>
+SSTCoupledResidualOperator::clip_consistent_cd_gradients(const Vec2& grad_k, const Vec2& grad_phi5,
+                                                         double k) const {
+    const double eps = model_.k_clip_smoothing();
+    const double dk_bar =
+        eps > 0.0 ? 0.5 * (1.0 + k / std::sqrt(k * k + eps * eps)) : (k > 0.0 ? 1.0 : 0.0);
+    return {dk_bar * grad_k, grad_phi5};
 }
 
 [[gnu::noinline]] SSTCoupledResidualOperator::PointData
