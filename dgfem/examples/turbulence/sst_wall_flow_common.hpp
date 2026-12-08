@@ -738,6 +738,11 @@ inline int run(int argc, char** argv, const WallFlowCase& wf) {
         // sst.model_velocity_gradient (W9): lifted (default) | broken.
         op->set_model_velocity_gradient(parse_sst_model_velocity_gradient(
             config.get<std::string>("sst", "model_velocity_gradient", "lifted")));
+        // sst.cross_diffusion_gradient (W47): broken (default, bit-identical) | lifted -- CD_kw in
+        // F1/arg1 and in the (1 - F1) source from the lifted grad k, grad ln(omega) (Bassi,
+        // Crivellini, Rebay & Savini 2005, Comput. Fluids 34; see SSTCrossDiffusionGradient).
+        op->set_cross_diffusion_gradient(parse_sst_cross_diffusion_gradient(
+            config.get<std::string>("sst", "cross_diffusion_gradient", "broken")));
         // sst.k_clip_smoothing (W14): smooth D7 clip width in k units; 0 = hard max(k, 0).
         op->set_k_clip_smoothing(config.get<double>("sst", "k_clip_smoothing", 0.0));
         // sst.switch_smoothing (W14c): relative width of the smoothed closure max/min; 0 = exact.

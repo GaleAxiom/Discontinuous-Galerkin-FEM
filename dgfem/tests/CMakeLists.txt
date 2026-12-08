@@ -92,6 +92,7 @@ add_executable(dgfem_tests
     turbulence/sst_manufactured_solution_test.cpp
     turbulence/sst_manufactured_source_check_test.cpp
     turbulence/sst_lifted_model_gradient_test.cpp
+    turbulence/sst_cross_diffusion_gradient_test.cpp
     turbulence/channel_diagnostics_test.cpp
 )
 

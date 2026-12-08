@@ -198,6 +198,21 @@ std::string to_string(SSTModelVelocityGradient mode) {
     return mode == SSTModelVelocityGradient::LIFTED ? "lifted" : "broken";
 }
 
+SSTCrossDiffusionGradient parse_sst_cross_diffusion_gradient(const std::string& text) {
+    if (text == "broken") {
+        return SSTCrossDiffusionGradient::BROKEN;
+    }
+    if (text == "lifted") {
+        return SSTCrossDiffusionGradient::LIFTED;
+    }
+    throw std::invalid_argument("sst.cross_diffusion_gradient must be broken|lifted, got '" + text +
+                                "'");
+}
+
+std::string to_string(SSTCrossDiffusionGradient mode) {
+    return mode == SSTCrossDiffusionGradient::LIFTED ? "lifted" : "broken";
+}
+
 double SSTCoupledResidualOperator::transported_omega(double omega) const {
     if (omega_variable_ == SSTOmegaVariable::RHO_LOG_OMEGA) {
         return std::log(omega / omega_ref_);
@@ -224,10 +239,9 @@ double SSTCoupledResidualOperator::floored_wall_distance(const Vec2& x) const {
     return raw;
 }
 
-SSTCoupledResidualOperator::PointData
-SSTCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn& gradient,
-                                           const Vec2& x, const Vec2* lifted_grad_phi5,
-                                           const std::array<Vec2, 2>* model_grad_uv) const {
+SSTCoupledResidualOperator::PointData SSTCoupledResidualOperator::evaluate_point(
+    const DynVec& state, const GradUDyn& gradient, const Vec2& x, const Vec2* lifted_grad_phi5,
+    const std::array<Vec2, 2>* model_grad_uv, const std::array<Vec2, 2>* cd_grads) const {
     if (state.size() != kSSTVariables || gradient.size() != kSSTVariables) {
         throw std::invalid_argument(
             "SST coupled point data requires a six-state and six gradients");
@@ -282,6 +296,16 @@ SSTCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn& 
         model_state.vorticity = vorticity;
         model_state.grad_turbulent_kinetic_energy = grad_k;
         model_state.grad_log_omega = grad_phi5;
+        if (cd_grads != nullptr) {
+            // W47 (Bassi, Crivellini, Rebay & Savini 2005, Comput. Fluids 34: corrected
+            // gradients in the source terms): CD_kw, hence arg1/F1 and the cross-diffusion
+            // source, from the lifted grad k and grad log_omega. In evaluate_log_omega these two
+            // gradients enter only CD_kw and the Gamma_omega |grad lw|^2 term; the caller then
+            // passes lifted_grad_phi5 (the BR2 or the broken gradient, per the log-omega
+            // gradient source) so that term is recomputed below.
+            model_state.grad_turbulent_kinetic_energy = (*cd_grads)[0];
+            model_state.grad_log_omega = (*cd_grads)[1];
+        }
         const SSTLogOmegaEvaluation log_evaluation = model_.evaluate_log_omega(model_state);
         result.evaluation = log_evaluation.closure;
         result.omega = log_evaluation.omega;
@@ -315,8 +339,9 @@ SSTCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn& 
     model_state.vorticity = vorticity;
     model_state.velocity_divergence =
         model_grad_u[0] + model_grad_v[1];  // W3a: exact SST production
-    model_state.grad_turbulent_kinetic_energy = grad_k;
-    model_state.grad_specific_dissipation_rate = grad_phi5;
+    // W47: CD_kw (only consumer of these two gradients in evaluate()) from the lifted gradients.
+    model_state.grad_turbulent_kinetic_energy = cd_grads != nullptr ? (*cd_grads)[0] : grad_k;
+    model_state.grad_specific_dissipation_rate = cd_grads != nullptr ? (*cd_grads)[1] : grad_phi5;
     result.evaluation = model_.evaluate(model_state);
     result.omega = phi5;
     result.grad_omega = grad_phi5;
@@ -448,11 +473,10 @@ SSTTurbulenceBoundaryData SSTCoupledResidualOperator::boundary_data(int elem_id,
     return data;
 }
 
-SSTCoupledResidualOperator::ChannelPointData
-SSTCoupledResidualOperator::channel_point_data(const DynVec& state, const GradUDyn& gradient,
-                                               const Vec2& x,
-                                               const std::array<Vec2, 2>* model_grad_uv) const {
-    const PointData point = evaluate_point(state, gradient, x, nullptr, model_grad_uv);
+SSTCoupledResidualOperator::ChannelPointData SSTCoupledResidualOperator::channel_point_data(
+    const DynVec& state, const GradUDyn& gradient, const Vec2& x,
+    const std::array<Vec2, 2>* model_grad_uv, const std::array<Vec2, 2>* cd_grads) const {
+    const PointData point = evaluate_point(state, gradient, x, nullptr, model_grad_uv, cd_grads);
     const double mu_t = turbulent_flux_scale_ * point.evaluation.coefficients.turbulent_viscosity;
     // tau_xy = (mu + mu_t)(du/dy + dv/dx): the shear stress of the residual's laminar and
     // turbulent SIPG volume terms (broken gradient). dv/dx = 0 in a 1D channel.
@@ -470,6 +494,8 @@ SSTCoupledResidualOperator::channel_point_data(const DynVec& state, const GradUD
     }
     data.mu_t_limiter_ratio = point.evaluation.mu_t_limiter_ratio;
     data.production_limiter_ratio = point.evaluation.production_limiter_ratio;
+    data.F1 = point.evaluation.coefficients.F1;
+    data.cross_diffusion_kw = point.evaluation.cross_diffusion_kw;
     return data;
 }
 
@@ -481,8 +507,13 @@ SSTCoupledResidualOperator::ChannelPointData SSTCoupledResidualOperator::channel
     const LiftCache* cache = prepared_lift(elem_id, state, "channel_point_data");
     const std::array<Vec2, 2> model_grad_uv =
         model_velocity_gradient_at(cache, state, phi, elem_data.dphi_dx_vol, q);
+    std::array<Vec2, 2> cd_grads{};
+    if (uses_lifted_cross_diffusion()) {
+        cd_grads = cross_diffusion_gradients_at(*cache, state, phi, elem_data.dphi_dx_vol, q);
+    }
     return channel_point_data(interpolate(state, phi, q), gradient(state, elem_data.dphi_dx_vol, q),
-                              row2(elem_data.quad_points_vol, q), &model_grad_uv);
+                              row2(elem_data.quad_points_vol, q), &model_grad_uv,
+                              uses_lifted_cross_diffusion() ? &cd_grads : nullptr);
 }
 
 SSTCoupledResidualOperator::WallMomentumFluxDiagnostic
@@ -554,7 +585,8 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
                                                   const DGMesh& mesh) const {
     const bool lift_log_omega = uses_lifted_gradient();
     const bool lift_velocity = uses_lifted_velocity_gradient();
-    if (!lift_log_omega && !lift_velocity) {
+    const bool lift_cd = uses_lifted_cross_diffusion();
+    if (!lift_log_omega && !lift_velocity && !lift_cd) {
         lift_.clear();
         return;
     }
@@ -616,10 +648,15 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
     // w_hat the trace average on interior (and periodic) faces and the boundary datum on
     // boundary faces. Columns: 0-1 log_omega (log path BR2 only; Dirichlet omega faces), 2-7
     // rho, rho u, rho v (LIFTED; the viscous boundary state U_Gamma on every boundary face, which
-    // is the interior trace -- no jump -- at slip walls and outflows and for a missing BC).
+    // is the interior trace -- no jump -- at slip walls and outflows and for a missing BC), 8-11
+    // k and phi5 for CD_kw (cross-diffusion LIFTED, W47; the boundary value of each scalar is
+    // the one its SIPG diffusion flux uses: the Dirichlet datum on Dirichlet faces, the interior
+    // trace -- no jump -- on Neumann/Robin faces, e.g. the zero-gradient symmetry plane, whose
+    // mirrored ghost scalar equals the interior trace).
     constexpr int kLogColumn = 0;
     constexpr int kVelocityColumn = 2;
-    constexpr int kLiftColumns = 8;
+    constexpr int kCdColumn = 8;
+    constexpr int kLiftColumns = 12;
     // SERIAL: reuse the right-hand-side buffers across calls (one View per element; allocating
     // them on every residual evaluation was a measurable serial cost of the FD Jacobian).
     std::vector<DView2>& rhs = lift_rhs_;
@@ -638,6 +675,15 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
                 value[c] += phi(q, i) * coefficients(i, c);
             }
             value[4] += phi(q, i) * coefficients(i, SSTStateLayout::DENSITY_LOG_OMEGA);
+        }
+        return value;
+    };
+    // Trace of rho k (cross-diffusion LIFTED only; kept separate from trace_at so the default
+    // path's code is unchanged under -ffast-math).
+    const auto trace_rho_k = [](const DView2& coefficients, const DView2& phi, int q) {
+        double value = 0.0;
+        for (int i = 0; i < static_cast<int>(coefficients.extent(0)); ++i) {
+            value += phi(q, i) * coefficients(i, SSTStateLayout::DENSITY_K);
         }
         return value;
     };
@@ -673,15 +719,30 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
                              weight);
                 }
             }
+            if (lift_cd) {
+                const double k_L = trace_rho_k(state[face.elem_L], fL.phi, q) / tL[0];
+                const double k_R = trace_rho_k(state[face.elem_R], fR.phi, q_R) / tR[0];
+                const double phi5_L = tL[4] / tL[0];
+                const double phi5_R = tR[4] / tR[0];
+                add_face(face.elem_L, fL, q, kCdColumn, 0.5 * (k_L - k_R), weight);
+                add_face(face.elem_R, fR, q_R, kCdColumn, 0.5 * (k_R - k_L), weight);
+                add_face(face.elem_L, fL, q, kCdColumn + 2, 0.5 * (phi5_L - phi5_R), weight);
+                add_face(face.elem_R, fR, q_R, kCdColumn + 2, 0.5 * (phi5_R - phi5_L), weight);
+            }
         }
     }
     for (const auto& [elem_id, face_id] : mesh.get_boundary_faces()) {
         const FaceData& fd = mesh.get_element_face_data(elem_id, face_id);
         const double length = scalar_of(fd.length);
-        const SSTTurbulenceBoundaryData data =
-            lift_log_omega ? boundary_data(elem_id, face_id) : SSTTurbulenceBoundaryData{};
+        const SSTTurbulenceBoundaryData data = (lift_log_omega || lift_cd)
+                                                   ? boundary_data(elem_id, face_id)
+                                                   : SSTTurbulenceBoundaryData{};
         const bool log_dirichlet =
             lift_log_omega && data.omega_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET;
+        const bool cd_k_dirichlet =
+            lift_cd && data.k_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET;
+        const bool cd_phi5_dirichlet =
+            lift_cd && data.omega_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET;
         const auto mean_boundary =
             lift_velocity ? mesh.get_boundary_condition_euler(elem_id, face_id) : nullptr;
         for (int q = 0; q < static_cast<int>(face_weights.extent(0)); ++q) {
@@ -692,6 +753,16 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
                 // Dirichlet omega datum; flux data: the trace is the interior one, no lifting.
                 const double lw_b = transported_omega(data.evaluate_omega(x));
                 add_face(elem_id, fd, q, kLogColumn, t[4] / t[0] - lw_b, weight);
+            }
+            if (cd_k_dirichlet) {
+                // The k datum of the SIPG k flux (k = 0 at walls, k_inf at Dirichlet far field).
+                add_face(elem_id, fd, q, kCdColumn,
+                         trace_rho_k(state[elem_id], fd.phi, q) / t[0] - data.evaluate_k(x),
+                         weight);
+            }
+            if (cd_phi5_dirichlet) {
+                const double phi5_b = transported_omega(data.evaluate_omega(x));
+                add_face(elem_id, fd, q, kCdColumn + 2, t[4] / t[0] - phi5_b, weight);
             }
             if (lift_velocity) {
                 const NavierStokesWeakFormulation::ViscousBoundaryState boundary =
@@ -718,6 +789,11 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
         } else {
             cache.velocity_lift = DView2();
         }
+        if (lift_cd) {
+            reserve_view(cache.cd_lift, n_basis, 4);
+        } else {
+            cache.cd_lift = DView2();
+        }
         reserve_view(cache.snapshot, n_basis, kSSTVariables);
     }
     // Per-element lift solve L_e = M_e^{-1} b_e: independent per element, no allocation, every
@@ -727,7 +803,8 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
         for (int i = 0; i < n_basis; ++i) {
             for (int column = 0; column < kLiftColumns; ++column) {
                 if ((column < kVelocityColumn && !lift_log_omega) ||
-                    (column >= kVelocityColumn && !lift_velocity)) {
+                    (column >= kVelocityColumn && column < kCdColumn && !lift_velocity) ||
+                    (column >= kCdColumn && !lift_cd)) {
                     continue;
                 }
                 double value = 0.0;
@@ -736,8 +813,10 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
                 }
                 if (column < kVelocityColumn) {
                     cache.lift(i, column - kLogColumn) = value;
-                } else {
+                } else if (column < kCdColumn) {
                     cache.velocity_lift(i, column - kVelocityColumn) = value;
+                } else {
+                    cache.cd_lift(i, column - kCdColumn) = value;
                 }
             }
             for (int v = 0; v < kSSTVariables; ++v) {
@@ -750,16 +829,18 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
 const SSTCoupledResidualOperator::LiftCache*
 SSTCoupledResidualOperator::prepared_lift(int elem_id, const DView2& state,
                                           const char* caller) const {
-    if (!uses_lifted_gradient() && !uses_lifted_velocity_gradient()) {
+    if (!uses_lifted_gradient() && !uses_lifted_velocity_gradient() &&
+        !uses_lifted_cross_diffusion()) {
         return nullptr;
     }
     const int n_basis = static_cast<int>(state.extent(0));
     if (elem_id < 0 || elem_id >= static_cast<int>(lift_.size()) ||
         lift_[elem_id].snapshot.extent(0) != static_cast<size_t>(n_basis) ||
         (uses_lifted_gradient() && lift_[elem_id].lift.extent(0) == 0) ||
-        (uses_lifted_velocity_gradient() && lift_[elem_id].velocity_lift.extent(0) == 0)) {
+        (uses_lifted_velocity_gradient() && lift_[elem_id].velocity_lift.extent(0) == 0) ||
+        (uses_lifted_cross_diffusion() && lift_[elem_id].cd_lift.extent(0) == 0)) {
         throw std::logic_error(
-            std::string("SST lifted gradient (model velocity / log-omega BR2): call "
+            std::string("SST lifted gradient (model velocity / log-omega BR2 / CD_kw): call "
                         "prepare_residual(state, mesh) before ") +
             caller + " (DGResidualAssembler::assemble and the SSTCoupledSolver wrappers do)");
     }
@@ -800,6 +881,62 @@ std::array<Vec2, 2> SSTCoupledResidualOperator::model_velocity_gradient_at(const
     const double rho = value[0];
     return {(1.0 / rho) * (grad[1] - (value[1] / rho) * grad[0]),
             (1.0 / rho) * (grad[2] - (value[2] / rho) * grad[0])};
+}
+
+std::array<Vec2, 2> SSTCoupledResidualOperator::cross_diffusion_gradients_at(const LiftCache& cache,
+                                                                             const DView2& state,
+                                                                             const DView2& phi,
+                                                                             const DView2& dphi_dx,
+                                                                             int q) const {
+    // Corrected gradients G(s) = grad_h s + r(s) of the primitive scalars s = k, phi5 (Bassi et
+    // al. 2005): the broken part is (grad_h(rho s) - s grad_h rho)/rho, the form used by
+    // evaluate_point, plus the lifting of the trace jumps of s (prepare_residual).
+    const int n_basis = static_cast<int>(state.extent(0));
+    double rho = 0.0;
+    double rho_k = 0.0;
+    double rho_phi5 = 0.0;
+    Vec2 grad_rho{0.0, 0.0};
+    Vec2 grad_rho_k{0.0, 0.0};
+    Vec2 grad_rho_phi5{0.0, 0.0};
+    Vec2 lift_k{0.0, 0.0};
+    Vec2 lift_phi5{0.0, 0.0};
+    for (int i = 0; i < n_basis; ++i) {
+        const Vec2 grad_phi = row2(dphi_dx, q * n_basis + i);
+        const double value = phi(q, i);
+        rho += value * state(i, SSTStateLayout::DENSITY);
+        rho_k += value * state(i, SSTStateLayout::DENSITY_K);
+        rho_phi5 += value * state(i, SSTStateLayout::DENSITY_OMEGA);
+        grad_rho += state(i, SSTStateLayout::DENSITY) * grad_phi;
+        grad_rho_k += state(i, SSTStateLayout::DENSITY_K) * grad_phi;
+        grad_rho_phi5 += state(i, SSTStateLayout::DENSITY_OMEGA) * grad_phi;
+        lift_k += value * Vec2{cache.cd_lift(i, 0), cache.cd_lift(i, 1)};
+        lift_phi5 += value * Vec2{cache.cd_lift(i, 2), cache.cd_lift(i, 3)};
+    }
+    const Vec2 grad_k = (1.0 / rho) * (grad_rho_k - (rho_k / rho) * grad_rho) + lift_k;
+    const Vec2 grad_phi5 = (1.0 / rho) * (grad_rho_phi5 - (rho_phi5 / rho) * grad_rho) + lift_phi5;
+    return {grad_k, grad_phi5};
+}
+
+[[gnu::noinline]] SSTCoupledResidualOperator::PointData
+SSTCoupledResidualOperator::evaluate_volume_point_lifted_cd(
+    const LiftCache& cache, const DView2& state, const DView2& phi, const DView2& dphi_dx, int q,
+    const DynVec& state_q, const GradUDyn& gradient_q, const Vec2& x, const Vec2* lifted_grad_phi5,
+    const std::array<Vec2, 2>& model_grad_uv) const {
+    const std::array<Vec2, 2> cd_grads =
+        cross_diffusion_gradients_at(cache, state, phi, dphi_dx, q);
+    if (omega_variable_ != SSTOmegaVariable::RHO_LOG_OMEGA) {
+        return evaluate_point(state_q, gradient_q, x, nullptr, &model_grad_uv, &cd_grads);
+    }
+    // Log path: evaluate_log_omega sees the lifted grad lw (for CD_kw), so Gamma_omega |grad lw|^2
+    // is recomputed in evaluate_point from the gradient of the selected log-omega gradient source:
+    // the BR2 one (lifted_grad_phi5) or the broken one.
+    const double rho = state_q[SSTStateLayout::DENSITY];
+    const Vec2 broken_grad_phi5 = (1.0 / rho) * (gradient_q[SSTStateLayout::DENSITY_OMEGA] -
+                                                 (state_q[SSTStateLayout::DENSITY_OMEGA] / rho) *
+                                                     gradient_q[SSTStateLayout::DENSITY]);
+    return evaluate_point(state_q, gradient_q, x,
+                          lifted_grad_phi5 != nullptr ? lifted_grad_phi5 : &broken_grad_phi5,
+                          &model_grad_uv, &cd_grads);
 }
 
 void SSTCoupledResidualOperator::reserve_thread_scratch(int n_basis, int n_vol_quad) const {
@@ -860,8 +997,15 @@ void SSTCoupledResidualOperator::volume_residual_into(int elem_id, const DView2&
         } else {
             model_grad_uv = model_velocity_gradient_at(cache, state, phi, elem_data.dphi_dx_vol, q);
         }
-        const PointData point = evaluate_point(
-            state_q, gradient_q, x, lift != nullptr ? &lifted_grad : nullptr, &model_grad_uv);
+        // Lifted CD_kw (W47) in a separate (non-inlined) path, so the default path's code -- and
+        // its floating-point result under -ffast-math -- is unchanged.
+        const PointData point =
+            uses_lifted_cross_diffusion()
+                ? evaluate_volume_point_lifted_cd(
+                      *cache, state, phi, elem_data.dphi_dx_vol, q, state_q, gradient_q, x,
+                      lift != nullptr ? &lifted_grad : nullptr, model_grad_uv)
+                : evaluate_point(state_q, gradient_q, x, lift != nullptr ? &lifted_grad : nullptr,
+                                 &model_grad_uv);
         const TurbulentFlux turbulent = turbulent_flux(point);
         const double weight = weights[q] * std::abs(elem_data.J_det_vol(q, 0));
         for (int i = 0; i < n_basis; ++i) {
@@ -1217,9 +1361,14 @@ DynVec SSTCoupledResidualOperator::source_jacobian_diag(int elem_id, const DView
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
         const std::array<Vec2, 2> model_grad_uv =
             model_velocity_gradient_at(cache, state, phi, elem_data.dphi_dx_vol, q);
+        std::array<Vec2, 2> cd_grads{};
+        if (uses_lifted_cross_diffusion()) {
+            cd_grads = cross_diffusion_gradients_at(*cache, state, phi, elem_data.dphi_dx_vol, q);
+        }
         const PointData point =
             evaluate_point(interpolate(state, phi, q), gradient(state, elem_data.dphi_dx_vol, q),
-                           row2(elem_data.quad_points_vol, q), nullptr, &model_grad_uv);
+                           row2(elem_data.quad_points_vol, q), nullptr, &model_grad_uv,
+                           uses_lifted_cross_diffusion() ? &cd_grads : nullptr);
         if (omega_variable_ == SSTOmegaVariable::RHO_LOG_OMEGA) {
             // Spec L8 (O6/O7): exact destruction derivatives at frozen rho, F1, mean state:
             // d(-beta* rho k_bar omega_r)/d(rho k) = -beta* omega_r 1[k > 0] and
@@ -1270,9 +1419,14 @@ double SSTCoupledResidualOperator::local_stability_rate(int elem_id, const DView
     for (int q = 0; q < n_quad; ++q) {
         const std::array<Vec2, 2> model_grad_uv =
             model_velocity_gradient_at(cache, state, phi, elem_data.dphi_dx_vol, q);
+        std::array<Vec2, 2> cd_grads{};
+        if (uses_lifted_cross_diffusion()) {
+            cd_grads = cross_diffusion_gradients_at(*cache, state, phi, elem_data.dphi_dx_vol, q);
+        }
         const PointData point =
             evaluate_point(interpolate(state, phi, q), gradient(state, elem_data.dphi_dx_vol, q),
-                           row2(elem_data.quad_points_vol, q), nullptr, &model_grad_uv);
+                           row2(elem_data.quad_points_vol, q), nullptr, &model_grad_uv,
+                           uses_lifted_cross_diffusion() ? &cd_grads : nullptr);
         const double rho = point.density;
         const double sound_speed = std::sqrt(gamma_ * point.pressure / rho);
         max_wave_speed = std::max(max_wave_speed, norm(point.velocity) + sound_speed);

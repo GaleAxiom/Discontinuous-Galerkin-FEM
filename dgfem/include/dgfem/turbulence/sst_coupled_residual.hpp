@@ -52,6 +52,32 @@ enum class SSTModelVelocityGradient { LIFTED, BROKEN };
 [[nodiscard]] std::string to_string(SSTModelVelocityGradient mode);
 
 /**
+ * Gradients of k and of the column-5 scalar (ln omega, or omega on the rho*omega path) in the
+ * SST cross-diffusion CD_kw = 2 rho sigma_w2 grad k . grad ln(omega) (config key
+ * sst.cross_diffusion_gradient, W47). CD_kw enters both F1 = tanh(arg1^4) (through arg1's branch
+ * 4 rho sigma_w2 k / (CD_kw d^2)) and the (1 - F1) cross-diffusion source.
+ *  - BROKEN (default): the element-local gradients (behaviour before W47, bit-identical).
+ *  - LIFTED: the corrected gradients grad_h w + r(w) of Bassi, Crivellini, Rebay & Savini
+ *    (2005), Computers & Fluids 34, "Discontinuous Galerkin solution of the Reynolds-averaged
+ *    Navier-Stokes and k-omega turbulence model equations": source terms that depend on
+ *    gradients are evaluated with the gradient corrected by the global lifting of the trace
+ *    jumps, the same lifting operator as the log-omega BR2 source (trace average on interior and
+ *    periodic faces; on boundary faces the Dirichlet datum of the corresponding diffusion flux,
+ *    and no lifting on Neumann/Robin faces, where the diffusion flux takes no boundary value:
+ *    the mirrored ghost of a zero-normal-gradient symmetry plane equals the interior trace).
+ *    In sub-resolved cells the broken slopes are noise that F1 (through 1/d^2) amplifies to an
+ *    O(1) switch; the lifted gradient is the consistent gradient of the discrete field.
+ * Volume quadrature points only (residual sources and closure, source_jacobian_diag, stability
+ * rate, channel_point_data element overload); face-point closures keep the broken gradient, as
+ * for SSTModelVelocityGradient and the log-omega BR2 source.
+ */
+enum class SSTCrossDiffusionGradient { BROKEN, LIFTED };
+
+/** "broken" | "lifted" (throws std::invalid_argument otherwise). */
+[[nodiscard]] SSTCrossDiffusionGradient parse_sst_cross_diffusion_gradient(const std::string& text);
+[[nodiscard]] std::string to_string(SSTCrossDiffusionGradient mode);
+
+/**
  * @brief U6 residual operator that keeps the existing four-state path independent.
  *
  * This coupled operator assembles the laminar mean-flow residual (NavierStokesWeakFormulation)
@@ -88,6 +114,9 @@ public:
         std::uint8_t switch_mask = 0;
         double mu_t_limiter_ratio = 0.0;
         double production_limiter_ratio = 0.0;
+        /// Blending F1 and the (floored) CD_kw of the closure at this point (W47 diagnostics).
+        double F1 = 0.0;
+        double cross_diffusion_kw = 0.0;
     };
 
     /** Face-averaged wall momentum flux pieces, in the same sign convention as the residual. */
@@ -147,7 +176,8 @@ public:
      * this before every assembly):
      *  - model velocity gradient LIFTED (both omega paths): the liftings of rho, rho u, rho v;
      *  - log path with BR2_LIFTED: the lifting of the log_omega trace jumps for the
-     *    Gamma_omega |grad log_omega|^2 source.
+     *    Gamma_omega |grad log_omega|^2 source;
+     *  - cross_diffusion_gradient LIFTED: the liftings of k and phi5 for CD_kw.
      * Cost per call: one pass over the faces (traces of 3-4 columns) and one n_basis^2 x 8
      * mass-inverse product per element (the mass inverses are cached), well below one residual.
      * volume_residual, source_jacobian_diag, local_stability_rate and the element overload of
@@ -176,6 +206,14 @@ public:
     void set_limited_state_smoothing(double delta) { model_.set_limited_state_smoothing(delta); }
     void set_model_velocity_gradient(SSTModelVelocityGradient mode) {
         model_velocity_gradient_ = mode;
+        lift_.clear();
+    }
+    /** Gradients in CD_kw (sst.cross_diffusion_gradient, default BROKEN). */
+    [[nodiscard]] SSTCrossDiffusionGradient cross_diffusion_gradient() const noexcept {
+        return cross_diffusion_gradient_;
+    }
+    void set_cross_diffusion_gradient(SSTCrossDiffusionGradient mode) {
+        cross_diffusion_gradient_ = mode;
         lift_.clear();
     }
 
@@ -244,10 +282,12 @@ public:
      * Evaluate channel quantities from one reconstructed U6 state and physical (broken) gradient.
      * The model (mu_t) uses model_grad_uv = {grad u, grad v} if given, else the broken gradient;
      * du_dy and the stress use the broken gradient, as the residual's SIPG volume term does.
+     * cd_grads = {grad k, grad phi5} for CD_kw if given (lifted cross diffusion), else broken.
      */
     [[nodiscard]] ChannelPointData
     channel_point_data(const DynVec& state, const GradUDyn& gradient, const Vec2& x,
-                       const std::array<Vec2, 2>* model_grad_uv = nullptr) const;
+                       const std::array<Vec2, 2>* model_grad_uv = nullptr,
+                       const std::array<Vec2, 2>* cd_grads = nullptr) const;
     /**
      * Channel quantities at volume quadrature point q of element elem_id, with the same model
      * velocity gradient as volume_residual (requires prepare_residual with this state when
@@ -312,14 +352,18 @@ private:
     struct TurbulentFlux;
 
     /** lifted_grad_phi5 (log path only): gradient used in Gamma_omega |grad lw|^2 instead of the
-     *  broken one (BR2_LIFTED, volume points). */
-    [[nodiscard]] PointData
-    evaluate_point(const DynVec& state, const GradUDyn& gradient, const Vec2& x,
-                   const Vec2* lifted_grad_phi5 = nullptr,
-                   const std::array<Vec2, 2>* model_grad_uv = nullptr) const;
+     *  broken one (BR2_LIFTED, volume points). cd_grads = {grad k, grad phi5} used in CD_kw (F1
+     *  and the cross-diffusion source) instead of the broken ones (LIFTED, volume points). */
+    [[nodiscard]] PointData evaluate_point(const DynVec& state, const GradUDyn& gradient,
+                                           const Vec2& x, const Vec2* lifted_grad_phi5 = nullptr,
+                                           const std::array<Vec2, 2>* model_grad_uv = nullptr,
+                                           const std::array<Vec2, 2>* cd_grads = nullptr) const;
     [[nodiscard]] bool uses_lifted_gradient() const noexcept;
     [[nodiscard]] bool uses_lifted_velocity_gradient() const noexcept {
         return model_velocity_gradient_ == SSTModelVelocityGradient::LIFTED;
+    }
+    [[nodiscard]] bool uses_lifted_cross_diffusion() const noexcept {
+        return cross_diffusion_gradient_ == SSTCrossDiffusionGradient::LIFTED;
     }
     struct LiftCache;
     /** The prepared liftings of elem_id if any lifting is in use (nullptr otherwise); throws
@@ -330,6 +374,16 @@ private:
     [[nodiscard]] std::array<Vec2, 2>
     model_velocity_gradient_at(const LiftCache* cache, const DView2& state, const DView2& phi,
                                const DView2& dphi_dx, int q) const;
+    /** Lifted {grad k, grad phi5} at volume point q from the cache's cd_lift (requires
+     *  uses_lifted_cross_diffusion() and a prepared cache). Allocation-free. */
+    [[nodiscard]] std::array<Vec2, 2>
+    cross_diffusion_gradients_at(const LiftCache& cache, const DView2& state, const DView2& phi,
+                                 const DView2& dphi_dx, int q) const;
+    /** volume_residual's point evaluation with the lifted CD_kw (cross-diffusion LIFTED). */
+    [[nodiscard]] PointData evaluate_volume_point_lifted_cd(
+        const LiftCache& cache, const DView2& state, const DView2& phi, const DView2& dphi_dx,
+        int q, const DynVec& state_q, const GradUDyn& gradient_q, const Vec2& x,
+        const Vec2* lifted_grad_phi5, const std::array<Vec2, 2>& model_grad_uv) const;
     [[nodiscard]] double floored_wall_distance(const Vec2& x) const;
     [[nodiscard]] TurbulentFlux turbulent_flux(const PointData& point) const;
     /** Turbulent stress/heat flux with mu_t frozen at `point` and the given mean-flow velocity
@@ -365,12 +419,16 @@ private:
     SSTFrozenMeanModel model_;
     SSTLogOmegaGradientSource gradient_source_ = SSTLogOmegaGradientSource::BR2_LIFTED;
     SSTModelVelocityGradient model_velocity_gradient_ = SSTModelVelocityGradient::LIFTED;
+    SSTCrossDiffusionGradient cross_diffusion_gradient_ = SSTCrossDiffusionGradient::BROKEN;
     /// prepare_residual cache, per element: lifting coefficients of log_omega (n_basis x 2, log
-    /// path BR2 only) and of rho, rho u, rho v (n_basis x 6, columns 2c + d; LIFTED only), and
-    /// the element coefficients they were computed from (n_basis x 6). Mass inverses separately.
+    /// path BR2 only), of rho, rho u, rho v (n_basis x 6, columns 2c + d; LIFTED only), of k and
+    /// phi5 for CD_kw (n_basis x 4, columns k_x, k_y, phi5_x, phi5_y; cross-diffusion LIFTED
+    /// only), and the element coefficients they were computed from (n_basis x 6). Mass inverses
+    /// separately.
     struct LiftCache {
         DView2 lift;
         DView2 velocity_lift;
+        DView2 cd_lift;
         DView2 snapshot;
     };
     // THREADING: volume_residual / interior_face_residual / boundary_face_residual are called
