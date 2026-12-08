@@ -922,15 +922,27 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
     rhs.resize(static_cast<size_t>(n_elem));
     for (int e = 0; e < n_elem; ++e) {
         reserve_view(rhs[e], n_basis, kLiftColumns);
-        zero_in_place(rhs[e]);
     }
-    const int n_interior = static_cast<int>(mesh.get_interior_faces().size());
-    for (int f = 0; f < n_interior; ++f) {
-        add_interior_face_lift_rhs(state, mesh, f, true, true);
-    }
-    const int n_boundary = static_cast<int>(mesh.get_boundary_faces().size());
-    for (int b = 0; b < n_boundary; ++b) {
-        add_boundary_face_lift_rhs(state, mesh, b);
+    if (Kokkos::DefaultHostExecutionSpace().concurrency() > 1) {
+        // Threaded: every element pulls its own faces (see accumulate_lift_rhs).
+        build_element_face_lists(mesh);
+        all_elements_.resize(static_cast<size_t>(n_elem));
+        for (int e = 0; e < n_elem; ++e) {
+            all_elements_[e] = e;
+        }
+        accumulate_lift_rhs(state, mesh, all_elements_);
+    } else {
+        for (int e = 0; e < n_elem; ++e) {
+            zero_in_place(rhs[e]);
+        }
+        const int n_interior = static_cast<int>(mesh.get_interior_faces().size());
+        for (int f = 0; f < n_interior; ++f) {
+            add_interior_face_lift_rhs(state, mesh, f, true, true);
+        }
+        const int n_boundary = static_cast<int>(mesh.get_boundary_faces().size());
+        for (int b = 0; b < n_boundary; ++b) {
+            add_boundary_face_lift_rhs(state, mesh, b);
+        }
     }
     // SERIAL: size (or reuse) the per-element caches; unused lifts are reset to empty Views.
     lift_.resize(static_cast<size_t>(n_elem));
@@ -962,6 +974,50 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
     lift_mesh_ = &mesh;
 }
 
+void SSTCoupledResidualOperator::build_element_face_lists(const DGMesh& mesh) const {
+    // Element -> faces (ascending face index), built once per mesh (serial).
+    const int n_elem = mesh.get_n_elements();
+    if (face_lists_mesh_ == &mesh && static_cast<int>(element_interior_faces_.size()) == n_elem) {
+        return;
+    }
+    element_interior_faces_.assign(static_cast<size_t>(n_elem), {});
+    element_boundary_faces_.assign(static_cast<size_t>(n_elem), {});
+    const auto& interior = mesh.get_interior_faces();
+    for (int f = 0; f < static_cast<int>(interior.size()); ++f) {
+        element_interior_faces_[interior[f].elem_L].push_back(f);
+        if (interior[f].elem_R != interior[f].elem_L) {
+            element_interior_faces_[interior[f].elem_R].push_back(f);
+        }
+    }
+    const auto& boundary = mesh.get_boundary_faces();
+    for (int b = 0; b < static_cast<int>(boundary.size()); ++b) {
+        element_boundary_faces_[boundary[b].first].push_back(b);
+    }
+    face_lists_mesh_ = &mesh;
+}
+
+void SSTCoupledResidualOperator::accumulate_lift_rhs(const std::vector<DView2>& state,
+                                                     const DGMesh& mesh,
+                                                     const std::vector<int>& elements) const {
+    // Lift right-hand sides of the listed elements, in parallel: each element zeroes its own
+    // b_e and adds its side of its interior faces (ascending), then its boundary faces
+    // (ascending) -- the order in which the serial face loop of prepare_residual adds into b_e,
+    // through the same out-of-line per-face functions, so b_e is bitwise the same. Each face's
+    // traces are computed once per side (twice per face); race-free (one writer per b_e).
+    const auto& interior = mesh.get_interior_faces();
+    Kokkos::parallel_for("sst_lift_rhs", elements.size(), [&](const std::size_t k) {
+        const int e = elements[k];
+        zero_in_place(lift_rhs_[e]);
+        for (const int f : element_interior_faces_[e]) {
+            add_interior_face_lift_rhs(state, mesh, f, interior[f].elem_L == e,
+                                       interior[f].elem_R == e);
+        }
+        for (const int b : element_boundary_faces_[e]) {
+            add_boundary_face_lift_rhs(state, mesh, b);
+        }
+    });
+}
+
 bool SSTCoupledResidualOperator::prepare_residual_local(const std::vector<DView2>& state,
                                                         const DGMesh& mesh,
                                                         const std::vector<int>& elements) const {
@@ -981,51 +1037,43 @@ bool SSTCoupledResidualOperator::prepare_residual_local(const std::vector<DView2
         (lift_cd && lift_[0].cd_lift.extent(0) == 0)) {
         return false;
     }
-    // Element -> faces (ascending face index), built once per mesh.
-    if (static_cast<int>(element_interior_faces_.size()) != n_elem) {
-        element_interior_faces_.assign(static_cast<size_t>(n_elem), {});
-        element_boundary_faces_.assign(static_cast<size_t>(n_elem), {});
-        const auto& interior = mesh.get_interior_faces();
-        for (int f = 0; f < static_cast<int>(interior.size()); ++f) {
-            element_interior_faces_[interior[f].elem_L].push_back(f);
-            if (interior[f].elem_R != interior[f].elem_L) {
-                element_interior_faces_[interior[f].elem_R].push_back(f);
-            }
-        }
-        const auto& boundary = mesh.get_boundary_faces();
-        for (int b = 0; b < static_cast<int>(boundary.size()); ++b) {
-            element_boundary_faces_[boundary[b].first].push_back(b);
-        }
-    }
+    build_element_face_lists(mesh);
     local_mark_.assign(static_cast<size_t>(n_elem), 0);
     for (int e : elements) {
         local_mark_[e] = 1;
-        zero_in_place(lift_rhs_[e]);
     }
-    // Faces touching the listed elements, in ascending (global loop) order, so each listed
-    // element accumulates its right-hand side in the same order as the full pass.
-    local_faces_.clear();
-    for (int e : elements) {
-        for (int f : element_interior_faces_[e]) {
-            local_faces_.push_back(f);
+    if (Kokkos::DefaultHostExecutionSpace().concurrency() > 1) {
+        accumulate_lift_rhs(state, mesh, elements);
+    } else {
+        // Serial: each face touching a listed element once, ascending, adding to the listed
+        // sides only (each listed b_e accumulates in the full pass's order).
+        for (int e : elements) {
+            zero_in_place(lift_rhs_[e]);
         }
-    }
-    std::sort(local_faces_.begin(), local_faces_.end());
-    local_faces_.erase(std::unique(local_faces_.begin(), local_faces_.end()), local_faces_.end());
-    const auto& interior = mesh.get_interior_faces();
-    for (int f : local_faces_) {
-        add_interior_face_lift_rhs(state, mesh, f, local_mark_[interior[f].elem_L] != 0,
-                                   local_mark_[interior[f].elem_R] != 0);
-    }
-    local_faces_.clear();
-    for (int e : elements) {
-        for (int b : element_boundary_faces_[e]) {
-            local_faces_.push_back(b);
+        local_faces_.clear();
+        for (int e : elements) {
+            for (int f : element_interior_faces_[e]) {
+                local_faces_.push_back(f);
+            }
         }
-    }
-    std::sort(local_faces_.begin(), local_faces_.end());
-    for (int b : local_faces_) {
-        add_boundary_face_lift_rhs(state, mesh, b);
+        std::sort(local_faces_.begin(), local_faces_.end());
+        local_faces_.erase(std::unique(local_faces_.begin(), local_faces_.end()),
+                           local_faces_.end());
+        const auto& interior = mesh.get_interior_faces();
+        for (int f : local_faces_) {
+            add_interior_face_lift_rhs(state, mesh, f, local_mark_[interior[f].elem_L] != 0,
+                                       local_mark_[interior[f].elem_R] != 0);
+        }
+        local_faces_.clear();
+        for (int e : elements) {
+            for (int b : element_boundary_faces_[e]) {
+                local_faces_.push_back(b);
+            }
+        }
+        std::sort(local_faces_.begin(), local_faces_.end());
+        for (int b : local_faces_) {
+            add_boundary_face_lift_rhs(state, mesh, b);
+        }
     }
     const int n_list = static_cast<int>(elements.size());
     Kokkos::parallel_for("sst_prepare_lift_local", n_list, [&](const int k) {

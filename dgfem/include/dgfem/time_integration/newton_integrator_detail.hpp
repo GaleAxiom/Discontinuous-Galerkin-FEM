@@ -251,7 +251,14 @@ inline FeasibleEps choose_feasible_eps(
         d_buf.assign(static_cast<size_t>(n_local), 0.0);
         const DView2 u_one(u_buf.data(), n_basis, n_vars);
         const DView2 d_one(d_buf.data(), n_basis, n_vars);
-        Kokkos::deep_copy(u_one, u_state[static_cast<size_t>(e)]);
+        // Element copy by hand (no Kokkos::deep_copy: it fences, which deadlocks when this runs
+        // inside a parallel_for, as assemble_colored_fd_jacobian's group loop does).
+        const DView2& u_e = u_state[static_cast<size_t>(e)];
+        for (int b = 0; b < n_basis; ++b) {
+            for (int w = 0; w < n_vars; ++w) {
+                u_one(b, w) = u_e(b, w);
+            }
+        }
         d_one(local / n_vars, local % n_vars) = eps;
         const double alpha_plus = element_step_fraction(u_one, d_one);
         if (alpha_plus >= kFeasibleEnough) {

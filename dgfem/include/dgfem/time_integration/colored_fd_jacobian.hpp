@@ -69,6 +69,13 @@ public:
     /** y = J x on flattened vectors. */
     void apply(const std::vector<double>& x, std::vector<double>& y) const;
 
+    /**
+     * y = (diag(shift) - J) x on flat arrays of n_dofs() (the operator fill_shifted_negative
+     * assembles), straight from the element blocks: block-sparse, Kokkos-parallel over block
+     * rows, no CRS copy. Summation order differs from the CRS SpMV (not bitwise identical).
+     */
+    void apply_shifted_negative(const double* x, double* y, const std::vector<double>& shift) const;
+
     /** Row map {row: {col: value}} of the entries with |value| > drop_tol. */
     [[nodiscard]] std::map<TpetraGlobalOrdinal, std::map<TpetraGlobalOrdinal, double>>
     to_rows(double drop_tol) const;
@@ -87,6 +94,9 @@ private:
     std::vector<std::vector<int>> columns_;
     std::vector<int> offsets_;
     std::vector<std::vector<double>> values_;
+    /// fill_shifted_negative's cached CRS value positions (per matrix from make_crs_pattern).
+    mutable const TpetraCrsMatrix* fill_matrix_ = nullptr;
+    mutable std::vector<long long> fill_position_;
 };
 
 struct FDJacobianOptions {

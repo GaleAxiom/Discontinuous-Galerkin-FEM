@@ -412,6 +412,9 @@ private:
     void add_boundary_face_lift_rhs(const std::vector<DView2>& state, const DGMesh& mesh,
                                     int boundary_index) const;
     void solve_element_lift(int e, const DView2& state_e) const;
+    void build_element_face_lists(const DGMesh& mesh) const;
+    void accumulate_lift_rhs(const std::vector<DView2>& state, const DGMesh& mesh,
+                             const std::vector<int>& elements) const;
     /** Lifted {grad k, grad phi5} at volume point q from the cache's cd_lift (requires
      *  uses_lifted_cross_diffusion() and a prepared cache). Allocation-free. */
     [[nodiscard]] std::array<Vec2, 2>
@@ -498,6 +501,8 @@ private:
     mutable std::vector<std::vector<int>> element_boundary_faces_;
     mutable std::vector<char> local_mark_;
     mutable std::vector<int> local_faces_;
+    mutable const DGMesh* face_lists_mesh_ = nullptr;
+    mutable std::vector<int> all_elements_;
     PerThreadScratch<std::array<DView2, 2>> mean_scratch_;
     /// DIAGNOSTIC ONLY: see set_diagnostic_model_velocity_gradient.
     DiagnosticVelocityGradientTable diagnostic_model_grad_uv_;

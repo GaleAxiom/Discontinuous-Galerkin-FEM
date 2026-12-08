@@ -28,6 +28,9 @@
  *       DGFEM_ENABLE_PROFILING build of this benchmark (timer report printed after (f)).
  */
 
+#include <BelosLinearProblem.hpp>
+#include <BelosPseudoBlockGmresSolMgr.hpp>
+#include <BelosTpetraAdapter.hpp>
 #include <Kokkos_Core.hpp>
 #include <cmath>
 #include <cstdio>
@@ -548,11 +551,65 @@ int main(int argc, char** argv) {
     const std::vector<double> shift(n_dofs, 1.0e3);
     const Timing t_fill = time_it(reps, [&] { jacobian.fill_shifted_negative(*A, shift); });
     row("fill_shifted_negative (CRS copy)", t_fill, n_dofs, "dof");
+    {
+        // Check A = diag(shift) - J entry by entry against the blocks (bitwise).
+        long long bad = 0;
+        const auto col_map = A->getColMap();
+        typename TpetraCrsMatrix::nonconst_local_inds_host_view_type cols(
+            "cols", A->getLocalMaxNumRowEntries());
+        typename TpetraCrsMatrix::nonconst_values_host_view_type vals(
+            "vals", A->getLocalMaxNumRowEntries());
+        const int n_local = jacobian.n_local();
+        for (int rowi = 0; rowi < n_dofs; ++rowi) {
+            size_t count = 0;
+            A->getLocalRowCopy(rowi, cols, vals, count);
+            const int e = rowi / n_local;
+            const int r = rowi % n_local;
+            for (size_t p = 0; p < count; ++p) {
+                const long long g = col_map->getGlobalElement(cols(p));
+                const int c = static_cast<int>(g / n_local);
+                const int k = static_cast<int>(g % n_local);
+                double expect = -jacobian.at(e, jacobian.slot(e, c), r, k);
+                if (c == e && k == r) {
+                    expect += shift[rowi];
+                }
+                if (std::memcmp(&expect, &vals(p), sizeof(double)) != 0) {
+                    ++bad;
+                }
+            }
+        }
+        std::printf("  fill check: %lld entries differ from -J + shift\n", bad);
+    }
     TpetraMultiVector x(A->getDomainMap(), 1);
     TpetraMultiVector y(A->getRangeMap(), 1);
     x.randomize();
     const Timing t_spmv = time_it(reps * 10, [&] { A->apply(x, y); });
     row("CRS SpMV (Tpetra apply)", t_spmv, static_cast<double>(A->getLocalNumEntries()), "nnz");
+#ifdef DGFEM_BENCH_LOCALIZED
+    {
+        std::vector<double> xb(n_dofs);
+        std::vector<double> yb(n_dofs);
+        {
+            const auto xv = x.getLocalViewHost(Tpetra::Access::ReadOnly);
+            for (int j = 0; j < n_dofs; ++j) {
+                xb[j] = xv(j, 0);
+            }
+        }
+        const Timing t_bsr = time_it(
+            reps * 10, [&] { jacobian.apply_shifted_negative(xb.data(), yb.data(), shift); });
+        row("block SpMV (apply_shifted_negative)", t_bsr,
+            static_cast<double>(A->getLocalNumEntries()), "nnz");
+        A->apply(x, y);
+        const auto yv = y.getLocalViewHost(Tpetra::Access::ReadOnly);
+        double max_diff = 0.0;
+        double max_y = 0.0;
+        for (int j = 0; j < n_dofs; ++j) {
+            max_diff = std::max(max_diff, std::abs(yv(j, 0) - yb[j]));
+            max_y = std::max(max_y, std::abs(yv(j, 0)));
+        }
+        std::printf("  block vs CRS SpMV: max |dy| / max |y| = %.3e\n", max_diff / max_y);
+    }
+#endif
     std::printf("  nnz %zu (%.1f per row)\n", static_cast<size_t>(A->getLocalNumEntries()),
                 static_cast<double>(A->getLocalNumEntries()) / n_dofs);
     {
@@ -573,6 +630,39 @@ int main(int argc, char** argv) {
         });
         row("Gram-Schmidt step vs 50 vectors", t_gs, static_cast<double>(n_dofs) * kBasis,
             "dof*vec");
+    }
+
+    {
+        // Belos PseudoBlockGmres (as the PTC GMRES path, no preconditioner): 100 iterations in
+        // one cycle (Num Blocks 200), per orthogonalisation option. Measures SpMV + Arnoldi.
+        using LinearProblem = Belos::LinearProblem<TpetraScalar, TpetraMultiVector, TpetraOperator>;
+        using SolverManager =
+            Belos::PseudoBlockGmresSolMgr<TpetraScalar, TpetraMultiVector, TpetraOperator>;
+        auto rhs_mv = Teuchos::rcp(new TpetraMultiVector(A->getRangeMap(), 1));
+        rhs_mv->randomize();
+        for (const char* ortho : {"DEFAULT", "ICGS", "DGKS", "IMGS"}) {
+            auto sol_mv = Teuchos::rcp(new TpetraMultiVector(A->getDomainMap(), 1));
+            int iterations = 0;
+            const Timing t_gmres = time_it(1, [&] {
+                sol_mv->putScalar(0.0);
+                auto lp = Teuchos::rcp(new LinearProblem(
+                    Teuchos::rcp_implicit_cast<const TpetraOperator>(A), sol_mv, rhs_mv));
+                lp->setProblem();
+                auto params = Teuchos::rcp(new Teuchos::ParameterList());
+                params->set("Maximum Iterations", 100);
+                params->set("Num Blocks", 200);
+                params->set("Convergence Tolerance", 1.0e-30);
+                if (std::string(ortho) != "DEFAULT") {
+                    params->set("Orthogonalization", std::string(ortho));
+                }
+                SolverManager manager(lp, params);
+                (void)manager.solve();
+                iterations = manager.getNumIters();
+            });
+            std::printf("  Belos GMRES %-7s %3d its: %8.3f ms total, %7.3f ms/iteration\n", ortho,
+                        iterations, 1e3 * t_gmres.best,
+                        1e3 * t_gmres.best / std::max(1, iterations));
+        }
     }
 
     // ---------------- (e) I/O ----------------

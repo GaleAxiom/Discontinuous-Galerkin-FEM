@@ -160,7 +160,8 @@ std::vector<DView2> DGResidualAssembler::assemble_full(const std::vector<DView2>
     const int n_elem = mesh_->get_n_elements();
     std::vector<DView2> residual(n_elem);
     for (DView2& element : residual) {
-        element = DView2("dg_residual", n_basis, n_vars);  // zero-initialized; serial
+        element = DView2(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg_residual"), n_basis,
+                         n_vars);  // serial; every entry is written by the gather
     }
     // Base copies of this evaluation (state, volume terms, face slots, result) for the localized
     // re-evaluation (assemble_localized). Sized once, serially.
@@ -320,7 +321,8 @@ DGResidualAssembler::assemble_localized(const std::vector<DView2>& state) const 
     }
     std::vector<DView2> residual(n_elem);
     for (DView2& element : residual) {
-        element = DView2("dg_residual", n_basis, n_vars);  // serial
+        element = DView2(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg_residual"), n_basis,
+                         n_vars);  // serial; every entry is written by the gather
     }
 
     ++n_localized_;

@@ -10,6 +10,9 @@
 #include <cmath>
 
 #include <algorithm>
+#include <exception>
+#include <limits>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <tuple>
@@ -79,6 +82,37 @@ void ElementBlockJacobian::apply(const std::vector<double>& x, std::vector<doubl
     }
 }
 
+void ElementBlockJacobian::apply_shifted_negative(const double* x, double* y,
+                                                  const std::vector<double>& shift) const {
+    // y = (diag(shift) - J) x by element block rows (block-sparse, Kokkos-parallel over rows;
+    // each row's sum runs over its column blocks in slot order, then the shift term).
+    const int n_local = n_local_;
+    Kokkos::parallel_for(
+        "block_jacobian_apply_shifted",
+        Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, n_elements()), [&](const int e) {
+            double* y_e = y + static_cast<size_t>(e) * n_local;
+            for (int r = 0; r < n_local; ++r) {
+                y_e[r] = 0.0;
+            }
+            for (size_t s = 0; s < columns_[e].size(); ++s) {
+                const double* x_c = x + static_cast<size_t>(columns_[e][s]) * n_local;
+                const double* block = values_[offsets_[e] + s].data();
+                for (int r = 0; r < n_local; ++r) {
+                    const double* row = block + static_cast<size_t>(r) * n_local;
+                    double sum = 0.0;
+                    for (int k = 0; k < n_local; ++k) {
+                        sum += row[k] * x_c[k];
+                    }
+                    y_e[r] -= sum;
+                }
+            }
+            const double* x_e = x + static_cast<size_t>(e) * n_local;
+            for (int r = 0; r < n_local; ++r) {
+                y_e[r] += shift[static_cast<size_t>(e) * n_local + r] * x_e[r];
+            }
+        });
+}
+
 std::map<TpetraGlobalOrdinal, std::map<TpetraGlobalOrdinal, double>>
 ElementBlockJacobian::to_rows(double drop_tol) const {
     std::map<TpetraGlobalOrdinal, std::map<TpetraGlobalOrdinal, double>> rows;
@@ -136,33 +170,75 @@ void ElementBlockJacobian::fill_shifted_negative(TpetraCrsMatrix& matrix,
     if (static_cast<int>(shift.size()) != n_dofs()) {
         throw std::invalid_argument("ElementBlockJacobian: shift size mismatch");
     }
-    matrix.resumeFill();
-    std::vector<TpetraGlobalOrdinal> cols;
-    std::vector<TpetraScalar> vals;
-    for (int e = 0; e < n_elements(); ++e) {
-        cols.clear();
-        for (int c : columns_[e]) {
-            for (int k = 0; k < n_local_; ++k) {
-                cols.push_back(static_cast<TpetraGlobalOrdinal>(c) * n_local_ + k);
-            }
-        }
-        vals.resize(cols.size());
-        for (int r = 0; r < n_local_; ++r) {
-            const TpetraGlobalOrdinal row = static_cast<TpetraGlobalOrdinal>(e) * n_local_ + r;
-            size_t idx = 0;
-            for (size_t s = 0; s < columns_[e].size(); ++s) {
-                const std::vector<double>& block = values_[offsets_[e] + s];
-                for (int k = 0; k < n_local_; ++k) {
-                    vals[idx++] = -block[static_cast<size_t>(r) * n_local_ + k];
+    const auto graph = matrix.getCrsGraph()->getLocalGraphHost();
+    const auto row_map = graph.row_map;
+    const auto entries = graph.entries;
+    const int n_rows = n_dofs();
+    if (static_cast<int>(row_map.extent(0)) != n_rows + 1) {
+        throw std::runtime_error("ElementBlockJacobian: matrix pattern mismatch");
+    }
+    // Position of every (row, slot s, local column k) entry in the CRS values array, computed
+    // once per matrix (the pattern of make_crs_pattern is static). Per-row entry order:
+    // slots ascending, k ascending (the column order replaceGlobalValues received before).
+    const size_t nnz = static_cast<size_t>(row_map(n_rows));
+    if (fill_matrix_ != &matrix || fill_position_.size() != nnz) {
+        fill_position_.assign(nnz, -1);
+        const auto col_map = matrix.getColMap();
+        for (int e = 0; e < n_elements(); ++e) {
+            for (int r = 0; r < n_local_; ++r) {
+                const int row = e * n_local_ + r;
+                const size_t begin = row_map(row);
+                const size_t end = row_map(row + 1);
+                if (end - begin != columns_[e].size() * static_cast<size_t>(n_local_)) {
+                    throw std::runtime_error("ElementBlockJacobian: matrix pattern mismatch");
+                }
+                for (size_t p = begin; p < end; ++p) {
+                    const TpetraGlobalOrdinal gcol = col_map->getGlobalElement(entries(p));
+                    const int c = static_cast<int>(gcol / n_local_);
+                    const int k = static_cast<int>(gcol % n_local_);
+                    const int s = slot(e, c);
+                    if (s < 0) {
+                        throw std::runtime_error("ElementBlockJacobian: matrix pattern mismatch");
+                    }
+                    fill_position_[begin + static_cast<size_t>(s) * n_local_ + k] =
+                        static_cast<long long>(p);
                 }
             }
-            // Column slot 0 is the element itself: the diagonal entry is at local column r.
-            vals[r] += shift[row];
-            const auto replaced = matrix.replaceGlobalValues(row, cols, vals);
-            if (replaced != static_cast<decltype(replaced)>(cols.size())) {
+        }
+        for (const long long p : fill_position_) {
+            if (p < 0) {
                 throw std::runtime_error("ElementBlockJacobian: matrix pattern mismatch");
             }
         }
+        fill_matrix_ = &matrix;
+    }
+    matrix.resumeFill();
+    {
+        // Direct writes of A = diag(shift) - J into the local values (same values as the former
+        // per-row replaceGlobalValues: -J entry, plus shift on the diagonal). Rows independent.
+        auto values = matrix.getLocalValuesHost(Tpetra::Access::OverwriteAll);
+        const long long* position = fill_position_.data();
+        const int n_local = n_local_;
+        Kokkos::parallel_for(
+            "block_jacobian_fill_shifted",
+            Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, n_elements()),
+            [&](const int e) {
+                for (int r = 0; r < n_local; ++r) {
+                    const int row = e * n_local + r;
+                    const size_t begin = row_map(row);
+                    for (size_t s = 0; s < columns_[e].size(); ++s) {
+                        const std::vector<double>& block = values_[offsets_[e] + s];
+                        for (int k = 0; k < n_local; ++k) {
+                            double value = -block[static_cast<size_t>(r) * n_local + k];
+                            // Column slot 0 is the element itself: the diagonal is k == r.
+                            if (s == 0 && k == r) {
+                                value += shift[row];
+                            }
+                            values(position[begin + s * n_local + k]) = value;
+                        }
+                    }
+                }
+            });
     }
     matrix.fillComplete();
 }
@@ -315,6 +391,10 @@ FDJacobianStats assemble_colored_fd_jacobian(
     std::vector<double> eps_of_elem(n_elem, 0.0);
     std::vector<char> in_group(n_elem, 0);
     std::vector<char> visited(n_elem, 0);
+    std::vector<FeasibleEps> group_eps;
+    std::mutex error_mutex;
+    std::size_t error_index = std::numeric_limits<std::size_t>::max();
+    std::exception_ptr error;
 
     for (int i = 0; i < n_basis; ++i) {
         for (int v = 0; v < n_vars; ++v) {
@@ -323,14 +403,51 @@ FDJacobianStats assemble_colored_fd_jacobian(
                     continue;
                 }
                 std::vector<double> u_pert_flat = u_flat;
-                for (int e : group) {
+                if (options.element_step_fraction) {
+                    // Element-local feasibility probes are independent (thread_local buffers in
+                    // choose_feasible_eps, no shared scratch): evaluate the group in parallel,
+                    // then apply them in group order below (same values, same order).
+                    group_eps.resize(group.size());
+                    Kokkos::parallel_for(
+                        "fd_feasible_eps",
+                        Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, group.size()),
+                        [&](const std::size_t k) {
+                            const int e = group[k];
+                            const size_t j = (static_cast<size_t>(e) * n_basis + i) * n_vars + v;
+                            const double eps = options.fd_eps_rel *
+                                               std::max(std::abs(u_flat[j]), options.floor(v));
+                            try {
+                                group_eps[k] = choose_feasible_eps(
+                                    u_state, n_elem, n_basis, n_vars, static_cast<int>(j), eps,
+                                    max_physical_step, scratch, options.element_step_fraction);
+                            } catch (...) {
+                                // No exception may leave a parallel region: keep the first
+                                // (lowest k, as the serial loop would throw) and rethrow below.
+                                const std::lock_guard<std::mutex> lock(error_mutex);
+                                if (k < error_index) {
+                                    error_index = k;
+                                    error = std::current_exception();
+                                }
+                            }
+                        });
+                    if (error) {
+                        std::rethrow_exception(error);
+                    }
+                }
+                for (size_t k = 0; k < group.size(); ++k) {
+                    const int e = group[k];
                     in_group[e] = 1;
                     const size_t j = (static_cast<size_t>(e) * n_basis + i) * n_vars + v;
-                    const double eps =
-                        options.fd_eps_rel * std::max(std::abs(u_flat[j]), options.floor(v));
-                    const FeasibleEps fe = choose_feasible_eps(
-                        u_state, n_elem, n_basis, n_vars, static_cast<int>(j), eps,
-                        max_physical_step, scratch, options.element_step_fraction);
+                    FeasibleEps fe;
+                    if (options.element_step_fraction) {
+                        fe = group_eps[k];
+                    } else {
+                        const double eps =
+                            options.fd_eps_rel * std::max(std::abs(u_flat[j]), options.floor(v));
+                        fe = choose_feasible_eps(u_state, n_elem, n_basis, n_vars,
+                                                 static_cast<int>(j), eps, max_physical_step,
+                                                 scratch, options.element_step_fraction);
+                    }
                     if (fe.central) {
                         central_dofs.emplace_back(e, i, v);
                     }
