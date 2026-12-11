@@ -8,6 +8,8 @@
 #include <cmath>
 
 #include <algorithm>
+#include <atomic>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -33,6 +35,15 @@ void require_nonnegative_finite(double value, const char* name) {
 }
 
 }  // namespace
+
+void warn_k_clip_smoothing_ignored(SSTNegativeK mode, double k_clip_smoothing) {
+    static std::atomic<bool> warned{false};
+    if (mode == SSTNegativeK::SA_NEG_STYLE && k_clip_smoothing != 0.0 &&
+        !warned.exchange(true)) {
+        std::cerr << "WARNING: sst.k_clip_smoothing=" << k_clip_smoothing
+                  << " is ignored with sst.negative_k=sa_neg_style (k_plus uses sst.k_delta)\n";
+    }
+}
 
 void SSTFrozenMeanModel::validate(const SSTFrozenMeanState& state) {
     require_positive_finite(state.density, "density");

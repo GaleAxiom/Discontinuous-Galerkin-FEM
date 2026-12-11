@@ -749,9 +749,12 @@ inline int run(int argc, char** argv, const WallFlowCase& wf) {
         {
             // sst.negative_k (W52): clip (default, bit-identical) | sa_neg_style (see
             // SSTNegativeK). There is no free-stream k here, so sa_neg_style requires an explicit
-            // ABSOLUTE sst.k_delta (k units, e.g. 1e-3 u_tau^2).
+            // ABSOLUTE sst.k_delta (k units, e.g. 1e-3 u_tau^2); results should be insensitive to it
+            // (check with a k_delta sweep). sst.k_clip_smoothing is ignored in this mode.
             const SSTNegativeK negative_k =
                 parse_sst_negative_k(config.get<std::string>("sst", "negative_k", "clip"));
+            warn_k_clip_smoothing_ignored(negative_k,
+                                          config.get<double>("sst", "k_clip_smoothing", 0.0));
             if (negative_k == SSTNegativeK::SA_NEG_STYLE) {
                 SSTFrozenMeanModel model = op->model();
                 model.set_negative_k(

@@ -503,6 +503,53 @@ TEST(SSTLogOmegaTest, PointImplicitDiagonalMatchesFiniteDifferenceOfTheLogOmegaS
               0.0);
 }
 
+// W52 sa_neg_style: the point-implicit diagonal for rho k is -beta* omega_r for EVERY k (the
+// destruction beta* rho omega_r k is linear in the raw k), including k < 0, 0 < k < k_delta and
+// k > k_delta; it equals the central finite difference of -destruction_k of the closure in rho k.
+// The default clip keeps the exact derivative of beta* rho k_bar omega_r (0 for k <= 0).
+TEST(SSTLogOmegaTest, SaNegStylePointImplicitDiagonalMatchesFiniteDifferenceForAllK) {
+    auto mesh = make_mesh(1.0, 1);
+    const double rho = 1.0;
+    const double omega = 2.0;
+    const double delta = 1.0e-3;
+    auto op = make_log_operator(0.1);
+    SSTFrozenMeanModel model = op->model();
+    model.set_negative_k(SSTNegativeK::SA_NEG_STYLE, delta);
+    op->set_model(model);
+    auto clip_op = make_log_operator(0.1);
+    const double h = 1.0e-8;
+    for (const double k : {-5.0e-4, -1.0e-9, 2.0e-4, 5.0e-4, 9.0e-4, 3.0e-3, 0.04}) {
+        const DView2 state = constant_log_state(mesh, rho, k, omega);
+        op->prepare_residual({state}, *mesh);
+        clip_op->prepare_residual({state}, *mesh);
+        const DynVec diag =
+            op->source_jacobian_diag(0, state, mesh->get_element_data(0), mesh->get_dg_space());
+        const DynVec clip_diag = clip_op->source_jacobian_diag(0, state, mesh->get_element_data(0),
+                                                               mesh->get_dg_space());
+        const auto destruction = [&](double rho_k) {
+            SSTLogOmegaState s;
+            s.density = rho;
+            s.turbulent_kinetic_energy = rho_k / rho;
+            s.log_omega = std::log(omega);
+            s.molecular_viscosity = 1.0e-3;
+            s.wall_distance = 0.1;
+            return model.evaluate_log_omega(s).closure.sources.destruction_k;
+        };
+        const double fd = -(destruction(rho * k + h) - destruction(rho * k - h)) / (2.0 * h);
+        EXPECT_NEAR(diag[SSTStateLayout::DENSITY_K], fd, 1e-8) << "k=" << k;
+        EXPECT_NEAR(diag[SSTStateLayout::DENSITY_K], -SSTFrozenMeanModel::beta_star() * omega,
+                    1e-12)
+            << "k=" << k;
+        EXPECT_EQ(clip_diag[SSTStateLayout::DENSITY_K],
+                  k > 0.0 ? -SSTFrozenMeanModel::beta_star() * omega : 0.0)
+            << "k=" << k;
+        if (k >= delta) {  // the models coincide (F1, beta identical) for k >= k_delta
+            EXPECT_EQ(diag[SSTStateLayout::DENSITY_LOG_OMEGA],
+                      clip_diag[SSTStateLayout::DENSITY_LOG_OMEGA]);
+        }
+    }
+}
+
 // O1/BR2 plumbing: the lifted gradient needs neighbour traces, so volume_residual on the log path
 // requires prepare_residual with the same state (DGResidualAssembler calls it) and throws
 // otherwise; for a field without trace jumps the lifting vanishes and the BR2 residual equals the

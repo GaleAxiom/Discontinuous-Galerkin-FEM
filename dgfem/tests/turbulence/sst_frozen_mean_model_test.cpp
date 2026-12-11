@@ -661,3 +661,54 @@ TEST(SSTFrozenMeanModelTest, SaNegStyleCrossDiffusionFloorKeepsWallF1) {
     s.turbulent_kinetic_energy = -1e-9;
     EXPECT_EQ(hard.evaluate_log_omega(s).closure.coefficients.F1, 0.0);
 }
+
+// W52: F1 of sa_neg_style near k = 0 with an ORDINARY positive CD_kw (the floored k_cd does not
+// pin F1 to 1 there, unlike the CD_kw = 1e-20 floor case above): F1 is continuous through k = 0
+// and k = k_delta, finite and in [0, 1], and constant for k <= 0, equal to
+// tanh(min(500 nu/(d^2 omega), 4 rho sigma_w2 (delta/2)/(CD_kw d^2))^4).
+TEST(SSTFrozenMeanModelTest, SaNegStyleF1NearZeroKWithOrdinaryCrossDiffusion) {
+    const double delta = 1.0e-6;
+    SSTFrozenMeanModel model(SSTProductionForm::VORTICITY);
+    model.set_negative_k(SSTNegativeK::SA_NEG_STYLE, delta);
+    auto state = [](double k) {
+        SSTLogOmegaState s = log_state(k);
+        s.grad_log_omega = Vec2{1.0, 0.5};  // grad k . grad omega > 0: CD_kw well above 1e-20
+        return s;
+    };
+    const auto f1 = [&](double k) { return model.evaluate_log_omega(state(k)).closure; };
+    const auto at_zero = f1(0.0);
+    ASSERT_GT(at_zero.cross_diffusion_kw, 1.0e-3);
+    const double rho = 1.1;
+    const double d = 0.02;
+    const double omega = 50.0;
+    const double nu = 1.0e-3 / rho;
+    const double visc = 500.0 * nu / (d * d * omega);
+    const double branch =
+        4.0 * rho * SSTFrozenMeanModel::sigma_omega2() * (0.5 * delta) /
+        (at_zero.cross_diffusion_kw * d * d);
+    const double expected = std::tanh(std::pow(std::min(visc, branch), 4.0));
+    EXPECT_NEAR(at_zero.coefficients.F1, expected, 1e-14);
+    EXPECT_LT(at_zero.coefficients.F1, 0.5);  // not pinned to 1 (small delta, CD_kw > 0)
+    for (double k : {-1.0, -1e-3, -delta, -1e-12}) {
+        EXPECT_EQ(f1(k).coefficients.F1, at_zero.coefficients.F1) << "k=" << k;
+    }
+    // Sweep: bounds, no NaN, no jumps.
+    double previous = at_zero.coefficients.F1;
+    double max_jump = 0.0;
+    const int n_steps = 5000;
+    for (int i = -50; i <= n_steps; ++i) {
+        const double k = 0.1 * delta * i;
+        const double value = f1(k).coefficients.F1;
+        ASSERT_TRUE(std::isfinite(value)) << "k=" << k;
+        EXPECT_GE(value, 0.0);
+        EXPECT_LE(value, 1.0);
+        max_jump = std::max(max_jump, std::abs(value - previous));
+        previous = value;
+    }
+    EXPECT_LT(max_jump, 0.05);
+    EXPECT_GT(previous, 0.9);  // the large-k end (k = 500 delta) is back to F1 -> 1
+    const double h = 1e-9 * delta;
+    for (double k0 : {0.0, delta}) {
+        EXPECT_NEAR(f1(k0 - h).coefficients.F1, f1(k0 + h).coefficients.F1, 1e-8) << "k0=" << k0;
+    }
+}

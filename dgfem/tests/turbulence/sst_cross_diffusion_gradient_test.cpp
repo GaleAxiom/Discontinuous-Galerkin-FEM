@@ -445,3 +445,79 @@ TEST(SSTCrossDiffusionGradientTest, ConsistentUsesTheGradientOfTheClippedK) {
     }
     EXPECT_GT(max_lifted, 1.0e-20);
 }
+
+// W52 sa_neg_style + LIFTED_CONSISTENT: clip_consistent_cd_gradients scales grad k by
+// dk_plus/dk (C^1 continuation), so CD_kw = max((dk_plus/dk) CD_lifted, 1e-20) with CD_lifted the
+// plain LIFTED value (same lifted gradients, floored). The shifted
+// k - 3 and k_delta = 3 sample k < 0 (factor 0), 0 < k < k_delta (factor in (0, 1)) and k > k_delta
+// (factor 1); the factor equals the central finite difference of the closure's k_plus.
+TEST(SSTCrossDiffusionGradientTest, SaNegStyleConsistentUsesTheGradientOfKPlus) {
+    const auto variable = SSTOmegaVariable::RHO_LOG_OMEGA;
+    const double delta = 3.0;
+    auto mesh = square_mesh(4, 2);
+    auto state = project(*mesh, variable);
+    for (auto& block : state) {
+        for (int i = 0; i < static_cast<int>(block.extent(0)); ++i) {
+            block(i, SSTStateLayout::DENSITY_K) -= 3.0 * block(i, SSTStateLayout::DENSITY);
+        }
+    }
+    auto consistent = make_operator(variable);
+    consistent->set_cross_diffusion_gradient(SSTCrossDiffusionGradient::LIFTED_CONSISTENT);
+    SSTFrozenMeanModel model = consistent->model();
+    model.set_negative_k(SSTNegativeK::SA_NEG_STYLE, delta);
+    consistent->set_model(model);
+    auto lifted = make_operator(variable);
+    lifted->set_cross_diffusion_gradient(SSTCrossDiffusionGradient::LIFTED);
+    lifted->set_model(model);
+    consistent->prepare_residual(state, *mesh);
+    lifted->prepare_residual(state, *mesh);
+    const auto space = mesh->get_dg_space();
+    const int n_q = static_cast<int>(space->get_volume_basis_values().extent(0));
+    int n_negative = 0;
+    int n_blend = 0;
+    int n_above = 0;
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        const auto& elem = mesh->get_element_data(e);
+        for (int q = 0; q < n_q; ++q) {
+            const auto a = consistent->channel_point_data(e, state[e], elem, space, q);
+            const auto b = lifted->channel_point_data(e, state[e], elem, space, q);
+            const double k = a.turbulent_kinetic_energy;
+            const double factor = SSTFrozenMeanModel::smooth_k_plus_derivative(k, delta);
+            // (Where the lifted grad k . grad omega <= 0, both CD_kw are at the 1e-20 floor.)
+            const bool at_floor = b.cross_diffusion_kw <= 1.0e-20;
+            const double expected =
+                at_floor ? 1.0e-20 : std::max(factor * b.cross_diffusion_kw, 1.0e-20);
+            EXPECT_NEAR(a.cross_diffusion_kw, expected, 1e-12 * expected) << "k=" << k;
+            // The factor is d k_plus/dk of the closure (central finite difference).
+            const auto k_closure = [&](double kk) {
+                SSTLogOmegaState s;
+                s.density = a.density;
+                s.turbulent_kinetic_energy = kk;
+                s.log_omega = std::log(a.omega);
+                s.omega_ref = 1.0;
+                s.molecular_viscosity = 1.0e-3;
+                s.wall_distance = 0.5;
+                return model.evaluate_log_omega(s).closure.k_closure;
+            };
+            const double hk = 1.0e-6;
+            EXPECT_NEAR(factor, (k_closure(k + hk) - k_closure(k - hk)) / (2.0 * hk), 1e-6)
+                << "k=" << k;
+            if (k < 0.0) {
+                ++n_negative;
+                EXPECT_EQ(a.cross_diffusion_kw, 1.0e-20);
+            } else if (k < delta) {
+                ++n_blend;
+                EXPECT_GT(factor, 0.0);  // 2 q q' on the blend is NOT <= 1 (max ~1.9)
+                EXPECT_LE(factor, 2.0);
+            } else {
+                ++n_above;
+                EXPECT_EQ(factor, 1.0);
+                EXPECT_NEAR(a.cross_diffusion_kw, b.cross_diffusion_kw,
+                            1e-12 * b.cross_diffusion_kw);
+            }
+        }
+    }
+    EXPECT_GT(n_negative, 0);
+    EXPECT_GT(n_blend, 0);
+    EXPECT_GT(n_above, 0);
+}

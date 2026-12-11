@@ -1767,7 +1767,8 @@ DynVec SSTCoupledResidualOperator::source_jacobian_diag(int elem_id, const DView
                            uses_lifted_cross_diffusion() ? &cd_grads : nullptr);
         if (omega_variable_ == SSTOmegaVariable::RHO_LOG_OMEGA) {
             // Spec L8 (O6/O7): exact destruction derivatives at frozen rho, F1, mean state:
-            // d(-beta* rho k_bar omega_r)/d(rho k) = -beta* omega_r 1[k > 0] and
+            // d(-beta* rho k_bar omega_r)/d(rho k) = -beta* omega_r 1[k > 0] (clip; sa_neg_style:
+            // -beta* omega_r for all k, see below) and
             // d(-beta rho omega_r)/d(rho log_omega) = -beta omega_r 1[limiter inactive] (the
             // clipped omega_r = 3 lambda_max does not depend on log_omega). With the smoothed
             // limited state (W40) the factor is d log_omega_r/d log_omega in (0, 1); for the exact

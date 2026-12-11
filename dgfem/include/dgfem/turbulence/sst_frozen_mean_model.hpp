@@ -89,6 +89,12 @@ enum class SSTRealizabilityLimiter { ON, OFF };
  */
 enum class SSTNegativeK { CLIP, SA_NEG_STYLE };
 
+/**
+ * Config-time helper for the drivers: prints a one-time (per process) warning to std::cerr if
+ * sst.k_clip_smoothing != 0 is combined with SSTNegativeK::SA_NEG_STYLE, where it is ignored.
+ */
+void warn_k_clip_smoothing_ignored(SSTNegativeK mode, double k_clip_smoothing);
+
 /** Parses sst.negative_k: "clip" | "sa_neg_style". */
 [[nodiscard]] inline SSTNegativeK parse_sst_negative_k(const std::string& text) {
     if (text == "clip") {
@@ -282,7 +288,12 @@ public:
     /**
      * Negative-k treatment (W52, see SSTNegativeK). k_delta (ABSOLUTE, in the units of k, like
      * k_clip_smoothing) is the width of the C^1 blend of k_plus; it must be finite and > 0 for
-     * SA_NEG_STYLE and is ignored for CLIP. The drivers default it to 1e-3 k_inf (flat plate).
+     * SA_NEG_STYLE and is ignored for CLIP. It is an ABSOLUTE scale, not relative to the local k:
+     * the flat-plate driver defaults it to 1e-3 k_inf, the wall-flow driver requires it
+     * explicitly. It is a numerical blend width, not a model parameter: k_plus = k exactly for
+     * k >= delta, so converged results should be insensitive to it as long as delta is well
+     * below the k of the resolved flow (to be verified by a k_delta sweep run, not by a unit
+     * test). sst.k_clip_smoothing is ignored in SA_NEG_STYLE (warn_k_clip_smoothing_ignored).
      */
     [[nodiscard]] SSTNegativeK negative_k() const noexcept { return negative_k_; }
     [[nodiscard]] double k_delta() const noexcept { return k_delta_; }
@@ -336,10 +347,16 @@ public:
      * (r(t) = (1 + t^2)/2: r(0) = 1/2, r'(0) = 0, r(1) = 1, r'(1) = 1, so C^1 at both ends;
      * k_cd >= max(k, delta/2) since r(t) - t = (1 - t)^2/2 >= 0). With k_plus itself the branch
      * collapses to exactly 0 in k <= 0 pockets, which forces F1 = 0 (outer coefficients) at
-     * the wall, an artefact of k_plus == 0: in the continuous model k ~ y^2 > 0 there, so
-     * with the 1e-20 CD_kw floor the branch is huge and F1 = 1. The floor keeps the branch
-     * inactive where k ~ 0 and removes the ~1/CD_kw-floor amplification of dk_plus/dk; it is
+     * the wall, an artefact of k_plus == 0: in the continuous model k ~ y^2 > 0 there. The floor
+     * keeps the branch finite and removes the ~1/CD_kw-floor amplification of dk_plus/dk; it is
      * passive for k >= delta (model unchanged). Only arg1's CD branch uses k_cd.
+     * What this does to F1 as k -> 0 depends on CD_kw: if CD_kw sits at its 1e-20 floor
+     * (grad k . grad omega <= 0, the near-wall case) the branch is ~1e20 and inactive, so
+     * arg1 = max(sqrt(k_plus)/(beta* omega d), 500 nu/(d^2 omega)) and F1 = tanh(arg1^4) is
+     * the continuous-model value (1 at the wall). For an ordinary positive CD_kw the branch is
+     * 2 rho sigma_w2 delta/(CD_kw d^2) at k <= 0, so F1 = tanh(min(500 nu/(d^2 omega),
+     * that)^4) is a CONSTANT in k <= 0 (not necessarily 1, possibly ~0 if delta is small): F1
+     * stays continuous, in [0, 1], but is not pinned to 1.
      */
     [[nodiscard]] static double smooth_k_cd(double k, double delta) noexcept {
         if (k >= delta) {

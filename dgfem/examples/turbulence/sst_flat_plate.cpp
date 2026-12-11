@@ -655,9 +655,12 @@ int main(int argc, char** argv) {
             // sst.negative_k (W52): clip (default, D7 k_bar, bit-identical) | sa_neg_style
             // (Allmaras, Johnson & Spalart 2012 rules transferred to k: raw-k destruction, C^1
             // k_plus elsewhere; see SSTNegativeK). sst.k_delta: ABSOLUTE blend width in k units
-            // (k/a_inf^2 here), default 1e-3 k_inf. Only read for sa_neg_style.
+            // (k/a_inf^2 here), default 1e-3 k_inf; results should be insensitive to it (check with a
+            // k_delta sweep). Only read for sa_neg_style; sst.k_clip_smoothing is ignored then.
             const SSTNegativeK negative_k =
                 parse_sst_negative_k(config.get<std::string>("sst", "negative_k", "clip"));
+            warn_k_clip_smoothing_ignored(negative_k,
+                                          config.get<double>("sst", "k_clip_smoothing", 0.0));
             if (negative_k == SSTNegativeK::SA_NEG_STYLE) {
                 SSTFrozenMeanModel model = op->model();
                 model.set_negative_k(negative_k,
