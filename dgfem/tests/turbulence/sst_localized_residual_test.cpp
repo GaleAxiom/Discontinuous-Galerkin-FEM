@@ -528,3 +528,122 @@ TEST(GradUDynTest, ResizePreservesValuesAndZeroInitsAcrossInlineHeapBoundary) {
         EXPECT_DOUBLE_EQ(g[i][1], 0.0);
     }
 }
+
+TEST(SSTLocalizedResidualTest, NonDiagnosticClosureMatchesBitwiseWithoutTouchingCounters) {
+    SSTFrozenMeanModel model(SSTProductionForm::VORTICITY, SSTRealizabilityLimiter::ON);
+    model.set_negative_k(SSTNegativeK::SA_NEG_STYLE, 1.0e-7);
+    model.reset_activation_counts();
+
+    SSTLogOmegaState s;
+    s.density = 1.02;
+    s.turbulent_kinetic_energy = -3.0e-8;
+    s.log_omega = 4.2;
+    s.omega_ref = 1.0;
+    s.molecular_viscosity = 1.0e-5;
+    s.wall_distance = 2.0e-4;
+    s.strain_xx = 1.5;
+    s.strain_yy = -0.8;
+    s.strain_xy = 12.0;
+    s.vorticity = 25.0;
+    s.grad_turbulent_kinetic_energy = {1.0e-4, -2.0e-4};
+    s.grad_log_omega = {0.3, -1.7};
+
+    const SSTLogOmegaEvaluation fast = model.evaluate_log_omega(s, /*record_diagnostics=*/false);
+    const SSTModelActivationCounts after_fast = model.activation_counts();
+    EXPECT_EQ(after_fast.evaluations, 0);
+    EXPECT_EQ(after_fast.k_clipped, 0);
+    EXPECT_EQ(after_fast.production_limited, 0);
+    EXPECT_EQ(after_fast.omega_realizability_clipped, 0);
+
+    const SSTLogOmegaEvaluation full = model.evaluate_log_omega(s, /*record_diagnostics=*/true);
+    const SSTModelActivationCounts after_full = model.activation_counts();
+    EXPECT_EQ(after_full.evaluations, 1);
+    EXPECT_EQ(after_full.k_clipped, 1);
+
+    auto eq_bits = [](double a, double b) { return std::memcmp(&a, &b, sizeof(double)) == 0; };
+    EXPECT_TRUE(eq_bits(fast.omega_r, full.omega_r));
+    EXPECT_TRUE(eq_bits(fast.closure.coefficients.turbulent_viscosity,
+                        full.closure.coefficients.turbulent_viscosity));
+    EXPECT_TRUE(
+        eq_bits(fast.closure.coefficients.diffusion_k, full.closure.coefficients.diffusion_k));
+    EXPECT_TRUE(eq_bits(fast.closure.coefficients.diffusion_omega,
+                        full.closure.coefficients.diffusion_omega));
+    EXPECT_TRUE(eq_bits(fast.closure.sources.production_k, full.closure.sources.production_k));
+    EXPECT_TRUE(eq_bits(fast.closure.sources.destruction_k, full.closure.sources.destruction_k));
+    EXPECT_TRUE(eq_bits(fast.sources.production, full.sources.production));
+    EXPECT_TRUE(eq_bits(fast.sources.destruction, full.sources.destruction));
+    EXPECT_TRUE(eq_bits(fast.sources.cross_diffusion, full.sources.cross_diffusion));
+    EXPECT_TRUE(eq_bits(fast.sources.gradient, full.sources.gradient));
+}
+
+TEST(SSTLocalizedResidualTest, FdElementAdmissibleStepFastPathMatchesAdmissibilityForMeanVars) {
+    Case c = make_case(2, /*mixed_bcs=*/true);
+    const int n_basis = c.mesh->get_dg_space()->get_basis()->get_n_basis();
+    const DView2& s0 = c.state[0];
+    SSTAdmissibilityOptions opts;
+    opts.gamma = c.op->gamma();
+    opts.omega_variable = c.op->omega_variable();
+    opts.omega_ref = c.op->omega_ref();
+
+    for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+        for (double scale : {1.0e-6, -0.75}) {
+            DView2 delta("delta_e", n_basis, SSTStateLayout::N_VARIABLES);
+            Kokkos::deep_copy(delta, 0.0);
+            delta(0, v) = scale * std::max(std::abs(s0(0, v)), 1.0);
+            const double fast_alpha = c.solver->fd_element_admissible_step(s0, delta);
+            const double ref_alpha = std::min(1.0, SSTAdmissibility::max_admissible_step_element(
+                                                       s0, delta, *c.mesh->get_dg_space(), opts));
+            EXPECT_DOUBLE_EQ(fast_alpha, ref_alpha) << "v=" << v << " scale=" << scale;
+        }
+    }
+
+    // Also verify Rank #1 v == 3 AND v == 4 turb_vol_group_only pruning on BROKEN cross-diffusion
+    // matches non-fused FD Jacobian bitwise.
+    c.op->set_cross_diffusion_gradient(SSTCrossDiffusionGradient::BROKEN);
+    const int n_elem = c.mesh->get_n_elements();
+    constexpr int n_vars = SSTStateLayout::N_VARIABLES;
+    const auto adj = build_face_adjacency(*c.mesh);
+    const ElementColoring coloring = make_distance2_coloring(adj);
+    using namespace newton_detail;
+    const std::vector<double> u = flatten(c.state, n_basis, n_vars);
+    auto pert = copy_state(c.state);
+    auto delta = copy_state(c.state);
+    int last = -1;
+    NewtonScratch scratch{pert, delta, last};
+    const FlatResidualFunction F = [&](const std::vector<double>& flat) {
+        unflatten_into(flat, n_elem, n_basis, n_vars, scratch.pert_state);
+        return c.solver->compute_rhs_localized_flat(scratch.pert_state);
+    };
+    const std::vector<double> F0 = F(u);
+    FDJacobianOptions ref_opts{1.0e-7};
+    ElementBlockJacobian j_ref(adj, n_basis, n_vars);
+    (void)assemble_colored_fd_jacobian(u, c.state, F0, F, coloring, adj, {}, ref_opts, scratch,
+                                       j_ref);
+    FDJacobianOptions fused_opts = ref_opts;
+    fused_opts.color_probe_jacobian =
+        [&solver = *c.solver](const ColorProbeTopology& topo, int basis_idx, int var_idx,
+                              const std::vector<DView2>& u_state, bool verify_base,
+                              const std::vector<double>& eps_of_elem,
+                              const std::vector<double>& F0_in, ElementBlockJacobian& jac) {
+            return solver.probe_color_jacobian(topo, basis_idx, var_idx, u_state, verify_base,
+                                               eps_of_elem, F0_in, jac);
+        };
+    ElementBlockJacobian j_fused(adj, n_basis, n_vars);
+    (void)assemble_colored_fd_jacobian(u, c.state, F0, F, coloring, adj, {}, fused_opts, scratch,
+                                       j_fused);
+    long long bit_diffs = 0;
+    for (int e = 0; e < n_elem; ++e) {
+        for (size_t s = 0; s < j_ref.column_elements(e).size(); ++s) {
+            for (int r = 0; r < j_ref.n_local(); ++r) {
+                for (int k = 0; k < j_ref.n_local(); ++k) {
+                    const double a = j_ref.at(e, static_cast<int>(s), r, k);
+                    const double b = j_fused.at(e, static_cast<int>(s), r, k);
+                    if (std::memcmp(&a, &b, sizeof(double)) != 0) {
+                        ++bit_diffs;
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_EQ(bit_diffs, 0);
+}

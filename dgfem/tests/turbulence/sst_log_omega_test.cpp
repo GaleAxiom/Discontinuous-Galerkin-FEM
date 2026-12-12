@@ -361,10 +361,13 @@ TEST(SSTLogOmegaTest, T6ZeroEddyViscosityMeanResidualIsBitIdenticalToLaminar) {
         four.push_back(mean);
     }
     op->prepare_residual(six, *mesh);  // BR2 lifted gradient of Gamma |grad lw|^2 (O1)
-    const auto expect_equal_mean = [](const DView2& sst, const DView2& a, const DView2& b) {
+    const auto expect_equal_mean = [](const DView2& sst, const DView2& fused_lam, const DView2& a,
+                                      const DView2& b) {
         for (int i = 0; i < static_cast<int>(sst.extent(0)); ++i) {
             for (int v = 0; v < 4; ++v) {
-                EXPECT_EQ(sst(i, v), a(i, v) + b(i, v)) << i << ' ' << v;
+                EXPECT_EQ(sst(i, v), fused_lam(i, v)) << i << ' ' << v;
+                const double ref = a(i, v) + b(i, v);
+                EXPECT_NEAR(fused_lam(i, v), ref, 1e-13 * (1.0 + std::abs(ref))) << i << ' ' << v;
             }
         }
     };
@@ -373,7 +376,10 @@ TEST(SSTLogOmegaTest, T6ZeroEddyViscosityMeanResidualIsBitIdenticalToLaminar) {
         const DView2 inviscid = laminar.volume_residual(e, four[e], elem, space);
         DView2 inviscid_copy("inv", inviscid.extent(0), 4);
         Kokkos::deep_copy(inviscid_copy, inviscid);
-        expect_equal_mean(op->volume_residual(e, six[e], elem, space), inviscid_copy,
+        DView2 fused("fused_vol", n_basis, 4);
+        Kokkos::deep_copy(fused, 0.0);
+        laminar.add_laminar_volume_residual_into(e, four[e], elem, space, fused);
+        expect_equal_mean(op->volume_residual(e, six[e], elem, space), fused, inviscid_copy,
                           laminar.viscous_volume_residual(e, four[e], elem, space));
     }
     for (const auto& face : mesh->get_interior_faces()) {
@@ -392,8 +398,15 @@ TEST(SSTLogOmegaTest, T6ZeroEddyViscosityMeanResidualIsBitIdenticalToLaminar) {
         const auto [vL, vR] = laminar.viscous_interior_face_residual(
             face.elem_L, face.elem_R, four[face.elem_L], four[face.elem_R], fL, fR, space,
             face.permutation);
-        expect_equal_mean(std::get<0>(sst), iL_copy, vL);
-        expect_equal_mean(std::get<1>(sst), iR_copy, vR);
+        DView2 fused_L("fused_iL", n_basis, 4);
+        DView2 fused_R("fused_iR", n_basis, 4);
+        Kokkos::deep_copy(fused_L, 0.0);
+        Kokkos::deep_copy(fused_R, 0.0);
+        laminar.add_laminar_interior_face_residual_into(face.elem_L, face.elem_R, four[face.elem_L],
+                                                        four[face.elem_R], fL, fR, space,
+                                                        face.permutation, fused_L, fused_R);
+        expect_equal_mean(std::get<0>(sst), fused_L, iL_copy, vL);
+        expect_equal_mean(std::get<1>(sst), fused_R, iR_copy, vR);
     }
     for (const auto& [elem_id, face_id] : mesh->get_boundary_faces()) {
         const auto& fd = mesh->get_element_face_data(elem_id, face_id);
@@ -404,8 +417,12 @@ TEST(SSTLogOmegaTest, T6ZeroEddyViscosityMeanResidualIsBitIdenticalToLaminar) {
             laminar.boundary_face_residual(elem_id, four[elem_id], fd, bc_e, space);
         DView2 inviscid_copy("inv", inviscid.extent(0), 4);
         Kokkos::deep_copy(inviscid_copy, inviscid);
+        DView2 fused_b("fused_b", n_basis, 4);
+        Kokkos::deep_copy(fused_b, 0.0);
+        laminar.add_laminar_boundary_face_residual_into(elem_id, four[elem_id], fd, bc_e, space,
+                                                        fused_b);
         expect_equal_mean(
-            sst, inviscid_copy,
+            sst, fused_b, inviscid_copy,
             laminar.viscous_boundary_face_residual(elem_id, four[elem_id], fd, bc_e, space));
     }
 }

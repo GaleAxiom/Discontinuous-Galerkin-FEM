@@ -147,6 +147,32 @@ public:
                                    std::shared_ptr<BoundaryConditionEuler> bc,
                                    std::shared_ptr<DGSpace> dg_space) const override;
 
+    /**
+     * Fused, stack-only laminar (Euler inviscid + Navier-Stokes viscous) residual accumulation
+     * operating directly on columns 0..3 of any state/residual with extent(1) >= 4 (no extract_mean
+     * copy, no duplicate trace interpolation or primitive conversions, zero DynVec/GradUDyn temps).
+     * Adds into `residual` (caller zeroes if needed). Algebraically identical to calling Euler + NS
+     * separately.
+     */
+    void add_laminar_volume_residual_into(int elem_id, const DView2& state,
+                                          const ElementData& elem_data,
+                                          const std::shared_ptr<DGSpace>& dg_space,
+                                          const DView2& residual) const;
+
+    void add_laminar_interior_face_residual_into(int elem_L, int elem_R, const DView2& state_L,
+                                                 const DView2& state_R, const FaceData& face_data_L,
+                                                 const FaceData& face_data_R,
+                                                 const std::shared_ptr<DGSpace>& dg_space,
+                                                 const IView1& permutation,
+                                                 const DView2& residual_L,
+                                                 const DView2& residual_R) const;
+
+    void add_laminar_boundary_face_residual_into(int elem_id, const DView2& state,
+                                                 const FaceData& face_data,
+                                                 const std::shared_ptr<BoundaryConditionEuler>& bc,
+                                                 const std::shared_ptr<DGSpace>& dg_space,
+                                                 const DView2& residual) const;
+
     [[nodiscard]] double compute_penalty_parameter(int p, double h) const override;
 
     // Shape-robust SIPG penalty length scale for a face: the adjacent element's extent

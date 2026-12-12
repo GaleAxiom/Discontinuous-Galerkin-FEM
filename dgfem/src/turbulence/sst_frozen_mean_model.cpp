@@ -101,8 +101,8 @@ double SSTFrozenMeanModel::strain_lambda_max(double strain_xx, double strain_yy,
 SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate_closure(double rho, double k_input,
                                                              double omega, double mu, double d,
                                                              double strain_rate, double vorticity,
-                                                             double divergence,
-                                                             double cd_kw_raw) const {
+                                                             double divergence, double cd_kw_raw,
+                                                             bool record_diagnostics) const {
     // D7 (Bassi et al.): k_bar = max(k, 0) everywhere in the closure; the conserved rho k is
     // untouched by the caller, so conservation holds, and every clip is counted. W14: optional
     // smooth form (k + sqrt(k^2 + eps^2))/2 (differentiable at k = 0; equals max(k,0) for
@@ -164,9 +164,12 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate_closure(double rho, double 
     evaluation.cross_diffusion_kw = cd_kw;
     evaluation.k_clipped = k_clipped;
     const double arg1_2 = arg1 * arg1;
+    const double arg1_4 = arg1_2 * arg1_2;
+    const double arg2_2 = arg2 * arg2;
+    // Bit-exact IEEE-754 double short-circuit: std::tanh(x) == 1.0 for all x >= 19.1.
     evaluation.coefficients.F1 =
-        blending_override_ ? *blending_override_ : std::tanh(arg1_2 * arg1_2);
-    evaluation.coefficients.F2 = std::tanh(arg2 * arg2);
+        blending_override_ ? *blending_override_ : (arg1_4 >= 20.0 ? 1.0 : std::tanh(arg1_4));
+    evaluation.coefficients.F2 = arg2_2 >= 20.0 ? 1.0 : std::tanh(arg2_2);
     evaluation.coefficients.sigma_k =
         blend(sigma_k_inner(), sigma_k_outer(), evaluation.coefficients.F1);
     evaluation.coefficients.sigma_omega =
@@ -213,7 +216,7 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate_closure(double rho, double 
              2.0 / 3.0 * div * viscosity_denominator / a1());
     }
     evaluation.production_limited = evaluation.production_k_raw > evaluation.sources.production_k;
-    {
+    if (record_diagnostics) {
         const double sqrt_branch = sqrt_k / (beta_star() * omega * d);
         const double visc_branch = 500.0 * nu / (d * d * omega);
         const double inner = std::max(sqrt_branch, visc_branch);
@@ -231,81 +234,97 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate_closure(double rho, double 
         evaluation.mu_t_limiter_ratio = vorticity * evaluation.coefficients.F2 / (a1() * omega);
         evaluation.production_limiter_ratio =
             limiter_cap > 0.0 ? evaluation.production_k_raw / limiter_cap : 0.0;
-    }
-    counters_->evaluations.fetch_add(1, std::memory_order_relaxed);
-    if (k_clipped) {
-        counters_->k_clipped.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (evaluation.production_limited) {
-        counters_->production_limited.fetch_add(1, std::memory_order_relaxed);
+        counters_->evaluations.fetch_add(1, std::memory_order_relaxed);
+        if (k_clipped) {
+            counters_->k_clipped.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (evaluation.production_limited) {
+            counters_->production_limited.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     evaluation.sources.destruction_omega = evaluation.coefficients.beta * rho * omega * omega;
     return evaluation;
 }
 
-SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate(const SSTFrozenMeanState& state) const {
+SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate(const SSTFrozenMeanState& state,
+                                                     bool record_diagnostics) const {
     validate(state);
     const double rho = state.density;
     const double omega = state.specific_dissipation_rate;
     const double grad_dot =
         dot(state.grad_turbulent_kinetic_energy, state.grad_specific_dissipation_rate);
     const double cd_kw_raw = 2.0 * rho * sigma_omega2() * grad_dot / omega;
-    SSTFrozenMeanEvaluation evaluation = evaluate_closure(
-        rho, state.turbulent_kinetic_energy, omega, state.molecular_viscosity, state.wall_distance,
-        state.strain_rate, state.vorticity, state.velocity_divergence, cd_kw_raw);
+    SSTFrozenMeanEvaluation evaluation =
+        evaluate_closure(rho, state.turbulent_kinetic_energy, omega, state.molecular_viscosity,
+                         state.wall_distance, state.strain_rate, state.vorticity,
+                         state.velocity_divergence, cd_kw_raw, record_diagnostics);
     evaluation.cross_diffusion_coefficient =
         2.0 * (1.0 - evaluation.coefficients.F1) * rho * sigma_omega2() / omega;
     evaluation.sources.cross_diffusion_omega = evaluation.cross_diffusion_coefficient * grad_dot;
     return evaluation;
 }
 
-SSTLogOmegaEvaluation SSTFrozenMeanModel::evaluate_log_omega(const SSTLogOmegaState& state) const {
+SSTLogOmegaEvaluation SSTFrozenMeanModel::evaluate_log_omega(const SSTLogOmegaState& state,
+                                                             bool record_diagnostics) const {
     validate(state);
     const double rho = state.density;
     SSTLogOmegaEvaluation result;
     result.omega = state.omega_ref * std::exp(state.log_omega);
     result.lambda_max = strain_lambda_max(state.strain_xx, state.strain_yy, state.strain_xy);
-    // Realizability / Bassi et al. (2005) limited state (spec L4, derived bound, O3).
-    // Model Reynolds stress (Boussinesq, our mu_t): R_ij = rho u_i'u_j' = 2/3 rho k_bar delta_ij -
-    // 2 mu_t S*_ij, S* = S - div(u)/3 I. Bassi's criterion: normal stresses R_ii >= 0 in EVERY
-    // frame (equivalently R positive semi-definite, which by Schwarz also bounds the shear
-    // stresses). In the eigenframe of S* this is 2/3 rho k_bar >= 2 mu_t lambda_i for all i, i.e.
-    // mu_t <= rho k_bar / (3 lambda_max). With the pre-limiter mu_t = rho k_bar/omega this holds
-    // iff omega >= 3 lambda_max(S*), so
-    //   log_omega_r0 = ln(3 lambda_max(S*) / omega_ref)   (-inf when lambda_max <= 0).
-    // The SST mu_t = a1 rho k_bar / max(a1 omega, Omega F2) <= rho k_bar/omega, so the bound is
-    // sufficient for the limited mu_t as well; k_bar cancels, so it holds for any k_bar >= 0.
-    // (Incompressible 2D: lambda_max = sqrt((S_xx - S_yy)^2/4 + S_xy^2) = |S|/sqrt(2).)
     const bool limiter_on = realizability_ == SSTRealizabilityLimiter::ON;
-    result.log_omega_r0 = (limiter_on && result.lambda_max > 0.0)
-                              ? std::log(3.0 * result.lambda_max / state.omega_ref)
-                              : -std::numeric_limits<double>::infinity();
-    result.realizability_clipped = limiter_on && state.log_omega < result.log_omega_r0;
     const double delta = limited_state_smoothing_;
-    if (limiter_on && delta > 0.0 && result.lambda_max > 0.0) {
-        // C^1 smooth max in ln-omega units (see limited_state_smoothing()).
-        const double a = state.log_omega;
-        const double b = result.log_omega_r0;
-        const double root = std::sqrt((a - b) * (a - b) + delta * delta);
-        result.log_omega_r = 0.5 * (a + b + root);
-        result.d_log_omega_r_d_log_omega = 0.5 * (1.0 + (a - b) / root);
-        result.omega_r = state.omega_ref * std::exp(result.log_omega_r);
+    if (limiter_on && result.lambda_max > 0.0) {
+        if (delta > 0.0) {
+            result.log_omega_r0 = std::log(3.0 * result.lambda_max / state.omega_ref);
+            result.realizability_clipped = state.log_omega < result.log_omega_r0;
+            // C^1 smooth max in ln-omega units (see limited_state_smoothing()).
+            const double a = state.log_omega;
+            const double b = result.log_omega_r0;
+            const double root = std::sqrt((a - b) * (a - b) + delta * delta);
+            result.log_omega_r = 0.5 * (a + b + root);
+            result.d_log_omega_r_d_log_omega = 0.5 * (1.0 + (a - b) / root);
+            result.omega_r = state.omega_ref * std::exp(result.log_omega_r);
+        } else if (record_diagnostics) {
+            result.log_omega_r0 = std::log(3.0 * result.lambda_max / state.omega_ref);
+            result.realizability_clipped = state.log_omega < result.log_omega_r0;
+            result.log_omega_r =
+                result.realizability_clipped ? result.log_omega_r0 : state.log_omega;
+            result.omega_r = result.realizability_clipped ? 3.0 * result.lambda_max : result.omega;
+            result.d_log_omega_r_d_log_omega = result.realizability_clipped ? 0.0 : 1.0;
+        } else {
+            // Hard max during non-diagnostic probes: skip std::log when omega >= 3*lambda_max!
+            const double omega_bound = 3.0 * result.lambda_max;
+            result.realizability_clipped = result.omega < omega_bound;
+            result.log_omega_r0 = result.realizability_clipped
+                                      ? std::log(omega_bound / state.omega_ref)
+                                      : -std::numeric_limits<double>::infinity();
+            result.log_omega_r =
+                result.realizability_clipped ? result.log_omega_r0 : state.log_omega;
+            result.omega_r = result.realizability_clipped ? omega_bound : result.omega;
+            result.d_log_omega_r_d_log_omega = result.realizability_clipped ? 0.0 : 1.0;
+        }
     } else {
-        result.log_omega_r = result.realizability_clipped ? result.log_omega_r0 : state.log_omega;
-        result.omega_r = result.realizability_clipped ? 3.0 * result.lambda_max : result.omega;
-        result.d_log_omega_r_d_log_omega = result.realizability_clipped ? 0.0 : 1.0;
+        result.log_omega_r0 = -std::numeric_limits<double>::infinity();
+        result.realizability_clipped = false;
+        result.log_omega_r = state.log_omega;
+        result.omega_r = result.omega;
+        result.d_log_omega_r_d_log_omega = 1.0;
     }
     if (!is_finite_strict(result.omega) || !(result.omega > 0.0)) {
         throw std::invalid_argument("SST omega_ref exp(log omega) must be finite and positive");
     }
-    if (result.realizability_clipped) {
+    if (record_diagnostics && result.realizability_clipped) {
         counters_->omega_realizability_clipped.fetch_add(1, std::memory_order_relaxed);
     }
 
     const double omega_r = result.omega_r;
-    const double strain_rate = std::sqrt(
-        std::max(0.0, state.strain_xx * state.strain_xx + state.strain_yy * state.strain_yy +
-                          2.0 * state.strain_xy * state.strain_xy));
+    // Skip unused sqrt on SST-Vm (VORTICITY production never reads strain_rate).
+    const double strain_rate =
+        (production_form_ == SSTProductionForm::VORTICITY)
+            ? 0.0
+            : std::sqrt(std::max(0.0, state.strain_xx * state.strain_xx +
+                                          state.strain_yy * state.strain_yy +
+                                          2.0 * state.strain_xy * state.strain_xy));
     // grad k . grad omega/omega = grad k . grad log_omega exactly: C_Dkw carries no 1/omega and
     // keeps its 1e-20 floor in the original units (spec L3). grad log_omega is the unclipped one.
     const double grad_dot = dot(state.grad_turbulent_kinetic_energy, state.grad_log_omega);
@@ -313,7 +332,7 @@ SSTLogOmegaEvaluation SSTFrozenMeanModel::evaluate_log_omega(const SSTLogOmegaSt
     result.closure =
         evaluate_closure(rho, state.turbulent_kinetic_energy, omega_r, state.molecular_viscosity,
                          state.wall_distance, strain_rate, state.vorticity,
-                         state.strain_xx + state.strain_yy, cd_kw_raw);
+                         state.strain_xx + state.strain_yy, cd_kw_raw, record_diagnostics);
     const auto& coefficients = result.closure.coefficients;
     // rho*omega-unit cross diffusion D_omegak = 2 (1-F1) rho sigma_w2 grad k . grad omega/omega.
     result.closure.cross_diffusion_coefficient =
@@ -377,9 +396,11 @@ inline SSTFaceCoefficients eval_face_closure_core(const SSTFrozenMeanModel& mode
     const double arg2 = smax(2.0 * sqrt_k / (SSTFrozenMeanModel::beta_star() * omega * d),
                              500.0 * nu / (d * d * omega));
     const double arg1_2 = arg1 * arg1;
+    const double arg1_4 = arg1_2 * arg1_2;
+    const double arg2_2 = arg2 * arg2;
     const auto& ov = model.blending_override_for_testing();
-    const double F1 = ov ? *ov : std::tanh(arg1_2 * arg1_2);
-    const double F2 = std::tanh(arg2 * arg2);
+    const double F1 = ov ? *ov : (arg1_4 >= 20.0 ? 1.0 : std::tanh(arg1_4));
+    const double F2 = arg2_2 >= 20.0 ? 1.0 : std::tanh(arg2_2);
     const double sigma_k =
         blend(SSTFrozenMeanModel::sigma_k_inner(), SSTFrozenMeanModel::sigma_k_outer(), F1);
     const double sigma_omega =
@@ -447,14 +468,14 @@ SSTFaceCoefficients SSTFrozenMeanModel::evaluate_face_coefficients_log_omega(
     if (realizability_ == SSTRealizabilityLimiter::ON) {
         const double lambda_max = strain_lambda_max(strain_xx, strain_yy, strain_xy);
         if (lambda_max > 0.0) {
-            const double log_omega_r0 = std::log(3.0 * lambda_max / omega_ref);
             const double delta = limited_state_smoothing_;
             if (delta > 0.0) {
+                const double log_omega_r0 = std::log(3.0 * lambda_max / omega_ref);
                 const double a = log_omega;
                 const double b = log_omega_r0;
                 const double root = std::sqrt((a - b) * (a - b) + delta * delta);
                 omega_r = omega_ref * std::exp(0.5 * (a + b + root));
-            } else if (log_omega < log_omega_r0) {
+            } else if (omega < 3.0 * lambda_max) {
                 omega_r = 3.0 * lambda_max;
             }
         }

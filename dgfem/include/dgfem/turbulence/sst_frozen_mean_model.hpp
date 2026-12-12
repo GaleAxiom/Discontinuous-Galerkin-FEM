@@ -276,8 +276,10 @@ public:
         counters_->omega_realizability_clipped.store(0, std::memory_order_relaxed);
     }
 
-    /** rho*omega closure (TMR SST, exact). */
-    [[nodiscard]] SSTFrozenMeanEvaluation evaluate(const SSTFrozenMeanState& state) const;
+    /** rho*omega closure (TMR SST, exact). Pass record_diagnostics=false during FD probes to skip
+     *  switch_mask diagnostics and cross-core atomic counter increments. */
+    [[nodiscard]] SSTFrozenMeanEvaluation evaluate(const SSTFrozenMeanState& state,
+                                                   bool record_diagnostics = true) const;
 
     /**
      * Log-omega closure (W4, spec L3/L4): omega_r = omega_ref e^{max(log_omega, log_omega_r0)}
@@ -285,7 +287,8 @@ public:
      * rho*log_omega sources including Gamma_omega |grad log_omega|^2. Shares the blending, mu_t
      * and source code with evaluate(), so with the limiter inactive the closure is identical.
      */
-    [[nodiscard]] SSTLogOmegaEvaluation evaluate_log_omega(const SSTLogOmegaState& state) const;
+    [[nodiscard]] SSTLogOmegaEvaluation evaluate_log_omega(const SSTLogOmegaState& state,
+                                                           bool record_diagnostics = true) const;
 
     /**
      * D7 k clip, smoothed (W14): k_bar = (k + sqrt(k^2 + eps^2)) / 2 instead of max(k, 0).
@@ -524,7 +527,8 @@ private:
     [[nodiscard]] SSTFrozenMeanEvaluation evaluate_closure(double rho, double k_input, double omega,
                                                            double mu, double d, double strain_rate,
                                                            double vorticity, double divergence,
-                                                           double cd_kw_raw) const;
+                                                           double cd_kw_raw,
+                                                           bool record_diagnostics = true) const;
 
     SSTProductionForm production_form_ = SSTProductionForm::STRESS;
     SSTRealizabilityLimiter realizability_ = SSTRealizabilityLimiter::ON;

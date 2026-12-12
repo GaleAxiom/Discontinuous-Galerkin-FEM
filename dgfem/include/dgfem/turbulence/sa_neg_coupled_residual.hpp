@@ -204,9 +204,15 @@ public:
     void prepare_selective_lift_buffers(const DGMesh& mesh) const;
     void compute_interior_face_lift_jump(const std::vector<DView2>& state, const DGMesh& mesh,
                                          int face_index, std::uint8_t lift_bits) const;
+    void compute_interior_face_lift_jump_into(const std::vector<DView2>& state, const DGMesh& mesh,
+                                              int face_index, std::uint8_t lift_bits,
+                                              double* dst_face) const;
     void gather_and_solve_element_lift_selective(const std::vector<DView2>& state,
                                                  const DGMesh& mesh, int elem_id,
-                                                 std::uint8_t var_mask) const;
+                                                 std::uint8_t var_mask,
+                                                 const int* iface_changed_slot = nullptr,
+                                                 const double* probe_face_jumps = nullptr,
+                                                 bool use_base_jumps = false) const;
     [[nodiscard]] bool prepare_residual_local_selective(const std::vector<DView2>& state,
                                                         const DGMesh& mesh,
                                                         const std::vector<int>& elements,
@@ -306,6 +312,8 @@ private:
                                            const Vec2& x,
                                            const ModelGradients* model_gradients = nullptr,
                                            const double* precomputed_raw_wall_dist = nullptr) const;
+    [[nodiscard]] PointData evaluate_face_point(const DynVec& state,
+                                                const GradUDyn& gradient) const;
     [[nodiscard]] TurbulentFlux turbulent_flux(const PointData& point) const;
     [[nodiscard]] TurbulentFlux turbulent_flux(const PointData& point, const Vec2& velocity,
                                                const Vec2& grad_u, const Vec2& grad_v,
@@ -367,6 +375,7 @@ private:
     mutable std::vector<LiftCache> base_lift_;
     mutable std::vector<DView2> lift_rhs_;
     mutable std::vector<double> lift_face_jumps_;
+    mutable std::vector<double> base_lift_face_jumps_;
     mutable int lift_face_n_fq_ = 0;
     mutable std::vector<DView2> mass_inverse_;
     mutable std::uint64_t mass_inverse_generation_ = 0;
@@ -464,16 +473,16 @@ private:
     struct ColorFaceTopology {
         std::uint64_t group_hash = 0;
         std::size_t group_size = 0;
+        std::vector<int> affected_group_slot;
         std::vector<int> changed_ifaces;
+        std::vector<std::uint8_t> changed_iface_flags;
         std::vector<int> changed_bfaces;
         std::vector<int> iface_changed_slot;
         std::vector<int> bface_changed_slot;
-        std::vector<int> lift_ifaces;
-        std::vector<std::uint8_t> lift_iface_flags;
-        std::vector<int> coupled_vel_lift_ifaces;
     };
     mutable std::uint64_t color_face_cache_generation_ = 0;
     mutable std::vector<ColorFaceTopology> color_face_cache_;
+    mutable std::vector<double> probe_lift_face_jumps_;
     mutable std::vector<double> probe_vol_flat_;
     mutable std::vector<double> probe_face_L_flat_;
     mutable std::vector<double> probe_face_R_flat_;

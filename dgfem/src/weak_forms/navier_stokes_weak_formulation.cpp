@@ -486,6 +486,720 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
     return R_face;
 }
 
+namespace {
+
+inline void compute_viscous_flux_stack(double rho_safe, double rho_inv, double u, double v,
+                                       double p, double kinetic_sq, const double gx[4],
+                                       const double gy[4], double mu, double lambda, double gm1,
+                                       double gas_R, double kappa, bool include_heat_flux,
+                                       double Fv[4], double Gv[4]) noexcept {
+    const double gux = (gx[1] - u * gx[0]) * rho_inv;
+    const double guy = (gy[1] - u * gy[0]) * rho_inv;
+    const double gvx = (gx[2] - v * gx[0]) * rho_inv;
+    const double gvy = (gy[2] - v * gy[0]) * rho_inv;
+    const double div = gux + gvy;
+    const double tau_xx = 2.0 * mu * gux + lambda * div;
+    const double tau_yy = 2.0 * mu * gvy + lambda * div;
+    const double tau_xy = mu * (guy + gvx);
+    double qx = 0.0;
+    double qy = 0.0;
+    if (include_heat_flux) {
+        const double gpx =
+            gm1 * (gx[3] - 0.5 * kinetic_sq * gx[0] - rho_safe * (u * gux + v * gvx));
+        const double gpy =
+            gm1 * (gy[3] - 0.5 * kinetic_sq * gy[0] - rho_safe * (u * guy + v * gvy));
+        const double inv_rho_sq_R = 1.0 / (rho_safe * rho_safe * gas_R);
+        const double gTx = (rho_safe * gpx - p * gx[0]) * inv_rho_sq_R;
+        const double gTy = (rho_safe * gpy - p * gy[0]) * inv_rho_sq_R;
+        qx = -kappa * gTx;
+        qy = -kappa * gTy;
+    }
+    Fv[0] = 0.0;
+    Fv[1] = tau_xx;
+    Fv[2] = tau_xy;
+    Fv[3] = u * tau_xx + v * tau_xy - qx;
+    Gv[0] = 0.0;
+    Gv[1] = tau_xy;
+    Gv[2] = tau_yy;
+    Gv[3] = u * tau_xy + v * tau_yy - qy;
+}
+
+inline void compute_viscous_jump_flux_stack(double rho_safe, double rho_inv, double u, double v,
+                                            double p, double kinetic_sq, const double J[4],
+                                            double nx, double ny, double mu, double lambda,
+                                            double gm1, double gas_R, double kappa,
+                                            bool include_heat_flux, double GJx[4],
+                                            double GJy[4]) noexcept {
+    const double ju = (J[1] - u * J[0]) * rho_inv;
+    const double jv = (J[2] - v * J[0]) * rho_inv;
+    const double jdiv = ju * nx + jv * ny;
+    const double tau_xx = 2.0 * mu * (ju * nx) + lambda * jdiv;
+    const double tau_yy = 2.0 * mu * (jv * ny) + lambda * jdiv;
+    const double tau_xy = mu * (ju * ny + jv * nx);
+    double qx = 0.0;
+    double qy = 0.0;
+    if (include_heat_flux) {
+        const double jp = gm1 * (J[3] - 0.5 * kinetic_sq * J[0] - rho_safe * (u * ju + v * jv));
+        const double jT = (rho_safe * jp - p * J[0]) * (1.0 / (rho_safe * rho_safe * gas_R));
+        qx = -kappa * (jT * nx);
+        qy = -kappa * (jT * ny);
+    }
+    GJx[0] = 0.0;
+    GJx[1] = tau_xx;
+    GJx[2] = tau_xy;
+    GJx[3] = u * tau_xx + v * tau_xy - qx;
+    GJy[0] = 0.0;
+    GJy[1] = tau_xy;
+    GJy[2] = tau_yy;
+    GJy[3] = u * tau_xy + v * tau_yy - qy;
+}
+
+inline void compute_rusanov_flux_stack(const double U_L[4], double rho_L, double u_L, double v_L,
+                                       double p_L, const double U_R[4], double rho_R, double u_R,
+                                       double v_R, double p_R, double nx, double ny, double gamma,
+                                       double H[4]) {
+    if (!(rho_L > 0.0) || !(p_L > 0.0) || !is_finite_strict(rho_L) || !is_finite_strict(p_L)) {
+        throw NonPhysicalStateError(
+            "EulerWeakFormulation::rusanov_flux: left trace is non-physical (density = " +
+            std::to_string(rho_L) + ", pressure = " + std::to_string(p_L) +
+            "); cannot compute a wave speed");
+    }
+    if (!(rho_R > 0.0) || !(p_R > 0.0) || !is_finite_strict(rho_R) || !is_finite_strict(p_R)) {
+        throw NonPhysicalStateError(
+            "EulerWeakFormulation::rusanov_flux: right trace is non-physical (density = " +
+            std::to_string(rho_R) + ", pressure = " + std::to_string(p_R) +
+            "); cannot compute a wave speed");
+    }
+    const double un_L = u_L * nx + v_L * ny;
+    const double un_R = u_R * nx + v_R * ny;
+    const double c_L = std::sqrt(gamma * p_L / rho_L);
+    const double c_R = std::sqrt(gamma * p_R / rho_R);
+    const double s_max = std::max(std::abs(un_L) + c_L, std::abs(un_R) + c_R);
+
+    const double Fn_L0 = U_L[1] * nx + U_L[2] * ny;
+    const double Fn_L1 = (rho_L * u_L * u_L + p_L) * nx + (rho_L * u_L * v_L) * ny;
+    const double Fn_L2 = (rho_L * u_L * v_L) * nx + (rho_L * v_L * v_L + p_L) * ny;
+    const double Fn_L3 = (u_L * (U_L[3] + p_L)) * nx + (v_L * (U_L[3] + p_L)) * ny;
+
+    const double Fn_R0 = U_R[1] * nx + U_R[2] * ny;
+    const double Fn_R1 = (rho_R * u_R * u_R + p_R) * nx + (rho_R * u_R * v_R) * ny;
+    const double Fn_R2 = (rho_R * u_R * v_R) * nx + (rho_R * v_R * v_R + p_R) * ny;
+    const double Fn_R3 = (u_R * (U_R[3] + p_R)) * nx + (v_R * (U_R[3] + p_R)) * ny;
+
+    H[0] = 0.5 * (Fn_L0 + Fn_R0) - 0.5 * s_max * (U_R[0] - U_L[0]);
+    H[1] = 0.5 * (Fn_L1 + Fn_R1) - 0.5 * s_max * (U_R[1] - U_L[1]);
+    H[2] = 0.5 * (Fn_L2 + Fn_R2) - 0.5 * s_max * (U_R[2] - U_L[2]);
+    H[3] = 0.5 * (Fn_L3 + Fn_R3) - 0.5 * s_max * (U_R[3] - U_L[3]);
+}
+
+}  // namespace
+
+void NavierStokesWeakFormulation::add_laminar_volume_residual_into(
+    int /*elem_id*/, const DView2& state, const ElementData& elem_data,
+    const std::shared_ptr<DGSpace>& dg_space, const DView2& residual) const {
+    static_assert(std::is_same_v<DView2::array_layout, Kokkos::LayoutRight>);
+    const int n_basis = dg_space->get_basis()->get_n_basis();
+    const int stride_s = static_cast<int>(state.extent(1));
+    const int stride_r = static_cast<int>(residual.extent(1));
+    if (stride_s < 4 || stride_r < 4) {
+        throw std::invalid_argument(
+            "add_laminar_volume_residual_into requires at least four variables");
+    }
+    const DView1& weights = dg_space->get_volume_quad()->weights;
+    const DView2& phi = dg_space->get_volume_basis_values();
+    const DView2& dphi_dx = elem_data.dphi_dx_vol;
+    const DView2& detJ = elem_data.J_det_vol;
+    const int n_quad = static_cast<int>(weights.extent(0));
+
+    const double gamma = get_gamma();
+    const double gm1 = gamma - 1.0;
+    const double lambda = -2.0 * mu_ / 3.0;
+    const double kappa = mu_ * gamma / (prandtl_ * gm1);
+
+    const bool fast = state.span_is_contiguous() && residual.span_is_contiguous() &&
+                      phi.span_is_contiguous() && dphi_dx.span_is_contiguous();
+    const double* __restrict__ s_ptr = state.data();
+    double* __restrict__ r_ptr = residual.data();
+    const double* __restrict__ phi_ptr = phi.data();
+    const double* __restrict__ dp_ptr = dphi_dx.data();
+
+    for (int q = 0; q < n_quad; ++q) {
+        double U[4] = {0.0, 0.0, 0.0, 0.0};
+        double gx[4] = {0.0, 0.0, 0.0, 0.0};
+        double gy[4] = {0.0, 0.0, 0.0, 0.0};
+        if (fast) {
+            const double* __restrict__ phi_q = phi_ptr + static_cast<size_t>(q) * n_basis;
+            const double* __restrict__ dp_q = dp_ptr + static_cast<size_t>(q) * n_basis * 2;
+            for (int i = 0; i < n_basis; ++i) {
+                const double p_i = phi_q[i];
+                const double dpx = dp_q[2 * i];
+                const double dpy = dp_q[2 * i + 1];
+                const double* __restrict__ si = s_ptr + static_cast<size_t>(i) * stride_s;
+                const double c0 = si[0];
+                const double c1 = si[1];
+                const double c2 = si[2];
+                const double c3 = si[3];
+                U[0] += p_i * c0;
+                U[1] += p_i * c1;
+                U[2] += p_i * c2;
+                U[3] += p_i * c3;
+                gx[0] += c0 * dpx;
+                gy[0] += c0 * dpy;
+                gx[1] += c1 * dpx;
+                gy[1] += c1 * dpy;
+                gx[2] += c2 * dpx;
+                gy[2] += c2 * dpy;
+                gx[3] += c3 * dpx;
+                gy[3] += c3 * dpy;
+            }
+        } else {
+            for (int i = 0; i < n_basis; ++i) {
+                const double p_i = phi(q, i);
+                const double dpx = dphi_dx(q * n_basis + i, 0);
+                const double dpy = dphi_dx(q * n_basis + i, 1);
+                for (int v = 0; v < 4; ++v) {
+                    const double c = state(i, v);
+                    U[v] += p_i * c;
+                    gx[v] += c * dpx;
+                    gy[v] += c * dpy;
+                }
+            }
+        }
+
+        const double rho = U[0];
+        const double rho_inv = 1.0 / rho;
+        const double u = U[1] * rho_inv;
+        const double v = U[2] * rho_inv;
+        const double k2 = u * u + v * v;
+        const double p = gm1 * (U[3] - 0.5 * rho * k2);
+
+        double Fv[4], Gv[4];
+        if (rho >= kDensityFloor) {
+            compute_viscous_flux_stack(rho, rho_inv, u, v, p, k2, gx, gy, mu_, lambda, gm1,
+                                       gas_constant_, kappa, true, Fv, Gv);
+        } else {
+            const double rho_s = kDensityFloor;
+            const double rho_s_inv = 1.0 / rho_s;
+            const double us = U[1] * rho_s_inv;
+            const double vs = U[2] * rho_s_inv;
+            const double k2s = us * us + vs * vs;
+            const double ps = gm1 * (U[3] - 0.5 * rho_s * k2s);
+            compute_viscous_flux_stack(rho_s, rho_s_inv, us, vs, ps, k2s, gx, gy, mu_, lambda, gm1,
+                                       gas_constant_, kappa, true, Fv, Gv);
+        }
+
+        const double F0 = U[1];
+        const double F1 = (rho * u * u + p) - Fv[1];
+        const double F2 = (rho * u * v) - Fv[2];
+        const double F3 = (u * (U[3] + p)) - Fv[3];
+        const double G0 = U[2];
+        const double G1 = (rho * u * v) - Gv[1];
+        const double G2 = (rho * v * v + p) - Gv[2];
+        const double G3 = (v * (U[3] + p)) - Gv[3];
+
+        const double w_detJ = weights[q] * detJ(q, 0);
+        if (fast) {
+            const double* __restrict__ dp_q = dp_ptr + static_cast<size_t>(q) * n_basis * 2;
+            for (int i = 0; i < n_basis; ++i) {
+                const double dpx = dp_q[2 * i];
+                const double dpy = dp_q[2 * i + 1];
+                double* __restrict__ ri = r_ptr + static_cast<size_t>(i) * stride_r;
+                ri[0] += w_detJ * (dpx * F0 + dpy * G0);
+                ri[1] += w_detJ * (dpx * F1 + dpy * G1);
+                ri[2] += w_detJ * (dpx * F2 + dpy * G2);
+                ri[3] += w_detJ * (dpx * F3 + dpy * G3);
+            }
+        } else {
+            for (int i = 0; i < n_basis; ++i) {
+                const double dpx = dphi_dx(q * n_basis + i, 0);
+                const double dpy = dphi_dx(q * n_basis + i, 1);
+                residual(i, 0) += w_detJ * (dpx * F0 + dpy * G0);
+                residual(i, 1) += w_detJ * (dpx * F1 + dpy * G1);
+                residual(i, 2) += w_detJ * (dpx * F2 + dpy * G2);
+                residual(i, 3) += w_detJ * (dpx * F3 + dpy * G3);
+            }
+        }
+    }
+}
+
+void NavierStokesWeakFormulation::add_laminar_interior_face_residual_into(
+    int /*elem_L*/, int /*elem_R*/, const DView2& state_L, const DView2& state_R,
+    const FaceData& face_data_L, const FaceData& face_data_R,
+    const std::shared_ptr<DGSpace>& dg_space, const IView1& permutation, const DView2& residual_L,
+    const DView2& residual_R) const {
+    static_assert(std::is_same_v<DView2::array_layout, Kokkos::LayoutRight>);
+    const int n_basis = dg_space->get_basis()->get_n_basis();
+    const int stride_sL = static_cast<int>(state_L.extent(1));
+    const int stride_sR = static_cast<int>(state_R.extent(1));
+    const int stride_rL = static_cast<int>(residual_L.extent(1));
+    const int stride_rR = static_cast<int>(residual_R.extent(1));
+    if (stride_sL < 4 || stride_sR < 4 || stride_rL < 4 || stride_rR < 4) {
+        throw std::invalid_argument(
+            "add_laminar_interior_face_residual_into requires at least four variables");
+    }
+
+    const DView2& weights = face_data_L.weights;
+    const DView2& phi_L = face_data_L.phi;
+    const DView2& phi_R = face_data_R.phi;
+    const DView2& grad_phi_L = face_data_L.dphi_dx_face;
+    const DView2& grad_phi_R = face_data_R.dphi_dx_face;
+    const double nx = face_data_L.normal(0, 0);
+    const double ny = face_data_L.normal(0, 1);
+    const double face_length = face_data_L.length(0, 0);
+    const int n_quad = static_cast<int>(weights.extent(0));
+    const int order = dg_space->get_order();
+    const double sigma_over_mu =
+        compute_penalty_parameter(order, penalty_length_scale(face_data_L, face_data_R)) / mu_;
+
+    const double gamma = get_gamma();
+    const double gm1 = gamma - 1.0;
+    const double lambda = -2.0 * mu_ / 3.0;
+    const double kappa = mu_ * gamma / (prandtl_ * gm1);
+    const bool has_perm = permutation.size() > 0;
+    const bool has_theta = (theta_ != 0.0);
+
+    const bool fast = state_L.span_is_contiguous() && state_R.span_is_contiguous() &&
+                      residual_L.span_is_contiguous() && residual_R.span_is_contiguous() &&
+                      phi_L.span_is_contiguous() && phi_R.span_is_contiguous() &&
+                      grad_phi_L.span_is_contiguous() && grad_phi_R.span_is_contiguous();
+    const double* __restrict__ sL_ptr = state_L.data();
+    const double* __restrict__ sR_ptr = state_R.data();
+    double* __restrict__ rL_ptr = residual_L.data();
+    double* __restrict__ rR_ptr = residual_R.data();
+    const double* __restrict__ phiL_ptr = phi_L.data();
+    const double* __restrict__ phiR_ptr = phi_R.data();
+    const double* __restrict__ dpL_ptr = grad_phi_L.data();
+    const double* __restrict__ dpR_ptr = grad_phi_R.data();
+
+    for (int q = 0; q < n_quad; ++q) {
+        const int qR = has_perm ? permutation[q] : q;
+        double UL[4] = {0.0, 0.0, 0.0, 0.0};
+        double UR[4] = {0.0, 0.0, 0.0, 0.0};
+        double gxL[4] = {0.0, 0.0, 0.0, 0.0};
+        double gyL[4] = {0.0, 0.0, 0.0, 0.0};
+        double gxR[4] = {0.0, 0.0, 0.0, 0.0};
+        double gyR[4] = {0.0, 0.0, 0.0, 0.0};
+        if (fast) {
+            const double* __restrict__ pL_q = phiL_ptr + static_cast<size_t>(q) * n_basis;
+            const double* __restrict__ pR_q = phiR_ptr + static_cast<size_t>(qR) * n_basis;
+            const double* __restrict__ gL_q = dpL_ptr + static_cast<size_t>(q) * n_basis * 2;
+            const double* __restrict__ gR_q = dpR_ptr + static_cast<size_t>(qR) * n_basis * 2;
+            for (int i = 0; i < n_basis; ++i) {
+                const double pL = pL_q[i];
+                const double pR = pR_q[i];
+                const double gLx = gL_q[2 * i];
+                const double gLy = gL_q[2 * i + 1];
+                const double gRx = gR_q[2 * i];
+                const double gRy = gR_q[2 * i + 1];
+                const double* __restrict__ cL = sL_ptr + static_cast<size_t>(i) * stride_sL;
+                const double* __restrict__ cR = sR_ptr + static_cast<size_t>(i) * stride_sR;
+                for (int v = 0; v < 4; ++v) {
+                    const double uL = cL[v];
+                    const double uR = cR[v];
+                    UL[v] += pL * uL;
+                    UR[v] += pR * uR;
+                    gxL[v] += uL * gLx;
+                    gyL[v] += uL * gLy;
+                    gxR[v] += uR * gRx;
+                    gyR[v] += uR * gRy;
+                }
+            }
+        } else {
+            for (int i = 0; i < n_basis; ++i) {
+                const double pL = phi_L(q, i);
+                const double pR = phi_R(qR, i);
+                const double gLx = grad_phi_L(q * n_basis + i, 0);
+                const double gLy = grad_phi_L(q * n_basis + i, 1);
+                const double gRx = grad_phi_R(qR * n_basis + i, 0);
+                const double gRy = grad_phi_R(qR * n_basis + i, 1);
+                for (int v = 0; v < 4; ++v) {
+                    const double uL = state_L(i, v);
+                    const double uR = state_R(i, v);
+                    UL[v] += pL * uL;
+                    UR[v] += pR * uR;
+                    gxL[v] += uL * gLx;
+                    gyL[v] += uL * gLy;
+                    gxR[v] += uR * gRx;
+                    gyR[v] += uR * gRy;
+                }
+            }
+        }
+
+        const double rho_L = UL[0];
+        const double inv_L = 1.0 / rho_L;
+        const double u_L = UL[1] * inv_L;
+        const double v_L = UL[2] * inv_L;
+        const double k2_L = u_L * u_L + v_L * v_L;
+        const double p_L = gm1 * (UL[3] - 0.5 * rho_L * k2_L);
+
+        const double rho_R = UR[0];
+        const double inv_R = 1.0 / rho_R;
+        const double u_R = UR[1] * inv_R;
+        const double v_R = UR[2] * inv_R;
+        const double k2_R = u_R * u_R + v_R * v_R;
+        const double p_R = gm1 * (UR[3] - 0.5 * rho_R * k2_R);
+
+        double H_inv[4];
+        compute_rusanov_flux_stack(UL, rho_L, u_L, v_L, p_L, UR, rho_R, u_R, v_R, p_R, nx, ny,
+                                   gamma, H_inv);
+
+        // Note: Rusanov already threw NonPhysicalStateError if rho_L <= 0 or rho_R <= 0.
+        const double J[4] = {UL[0] - UR[0], UL[1] - UR[1], UL[2] - UR[2], UL[3] - UR[3]};
+        double FvL[4], GvL[4], FvR[4], GvR[4], GJLx[4], GJLy[4], GJRx[4], GJRy[4];
+        if (rho_L >= kDensityFloor) {
+            compute_viscous_flux_stack(rho_L, inv_L, u_L, v_L, p_L, k2_L, gxL, gyL, mu_, lambda,
+                                       gm1, gas_constant_, kappa, true, FvL, GvL);
+            compute_viscous_jump_flux_stack(rho_L, inv_L, u_L, v_L, p_L, k2_L, J, nx, ny, mu_,
+                                            lambda, gm1, gas_constant_, kappa, true, GJLx, GJLy);
+        } else {
+            const double rs = kDensityFloor;
+            const double ri = 1.0 / rs;
+            const double us = UL[1] * ri;
+            const double vs = UL[2] * ri;
+            const double k2s = us * us + vs * vs;
+            const double ps = gm1 * (UL[3] - 0.5 * rs * k2s);
+            compute_viscous_flux_stack(rs, ri, us, vs, ps, k2s, gxL, gyL, mu_, lambda, gm1,
+                                       gas_constant_, kappa, true, FvL, GvL);
+            compute_viscous_jump_flux_stack(rs, ri, us, vs, ps, k2s, J, nx, ny, mu_, lambda, gm1,
+                                            gas_constant_, kappa, true, GJLx, GJLy);
+        }
+        if (rho_R >= kDensityFloor) {
+            compute_viscous_flux_stack(rho_R, inv_R, u_R, v_R, p_R, k2_R, gxR, gyR, mu_, lambda,
+                                       gm1, gas_constant_, kappa, true, FvR, GvR);
+            compute_viscous_jump_flux_stack(rho_R, inv_R, u_R, v_R, p_R, k2_R, J, nx, ny, mu_,
+                                            lambda, gm1, gas_constant_, kappa, true, GJRx, GJRy);
+        } else {
+            const double rs = kDensityFloor;
+            const double ri = 1.0 / rs;
+            const double us = UR[1] * ri;
+            const double vs = UR[2] * ri;
+            const double k2s = us * us + vs * vs;
+            const double ps = gm1 * (UR[3] - 0.5 * rs * k2s);
+            compute_viscous_flux_stack(rs, ri, us, vs, ps, k2s, gxR, gyR, mu_, lambda, gm1,
+                                       gas_constant_, kappa, true, FvR, GvR);
+            compute_viscous_jump_flux_stack(rs, ri, us, vs, ps, k2s, J, nx, ny, mu_, lambda, gm1,
+                                            gas_constant_, kappa, true, GJRx, GJRy);
+        }
+
+        const double pen_scale = -0.5 * sigma_over_mu;
+        const double Fnet0 = -H_inv[0];
+        const double Fnet1 = 0.5 * ((FvL[1] + FvR[1]) * nx + (GvL[1] + GvR[1]) * ny) +
+                             pen_scale * ((GJLx[1] + GJRx[1]) * nx + (GJLy[1] + GJRy[1]) * ny) -
+                             H_inv[1];
+        const double Fnet2 = 0.5 * ((FvL[2] + FvR[2]) * nx + (GvL[2] + GvR[2]) * ny) +
+                             pen_scale * ((GJLx[2] + GJRx[2]) * nx + (GJLy[2] + GJRy[2]) * ny) -
+                             H_inv[2];
+        const double Fnet3 = 0.5 * ((FvL[3] + FvR[3]) * nx + (GvL[3] + GvR[3]) * ny) +
+                             pen_scale * ((GJLx[3] + GJRx[3]) * nx + (GJLy[3] + GJRy[3]) * ny) -
+                             H_inv[3];
+
+        const double w_q = weights(q, 0) * face_length * 0.5;
+        const double adj = 0.5 * theta_ * w_q;
+        if (fast) {
+            const double* __restrict__ pL_q = phiL_ptr + static_cast<size_t>(q) * n_basis;
+            const double* __restrict__ pR_q = phiR_ptr + static_cast<size_t>(qR) * n_basis;
+            const double* __restrict__ gL_q = dpL_ptr + static_cast<size_t>(q) * n_basis * 2;
+            const double* __restrict__ gR_q = dpR_ptr + static_cast<size_t>(qR) * n_basis * 2;
+            for (int i = 0; i < n_basis; ++i) {
+                const double sL = w_q * pL_q[i];
+                const double sR = w_q * pR_q[i];
+                double* __restrict__ rL = rL_ptr + static_cast<size_t>(i) * stride_rL;
+                double* __restrict__ rR = rR_ptr + static_cast<size_t>(i) * stride_rR;
+                rL[0] += sL * Fnet0;
+                rR[0] -= sR * Fnet0;
+                if (has_theta) {
+                    const double gLx = gL_q[2 * i];
+                    const double gLy = gL_q[2 * i + 1];
+                    const double gRx = gR_q[2 * i];
+                    const double gRy = gR_q[2 * i + 1];
+                    rL[1] += sL * Fnet1 + adj * (gLx * GJLx[1] + gLy * GJLy[1]);
+                    rL[2] += sL * Fnet2 + adj * (gLx * GJLx[2] + gLy * GJLy[2]);
+                    rL[3] += sL * Fnet3 + adj * (gLx * GJLx[3] + gLy * GJLy[3]);
+                    rR[1] += -sR * Fnet1 + adj * (gRx * GJRx[1] + gRy * GJRy[1]);
+                    rR[2] += -sR * Fnet2 + adj * (gRx * GJRx[2] + gRy * GJRy[2]);
+                    rR[3] += -sR * Fnet3 + adj * (gRx * GJRx[3] + gRy * GJRy[3]);
+                } else {
+                    rL[1] += sL * Fnet1;
+                    rL[2] += sL * Fnet2;
+                    rL[3] += sL * Fnet3;
+                    rR[1] -= sR * Fnet1;
+                    rR[2] -= sR * Fnet2;
+                    rR[3] -= sR * Fnet3;
+                }
+            }
+        } else {
+            for (int i = 0; i < n_basis; ++i) {
+                const double sL = w_q * phi_L(q, i);
+                const double sR = w_q * phi_R(qR, i);
+                residual_L(i, 0) += sL * Fnet0;
+                residual_R(i, 0) -= sR * Fnet0;
+                residual_L(i, 1) += sL * Fnet1;
+                residual_L(i, 2) += sL * Fnet2;
+                residual_L(i, 3) += sL * Fnet3;
+                residual_R(i, 1) -= sR * Fnet1;
+                residual_R(i, 2) -= sR * Fnet2;
+                residual_R(i, 3) -= sR * Fnet3;
+                if (has_theta) {
+                    const double gLx = grad_phi_L(q * n_basis + i, 0);
+                    const double gLy = grad_phi_L(q * n_basis + i, 1);
+                    const double gRx = grad_phi_R(qR * n_basis + i, 0);
+                    const double gRy = grad_phi_R(qR * n_basis + i, 1);
+                    residual_L(i, 1) += adj * (gLx * GJLx[1] + gLy * GJLy[1]);
+                    residual_L(i, 2) += adj * (gLx * GJLx[2] + gLy * GJLy[2]);
+                    residual_L(i, 3) += adj * (gLx * GJLx[3] + gLy * GJLy[3]);
+                    residual_R(i, 1) += adj * (gRx * GJRx[1] + gRy * GJRy[1]);
+                    residual_R(i, 2) += adj * (gRx * GJRx[2] + gRy * GJRy[2]);
+                    residual_R(i, 3) += adj * (gRx * GJRx[3] + gRy * GJRy[3]);
+                }
+            }
+        }
+    }
+}
+
+void NavierStokesWeakFormulation::add_laminar_boundary_face_residual_into(
+    int /*elem_id*/, const DView2& state, const FaceData& face_data,
+    const std::shared_ptr<BoundaryConditionEuler>& bc, const std::shared_ptr<DGSpace>& dg_space,
+    const DView2& residual) const {
+    static_assert(std::is_same_v<DView2::array_layout, Kokkos::LayoutRight>);
+    if (!bc) {
+        throw std::invalid_argument(
+            "add_laminar_boundary_face_residual_into requires a boundary condition");
+    }
+    const int n_basis = dg_space->get_basis()->get_n_basis();
+    const int stride_s = static_cast<int>(state.extent(1));
+    const int stride_r = static_cast<int>(residual.extent(1));
+    if (stride_s < 4 || stride_r < 4) {
+        throw std::invalid_argument(
+            "add_laminar_boundary_face_residual_into requires at least four variables");
+    }
+
+    const DView2& weights = face_data.weights;
+    const DView2& phi = face_data.phi;
+    const DView2& grad_phi = face_data.dphi_dx_face;
+    const DView2& quad_points = face_data.quad_points;
+    const Vec2 normal = to_vec2(face_data.normal);
+    const double nx = normal[0];
+    const double ny = normal[1];
+    const double face_length = face_data.length(0, 0);
+    const int order = dg_space->get_order();
+    const int n_quad = static_cast<int>(weights.extent(0));
+    const double sigma_over_mu =
+        compute_penalty_parameter(order, penalty_length_scale(face_data)) / mu_;
+
+    const double gamma = get_gamma();
+    const double gm1 = gamma - 1.0;
+    const double lambda = -2.0 * mu_ / 3.0;
+    const double kappa = mu_ * gamma / (prandtl_ * gm1);
+    const BCTypeEuler bc_type = bc->get_type();
+    const bool has_theta = (theta_ != 0.0);
+
+    const bool fast = state.span_is_contiguous() && residual.span_is_contiguous() &&
+                      phi.span_is_contiguous() && grad_phi.span_is_contiguous();
+    const double* __restrict__ s_ptr = state.data();
+    double* __restrict__ r_ptr = residual.data();
+    const double* __restrict__ phi_ptr = phi.data();
+    const double* __restrict__ dp_ptr = grad_phi.data();
+
+    for (int q = 0; q < n_quad; ++q) {
+        double UL[4] = {0.0, 0.0, 0.0, 0.0};
+        double gxL[4] = {0.0, 0.0, 0.0, 0.0};
+        double gyL[4] = {0.0, 0.0, 0.0, 0.0};
+        if (fast) {
+            const double* __restrict__ phi_q = phi_ptr + static_cast<size_t>(q) * n_basis;
+            const double* __restrict__ dp_q = dp_ptr + static_cast<size_t>(q) * n_basis * 2;
+            for (int i = 0; i < n_basis; ++i) {
+                const double p_i = phi_q[i];
+                const double dpx = dp_q[2 * i];
+                const double dpy = dp_q[2 * i + 1];
+                const double* __restrict__ si = s_ptr + static_cast<size_t>(i) * stride_s;
+                for (int v = 0; v < 4; ++v) {
+                    const double c = si[v];
+                    UL[v] += p_i * c;
+                    gxL[v] += c * dpx;
+                    gyL[v] += c * dpy;
+                }
+            }
+        } else {
+            for (int i = 0; i < n_basis; ++i) {
+                const double p_i = phi(q, i);
+                const double dpx = grad_phi(q * n_basis + i, 0);
+                const double dpy = grad_phi(q * n_basis + i, 1);
+                for (int v = 0; v < 4; ++v) {
+                    const double c = state(i, v);
+                    UL[v] += p_i * c;
+                    gxL[v] += c * dpx;
+                    gyL[v] += c * dpy;
+                }
+            }
+        }
+
+        const double rho_L = UL[0];
+        const double inv_L = 1.0 / rho_L;
+        const double u_L = UL[1] * inv_L;
+        const double v_L = UL[2] * inv_L;
+        const double k2_L = u_L * u_L + v_L * v_L;
+        const double p_L = gm1 * (UL[3] - 0.5 * rho_L * k2_L);
+        const Vec4 W_L{rho_L, u_L, v_L, p_L};
+        const Vec2 x = row2(quad_points, q);
+
+        // Compute inviscid ghost state W_R / U_R AND viscous boundary state U_bc in one pass.
+        Vec4 W_R = W_L;
+        double U_R[4];
+        double U_bc[4] = {UL[0], UL[1], UL[2], UL[3]};
+        bool heat_flux = true;
+        bool has_viscous_jump = true;
+
+        switch (bc_type) {
+        case BCTypeEuler::NO_SLIP_WALL: {
+            const DynVec bc_val = bc->evaluate(x);
+            const double uw = bc_val[1];
+            const double vw = bc_val[2];
+            W_R = Vec4{rho_L, 2.0 * uw - u_L, 2.0 * vw - v_L, p_L};
+            const Vec4 U_bc4 = primitive_to_conserved(Vec4{rho_L, uw, vw, p_L}, gamma);
+            U_bc[0] = U_bc4[0];
+            U_bc[1] = U_bc4[1];
+            U_bc[2] = U_bc4[2];
+            U_bc[3] = U_bc4[3];
+            if (auto T_wall = bc->get_isothermal_wall_temperature()) {
+                const double rho_bc = std::max(U_bc[0], kDensityFloor);
+                const double e_int = rho_bc * gas_constant_ * (*T_wall) / gm1;
+                const double e_kin = 0.5 * (U_bc[1] * U_bc[1] + U_bc[2] * U_bc[2]) / rho_bc;
+                U_bc[3] = e_int + e_kin;
+            } else {
+                heat_flux = false;
+            }
+            break;
+        }
+        case BCTypeEuler::SLIP_WALL: {
+            const double un_L = u_L * nx + v_L * ny;
+            W_R = Vec4{rho_L, u_L - 2.0 * un_L * nx, v_L - 2.0 * un_L * ny, p_L};
+            heat_flux = false;
+            has_viscous_jump = false;
+            break;
+        }
+        case BCTypeEuler::OUTFLOW: {
+            const DynVec bc_val = bc->evaluate(x);
+            W_R = Vec4{rho_L, u_L, v_L, bc_val[3]};
+            has_viscous_jump = false;
+            break;
+        }
+        case BCTypeEuler::FAR_FIELD: {
+            const DynVec bc_val = bc->evaluate(x);
+            W_R = Vec4{bc_val[0], bc_val[1], bc_val[2], bc_val[3]};
+            break;
+        }
+        case BCTypeEuler::SUBSONIC_INFLOW_TOTAL: {
+            W_R = subsonic_inflow_total_primitive(W_L, normal, bc->get_subsonic_inflow_total(),
+                                                  gamma);
+            break;
+        }
+        case BCTypeEuler::FAR_FIELD_RIEMANN: {
+            const DynVec bc_val = bc->evaluate(x);
+            W_R = far_field_riemann_primitive(
+                W_L, normal, Vec4{bc_val[0], bc_val[1], bc_val[2], bc_val[3]}, gamma);
+            break;
+        }
+        case BCTypeEuler::PERIODIC:
+            throw std::runtime_error("PERIODIC BC encountered in boundary_face_residual - periodic "
+                                     "boundaries should be treated as interior faces");
+        default:
+            throw std::runtime_error("Unsupported BC type for Euler/Navier-Stokes equations");
+        }
+
+        const Vec4 U_R4 = primitive_to_conserved(W_R, gamma);
+        U_R[0] = U_R4[0];
+        U_R[1] = U_R4[1];
+        U_R[2] = U_R4[2];
+        U_R[3] = U_R4[3];
+        if (bc_type == BCTypeEuler::FAR_FIELD || bc_type == BCTypeEuler::SUBSONIC_INFLOW_TOTAL ||
+            bc_type == BCTypeEuler::FAR_FIELD_RIEMANN) {
+            U_bc[0] = U_R[0];
+            U_bc[1] = U_R[1];
+            U_bc[2] = U_R[2];
+            U_bc[3] = U_R[3];
+        }
+
+        double H_inv[4];
+        compute_rusanov_flux_stack(UL, rho_L, u_L, v_L, p_L, U_R, W_R[0], W_R[1], W_R[2], W_R[3],
+                                   nx, ny, gamma, H_inv);
+
+        const double rho_bc = std::max(U_bc[0], kDensityFloor);
+        const double inv_bc = 1.0 / rho_bc;
+        const double u_bc = U_bc[1] * inv_bc;
+        const double v_bc = U_bc[2] * inv_bc;
+        const double k2_bc = u_bc * u_bc + v_bc * v_bc;
+        const double p_bc = gm1 * (U_bc[3] - 0.5 * rho_bc * k2_bc);
+
+        double Fv[4], Gv[4];
+        compute_viscous_flux_stack(rho_bc, inv_bc, u_bc, v_bc, p_bc, k2_bc, gxL, gyL, mu_, lambda,
+                                   gm1, gas_constant_, kappa, heat_flux, Fv, Gv);
+
+        double GJx[4] = {0.0, 0.0, 0.0, 0.0};
+        double GJy[4] = {0.0, 0.0, 0.0, 0.0};
+        double Fn_visc[4] = {0.0, Fv[1] * nx + Gv[1] * ny, Fv[2] * nx + Gv[2] * ny,
+                             Fv[3] * nx + Gv[3] * ny};
+        if (has_viscous_jump) {
+            const double J[4] = {UL[0] - U_bc[0], UL[1] - U_bc[1], UL[2] - U_bc[2],
+                                 UL[3] - U_bc[3]};
+            compute_viscous_jump_flux_stack(rho_bc, inv_bc, u_bc, v_bc, p_bc, k2_bc, J, nx, ny, mu_,
+                                            lambda, gm1, gas_constant_, kappa, heat_flux, GJx, GJy);
+            Fn_visc[1] += (-sigma_over_mu) * (GJx[1] * nx + GJy[1] * ny);
+            Fn_visc[2] += (-sigma_over_mu) * (GJx[2] * nx + GJy[2] * ny);
+            Fn_visc[3] += (-sigma_over_mu) * (GJx[3] * nx + GJy[3] * ny);
+        }
+        if (bc_type == BCTypeEuler::SLIP_WALL) {
+            const double normal_traction = Fn_visc[1] * nx + Fn_visc[2] * ny;
+            Fn_visc[1] = normal_traction * nx;
+            Fn_visc[2] = normal_traction * ny;
+            Fn_visc[3] = 0.0;
+        }
+
+        const double Fnet0 = -H_inv[0];
+        const double Fnet1 = Fn_visc[1] - H_inv[1];
+        const double Fnet2 = Fn_visc[2] - H_inv[2];
+        const double Fnet3 = Fn_visc[3] - H_inv[3];
+
+        const double w_q = weights(q, 0) * face_length * 0.5;
+        const bool do_adj = has_theta && has_viscous_jump;
+        const double adj = theta_ * w_q;
+        if (fast) {
+            const double* __restrict__ phi_q = phi_ptr + static_cast<size_t>(q) * n_basis;
+            const double* __restrict__ dp_q = dp_ptr + static_cast<size_t>(q) * n_basis * 2;
+            for (int i = 0; i < n_basis; ++i) {
+                const double scale = w_q * phi_q[i];
+                double* __restrict__ ri = r_ptr + static_cast<size_t>(i) * stride_r;
+                ri[0] += scale * Fnet0;
+                if (do_adj) {
+                    const double dpx = dp_q[2 * i];
+                    const double dpy = dp_q[2 * i + 1];
+                    ri[1] += scale * Fnet1 + adj * (dpx * GJx[1] + dpy * GJy[1]);
+                    ri[2] += scale * Fnet2 + adj * (dpx * GJx[2] + dpy * GJy[2]);
+                    ri[3] += scale * Fnet3 + adj * (dpx * GJx[3] + dpy * GJy[3]);
+                } else {
+                    ri[1] += scale * Fnet1;
+                    ri[2] += scale * Fnet2;
+                    ri[3] += scale * Fnet3;
+                }
+            }
+        } else {
+            for (int i = 0; i < n_basis; ++i) {
+                const double scale = w_q * phi(q, i);
+                residual(i, 0) += scale * Fnet0;
+                residual(i, 1) += scale * Fnet1;
+                residual(i, 2) += scale * Fnet2;
+                residual(i, 3) += scale * Fnet3;
+                if (do_adj) {
+                    const double dpx = grad_phi(q * n_basis + i, 0);
+                    const double dpy = grad_phi(q * n_basis + i, 1);
+                    residual(i, 1) += adj * (dpx * GJx[1] + dpy * GJy[1]);
+                    residual(i, 2) += adj * (dpx * GJx[2] + dpy * GJy[2]);
+                    residual(i, 3) += adj * (dpx * GJx[3] + dpy * GJy[3]);
+                }
+            }
+        }
+    }
+}
+
 std::pair<double, double> NavierStokesWeakFormulation::compute_wall_momentum_flux_diagnostic(
     int elem_id, const DView2& u_coeffs_elem, const FaceData& face_data,
     std::shared_ptr<BoundaryConditionEuler> bc, std::shared_ptr<DGSpace> dg_space) const {

@@ -7,6 +7,7 @@
 
 #include "dgfem/profiling.hpp"
 
+#include <Teuchos_BLAS.hpp>
 #include <cmath>
 
 #include <algorithm>
@@ -83,59 +84,72 @@ void ElementBlockJacobian::apply(const std::vector<double>& x, std::vector<doubl
 
 void ElementBlockJacobian::apply_shifted_negative(const double* x, double* y,
                                                   const std::vector<double>& shift) const {
-    // y = (diag(shift) - J) x by element block rows (block-sparse, Kokkos-parallel over rows,
-    // 4-row register-blocked over contiguous block storage).
+    // y = (diag(shift) - J) x by element block rows (block-sparse, Kokkos-parallel over rows;
+    // BLAS DGEMV for n_local >= 36, 4-row register-blocked below).
+    constexpr int kBlasGemvThreshold = 36;
     const int n_local = n_local_;
     const size_t stride = block_stride_;
-    const double* vals = values_.data();
-    const double* shift_ptr = shift.data();
-    Kokkos::parallel_for("block_jacobian_apply_shifted",
-                         Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, n_elements()),
-                         [&](const int e) {
-                             const size_t row0 = static_cast<size_t>(e) * n_local;
-                             double* y_e = y + row0;
-                             const double* x_e = x + row0;
-                             for (int r = 0; r < n_local; ++r) {
-                                 y_e[r] = shift_ptr[row0 + r] * x_e[r];
-                             }
-                             const auto& cols = columns_[e];
-                             const size_t n_cols = cols.size();
-                             const int off = offsets_[e];
-                             for (size_t s = 0; s < n_cols; ++s) {
-                                 const double* x_c = x + static_cast<size_t>(cols[s]) * n_local;
-                                 const double* block = vals + static_cast<size_t>(off + s) * stride;
-                                 int r = 0;
-                                 for (; r + 3 < n_local; r += 4) {
-                                     const double* r0 = block + static_cast<size_t>(r) * n_local;
-                                     const double* r1 = r0 + n_local;
-                                     const double* r2 = r1 + n_local;
-                                     const double* r3 = r2 + n_local;
-                                     double s0 = 0.0;
-                                     double s1 = 0.0;
-                                     double s2 = 0.0;
-                                     double s3 = 0.0;
-                                     for (int k = 0; k < n_local; ++k) {
-                                         const double xk = x_c[k];
-                                         s0 += r0[k] * xk;
-                                         s1 += r1[k] * xk;
-                                         s2 += r2[k] * xk;
-                                         s3 += r3[k] * xk;
-                                     }
-                                     y_e[r] -= s0;
-                                     y_e[r + 1] -= s1;
-                                     y_e[r + 2] -= s2;
-                                     y_e[r + 3] -= s3;
-                                 }
-                                 for (; r < n_local; ++r) {
-                                     const double* rr = block + static_cast<size_t>(r) * n_local;
-                                     double sum = 0.0;
-                                     for (int k = 0; k < n_local; ++k) {
-                                         sum += rr[k] * x_c[k];
-                                     }
-                                     y_e[r] -= sum;
-                                 }
-                             }
-                         });
+    const double* __restrict__ vals = values_.data();
+    const double* __restrict__ shift_ptr = shift.data();
+    const bool use_blas = (n_local >= kBlasGemvThreshold);
+    Kokkos::parallel_for(
+        "block_jacobian_apply_shifted",
+        Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, n_elements()), [&](const int e) {
+            const size_t row0 = static_cast<size_t>(e) * n_local;
+            double* __restrict__ y_e = y + row0;
+            const double* __restrict__ x_e = x + row0;
+            for (int r = 0; r < n_local; ++r) {
+                y_e[r] = shift_ptr[row0 + r] * x_e[r];
+            }
+            const auto& cols = columns_[e];
+            const size_t n_cols = cols.size();
+            const int off = offsets_[e];
+            if (use_blas) {
+                Teuchos::BLAS<int, double> blas;
+                for (size_t s = 0; s < n_cols; ++s) {
+                    const double* __restrict__ x_c = x + static_cast<size_t>(cols[s]) * n_local;
+                    const double* __restrict__ block = vals + static_cast<size_t>(off + s) * stride;
+                    // Row-major block is col-major block^T -> TRANS gives block * x_c.
+                    blas.GEMV(Teuchos::TRANS, n_local, n_local, -1.0, block, n_local, x_c, 1, 1.0,
+                              y_e, 1);
+                }
+                return;
+            }
+            for (size_t s = 0; s < n_cols; ++s) {
+                const double* __restrict__ x_c = x + static_cast<size_t>(cols[s]) * n_local;
+                const double* __restrict__ block = vals + static_cast<size_t>(off + s) * stride;
+                int r = 0;
+                for (; r + 3 < n_local; r += 4) {
+                    const double* __restrict__ r0 = block + static_cast<size_t>(r) * n_local;
+                    const double* __restrict__ r1 = r0 + n_local;
+                    const double* __restrict__ r2 = r1 + n_local;
+                    const double* __restrict__ r3 = r2 + n_local;
+                    double s0 = 0.0;
+                    double s1 = 0.0;
+                    double s2 = 0.0;
+                    double s3 = 0.0;
+                    for (int k = 0; k < n_local; ++k) {
+                        const double xk = x_c[k];
+                        s0 += r0[k] * xk;
+                        s1 += r1[k] * xk;
+                        s2 += r2[k] * xk;
+                        s3 += r3[k] * xk;
+                    }
+                    y_e[r] -= s0;
+                    y_e[r + 1] -= s1;
+                    y_e[r + 2] -= s2;
+                    y_e[r + 3] -= s3;
+                }
+                for (; r < n_local; ++r) {
+                    const double* __restrict__ rr = block + static_cast<size_t>(r) * n_local;
+                    double sum = 0.0;
+                    for (int k = 0; k < n_local; ++k) {
+                        sum += rr[k] * x_c[k];
+                    }
+                    y_e[r] -= sum;
+                }
+            }
+        });
 }
 
 void ShiftedBlockJacobianOperator::apply(const TpetraMultiVector& X, TpetraMultiVector& Y,

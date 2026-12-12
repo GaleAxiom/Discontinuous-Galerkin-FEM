@@ -163,16 +163,16 @@ private:
     struct ColorFaceTopology {
         std::uint64_t group_hash = 0;
         std::size_t group_size = 0;
+        std::vector<int> affected_group_slot;
         std::vector<int> changed_ifaces;
+        std::vector<std::uint8_t> changed_iface_flags;
         std::vector<int> changed_bfaces;
         std::vector<int> iface_changed_slot;
         std::vector<int> bface_changed_slot;
-        std::vector<int> lift_ifaces;
-        std::vector<std::uint8_t> lift_iface_flags;
-        std::vector<int> coupled_vel_lift_ifaces;
     };
     mutable std::uint64_t color_face_cache_generation_ = 0;
     mutable std::vector<ColorFaceTopology> color_face_cache_;
+    mutable std::vector<double> probe_lift_face_jumps_;
     mutable std::vector<double> probe_vol_turb_flat_;
     mutable std::vector<double> probe_face_turb_L_flat_;
     mutable std::vector<double> probe_face_turb_R_flat_;
@@ -191,6 +191,7 @@ private:
     mutable State probe_bface_lam_views_;
     std::vector<DView2> mass_inverse_blocks_;
     std::vector<std::vector<int>> element_adjacency_;
+    std::vector<double> element_h_;
     mutable SSTStepControlStats stats_;
 };
 
