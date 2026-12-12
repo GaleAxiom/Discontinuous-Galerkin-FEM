@@ -198,6 +198,14 @@ struct PseudoTransientConfig {
     /// when gmres_block_operator is true for conditional single-pass reorthogonalization),
     /// or an explicit Belos value ("ICGS", "DGKS", "IMGS").
     std::string gmres_ortho;
+    /// Eisenstat-Walker (1996) Choice 2 adaptive GMRES forcing tolerance (inexact Newton).
+    /// Off by default so the fixed-gmres_tol path is 100% unchanged.
+    bool gmres_adaptive_tol = false;
+    double gmres_ew_eta_max = 1.0e-1;
+    double gmres_ew_gamma = 0.9;
+    double gmres_ew_alpha = 1.5;
+    /// Lower floor for adaptive GMRES tolerance; <= 0 falls back to gmres_tol.
+    double gmres_ew_min_tol = 0.0;
     /// GMRES_LINE: a neighbour c joins the line of e only if ||J_ec|| >= line_coupling_ratio
     /// times the next-strongest coupling of e (and e is among c's two strongest couplings).
     double line_coupling_ratio = 2.0;
@@ -362,6 +370,7 @@ struct PseudoTransientStep {
     int locally_limited_elements = 0;
     bool jacobian_refreshed = false;
     int linear_iterations = 0;
+    double gmres_tol = 0.0;              ///< GMRES forcing tolerance used on this step (0 for KLU2)
     long long residual_evaluations = 0;  ///< cumulative
     int jacobian_refreshes = 0;          ///< cumulative
     double wall_seconds = 0.0;           ///< cumulative

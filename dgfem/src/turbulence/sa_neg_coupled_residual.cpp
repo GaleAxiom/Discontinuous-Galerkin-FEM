@@ -8,13 +8,16 @@
 
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
+#include "dgfem/solver/element_adjacency.hpp"
 #include "dgfem/weak_forms/body_force_source.hpp"
 #include "dgfem/weak_forms/numeric_floors.hpp"
 #include "dgfem/weak_forms/sipg_adjoint.hpp"
 
 #include <cmath>
+#include <cstring>
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -60,6 +63,27 @@ const GradUDyn& gradient(const DView2& coefficients, const DView2& dphi_dx, int 
         }
     }
     return result;
+}
+
+const GradUDyn& interpolate_and_gradient(const DView2& coefficients, const DView2& phi,
+                                         const DView2& dphi_dx, int q, DynVec& state_out,
+                                         int slot = 0) {
+    static thread_local std::array<GradUDyn, 2> buffers;
+    GradUDyn& grad_out = buffers[slot];
+    const int n_basis = static_cast<int>(coefficients.extent(0));
+    const int n_vars = static_cast<int>(coefficients.extent(1));
+    state_out = DynVec(n_vars);
+    grad_out.assign(static_cast<size_t>(n_vars), Vec2{0.0, 0.0});
+    for (int i = 0; i < n_basis; ++i) {
+        const double phi_qi = phi(q, i);
+        const Vec2 grad_phi = row2(dphi_dx, q * n_basis + i);
+        for (int v = 0; v < n_vars; ++v) {
+            const double u_iv = coefficients(i, v);
+            state_out[v] += phi_qi * u_iv;
+            grad_out[v] += u_iv * grad_phi;
+        }
+    }
+    return grad_out;
 }
 
 const GradUDyn& jump_gradient_scratch(const DynVec& jump, const Vec2& normal) {
@@ -233,6 +257,7 @@ void SANegCoupledResidualOperator::set_body_force_x(double body_force_x) {
         throw std::invalid_argument("SA-neg body_force_x must be finite");
     }
     body_force_x_ = body_force_x;
+    ++settings_generation_;
 }
 
 void SANegCoupledResidualOperator::validate_state_shape(const DView2& state) {
@@ -241,8 +266,100 @@ void SANegCoupledResidualOperator::validate_state_shape(const DView2& state) {
     }
 }
 
-double SANegCoupledResidualOperator::floored_wall_distance(const Vec2& x) const {
-    const double raw = wall_distance_(x);
+std::size_t
+SANegCoupledResidualOperator::PointKeyHash::operator()(const PointKey& key) const noexcept {
+    const std::uint64_t h = key[0] * 0x9E3779B97F4A7C15ULL ^
+                            (key[1] + 0x632BE59BD9B4E019ULL + (key[0] << 6) + (key[0] >> 2));
+    return static_cast<std::size_t>(h ^ (h >> 29));
+}
+
+SANegCoupledResidualOperator::PointKey SANegCoupledResidualOperator::point_key(const Vec2& x) {
+    PointKey key{};
+    std::memcpy(&key[0], &x[0], sizeof(double));
+    std::memcpy(&key[1], &x[1], sizeof(double));
+    return key;
+}
+
+void SANegCoupledResidualOperator::cache_wall_distances(const DGMesh& mesh) const {
+    // SERIAL: cache raw wall distances in flat (elem, q) and (elem, face, q) arrays for O(1)
+    // lookup in the hot residual loops, plus the coordinate hash table for standalone calls.
+    if (wall_distance_generation_ == mesh.generation() || !wall_distance_) {
+        return;
+    }
+    wall_distance_cache_.clear();
+    const auto lookup_or_eval = [&](const Vec2& x) {
+        const PointKey key = point_key(x);
+        const auto it = wall_distance_cache_.find(key);
+        if (it != wall_distance_cache_.end()) {
+            return it->second;
+        }
+        const double d = wall_distance_(x);
+        wall_distance_cache_.emplace(key, d);
+        return d;
+    };
+    const auto space = mesh.get_dg_space();
+    const int n_elem = mesh.get_n_elements();
+    const int n_vq = static_cast<int>(space->get_volume_quad()->weights.extent(0));
+    const int n_fq = static_cast<int>(space->get_face_quad()->weights.extent(0));
+    int max_faces = 0;
+    for (const auto& face : mesh.get_interior_faces()) {
+        max_faces = std::max(max_faces, std::max(face.face_L, face.face_R) + 1);
+    }
+    for (const auto& [e, f] : mesh.get_boundary_faces()) {
+        (void)e;
+        max_faces = std::max(max_faces, f + 1);
+    }
+    n_elem_cached_ = n_elem;
+    n_vol_quad_cached_ = n_vq;
+    n_face_quad_cached_ = n_fq;
+    max_faces_cached_ = max_faces;
+    vol_elem_ptrs_.assign(static_cast<size_t>(n_elem), nullptr);
+    vol_wall_dist_.assign(static_cast<size_t>(n_elem) * n_vq, 0.0);
+    face_data_ptrs_.assign(static_cast<size_t>(n_elem) * max_faces, nullptr);
+    face_wall_dist_.assign(static_cast<size_t>(n_elem) * max_faces * n_fq, 0.0);
+
+    for (int e = 0; e < n_elem; ++e) {
+        const auto& elem = mesh.get_element_data(e);
+        vol_elem_ptrs_[static_cast<size_t>(e)] = &elem;
+        for (int q = 0; q < n_vq; ++q) {
+            vol_wall_dist_[static_cast<size_t>(e) * n_vq + q] =
+                lookup_or_eval(row2(elem.quad_points_vol, q));
+        }
+    }
+    const auto add_face = [&](int e, int f) {
+        const FaceData& fd = mesh.get_element_face_data(e, f);
+        const size_t slot = static_cast<size_t>(e) * max_faces + f;
+        face_data_ptrs_[slot] = &fd;
+        for (int q = 0; q < n_fq; ++q) {
+            face_wall_dist_[slot * n_fq + q] = lookup_or_eval(row2(fd.quad_points, q));
+        }
+    };
+    for (const auto& face : mesh.get_interior_faces()) {
+        add_face(face.elem_L, face.face_L);
+        add_face(face.elem_R, face.face_R);
+    }
+    for (const auto& [e, f] : mesh.get_boundary_faces()) {
+        add_face(e, f);
+    }
+    wall_distance_generation_ = mesh.generation();
+}
+
+const double*
+SANegCoupledResidualOperator::find_cached_face_wall_dist(int elem_id,
+                                                         const FaceData& face_data) const noexcept {
+    if (elem_id < 0 || elem_id >= n_elem_cached_ || max_faces_cached_ <= 0) {
+        return nullptr;
+    }
+    const size_t base = static_cast<size_t>(elem_id) * max_faces_cached_;
+    for (int f = 0; f < max_faces_cached_; ++f) {
+        if (face_data_ptrs_[base + f] == &face_data) {
+            return face_wall_dist_.data() + (base + f) * n_face_quad_cached_;
+        }
+    }
+    return nullptr;
+}
+
+double SANegCoupledResidualOperator::floored_wall_distance_from_raw(double raw) const {
     if (!is_finite_strict(raw) || raw < 0.0) {
         throw std::invalid_argument(
             "SA-neg wall-distance field must return finite, non-negative values");
@@ -254,10 +371,21 @@ double SANegCoupledResidualOperator::floored_wall_distance(const Vec2& x) const 
     return raw;
 }
 
+double SANegCoupledResidualOperator::floored_wall_distance(const Vec2& x) const {
+    double raw = 0.0;
+    const auto cached = wall_distance_cache_.find(point_key(x));
+    if (cached != wall_distance_cache_.end()) {
+        raw = cached->second;
+    } else {
+        raw = wall_distance_(x);
+    }
+    return floored_wall_distance_from_raw(raw);
+}
+
 SANegCoupledResidualOperator::PointData
 SANegCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn& gradient,
-                                             const Vec2& x,
-                                             const ModelGradients* model_gradients) const {
+                                             const Vec2& x, const ModelGradients* model_gradients,
+                                             const double* precomputed_raw_wall_dist) const {
     if (state.size() != kSAVariables || gradient.size() != kSAVariables) {
         throw std::invalid_argument("SA-neg point data requires a five-state and five gradients");
     }
@@ -287,7 +415,9 @@ SANegCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn
     input.nu_tilde = nu_tilde;
     input.mu = molecular_viscosity_;
     input.vorticity = std::abs(model_grad_v[0] - model_grad_u[1]);
-    input.wall_distance = floored_wall_distance(x);
+    input.wall_distance = precomputed_raw_wall_dist != nullptr
+                              ? floored_wall_distance_from_raw(*precomputed_raw_wall_dist)
+                              : floored_wall_distance(x);
     input.grad_nu_tilde = {model_grad_nu[0], model_grad_nu[1]};
     input.grad_rho = {model_grad_rho[0], model_grad_rho[1]};
     const SANegVariants& variants = model_.variants();
@@ -464,6 +594,7 @@ void SANegCoupledResidualOperator::set_artificial_viscosity(
     }
     av_ = options;
     av_epsilon_.clear();
+    ++settings_generation_;
 }
 
 double SANegCoupledResidualOperator::element_av(int elem_id) const {
@@ -476,35 +607,18 @@ double SANegCoupledResidualOperator::element_av(int elem_id) const {
     return av_epsilon_[elem_id];
 }
 
-void SANegCoupledResidualOperator::prepare_artificial_viscosity(const std::vector<DView2>& state,
-                                                                const DGMesh& mesh) const {
-    const int n_elem = mesh.get_n_elements();
-    av_epsilon_.assign(static_cast<size_t>(n_elem), 0.0);
+void SANegCoupledResidualOperator::compute_av_for_elements(const std::vector<DView2>& state,
+                                                           const DGMesh& mesh,
+                                                           const std::vector<int>& elements) const {
     const auto space = mesh.get_dg_space();
     const int p = space->get_order();
     if (p < 1) {
+        for (int e : elements) {
+            av_epsilon_[static_cast<size_t>(e)] = 0.0;
+        }
         return;
     }
     const int n_basis = space->get_basis()->get_n_basis();
-    // Highest-degree modes: Dubiner (triangle, j outer, i <= p-j) -> i + j = p; tensor Legendre
-    // (quad, idx = j (p+1) + i) -> max(i, j) = p. The basis is identified by its size.
-    std::vector<char> top_mode(static_cast<size_t>(n_basis), 0);
-    if (n_basis == (p + 1) * (p + 1)) {
-        for (int j = 0; j <= p; ++j) {
-            for (int i = 0; i <= p; ++i) {
-                top_mode[static_cast<size_t>(j * (p + 1) + i)] = std::max(i, j) == p ? 1 : 0;
-            }
-        }
-    } else if (n_basis == (p + 1) * (p + 2) / 2) {
-        int idx = 0;
-        for (int j = 0; j <= p; ++j) {
-            for (int i = 0; i <= p - j; ++i) {
-                top_mode[static_cast<size_t>(idx++)] = (i + j == p) ? 1 : 0;
-            }
-        }
-    } else {
-        throw std::invalid_argument("SA-neg AV: unrecognised modal basis size");
-    }
     const DView1& weights = space->get_volume_quad()->weights;
     const DView2& phi = space->get_volume_basis_values();
     const int n_quad = static_cast<int>(weights.extent(0));
@@ -512,7 +626,8 @@ void SANegCoupledResidualOperator::prepare_artificial_viscosity(const std::vecto
     const double s0 = -(av_.s0_offset + 4.0 * std::log10(static_cast<double>(p)));
     const double kappa = av_.kappa;
     constexpr double kPi = 3.14159265358979323846;
-    for (int e = 0; e < n_elem; ++e) {
+    Kokkos::parallel_for("sa_neg_av", elements.size(), [&](const std::size_t idx) {
+        const int e = elements[idx];
         const auto& elem = mesh.get_element_data(e);
         const DView2& U = state[e];
         double high = 0.0;
@@ -525,13 +640,14 @@ void SANegCoupledResidualOperator::prepare_artificial_viscosity(const std::vecto
             double u_high = 0.0;
             std::array<double, 4> value{};
             for (int i = 0; i < n_basis; ++i) {
-                const double term = phi(q, i) * U(i, sensor);
+                const double phi_qi = phi(q, i);
+                const double term = phi_qi * U(i, sensor);
                 u += term;
-                if (top_mode[static_cast<size_t>(i)] != 0) {
+                if (av_top_mode_[static_cast<size_t>(i)] != 0) {
                     u_high += term;
                 }
                 for (int v = 0; v < 4; ++v) {
-                    value[v] += phi(q, i) * U(i, v);
+                    value[v] += phi_qi * U(i, v);
                 }
             }
             high += w * u_high * u_high;
@@ -549,7 +665,8 @@ void SANegCoupledResidualOperator::prepare_artificial_viscosity(const std::vecto
             ramp = 0.5 * (1.0 + std::sin(kPi * (s - s0) / (2.0 * kappa)));
         }
         if (ramp <= 0.0 || area <= 0.0) {
-            continue;
+            av_epsilon_[static_cast<size_t>(e)] = 0.0;
+            return;
         }
         const double rho = mean[0] / area;
         const double u = mean[1] / (area * rho);
@@ -559,31 +676,237 @@ void SANegCoupledResidualOperator::prepare_artificial_viscosity(const std::vecto
         const double lambda = std::sqrt(u * u + v * v) + sound;
         const double h = std::sqrt(area);
         av_epsilon_[static_cast<size_t>(e)] = av_.scale * (h / p) * lambda * ramp;
+    });
+}
+
+void SANegCoupledResidualOperator::prepare_artificial_viscosity(const std::vector<DView2>& state,
+                                                                const DGMesh& mesh) const {
+    const int n_elem = mesh.get_n_elements();
+    av_epsilon_.assign(static_cast<size_t>(n_elem), 0.0);
+    const auto space = mesh.get_dg_space();
+    const int p = space->get_order();
+    if (p < 1) {
+        av_top_mode_.clear();
+        av_generation_ = mesh.generation();
+        av_settings_generation_ = settings_generation_;
+        return;
+    }
+    const int n_basis = space->get_basis()->get_n_basis();
+    // Highest-degree modes: Dubiner (triangle, j outer, i <= p-j) -> i + j = p; tensor Legendre
+    // (quad, idx = j (p+1) + i) -> max(i, j) = p. The basis is identified by its size.
+    av_top_mode_.assign(static_cast<size_t>(n_basis), 0);
+    if (n_basis == (p + 1) * (p + 1)) {
+        for (int j = 0; j <= p; ++j) {
+            for (int i = 0; i <= p; ++i) {
+                av_top_mode_[static_cast<size_t>(j * (p + 1) + i)] = std::max(i, j) == p ? 1 : 0;
+            }
+        }
+    } else if (n_basis == (p + 1) * (p + 2) / 2) {
+        int idx = 0;
+        for (int j = 0; j <= p; ++j) {
+            for (int i = 0; i <= p - j; ++i) {
+                av_top_mode_[static_cast<size_t>(idx++)] = (i + j == p) ? 1 : 0;
+            }
+        }
+    } else {
+        throw std::invalid_argument("SA-neg AV: unrecognised modal basis size");
+    }
+    if (static_cast<int>(all_elements_.size()) != n_elem) {
+        all_elements_.resize(static_cast<size_t>(n_elem));
+        for (int e = 0; e < n_elem; ++e) {
+            all_elements_[static_cast<size_t>(e)] = e;
+        }
+    }
+    compute_av_for_elements(state, mesh, all_elements_);
+    av_generation_ = mesh.generation();
+    av_settings_generation_ = settings_generation_;
+}
+
+void SANegCoupledResidualOperator::build_element_face_lists(const DGMesh& mesh) const {
+    const int n_elem = mesh.get_n_elements();
+    if (face_lists_generation_ == mesh.generation() &&
+        static_cast<int>(element_interior_faces_.size()) == n_elem) {
+        return;
+    }
+    element_interior_faces_.assign(static_cast<size_t>(n_elem), {});
+    element_boundary_faces_.assign(static_cast<size_t>(n_elem), {});
+    const auto& interior = mesh.get_interior_faces();
+    for (int f = 0; f < static_cast<int>(interior.size()); ++f) {
+        element_interior_faces_[interior[f].elem_L].push_back(f);
+        if (interior[f].elem_R != interior[f].elem_L) {
+            element_interior_faces_[interior[f].elem_R].push_back(f);
+        }
+    }
+    const auto& boundary = mesh.get_boundary_faces();
+    for (int b = 0; b < static_cast<int>(boundary.size()); ++b) {
+        element_boundary_faces_[boundary[b].first].push_back(b);
+    }
+    face_lists_generation_ = mesh.generation();
+}
+
+void SANegCoupledResidualOperator::add_interior_face_lift_rhs(const std::vector<DView2>& state,
+                                                              const DGMesh& mesh, int f, bool do_L,
+                                                              bool do_R) const {
+    const auto& face = mesh.get_interior_faces()[static_cast<size_t>(f)];
+    const auto space = mesh.get_dg_space();
+    const int n_basis = space->get_basis()->get_n_basis();
+    const DView1& face_weights = space->get_face_quad()->weights;
+    const FaceData& fL = mesh.get_element_face_data(face.elem_L, face.face_L);
+    const FaceData& fR = mesh.get_element_face_data(face.elem_R, face.face_R);
+    const double length = scalar_of(fL.length);
+    const Vec2 normal_L = to_vec2(fL.normal);
+    const Vec2 normal_R = to_vec2(fR.normal);
+    const int n_fq = static_cast<int>(face_weights.extent(0));
+    for (int q = 0; q < n_fq; ++q) {
+        const int q_R = face.permutation.extent(0) > 0 ? face.permutation(q) : q;
+        std::array<double, 4> tL{};
+        std::array<double, 4> tR{};
+        for (int i = 0; i < n_basis; ++i) {
+            const double pL = fL.phi(q, i);
+            const double pR = fR.phi(q_R, i);
+            for (int c = 0; c < 4; ++c) {
+                const int col = kLiftedColumns[c];
+                tL[c] += pL * state[face.elem_L](i, col);
+                tR[c] += pR * state[face.elem_R](i, col);
+            }
+        }
+        const double weight = face_weights[q] * length * 0.5;
+        if (do_L) {
+            DView2& dst = lift_rhs_[face.elem_L];
+            for (int c = 0; c < 4; ++c) {
+                const double jump = 0.5 * (tL[c] - tR[c]);
+                for (int i = 0; i < n_basis; ++i) {
+                    const double value = -weight * jump * fL.phi(q, i);
+                    dst(i, 2 * c) += value * normal_L[0];
+                    dst(i, 2 * c + 1) += value * normal_L[1];
+                }
+            }
+        }
+        if (do_R) {
+            DView2& dst = lift_rhs_[face.elem_R];
+            for (int c = 0; c < 4; ++c) {
+                const double jump = 0.5 * (tR[c] - tL[c]);
+                for (int i = 0; i < n_basis; ++i) {
+                    const double value = -weight * jump * fR.phi(q_R, i);
+                    dst(i, 2 * c) += value * normal_R[0];
+                    dst(i, 2 * c + 1) += value * normal_R[1];
+                }
+            }
+        }
+    }
+}
+
+void SANegCoupledResidualOperator::add_boundary_face_lift_rhs(const std::vector<DView2>& state,
+                                                              const DGMesh& mesh, int b) const {
+    const auto [elem_id, face_id] = mesh.get_boundary_faces()[static_cast<size_t>(b)];
+    const auto space = mesh.get_dg_space();
+    const int n_basis = space->get_basis()->get_n_basis();
+    const DView1& face_weights = space->get_face_quad()->weights;
+    const FaceData& fd = mesh.get_element_face_data(elem_id, face_id);
+    const double length = scalar_of(fd.length);
+    const Vec2 normal = to_vec2(fd.normal);
+    const SANegTurbulenceBoundaryData data = boundary_data(elem_id, face_id);
+    const bool dirichlet = data.diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET;
+    const auto mean_boundary = mesh.get_boundary_condition_euler(elem_id, face_id);
+    DView2& dst = lift_rhs_[elem_id];
+    const int n_fq = static_cast<int>(face_weights.extent(0));
+    for (int q = 0; q < n_fq; ++q) {
+        const Vec2 x = row2(fd.quad_points, q);
+        std::array<double, 5> t{};
+        for (int i = 0; i < n_basis; ++i) {
+            const double p = fd.phi(q, i);
+            for (int c = 0; c < 5; ++c) {
+                t[c] += p * state[elem_id](i, c);
+            }
+        }
+        const double weight = face_weights[q] * length * 0.5;
+        const NavierStokesWeakFormulation::ViscousBoundaryState boundary =
+            laminar_form_.viscous_boundary_state(DynVec{t[0], t[1], t[2], t[3]}, x, mean_boundary,
+                                                 normal);
+        for (int c = 0; c < 3; ++c) {
+            const double jump = t[c] - boundary.state[c];
+            for (int i = 0; i < n_basis; ++i) {
+                const double value = -weight * jump * fd.phi(q, i);
+                dst(i, 2 * c) += value * normal[0];
+                dst(i, 2 * c + 1) += value * normal[1];
+            }
+        }
+        if (dirichlet) {
+            const double hat = boundary.state[0] * data.evaluate_diffusion_data(x);
+            const double jump = t[kNuT] - hat;
+            for (int i = 0; i < n_basis; ++i) {
+                const double value = -weight * jump * fd.phi(q, i);
+                dst(i, 6) += value * normal[0];
+                dst(i, 7) += value * normal[1];
+            }
+        }
+    }
+}
+
+void SANegCoupledResidualOperator::accumulate_lift_rhs(const std::vector<DView2>& state,
+                                                       const DGMesh& mesh,
+                                                       const std::vector<int>& elements) const {
+    const auto& interior = mesh.get_interior_faces();
+    Kokkos::parallel_for("sa_neg_lift_rhs", elements.size(), [&](const std::size_t k) {
+        const int e = elements[k];
+        zero_in_place(lift_rhs_[e]);
+        for (const int f : element_interior_faces_[e]) {
+            add_interior_face_lift_rhs(state, mesh, f, interior[f].elem_L == e,
+                                       interior[f].elem_R == e);
+        }
+        for (const int b : element_boundary_faces_[e]) {
+            add_boundary_face_lift_rhs(state, mesh, b);
+        }
+    });
+}
+
+void SANegCoupledResidualOperator::solve_element_lift(int elem_id, const DView2& state) const {
+    LiftCache& cache = lift_[elem_id];
+    const DView2& minv = mass_inverse_[elem_id];
+    const DView2& b = lift_rhs_[elem_id];
+    const int n_basis = static_cast<int>(state.extent(0));
+    for (int i = 0; i < n_basis; ++i) {
+        for (int column = 0; column < kLiftColumns; ++column) {
+            double value = 0.0;
+            for (int j = 0; j < n_basis; ++j) {
+                value += minv(i, j) * b(j, column);
+            }
+            cache.lift(i, column) = value;
+        }
+        for (int v = 0; v < kSAVariables; ++v) {
+            cache.snapshot(i, v) = state(i, v);
+        }
     }
 }
 
 void SANegCoupledResidualOperator::prepare_residual(const std::vector<DView2>& state,
                                                     const DGMesh& mesh) const {
+    cache_wall_distances(mesh);
+    const int n_elem = mesh.get_n_elements();
     if (av_.scale > 0.0) {
-        if (static_cast<int>(state.size()) != mesh.get_n_elements()) {
+        if (static_cast<int>(state.size()) != n_elem) {
             throw std::invalid_argument("SA-neg prepare_residual: state element count mismatch");
         }
         prepare_artificial_viscosity(state, mesh);
     } else {
         av_epsilon_.clear();
+        av_generation_ = mesh.generation();
+        av_settings_generation_ = settings_generation_;
     }
     if (!use_lifted_gradients_) {
         lift_.clear();
+        lift_generation_ = mesh.generation();
+        lift_settings_generation_ = settings_generation_;
         return;
     }
     const auto space = mesh.get_dg_space();
-    const int n_elem = mesh.get_n_elements();
     const int n_basis = space->get_basis()->get_n_basis();
     if (static_cast<int>(state.size()) != n_elem) {
         throw std::invalid_argument("SA-neg prepare_residual: state element count mismatch");
     }
-    if (static_cast<int>(mass_inverse_.size()) != n_elem) {
-        mass_inverse_.assign(n_elem, DView2());
+    if (mass_inverse_generation_ != mesh.generation() ||
+        static_cast<int>(mass_inverse_.size()) != n_elem) {
+        mass_inverse_.assign(static_cast<size_t>(n_elem), DView2());
         const DView1& weights = space->get_volume_quad()->weights;
         const DView2& phi = space->get_volume_basis_values();
         for (int e = 0; e < n_elem; ++e) {
@@ -626,95 +949,115 @@ void SANegCoupledResidualOperator::prepare_residual(const std::vector<DView2>& s
             }
             mass_inverse_[e] = m;
         }
+        mass_inverse_generation_ = mesh.generation();
     }
 
-    // b_i = -sum_f int_f (w_K - w_hat) phi_i n_K for w in {rho, rho u, rho v, rho nu_tilde};
-    // w_hat = trace average on interior/periodic faces. On boundary faces: the laminar viscous
-    // boundary state U_Gamma for rho, rho u, rho v; for rho nu_tilde, rho_Gamma nu_tilde_b on
-    // DIRICHLET nu_tilde faces and the interior trace (no jump) on flux faces.
-    std::vector<DView2> rhs(n_elem);
+    // SERIAL: size reusable lift RHS & lift buffers outside any Kokkos::parallel_for.
+    lift_rhs_.resize(static_cast<size_t>(n_elem));
+    lift_.resize(static_cast<size_t>(n_elem));
     for (int e = 0; e < n_elem; ++e) {
-        rhs[e] = DView2("sa_neg_lift_rhs", n_basis, kLiftColumns);
-        Kokkos::deep_copy(rhs[e], 0.0);
+        reserve_view(lift_rhs_[e], n_basis, kLiftColumns);
+        reserve_view(lift_[e].lift, n_basis, kLiftColumns);
+        reserve_view(lift_[e].snapshot, n_basis, kSAVariables);
     }
-    const DView1& face_weights = space->get_face_quad()->weights;
-    // Traces {rho, rho u, rho v, rho E, rho nu_tilde}.
-    const auto trace_at = [](const DView2& coefficients, const DView2& phi, int q) {
-        const int nb = static_cast<int>(coefficients.extent(0));
-        std::array<double, 5> value{};
-        for (int i = 0; i < nb; ++i) {
-            for (int c = 0; c < 5; ++c) {
-                value[c] += phi(q, i) * coefficients(i, c);
+
+    if (Kokkos::DefaultHostExecutionSpace().concurrency() > 1) {
+        build_element_face_lists(mesh);
+        if (static_cast<int>(all_elements_.size()) != n_elem) {
+            all_elements_.resize(static_cast<size_t>(n_elem));
+            for (int e = 0; e < n_elem; ++e) {
+                all_elements_[static_cast<size_t>(e)] = e;
             }
         }
-        return value;
-    };
-    const auto add_face = [&](int elem, const FaceData& fd, int q, int column, double jump_to_hat,
-                              double weight) {
-        const Vec2 normal = to_vec2(fd.normal);
-        for (int i = 0; i < n_basis; ++i) {
-            const double value = -weight * jump_to_hat * fd.phi(q, i);
-            rhs[elem](i, column) += value * normal[0];
-            rhs[elem](i, column + 1) += value * normal[1];
+        accumulate_lift_rhs(state, mesh, all_elements_);
+    } else {
+        for (int e = 0; e < n_elem; ++e) {
+            zero_in_place(lift_rhs_[e]);
         }
-    };
-    for (const auto& face : mesh.get_interior_faces()) {
-        const FaceData& fL = mesh.get_element_face_data(face.elem_L, face.face_L);
-        const FaceData& fR = mesh.get_element_face_data(face.elem_R, face.face_R);
-        const double length = scalar_of(fL.length);
-        for (int q = 0; q < static_cast<int>(face_weights.extent(0)); ++q) {
-            const int q_R = face.permutation.extent(0) > 0 ? face.permutation(q) : q;
-            const auto tL = trace_at(state[face.elem_L], fL.phi, q);
-            const auto tR = trace_at(state[face.elem_R], fR.phi, q_R);
-            const double weight = face_weights[q] * length * 0.5;
-            for (int c = 0; c < 4; ++c) {
-                const int col = kLiftedColumns[c];
-                add_face(face.elem_L, fL, q, 2 * c, 0.5 * (tL[col] - tR[col]), weight);
-                add_face(face.elem_R, fR, q_R, 2 * c, 0.5 * (tR[col] - tL[col]), weight);
-            }
+        const int n_if = static_cast<int>(mesh.get_interior_faces().size());
+        for (int f = 0; f < n_if; ++f) {
+            add_interior_face_lift_rhs(state, mesh, f, true, true);
+        }
+        const int n_bf = static_cast<int>(mesh.get_boundary_faces().size());
+        for (int b = 0; b < n_bf; ++b) {
+            add_boundary_face_lift_rhs(state, mesh, b);
         }
     }
-    for (const auto& [elem_id, face_id] : mesh.get_boundary_faces()) {
-        const FaceData& fd = mesh.get_element_face_data(elem_id, face_id);
-        const double length = scalar_of(fd.length);
-        const SANegTurbulenceBoundaryData data = boundary_data(elem_id, face_id);
-        const bool dirichlet = data.diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET;
-        const auto mean_boundary = mesh.get_boundary_condition_euler(elem_id, face_id);
-        for (int q = 0; q < static_cast<int>(face_weights.extent(0)); ++q) {
-            const Vec2 x = row2(fd.quad_points, q);
-            const auto t = trace_at(state[elem_id], fd.phi, q);
-            const double weight = face_weights[q] * length * 0.5;
-            const NavierStokesWeakFormulation::ViscousBoundaryState boundary =
-                laminar_form_.viscous_boundary_state(DynVec{t[0], t[1], t[2], t[3]}, x,
-                                                     mean_boundary, to_vec2(fd.normal));
-            for (int c = 0; c < 3; ++c) {
-                add_face(elem_id, fd, q, 2 * c, t[c] - boundary.state[c], weight);
-            }
-            if (dirichlet) {
-                const double hat = boundary.state[0] * data.evaluate_diffusion_data(x);
-                add_face(elem_id, fd, q, 6, t[kNuT] - hat, weight);
+
+    Kokkos::parallel_for("sa_neg_prepare_lift", n_elem,
+                         [&](const int e) { solve_element_lift(e, state[e]); });
+    lift_generation_ = mesh.generation();
+    lift_settings_generation_ = settings_generation_;
+}
+
+bool SANegCoupledResidualOperator::prepare_residual_local(const std::vector<DView2>& state,
+                                                          const DGMesh& mesh,
+                                                          const std::vector<int>& elements) const {
+    const int n_elem = mesh.get_n_elements();
+    if (wall_distance_generation_ != mesh.generation() ||
+        static_cast<int>(state.size()) != n_elem) {
+        return false;
+    }
+    if (av_.scale > 0.0) {
+        if (av_generation_ != mesh.generation() ||
+            av_settings_generation_ != settings_generation_ ||
+            static_cast<int>(av_epsilon_.size()) != n_elem) {
+            return false;
+        }
+        compute_av_for_elements(state, mesh, elements);
+    }
+    if (!use_lifted_gradients_) {
+        return true;
+    }
+    if (lift_generation_ != mesh.generation() ||
+        lift_settings_generation_ != settings_generation_ ||
+        static_cast<int>(lift_.size()) != n_elem || static_cast<int>(lift_rhs_.size()) != n_elem ||
+        static_cast<int>(mass_inverse_.size()) != n_elem ||
+        (n_elem > 0 && lift_[0].lift.extent(0) == 0)) {
+        return false;
+    }
+    build_element_face_lists(mesh);
+    local_mark_.assign(static_cast<size_t>(n_elem), 0);
+    for (int e : elements) {
+        local_mark_[static_cast<size_t>(e)] = 1;
+    }
+    if (Kokkos::DefaultHostExecutionSpace().concurrency() > 1) {
+        accumulate_lift_rhs(state, mesh, elements);
+    } else {
+        for (int e : elements) {
+            zero_in_place(lift_rhs_[e]);
+        }
+        local_faces_.clear();
+        for (int e : elements) {
+            for (int f : element_interior_faces_[e]) {
+                local_faces_.push_back(f);
             }
         }
-    }
-    lift_.assign(n_elem, LiftCache{});
-    for (int e = 0; e < n_elem; ++e) {
-        LiftCache cache;
-        cache.lift = DView2("sa_neg_lift", n_basis, kLiftColumns);
-        cache.snapshot = DView2("sa_neg_lift_snapshot", n_basis, kSAVariables);
-        for (int i = 0; i < n_basis; ++i) {
-            for (int column = 0; column < kLiftColumns; ++column) {
-                double value = 0.0;
-                for (int j = 0; j < n_basis; ++j) {
-                    value += mass_inverse_[e](i, j) * rhs[e](j, column);
-                }
-                cache.lift(i, column) = value;
-            }
-            for (int v = 0; v < kSAVariables; ++v) {
-                cache.snapshot(i, v) = state[e](i, v);
+        std::sort(local_faces_.begin(), local_faces_.end());
+        local_faces_.erase(std::unique(local_faces_.begin(), local_faces_.end()),
+                           local_faces_.end());
+        const auto& interior = mesh.get_interior_faces();
+        for (int f : local_faces_) {
+            add_interior_face_lift_rhs(state, mesh, f, local_mark_[interior[f].elem_L] != 0,
+                                       local_mark_[interior[f].elem_R] != 0);
+        }
+        local_faces_.clear();
+        for (int e : elements) {
+            for (int b : element_boundary_faces_[e]) {
+                local_faces_.push_back(b);
             }
         }
-        lift_[e] = cache;
+        std::sort(local_faces_.begin(), local_faces_.end());
+        for (int b : local_faces_) {
+            add_boundary_face_lift_rhs(state, mesh, b);
+        }
     }
+    const int n_list = static_cast<int>(elements.size());
+    Kokkos::parallel_for("sa_neg_prepare_lift_local", n_list, [&](const int k) {
+        const int e = elements[static_cast<size_t>(k)];
+        solve_element_lift(e, state[e]);
+    });
+    return true;
 }
 
 const SANegCoupledResidualOperator::LiftCache*
@@ -814,14 +1157,51 @@ void SANegCoupledResidualOperator::volume_residual_into(int elem_id, const DView
     const DView1& weights = dg_space->get_volume_quad()->weights;
     const DView2& phi = dg_space->get_volume_basis_values();
     const LiftCache* cache = prepared_lift(elem_id, state, "volume_residual");
+    const bool lifted = cache != nullptr && cache->lift.extent(0) > 0;
     const double eps = element_av(elem_id);
-    for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+    const double* vol_wd =
+        (elem_id >= 0 && elem_id < n_elem_cached_ &&
+         vol_elem_ptrs_[static_cast<size_t>(elem_id)] == &elem_data)
+            ? (vol_wall_dist_.data() + static_cast<size_t>(elem_id) * n_vol_quad_cached_)
+            : nullptr;
+    static thread_local GradUDyn gradient_q;
+    const int n_vq = static_cast<int>(weights.extent(0));
+    for (int q = 0; q < n_vq; ++q) {
         const Vec2 x = row2(elem_data.quad_points_vol, q);
-        const DynVec state_q = interpolate(state, phi, q);
-        const GradUDyn& gradient_q = gradient(state, elem_data.dphi_dx_vol, q);
-        const ModelGradients model_gradients =
-            model_gradients_at(cache, state, phi, elem_data.dphi_dx_vol, q);
-        const PointData point = evaluate_point(state_q, gradient_q, x, &model_gradients);
+        DynVec state_q(kSAVariables);
+        gradient_q.assign(static_cast<size_t>(kSAVariables), Vec2{0.0, 0.0});
+        std::array<Vec2, 4> lifted_grad{};
+        for (int i = 0; i < n_basis; ++i) {
+            const double phi_qi = phi(q, i);
+            const Vec2 grad_phi = row2(elem_data.dphi_dx_vol, q * n_basis + i);
+            for (int v = 0; v < kSAVariables; ++v) {
+                const double u_iv = state(i, v);
+                state_q[v] += phi_qi * u_iv;
+                gradient_q[v] += u_iv * grad_phi;
+            }
+            if (lifted) {
+                for (int c = 0; c < 4; ++c) {
+                    const int col = kLiftedColumns[c];
+                    lifted_grad[c] += state(i, col) * grad_phi;
+                    lifted_grad[c] +=
+                        phi_qi * Vec2{cache->lift(i, 2 * c), cache->lift(i, 2 * c + 1)};
+                }
+            }
+        }
+        ModelGradients model_gradients;
+        if (lifted) {
+            const double rho_q = state_q[0];
+            model_gradients.grad_rho = lifted_grad[0];
+            model_gradients.grad_u =
+                (1.0 / rho_q) * (lifted_grad[1] - (state_q[1] / rho_q) * lifted_grad[0]);
+            model_gradients.grad_v =
+                (1.0 / rho_q) * (lifted_grad[2] - (state_q[2] / rho_q) * lifted_grad[0]);
+            model_gradients.grad_nu_tilde =
+                (1.0 / rho_q) * (lifted_grad[3] - (state_q[kNuT] / rho_q) * lifted_grad[0]);
+        }
+        const double* wd_ptr = (vol_wd != nullptr && q < n_vol_quad_cached_) ? &vol_wd[q] : nullptr;
+        const PointData point =
+            evaluate_point(state_q, gradient_q, x, lifted ? &model_gradients : nullptr, wd_ptr);
         const TurbulentFlux turbulent = turbulent_flux(point);
         const double D = point.model.diffusion_coefficient;
         const double weight = weights[q] * std::abs(elem_data.J_det_vol(q, 0));
@@ -896,15 +1276,24 @@ void SANegCoupledResidualOperator::interior_face_residual_into(
     const double penalty_av =
         penalty_prefactor_ * (p + 1) * (p + 1) * 0.5 * (eps_L + eps_R) / std::min(h_L, h_R);
 
+    const double* face_wd_L = find_cached_face_wall_dist(elem_L, face_data_L);
+    const double* face_wd_R = find_cached_face_wall_dist(elem_R, face_data_R);
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
         const int q_R = permutation.extent(0) > 0 ? permutation(q) : q;
-        const DynVec U_L = interpolate(state_L, phi_L, q);
-        const DynVec U_R = interpolate(state_R, phi_R, q_R);
-        const PointData point_L = evaluate_point(
-            U_L, gradient(state_L, face_data_L.dphi_dx_face, q), row2(face_data_L.quad_points, q));
+        DynVec U_L(kSAVariables);
+        DynVec U_R(kSAVariables);
+        const GradUDyn& grad_L =
+            interpolate_and_gradient(state_L, phi_L, face_data_L.dphi_dx_face, q, U_L, 0);
+        const GradUDyn& grad_R =
+            interpolate_and_gradient(state_R, phi_R, face_data_R.dphi_dx_face, q_R, U_R, 1);
+        const double* wd_L_ptr =
+            (face_wd_L != nullptr && q < n_face_quad_cached_) ? &face_wd_L[q] : nullptr;
+        const double* wd_R_ptr =
+            (face_wd_R != nullptr && q_R < n_face_quad_cached_) ? &face_wd_R[q_R] : nullptr;
+        const PointData point_L =
+            evaluate_point(U_L, grad_L, row2(face_data_L.quad_points, q), nullptr, wd_L_ptr);
         const PointData point_R =
-            evaluate_point(U_R, gradient(state_R, face_data_R.dphi_dx_face, q_R, 1),
-                           row2(face_data_R.quad_points, q_R));
+            evaluate_point(U_R, grad_R, row2(face_data_R.quad_points, q_R), nullptr, wd_R_ptr);
         const TurbulentFlux turbulent_L = turbulent_flux(point_L);
         const TurbulentFlux turbulent_R = turbulent_flux(point_R);
         // Advection: continuity mass flux x upwinded nu_tilde (free-stream preserving).
@@ -956,8 +1345,6 @@ void SANegCoupledResidualOperator::interior_face_residual_into(
                                              penalty_nu * v_R * (-jump_nu));
         }
         if (av_active) {
-            const GradUDyn& grad_L = gradient(state_L, face_data_L.dphi_dx_face, q);
-            const GradUDyn& grad_R = gradient(state_R, face_data_R.dphi_dx_face, q_R, 1);
             for (int v = 0; v < kSAVariables; ++v) {
                 const double jump = U_R[v] - U_L[v];
                 const double avg_flux =
@@ -1024,11 +1411,15 @@ void SANegCoupledResidualOperator::boundary_face_residual_into(
     const int p = dg_space->get_order();
     const double theta = laminar_form_.get_symmetry_parameter();
     const DView1& weights = dg_space->get_face_quad()->weights;
+    const double* face_wd = find_cached_face_wall_dist(elem_id, face_data);
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
         const Vec2 x = row2(face_data.quad_points, q);
-        const DynVec U_L = interpolate(state, face_data.phi, q);
-        const GradUDyn& gradient_L = gradient(state, face_data.dphi_dx_face, q);
-        const PointData point = evaluate_point(U_L, gradient_L, x);
+        DynVec U_L(kSAVariables);
+        const GradUDyn& gradient_L =
+            interpolate_and_gradient(state, face_data.phi, face_data.dphi_dx_face, q, U_L, 0);
+        const double* wd_ptr =
+            (face_wd != nullptr && q < n_face_quad_cached_) ? &face_wd[q] : nullptr;
+        const PointData point = evaluate_point(U_L, gradient_L, x, nullptr, wd_ptr);
         // Mean-flow turbulent terms: identical to SSTCoupledResidualOperator (laminar viscous
         // boundary state U_b, mu_t frozen at the interior trace; no turbulent heat flux at an
         // adiabatic wall).
@@ -1114,9 +1505,14 @@ SANegCoupledResidualOperator::PointDiagnostics SANegCoupledResidualOperator::poi
     const LiftCache* cache = prepared_lift(elem_id, state, "point_diagnostics");
     const ModelGradients model_gradients =
         model_gradients_at(cache, state, phi, elem_data.dphi_dx_vol, q);
+    const double* wd_ptr =
+        (elem_id >= 0 && elem_id < n_elem_cached_ &&
+         vol_elem_ptrs_[static_cast<size_t>(elem_id)] == &elem_data && q < n_vol_quad_cached_)
+            ? &vol_wall_dist_[static_cast<size_t>(elem_id) * n_vol_quad_cached_ + q]
+            : nullptr;
     const PointData point =
         evaluate_point(interpolate(state, phi, q), gradient(state, elem_data.dphi_dx_vol, q),
-                       row2(elem_data.quad_points_vol, q), &model_gradients);
+                       row2(elem_data.quad_points_vol, q), &model_gradients, wd_ptr);
     const double mu_t = turbulent_flux_scale_ * point.model.mu_t;
     PointDiagnostics data;
     data.density = point.density;
@@ -1156,11 +1552,15 @@ SANegCoupledResidualOperator::compute_wall_momentum_flux_diagnostic(
     double turbulent_consistency = 0.0;
     double turbulent_penalty = 0.0;
     double sum_weight = 0.0;
+    const double* face_wd = find_cached_face_wall_dist(elem_id, face_data);
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
         const Vec2 x = row2(face_data.quad_points, q);
-        const DynVec state_q = interpolate(state, face_data.phi, q);
-        const GradUDyn& gradient_q = gradient(state, face_data.dphi_dx_face, q);
-        const PointData point = evaluate_point(state_q, gradient_q, x);
+        DynVec state_q(kSAVariables);
+        const GradUDyn& gradient_q =
+            interpolate_and_gradient(state, face_data.phi, face_data.dphi_dx_face, q, state_q, 0);
+        const double* wd_ptr =
+            (face_wd != nullptr && q < n_face_quad_cached_) ? &face_wd[q] : nullptr;
+        const PointData point = evaluate_point(state_q, gradient_q, x, nullptr, wd_ptr);
         const NavierStokesWeakFormulation::ViscousBoundaryState boundary =
             laminar_form_.viscous_boundary_state(first_four(state_q), x, mean_boundary, normal);
         const MeanGradients boundary_gradients = mean_gradients(boundary.state, gradient_q, gamma_);
@@ -1202,12 +1602,18 @@ DynVec SANegCoupledResidualOperator::source_jacobian_diag(int elem_id, const DVi
     const DView1& weights = dg_space->get_volume_quad()->weights;
     const DView2& phi = dg_space->get_volume_basis_values();
     const LiftCache* cache = prepared_lift(elem_id, state, "source_jacobian_diag");
+    const double* vol_wd =
+        (elem_id >= 0 && elem_id < n_elem_cached_ &&
+         vol_elem_ptrs_[static_cast<size_t>(elem_id)] == &elem_data)
+            ? (vol_wall_dist_.data() + static_cast<size_t>(elem_id) * n_vol_quad_cached_)
+            : nullptr;
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
         const ModelGradients model_gradients =
             model_gradients_at(cache, state, phi, elem_data.dphi_dx_vol, q);
+        const double* wd_ptr = (vol_wd != nullptr && q < n_vol_quad_cached_) ? &vol_wd[q] : nullptr;
         const PointData point =
             evaluate_point(interpolate(state, phi, q), gradient(state, elem_data.dphi_dx_vol, q),
-                           row2(elem_data.quad_points_vol, q), &model_gradients);
+                           row2(elem_data.quad_points_vol, q), &model_gradients, wd_ptr);
         // Destruction ~ (rho nu_tilde)^2 / (rho d^2): d/d(rho nu_tilde) ~ -2 destruction/(rho nu).
         const double rho_nu = point.density * point.nu_tilde;
         if (std::abs(rho_nu) > 1.0e-300) {
@@ -1235,12 +1641,18 @@ double SANegCoupledResidualOperator::local_stability_rate(int elem_id, const DVi
     const LiftCache* cache = prepared_lift(elem_id, state, "local_stability_rate");
     // AV acts on the conserved variables directly: its diffusivity is eps itself.
     max_nu = std::max(max_nu, element_av(elem_id));
+    const double* vol_wd =
+        (elem_id >= 0 && elem_id < n_elem_cached_ &&
+         vol_elem_ptrs_[static_cast<size_t>(elem_id)] == &elem_data)
+            ? (vol_wall_dist_.data() + static_cast<size_t>(elem_id) * n_vol_quad_cached_)
+            : nullptr;
     for (int q = 0; q < n_quad; ++q) {
         const ModelGradients model_gradients =
             model_gradients_at(cache, state, phi, elem_data.dphi_dx_vol, q);
+        const double* wd_ptr = (vol_wd != nullptr && q < n_vol_quad_cached_) ? &vol_wd[q] : nullptr;
         const PointData point =
             evaluate_point(interpolate(state, phi, q), gradient(state, elem_data.dphi_dx_vol, q),
-                           row2(elem_data.quad_points_vol, q), &model_gradients);
+                           row2(elem_data.quad_points_vol, q), &model_gradients, wd_ptr);
         const double rho = point.density;
         const double sound_speed = std::sqrt(gamma_ * point.pressure / rho);
         max_wave_speed = std::max(max_wave_speed, norm(point.velocity) + sound_speed);
@@ -1263,6 +1675,258 @@ double SANegCoupledResidualOperator::local_stability_rate(int elem_id, const DVi
     const double viscous_rate = kSpatialDimension * std::max(penalty_prefactor_, 1.0) * p1 * p1 *
                                 p1 * p1 * max_nu / (h * h);
     return advective_rate + viscous_rate + max_source_rate;
+}
+
+// ---------------------------------------------------------------------------------------------
+// SANegCoupledSolver
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+inline void apply_mass_inverse_element(const DView2& minv, const DView2& res, const DView2& out,
+                                       int n_basis, int n_vars) {
+    if (n_vars == kSAVariables) {
+        for (int i = 0; i < n_basis; ++i) {
+            double acc[kSAVariables] = {0.0, 0.0, 0.0, 0.0, 0.0};
+            for (int j = 0; j < n_basis; ++j) {
+                const double mij = minv(i, j);
+                for (int v = 0; v < kSAVariables; ++v) {
+                    acc[v] += mij * res(j, v);
+                }
+            }
+            for (int v = 0; v < kSAVariables; ++v) {
+                out(i, v) = acc[v];
+            }
+        }
+    } else {
+        for (int i = 0; i < n_basis; ++i) {
+            for (int v = 0; v < n_vars; ++v) {
+                double acc = 0.0;
+                for (int j = 0; j < n_basis; ++j) {
+                    acc += minv(i, j) * res(j, v);
+                }
+                out(i, v) = acc;
+            }
+        }
+    }
+}
+
+inline void apply_mass_inverse_element_flat(const DView2& minv, const DView2& res, double* out,
+                                            int n_basis, int n_vars) {
+    if (n_vars == kSAVariables) {
+        for (int i = 0; i < n_basis; ++i) {
+            double acc[kSAVariables] = {0.0, 0.0, 0.0, 0.0, 0.0};
+            for (int j = 0; j < n_basis; ++j) {
+                const double mij = minv(i, j);
+                for (int v = 0; v < kSAVariables; ++v) {
+                    acc[v] += mij * res(j, v);
+                }
+            }
+            for (int v = 0; v < kSAVariables; ++v) {
+                out[i * kSAVariables + v] = acc[v];
+            }
+        }
+    } else {
+        for (int i = 0; i < n_basis; ++i) {
+            for (int v = 0; v < n_vars; ++v) {
+                double acc = 0.0;
+                for (int j = 0; j < n_basis; ++j) {
+                    acc += minv(i, j) * res(j, v);
+                }
+                out[i * n_vars + v] = acc;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+SANegCoupledSolver::SANegCoupledSolver(std::shared_ptr<DGMesh> mesh,
+                                       std::shared_ptr<SANegCoupledResidualOperator> op)
+    : mesh_(std::move(mesh)), op_(std::move(op)), assembler_(mesh_, op_),
+      mass_inverse_blocks_(assembler_.assemble_mass_inverse_blocks()),
+      adjacency_(build_face_adjacency(*mesh_)) {
+    const int n_elem = mesh_->get_n_elements();
+    element_h_.resize(static_cast<size_t>(n_elem), 0.0);
+    for (int e = 0; e < n_elem; ++e) {
+        const DView2 vertices = mesh_->get_element_vertices(e);
+        const int n_vertices = static_cast<int>(vertices.extent(0));
+        double h_elem = std::numeric_limits<double>::max();
+        for (int i = 0; i < n_vertices; ++i) {
+            for (int j = i + 1; j < n_vertices; ++j) {
+                h_elem = std::min(h_elem, norm(row2(vertices, i) - row2(vertices, j)));
+            }
+        }
+        element_h_[static_cast<size_t>(e)] = h_elem;
+    }
+}
+
+void SANegCoupledSolver::update_base_from_residual_buf(int n_basis, int n_vars) const {
+    const size_t n_elem = localized_res_buf_.size();
+    const size_t stride = static_cast<size_t>(n_basis) * n_vars;
+    if (base_rhs_.size() != n_elem) {
+        base_rhs_.resize(n_elem);
+    }
+    for (size_t e = 0; e < n_elem; ++e) {
+        if (static_cast<int>(base_rhs_[e].extent(0)) != n_basis ||
+            static_cast<int>(base_rhs_[e].extent(1)) != n_vars) {
+            base_rhs_[e] =
+                DView2(Kokkos::view_alloc(Kokkos::WithoutInitializing, "sa_neg_base_rhs"), n_basis,
+                       n_vars);
+        }
+    }
+    base_rhs_flat_.resize(n_elem * stride);
+    Kokkos::parallel_for(
+        "sa_neg_rhs_base_mass_inv",
+        Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, static_cast<int>(n_elem)),
+        [&](const int e) {
+            const size_t ue = static_cast<size_t>(e);
+            const DView2& minv = mass_inverse_blocks_[ue];
+            const DView2& res = localized_res_buf_[ue];
+            const DView2& out = base_rhs_[ue];
+            double* out_flat = base_rhs_flat_.data() + ue * stride;
+            apply_mass_inverse_element(minv, res, out, n_basis, n_vars);
+            for (int i = 0; i < n_basis; ++i) {
+                for (int v = 0; v < n_vars; ++v) {
+                    out_flat[i * n_vars + v] = out(i, v);
+                }
+            }
+        });
+    base_valid_ = true;
+    base_mesh_generation_ = mesh_->generation();
+    base_settings_generation_ = op_->settings_generation();
+}
+
+SANegCoupledSolver::State SANegCoupledSolver::compute_rhs(const State& state) const {
+    assembler_.invalidate_base();
+    (void)assembler_.assemble_localized_into(state, localized_res_buf_, localized_affected_,
+                                             /*copy_unchanged=*/false);
+    const size_t n_elem = state.size();
+    const int n_basis = n_elem > 0 ? static_cast<int>(state[0].extent(0)) : 0;
+    const int n_vars = n_elem > 0 ? static_cast<int>(state[0].extent(1)) : 0;
+    update_base_from_residual_buf(n_basis, n_vars);
+
+    State result(n_elem);
+    for (size_t e = 0; e < n_elem; ++e) {
+        result[e] =
+            DView2(Kokkos::view_alloc(Kokkos::WithoutInitializing, "sa_neg_rhs"), n_basis, n_vars);
+    }
+    Kokkos::parallel_for(
+        "sa_neg_rhs_copy",
+        Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, static_cast<int>(n_elem)),
+        [&](const int e) {
+            const size_t ue = static_cast<size_t>(e);
+            const DView2& src = base_rhs_[ue];
+            const DView2& dst = result[ue];
+            for (int i = 0; i < n_basis; ++i) {
+                for (int v = 0; v < n_vars; ++v) {
+                    dst(i, v) = src(i, v);
+                }
+            }
+        });
+    return result;
+}
+
+SANegCoupledSolver::State SANegCoupledSolver::compute_rhs_localized(const State& state) const {
+    const size_t n_elem = state.size();
+    const int n_basis = n_elem > 0 ? static_cast<int>(state[0].extent(0)) : 0;
+    const int n_vars = n_elem > 0 ? static_cast<int>(state[0].extent(1)) : 0;
+    if (!base_valid_ || base_mesh_generation_ != mesh_->generation() ||
+        base_settings_generation_ != op_->settings_generation()) {
+        assembler_.invalidate_base();
+    }
+    const bool local_hit = assembler_.assemble_localized_into(
+        state, localized_res_buf_, localized_affected_, /*copy_unchanged=*/false);
+    if (!local_hit) {
+        update_base_from_residual_buf(n_basis, n_vars);
+    }
+    // Always return fresh owned Views so caller mutations never alias base_rhs_.
+    State result(n_elem);
+    for (size_t e = 0; e < n_elem; ++e) {
+        result[e] = DView2(Kokkos::view_alloc(Kokkos::WithoutInitializing, "sa_neg_rhs_local"),
+                           n_basis, n_vars);
+    }
+    if (!local_hit) {
+        Kokkos::parallel_for(
+            "sa_neg_rhs_local_full_copy",
+            Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, static_cast<int>(n_elem)),
+            [&](const int e) {
+                const size_t ue = static_cast<size_t>(e);
+                const DView2& src = base_rhs_[ue];
+                const DView2& dst = result[ue];
+                for (int i = 0; i < n_basis; ++i) {
+                    for (int v = 0; v < n_vars; ++v) {
+                        dst(i, v) = src(i, v);
+                    }
+                }
+            });
+        return result;
+    }
+    localized_affected_mark_.assign(n_elem, 0);
+    for (int e : localized_affected_) {
+        localized_affected_mark_[static_cast<size_t>(e)] = 1;
+    }
+    Kokkos::parallel_for(
+        "sa_neg_rhs_local_mass_inv",
+        Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, static_cast<int>(n_elem)),
+        [&](const int e) {
+            const size_t ue = static_cast<size_t>(e);
+            const DView2& out = result[ue];
+            if (localized_affected_mark_[ue] == 0) {
+                const DView2& base = base_rhs_[ue];
+                for (int i = 0; i < n_basis; ++i) {
+                    for (int v = 0; v < n_vars; ++v) {
+                        out(i, v) = base(i, v);
+                    }
+                }
+                return;
+            }
+            apply_mass_inverse_element(mass_inverse_blocks_[ue], localized_res_buf_[ue], out,
+                                       n_basis, n_vars);
+        });
+    return result;
+}
+
+std::vector<double> SANegCoupledSolver::compute_rhs_localized_flat(const State& state) const {
+    const size_t n_elem = state.size();
+    const int n_basis = n_elem > 0 ? static_cast<int>(state[0].extent(0)) : 0;
+    const int n_vars = n_elem > 0 ? static_cast<int>(state[0].extent(1)) : 0;
+    if (!base_valid_ || base_mesh_generation_ != mesh_->generation() ||
+        base_settings_generation_ != op_->settings_generation()) {
+        assembler_.invalidate_base();
+    }
+    const bool local_hit = assembler_.assemble_localized_into(
+        state, localized_res_buf_, localized_affected_, /*copy_unchanged=*/false);
+    if (!local_hit) {
+        update_base_from_residual_buf(n_basis, n_vars);
+        return base_rhs_flat_;
+    }
+    std::vector<double> out_flat = base_rhs_flat_;
+    const size_t stride = static_cast<size_t>(n_basis) * n_vars;
+    Kokkos::parallel_for(
+        "sa_neg_rhs_local_flat_mass_inv",
+        Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, localized_affected_.size()),
+        [&](const size_t k) {
+            const size_t ue = static_cast<size_t>(localized_affected_[k]);
+            apply_mass_inverse_element_flat(mass_inverse_blocks_[ue], localized_res_buf_[ue],
+                                            out_flat.data() + ue * stride, n_basis, n_vars);
+        });
+    return out_flat;
+}
+
+std::vector<double> SANegCoupledSolver::stability_rates(const State& state) const {
+    op_->prepare_residual(state, *mesh_);
+    const auto space = mesh_->get_dg_space();
+    const int n_elem = mesh_->get_n_elements();
+    std::vector<double> rates(static_cast<size_t>(n_elem));
+    Kokkos::parallel_for("sa_neg_stability_rates",
+                         Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, n_elem),
+                         [&](const int e) {
+                             rates[static_cast<size_t>(e)] = op_->local_stability_rate(
+                                 e, state[static_cast<size_t>(e)], mesh_->get_element_data(e),
+                                 space, element_h_[static_cast<size_t>(e)]);
+                         });
+    return rates;
 }
 
 }  // namespace dgfem

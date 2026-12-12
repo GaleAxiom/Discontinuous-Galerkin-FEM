@@ -250,58 +250,6 @@ double rhs_inf(const State& rhs) {
     return norm;
 }
 
-/** Mass-inverted residual, stability rates and the PTC problem (cf. SSTCoupledSolver). */
-class SASteadySolver {
-public:
-    SASteadySolver(std::shared_ptr<DGMesh> mesh, std::shared_ptr<SANegCoupledResidualOperator> op)
-        : mesh_(std::move(mesh)), op_(std::move(op)), assembler_(mesh_, op_),
-          mass_inverse_blocks_(assembler_.assemble_mass_inverse_blocks()),
-          adjacency_(build_face_adjacency(*mesh_)) {}
-
-    [[nodiscard]] State compute_rhs(const State& state) const {
-        const State residual = assembler_.assemble(state);
-        State rhs(residual.size());
-        for (size_t e = 0; e < residual.size(); ++e) {
-            rhs[e] = DView2("sa_flat_plate_rhs", residual[e].extent(0), residual[e].extent(1));
-            gemm('N', 'N', 1.0, mass_inverse_blocks_[e], residual[e], 0.0, rhs[e]);
-        }
-        return rhs;
-    }
-
-    [[nodiscard]] std::vector<double> stability_rates(const State& state) const {
-        op_->prepare_residual(state, *mesh_);
-        const auto space = mesh_->get_dg_space();
-        std::vector<double> rates(state.size());
-        for (int e = 0; e < mesh_->get_n_elements(); ++e) {
-            const DView2 vertices = mesh_->get_element_vertices(e);
-            const int n_vertices = static_cast<int>(vertices.extent(0));
-            double h_elem = std::numeric_limits<double>::max();
-            for (int i = 0; i < n_vertices; ++i) {
-                for (int j = i + 1; j < n_vertices; ++j) {
-                    h_elem = std::min(h_elem, norm(row2(vertices, i) - row2(vertices, j)));
-                }
-            }
-            rates[e] =
-                op_->local_stability_rate(e, state[e], mesh_->get_element_data(e), space, h_elem);
-        }
-        return rates;
-    }
-
-    [[nodiscard]] const std::vector<DView2>& mass_inverse_blocks() const noexcept {
-        return mass_inverse_blocks_;
-    }
-    [[nodiscard]] const std::vector<std::vector<int>>& adjacency() const noexcept {
-        return adjacency_;
-    }
-
-private:
-    std::shared_ptr<DGMesh> mesh_;
-    std::shared_ptr<SANegCoupledResidualOperator> op_;
-    DGResidualAssembler assembler_;
-    std::vector<DView2> mass_inverse_blocks_;
-    std::vector<std::vector<int>> adjacency_;
-};
-
 /**
  * Step limits at the volume quadrature points. relative = false: positivity of rho and p only
  * (max_step / FD feasibility); relative = true: additionally |d rho| <= r |rho|, |d p| <= r |p|,
@@ -352,6 +300,43 @@ bool point_admissible(const std::array<double, kNVars>& u, const std::array<doub
     return std::abs(nu1 - nu0) <= std::max(r * std::abs(nu0), limits.nu_tilde_abs_change);
 }
 
+/** Largest admissible fraction on a single element (allocation-free, thread-safe). */
+double admissible_fraction_element(const DView2& u_e, const DView2& du_e, const DGSpace& space,
+                                   const StepLimits& limits, double alpha = 1.0) {
+    const DView2& phi = space.get_volume_basis_values();
+    const int n_q = static_cast<int>(phi.extent(0));
+    const int n_basis = static_cast<int>(phi.extent(1));
+    for (int q = 0; q < n_q; ++q) {
+        std::array<double, kNVars> uq{};
+        std::array<double, kNVars> dq{};
+        for (int i = 0; i < n_basis; ++i) {
+            const double phi_qi = phi(q, i);
+            for (int k = 0; k < kNVars; ++k) {
+                uq[k] += phi_qi * u_e(i, k);
+                dq[k] += phi_qi * du_e(i, k);
+            }
+        }
+        if (!point_admissible(uq, dq, 0.0, StepLimits{limits.gamma, false, 0.0, 0.0})) {
+            continue;
+        }
+        if (point_admissible(uq, dq, alpha, limits)) {
+            continue;
+        }
+        double lo = 0.0;
+        double hi = alpha;
+        for (int it = 0; it < 40; ++it) {
+            const double mid = 0.5 * (lo + hi);
+            if (point_admissible(uq, dq, mid, limits)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        alpha = lo;
+    }
+    return alpha;
+}
+
 /**
  * Largest alpha in [0, 1] with every volume quadrature point admissible (point_admissible);
  * per point: alpha kept if admissible, else bisection on [0, alpha] (40 iterations). Points with
@@ -359,38 +344,9 @@ bool point_admissible(const std::array<double, kNVars>& u, const std::array<doub
  */
 double admissible_fraction(const State& u, const State& du, const DGSpace& space,
                            const StepLimits& limits) {
-    const DView2& phi = space.get_volume_basis_values();
-    const int n_q = static_cast<int>(phi.extent(0));
-    const int n_basis = static_cast<int>(phi.extent(1));
     double alpha = 1.0;
     for (size_t e = 0; e < u.size(); ++e) {
-        for (int q = 0; q < n_q; ++q) {
-            std::array<double, kNVars> uq{};
-            std::array<double, kNVars> dq{};
-            for (int i = 0; i < n_basis; ++i) {
-                for (int k = 0; k < kNVars; ++k) {
-                    uq[k] += phi(q, i) * u[e](i, k);
-                    dq[k] += phi(q, i) * du[e](i, k);
-                }
-            }
-            if (!point_admissible(uq, dq, 0.0, StepLimits{limits.gamma, false, 0.0, 0.0})) {
-                continue;
-            }
-            if (point_admissible(uq, dq, alpha, limits)) {
-                continue;
-            }
-            double lo = 0.0;
-            double hi = alpha;
-            for (int it = 0; it < 40; ++it) {
-                const double mid = 0.5 * (lo + hi);
-                if (point_admissible(uq, dq, mid, limits)) {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            alpha = lo;
-        }
+        alpha = admissible_fraction_element(u[e], du[e], space, limits, alpha);
     }
     return alpha;
 }
@@ -1028,7 +984,7 @@ int main(int argc, char** argv) {
             av.sensor_variable = config.get<int>("av", "sensor_variable", 0);
             op->set_artificial_viscosity(av);
         }
-        SASteadySolver solver(mesh, op);
+        SANegCoupledSolver solver(mesh, op);
 
         // --- initial state: free stream, optional linear no-slip ramp, or restart ---
         const std::string method = config.get<std::string>("solver", "method", "ptc");
@@ -1160,6 +1116,16 @@ int main(int argc, char** argv) {
             ptc.gmres_block_operator =
                 config.get<bool>("solver", "ptc_gmres_block_operator", ptc.gmres_block_operator);
             ptc.gmres_ortho = config.get<std::string>("solver", "ptc_gmres_ortho", ptc.gmres_ortho);
+            ptc.gmres_adaptive_tol =
+                config.get<bool>("solver", "ptc_gmres_adaptive_tol", ptc.gmres_adaptive_tol);
+            ptc.gmres_ew_eta_max =
+                config.get<double>("solver", "ptc_gmres_ew_eta_max", ptc.gmres_ew_eta_max);
+            ptc.gmres_ew_gamma =
+                config.get<double>("solver", "ptc_gmres_ew_gamma", ptc.gmres_ew_gamma);
+            ptc.gmres_ew_alpha =
+                config.get<double>("solver", "ptc_gmres_ew_alpha", ptc.gmres_ew_alpha);
+            ptc.gmres_ew_min_tol =
+                config.get<double>("solver", "ptc_gmres_ew_min_tol", ptc.gmres_ew_min_tol);
             ptc.line_coupling_ratio =
                 config.get<double>("solver", "ptc_line_coupling_ratio", ptc.line_coupling_ratio);
             ptc.jfnk_precond_age =
@@ -1214,7 +1180,12 @@ int main(int argc, char** argv) {
 
         // --- PTC problem ---
         PseudoTransientProblem problem;
-        problem.rhs = [&solver](const State& current) { return solver.compute_rhs(current); };
+        problem.rhs = [&solver](const State& current) {
+            return solver.compute_rhs_localized(current);
+        };
+        problem.rhs_flat = [&solver](const State& current) {
+            return solver.compute_rhs_localized_flat(current);
+        };
         problem.stability_rates = [&solver](const State& current) {
             return solver.stability_rates(current);
         };
@@ -1232,10 +1203,10 @@ int main(int argc, char** argv) {
         problem.fd_feasibility = problem.max_step;
         // admissible_fraction is a minimum over elements (zero deltas never restrict alpha), so
         // its one-element evaluation is exact for the single-element FD probes (O(1) per probe).
-        problem.fd_element_feasibility = [space, positivity](const DView2& u_e,
-                                                             const DView2& du_e) {
-            return admissible_fraction(State{u_e}, State{du_e}, *space, positivity);
-        };
+        problem.fd_element_feasibility = thread_safe_element_step_fraction(
+            [space, positivity](const DView2& u_e, const DView2& du_e) {
+                return admissible_fraction_element(u_e, du_e, *space, positivity);
+            });
         problem.max_admissible_fraction = [space, constrained_limits](const State& current,
                                                                       const State& delta) {
             return admissible_fraction(current, delta, *space, constrained_limits);

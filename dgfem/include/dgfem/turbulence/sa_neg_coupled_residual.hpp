@@ -5,15 +5,19 @@
 
 #pragma once
 
+#include "dgfem/solver/dg_residual_assembler.hpp"
 #include "dgfem/solver/dg_residual_operator.hpp"
 #include "dgfem/turbulence/sa_neg_model.hpp"
 #include "dgfem/turbulence/sa_neg_state_layout.hpp"
 #include "dgfem/weak_forms/navier_stokes_weak_formulation.hpp"
 
+#include <cstdint>
+
 #include <array>
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 namespace dgfem {
@@ -127,6 +131,11 @@ public:
      *  called with the assembled state before volume_residual / source_jacobian_diag /
      *  local_stability_rate / point_diagnostics (DGResidualAssembler::assemble does). */
     void prepare_residual(const std::vector<DView2>& state, const DGMesh& mesh) const override;
+    bool prepare_residual_local(const std::vector<DView2>& state, const DGMesh& mesh,
+                                const std::vector<int>& elements) const override;
+    [[nodiscard]] std::uint64_t settings_generation() const noexcept override {
+        return settings_generation_;
+    }
 
     [[nodiscard]] DView2 volume_residual(int elem_id, const DView2& state,
                                          const ElementData& elem_data,
@@ -190,6 +199,7 @@ public:
     void set_use_lifted_gradients(bool lifted) {
         use_lifted_gradients_ = lifted;
         lift_.clear();
+        ++settings_generation_;
     }
     [[nodiscard]] const SANegModel& model() const noexcept { return model_; }
     void set_artificial_viscosity(const SANegArtificialViscosity& options);
@@ -200,7 +210,10 @@ public:
     [[nodiscard]] const std::vector<double>& artificial_viscosity_field() const noexcept {
         return av_epsilon_;
     }
-    void set_model(const SANegModel& model) { model_ = model; }
+    void set_model(const SANegModel& model) {
+        model_ = model;
+        ++settings_generation_;
+    }
     /** Constant streamwise body force per unit mass (periodic channel driver), mirroring
      *  SSTCoupledResidualOperator::body_force_x: adds f to the x-momentum and f u to the energy
      *  volume residual. Default 0 (no source; bit-identical residual). Must be finite. */
@@ -236,9 +249,20 @@ private:
         Vec2 grad_nu_tilde{0.0, 0.0};
     };
 
+    using PointKey = std::array<std::uint64_t, 2>;
+    struct PointKeyHash {
+        std::size_t operator()(const PointKey& key) const noexcept;
+    };
+    static PointKey point_key(const Vec2& x);
+    void cache_wall_distances(const DGMesh& mesh) const;
+    [[nodiscard]] const double*
+    find_cached_face_wall_dist(int elem_id, const FaceData& face_data) const noexcept;
+    [[nodiscard]] double floored_wall_distance_from_raw(double raw) const;
+
     [[nodiscard]] PointData evaluate_point(const DynVec& state, const GradUDyn& gradient,
                                            const Vec2& x,
-                                           const ModelGradients* model_gradients = nullptr) const;
+                                           const ModelGradients* model_gradients = nullptr,
+                                           const double* precomputed_raw_wall_dist = nullptr) const;
     [[nodiscard]] TurbulentFlux turbulent_flux(const PointData& point) const;
     [[nodiscard]] TurbulentFlux turbulent_flux(const PointData& point, const Vec2& velocity,
                                                const Vec2& grad_u, const Vec2& grad_v,
@@ -249,6 +273,16 @@ private:
     [[nodiscard]] ModelGradients model_gradients_at(const LiftCache* cache, const DView2& state,
                                                     const DView2& phi, const DView2& dphi_dx,
                                                     int q) const;
+    void build_element_face_lists(const DGMesh& mesh) const;
+    void add_interior_face_lift_rhs(const std::vector<DView2>& state, const DGMesh& mesh, int f,
+                                    bool do_L, bool do_R) const;
+    void add_boundary_face_lift_rhs(const std::vector<DView2>& state, const DGMesh& mesh,
+                                    int b) const;
+    void accumulate_lift_rhs(const std::vector<DView2>& state, const DGMesh& mesh,
+                             const std::vector<int>& elements) const;
+    void solve_element_lift(int elem_id, const DView2& state) const;
+    void compute_av_for_elements(const std::vector<DView2>& state, const DGMesh& mesh,
+                                 const std::vector<int>& elements) const;
     [[nodiscard]] double floored_wall_distance(const Vec2& x) const;
     [[nodiscard]] DView2 extract_mean(const DView2& state, int slot = 0) const;
     [[nodiscard]] DynVec mean_ghost(const DynVec& state, const Vec2& normal, const Vec2& x,
@@ -270,21 +304,100 @@ private:
     SANegModel model_;
     double body_force_x_ = 0.0;
     bool use_lifted_gradients_ = true;
+    std::uint64_t settings_generation_ = 1;
     std::shared_ptr<std::atomic<long>> wall_distance_floor_activations_ =
         std::make_shared<std::atomic<long>>(0);
     NavierStokesWeakFormulation laminar_form_;
     SANegArtificialViscosity av_;
     // THREADING: volume_residual / interior_face_residual / boundary_face_residual are called
-    // concurrently from Kokkos::parallel_for (DGResidualAssembler::assemble). av_epsilon_, lift_
-    // and mass_inverse_ are written ONLY in prepare_residual (called serially, once per assembly,
-    // before the loops) and are read-only inside the loops -> safely shared. mean_scratch_ is
-    // written on every kernel call -> per-thread (PerThreadScratch). The floor-activation
-    // counter is a std::atomic. model_ / laminar_form_ evaluation is const (laminar_form_ keeps
-    // its own scratch in PerThreadScratch).
+    // concurrently from Kokkos::parallel_for (DGResidualAssembler::assemble). av_epsilon_, lift_,
+    // lift_rhs_, mass_inverse_ and wall-distance caches are written ONLY in prepare_residual /
+    // prepare_residual_local (before the residual loops) and are read-only inside the loops ->
+    // safely shared. mean_scratch_ is written on every kernel call -> per-thread
+    // (PerThreadScratch). The floor-activation counter is a std::atomic. model_ / laminar_form_
+    // evaluation is const (laminar_form_ keeps its own scratch in PerThreadScratch).
     mutable std::vector<double> av_epsilon_;
+    mutable std::vector<char> av_top_mode_;
+    mutable std::uint64_t av_generation_ = 0;
+    mutable std::uint64_t av_settings_generation_ = 0;
     mutable std::vector<LiftCache> lift_;
+    mutable std::vector<DView2> lift_rhs_;
     mutable std::vector<DView2> mass_inverse_;
+    mutable std::uint64_t mass_inverse_generation_ = 0;
+    mutable std::uint64_t lift_generation_ = 0;
+    mutable std::uint64_t lift_settings_generation_ = 0;
+    mutable std::uint64_t face_lists_generation_ = 0;
+    mutable std::vector<std::vector<int>> element_interior_faces_;
+    mutable std::vector<std::vector<int>> element_boundary_faces_;
+    mutable std::vector<int> all_elements_;
+    mutable std::vector<char> local_mark_;
+    mutable std::vector<int> local_faces_;
+    mutable std::uint64_t wall_distance_generation_ = 0;
+    mutable int n_elem_cached_ = 0;
+    mutable int n_vol_quad_cached_ = 0;
+    mutable int n_face_quad_cached_ = 0;
+    mutable int max_faces_cached_ = 0;
+    mutable std::vector<const ElementData*> vol_elem_ptrs_;
+    mutable std::vector<double> vol_wall_dist_;
+    mutable std::vector<const FaceData*> face_data_ptrs_;
+    mutable std::vector<double> face_wall_dist_;
+    mutable std::unordered_map<PointKey, double, PointKeyHash> wall_distance_cache_;
     PerThreadScratch<std::array<DView2, 2>> mean_scratch_;
+};
+
+/**
+ * @brief Mass-inverted coupled SA-neg RHS solver with zero-allocation localized FD support
+ *        (mirroring SSTCoupledSolver's compute_rhs / compute_rhs_localized /
+ *        compute_rhs_localized_flat).
+ */
+class SANegCoupledSolver {
+public:
+    using State = std::vector<DView2>;
+
+    SANegCoupledSolver(std::shared_ptr<DGMesh> mesh,
+                       std::shared_ptr<SANegCoupledResidualOperator> op);
+
+    [[nodiscard]] State compute_rhs(const State& state) const;
+    [[nodiscard]] State compute_rhs_localized(const State& state) const;
+    [[nodiscard]] std::vector<double> compute_rhs_localized_flat(const State& state) const;
+    [[nodiscard]] std::vector<double> stability_rates(const State& state) const;
+
+    void invalidate_base() const noexcept {
+        base_valid_ = false;
+        assembler_.invalidate_base();
+    }
+
+    [[nodiscard]] long long full_evaluations() const noexcept {
+        return assembler_.full_evaluations();
+    }
+    [[nodiscard]] long long localized_evaluations() const noexcept {
+        return assembler_.localized_evaluations();
+    }
+    [[nodiscard]] const std::vector<DView2>& mass_inverse_blocks() const noexcept {
+        return mass_inverse_blocks_;
+    }
+    [[nodiscard]] const std::vector<std::vector<int>>& adjacency() const noexcept {
+        return adjacency_;
+    }
+
+private:
+    void update_base_from_residual_buf(int n_basis, int n_vars) const;
+
+    std::shared_ptr<DGMesh> mesh_;
+    std::shared_ptr<SANegCoupledResidualOperator> op_;
+    DGResidualAssembler assembler_;
+    std::vector<DView2> mass_inverse_blocks_;
+    std::vector<std::vector<int>> adjacency_;
+    std::vector<double> element_h_;
+
+    mutable bool base_valid_ = false;
+    mutable std::uint64_t base_mesh_generation_ = 0;
+    mutable std::uint64_t base_settings_generation_ = 0;
+    mutable State base_rhs_;
+    mutable std::vector<double> base_rhs_flat_;
+    mutable State localized_res_buf_;
+    mutable std::vector<int> localized_affected_;
+    mutable std::vector<char> localized_affected_mark_;
 };
 
 }  // namespace dgfem

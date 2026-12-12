@@ -1678,7 +1678,7 @@ public:
     }
 
     /** x = A^{-1} b; returns the Krylov iteration count (0 for KLU2). */
-    int solve(const std::vector<double>& b, std::vector<double>& x) {
+    int solve(const std::vector<double>& b, std::vector<double>& x, double tol_override = -1.0) {
         DGFEM_SCOPED_TIMER("ptc_linear_solve");
         const size_t n = b.size();
         {
@@ -1723,10 +1723,12 @@ public:
             if (!problem->setProblem()) {
                 throw std::runtime_error("PTC: Belos setProblem failed");
             }
+            const double tol = tol_override > 0.0 ? tol_override : config_.gmres_tol;
+            const double fail_tol = std::max(1.0e-3, tol);
             auto params = Teuchos::rcp(new Teuchos::ParameterList());
             params->set("Maximum Iterations", config_.gmres_max_iters);
             params->set("Num Blocks", config_.gmres_restart);
-            params->set("Convergence Tolerance", config_.gmres_tol);
+            params->set("Convergence Tolerance", tol);
             const std::string ortho = !config_.gmres_ortho.empty()
                                           ? config_.gmres_ortho
                                           : (block_operator() ? "DGKS" : "");
@@ -1737,7 +1739,7 @@ public:
                 double achieved = 0.0;
                 const Belos::ReturnType status =
                     run_gmres(problem, params, pmg_->nonlinear(), iterations, achieved);
-                if (status != Belos::Converged && achieved > 1.0e-3) {
+                if (status != Belos::Converged && achieved > fail_tol) {
                     throw std::runtime_error("PTC: GMRES (p-multigrid) did not converge");
                 }
                 return finish_solve(n, x, iterations);
@@ -1745,7 +1747,7 @@ public:
             SolverManager manager(problem, params);
             const Belos::ReturnType status = manager.solve();
             iterations = manager.getNumIters();
-            if (status != Belos::Converged && manager.achievedTol() > 1.0e-3) {
+            if (status != Belos::Converged && manager.achievedTol() > fail_tol) {
                 throw std::runtime_error("PTC: GMRES did not converge");
             }
         }
@@ -1993,6 +1995,19 @@ PseudoTransientNewtonSolver::PseudoTransientNewtonSolver(PseudoTransientConfig c
         !(config_.floor_max_relative > 0.0)) {
         throw std::invalid_argument("PseudoTransientConfig: invalid stagnation parameters");
     }
+    if (config_.gmres_adaptive_tol) {
+        const double eta_min =
+            config_.gmres_ew_min_tol > 0.0 ? config_.gmres_ew_min_tol : config_.gmres_tol;
+        if (!(config_.gmres_ew_eta_max > 0.0 && config_.gmres_ew_eta_max < 1.0) ||
+            !(config_.gmres_ew_gamma > 0.0 && config_.gmres_ew_gamma <= 1.0) ||
+            !(config_.gmres_ew_alpha > 1.0 && config_.gmres_ew_alpha <= 2.0) ||
+            !(config_.gmres_ew_min_tol >= 0.0) || !std::isfinite(config_.gmres_ew_min_tol) ||
+            !(eta_min > 0.0 && eta_min <= config_.gmres_ew_eta_max)) {
+            throw std::invalid_argument(
+                "PseudoTransientConfig: invalid Eisenstat-Walker parameters "
+                "(eta_max in (0, 1), gamma in (0, 1], alpha in (1, 2], 0 < eta_min <= eta_max)");
+        }
+    }
     if (config_.constrained &&
         (!(config_.max_relative_change > 0.0) || config_.line_search_max_halvings < 0 ||
          !(config_.line_search_min_fraction > 0.0 && config_.line_search_min_fraction <= 1.0) ||
@@ -2173,6 +2188,12 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
     }
 
     double best_rhat = rec->scaled_l2;
+    const double ew_eta_min =
+        config_.gmres_ew_min_tol > 0.0 ? config_.gmres_ew_min_tol : config_.gmres_tol;
+    const double ew_eta_max = config_.gmres_ew_eta_max;
+    bool ew_has_prev = false;
+    double ew_prev_rhat = 0.0;
+    double ew_prev_eta = ew_eta_max;
     for (int step = 1; step <= config_.max_steps && !result.converged; ++step) {
         if (config_.time_limit_seconds > 0.0 && elapsed() > config_.time_limit_seconds) {
             result.status = PTCStatus::TIME_LIMIT;
@@ -2191,6 +2212,28 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         }
 
         const double rhat_old = rec->scaled_l2;
+        double step_gmres_tol = config_.gmres_tol;
+        if (config_.gmres_adaptive_tol && !jfnk) {
+            double eta = ew_eta_max;
+            if (ew_has_prev && ew_prev_rhat > 0.0 && rhat_old >= 0.0) {
+                const double r_ratio = rhat_old / ew_prev_rhat;
+                double eta_a = config_.gmres_ew_gamma * std::pow(r_ratio, config_.gmres_ew_alpha);
+                const double safeguard =
+                    config_.gmres_ew_gamma * std::pow(ew_prev_eta, config_.gmres_ew_alpha);
+                if (safeguard > 0.1) {
+                    eta_a = std::max(eta_a, safeguard);
+                }
+                eta = std::clamp(eta_a, ew_eta_min, ew_eta_max);
+            }
+            const double rel_tol = criterion.relative_tol;
+            const double max_rel = rec->max_relative;
+            if (rel_tol > 0.0 && max_rel > 0.0 && max_rel <= 1.0e3 * rel_tol) {
+                const double eta_endgame = 0.5 * rel_tol / max_rel;
+                eta = std::clamp(std::min(eta, eta_endgame), ew_eta_min, ew_eta_max);
+            }
+            step_gmres_tol = eta;
+        }
+        double try_gmres_tol = step_gmres_tol;
         int rejections = 0;
         int local_limited = 0;
         int linear_iters = 0;
@@ -2208,6 +2251,13 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                 break;
             }
             cfl_used = cfl;
+            try_gmres_tol = step_gmres_tol;
+            if (config_.gmres_adaptive_tol && !jfnk && rejections > 0) {
+                const double reject_cap = (rejections == 1) ? 1.0e-3 : ew_eta_min;
+                try_gmres_tol =
+                    std::clamp(std::min(step_gmres_tol, reject_cap), ew_eta_min, ew_eta_max);
+            }
+            const double solve_tol_arg = config_.gmres_adaptive_tol ? try_gmres_tol : -1.0;
             std::vector<double> dt(n_elem);
             for (int e = 0; e < n_elem; ++e) {
                 if (!(rates[e] > 0.0) || !std::isfinite(rates[e])) {
@@ -2235,7 +2285,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                             (result.jacobian_refreshes != last_factored_refresh);
                         linear->refactor(jacobian, shift, jac_refreshed);
                         last_factored_refresh = result.jacobian_refreshes;
-                        linear_iters += linear->solve(F, delta);
+                        linear_iters += linear->solve(F, delta, solve_tol_arg);
                     } else {
                         if (need_factor) {
                             const bool jac_refreshed =
@@ -2335,7 +2385,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                             break;
                         }
                         linear_iters += jfnk ? linear->solve_jfnk(minus_G, delta, jfnk_matvec)
-                                             : linear->solve(minus_G, delta);
+                                             : linear->solve(minus_G, delta, solve_tol_arg);
                     }
                     const StateVector base_view = unflatten(u_k, n_elem, n_basis, n_vars);
                     const StateVector delta_view = unflatten(delta, n_elem, n_basis, n_vars);
@@ -2432,6 +2482,12 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
             t = std::min(1.0, 2.0 * t);
         }
 
+        if (config_.gmres_adaptive_tol && !jfnk) {
+            ew_has_prev = true;
+            ew_prev_rhat = rhat_old;
+            ew_prev_eta = try_gmres_tol;
+        }
+
         PseudoTransientStep row;
         row.step = step;
         row.cfl = cfl_used;
@@ -2442,6 +2498,9 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         row.locally_limited_elements = local_limited;
         row.jacobian_refreshed = refreshed_this_step;
         row.linear_iterations = linear_iters;
+        row.gmres_tol = (config_.linear_solver == PTCLinearSolver::KLU2)
+                            ? 0.0
+                            : (jfnk ? config_.jfnk_tol : try_gmres_tol);
         row.residual_evaluations = result.residual_evaluations;
         row.jacobian_refreshes = result.jacobian_refreshes;
         row.wall_seconds = elapsed();
@@ -2458,6 +2517,9 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                       << " lin=" << linear_iters << " t=" << row.wall_seconds;
             if (config_.constrained) {
                 std::cout << " amax=" << alpha_max_used << " ls=" << halvings;
+            }
+            if (config_.gmres_adaptive_tol && !jfnk) {
+                std::cout << " eta=" << try_gmres_tol;
             }
             std::cout << std::endl;
         }

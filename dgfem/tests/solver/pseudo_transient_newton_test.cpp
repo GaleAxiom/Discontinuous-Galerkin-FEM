@@ -1123,3 +1123,142 @@ TEST(BlockILU0Test, WavefrontApplyIsBitwiseIdenticalToSerial) {
         }
     }
 }
+
+TEST(PseudoTransientNewtonTest, EisenstatWalkerReducesGmresItersAndMatchesSolution) {
+    // 16x16 coupled nonlinear 2D diffusion-reaction system with anisotropic x/y coupling so
+    // block-ILU(0) GMRES takes several iterations per step and EW saves Krylov work cleanly.
+    constexpr int nx = 16;
+    constexpr int ny = 16;
+    constexpr int n_elem = nx * ny;
+    constexpr int n_vars = 2;
+    std::vector<std::vector<int>> adj(n_elem);
+    for (int iy = 0; iy < ny; ++iy) {
+        for (int ix = 0; ix < nx; ++ix) {
+            const int e = iy * nx + ix;
+            if (ix > 0)
+                adj[e].push_back(e - 1);
+            if (ix + 1 < nx)
+                adj[e].push_back(e + 1);
+            if (iy > 0)
+                adj[e].push_back(e - nx);
+            if (iy + 1 < ny)
+                adj[e].push_back(e + nx);
+        }
+    }
+
+    PseudoTransientProblem problem;
+    problem.adjacency = adj;
+    problem.stability_rates = [](const State&) { return std::vector<double>(n_elem, 20.0); };
+    problem.rhs = [&](const State& u) {
+        State r = make_state(n_elem, n_vars, [](int, int) { return 0.0; });
+        for (int iy = 0; iy < ny; ++iy) {
+            for (int ix = 0; ix < nx; ++ix) {
+                const int e = iy * nx + ix;
+                const double u0 = u[e](0, 0);
+                const double u1 = u[e](0, 1);
+                double lap0 = 0.0;
+                double lap1 = 0.0;
+                const double dx_w = 1.0;
+                const double dy_w = 25.0;
+                auto add_nb = [&](int nb, double w) {
+                    lap0 += w * (u[nb](0, 0) - u0);
+                    lap1 += w * (u[nb](0, 1) - u1);
+                };
+                if (ix > 0)
+                    add_nb(e - 1, dx_w);
+                else {
+                    lap0 += dx_w * (1.0 - u0);
+                    lap1 += dx_w * (0.5 - u1);
+                }
+                if (ix + 1 < nx)
+                    add_nb(e + 1, dx_w);
+                else {
+                    lap0 += dx_w * (1.2 - u0);
+                    lap1 += dx_w * (0.4 - u1);
+                }
+                if (iy > 0)
+                    add_nb(e - nx, dy_w);
+                else {
+                    lap0 += dy_w * (0.8 - u0);
+                    lap1 += dy_w * (0.6 - u1);
+                }
+                if (iy + 1 < ny)
+                    add_nb(e + nx, dy_w);
+                else {
+                    lap0 += dy_w * (1.1 - u0);
+                    lap1 += dy_w * (0.3 - u1);
+                }
+                // Mild cubic nonlinearity + cross-variable coupling
+                r[e](0, 0) = lap0 - 0.5 * (u0 - 1.0) * (u0 - 1.0) * (u0 - 1.0) + 0.2 * (u1 - 0.5);
+                r[e](0, 1) = lap1 - 0.4 * (u1 - 0.5) * (u1 - 0.5) * (u1 - 0.5) - 0.2 * (u0 - 1.0);
+            }
+        }
+        return r;
+    };
+
+    const State u0 = make_state(n_elem, n_vars, [](int e, int v) {
+        return v == 0 ? (0.3 + 0.002 * (e % 16)) : (1.1 - 0.002 * (e / 16));
+    });
+
+    PseudoTransientConfig fixed_cfg;
+    fixed_cfg.linear_solver = PTCLinearSolver::GMRES_BLOCK_ILU;
+    fixed_cfg.gmres_block_operator = true;
+    fixed_cfg.gmres_tol = 1.0e-6;
+    fixed_cfg.gmres_max_iters = 200;
+    fixed_cfg.gmres_restart = 60;
+    fixed_cfg.cfl_initial = 5.0;
+    fixed_cfg.cfl_max = 1.0e8;
+    fixed_cfg.max_steps = 40;
+    fixed_cfg.criterion.relative_tol = 1.0e-10;
+
+    const PseudoTransientResult fixed = PseudoTransientNewtonSolver(fixed_cfg).solve(problem, u0);
+    ASSERT_TRUE(fixed.converged) << fixed.stop_reason;
+
+    // Default-off invariance: changing EW parameters while gmres_adaptive_tol = false is bitwise
+    // identical.
+    PseudoTransientConfig off_cfg = fixed_cfg;
+    off_cfg.gmres_adaptive_tol = false;
+    off_cfg.gmres_ew_eta_max = 0.25;
+    off_cfg.gmres_ew_gamma = 0.5;
+    off_cfg.gmres_ew_alpha = 1.8;
+    const PseudoTransientResult off = PseudoTransientNewtonSolver(off_cfg).solve(problem, u0);
+    ASSERT_TRUE(off.converged);
+    EXPECT_EQ(off.steps, fixed.steps);
+    EXPECT_EQ(off.linear_iterations, fixed.linear_iterations);
+    for (int e = 0; e < n_elem; ++e) {
+        for (int v = 0; v < n_vars; ++v) {
+            EXPECT_EQ(std::memcmp(&off.state[e](0, v), &fixed.state[e](0, v), sizeof(double)), 0);
+        }
+    }
+
+    PseudoTransientConfig ew_cfg = fixed_cfg;
+    ew_cfg.gmres_adaptive_tol = true;
+    ew_cfg.gmres_ew_eta_max = 1.0e-1;
+    ew_cfg.gmres_ew_gamma = 0.9;
+    ew_cfg.gmres_ew_alpha = 1.5;
+    const PseudoTransientResult ew = PseudoTransientNewtonSolver(ew_cfg).solve(problem, u0);
+    ASSERT_TRUE(ew.converged) << ew.stop_reason;
+    EXPECT_LT(ew.linear_iterations, fixed.linear_iterations);
+    ASSERT_GE(ew.history.size(), 3u);
+    EXPECT_DOUBLE_EQ(ew.history[1].gmres_tol, ew_cfg.gmres_ew_eta_max);
+    EXPECT_LT(ew.history.back().gmres_tol, ew.history[1].gmres_tol);
+    // Final convergence phase tightens monotonically.
+    const size_t n_hist = ew.history.size();
+    EXPECT_LE(ew.history[n_hist - 1].gmres_tol, ew.history[n_hist - 2].gmres_tol);
+    for (int e = 0; e < n_elem; ++e) {
+        for (int v = 0; v < n_vars; ++v) {
+            EXPECT_NEAR(ew.state[e](0, v), fixed.state[e](0, v), 1.0e-9);
+        }
+    }
+
+    // Parameter validation when gmres_adaptive_tol is enabled.
+    PseudoTransientConfig bad = ew_cfg;
+    bad.gmres_ew_eta_max = 1.0;
+    EXPECT_THROW((void)PseudoTransientNewtonSolver(bad), std::invalid_argument);
+    bad = ew_cfg;
+    bad.gmres_ew_alpha = 1.0;
+    EXPECT_THROW((void)PseudoTransientNewtonSolver(bad), std::invalid_argument);
+    bad = ew_cfg;
+    bad.gmres_ew_min_tol = 0.5;  // > eta_max
+    EXPECT_THROW((void)PseudoTransientNewtonSolver(bad), std::invalid_argument);
+}

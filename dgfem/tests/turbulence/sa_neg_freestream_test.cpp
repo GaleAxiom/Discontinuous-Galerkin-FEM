@@ -1,13 +1,16 @@
 #include <cmath>
+#include <cstring>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
 #include <dgfem/solver/dg_residual_assembler.hpp>
+#include <dgfem/time_integration/colored_fd_jacobian.hpp>
 #include <dgfem/turbulence/sa_neg_coupled_residual.hpp>
 #include <dgfem/turbulence/sa_neg_state_layout.hpp>
 #include <dgfem/utils/mesh_creation.hpp>
 #include <dgfem/weak_forms/euler_weak_formulation.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -160,8 +163,8 @@ TEST(SANegFreestreamTest, BodyForceAddsWeightedForceAndWorkToResidual) {
                 for (int q = 0; q < n_quad; ++q) {
                     integral += weights[q] * std::abs(elem.J_det_vol(q, 0)) * phi(q, i);
                 }
-                const double expected[SANegStateLayout::N_VARIABLES] = {
-                    0.0, force * integral, 0.0, force * u * integral, 0.0};
+                const double expected[SANegStateLayout::N_VARIABLES] = {0.0, force * integral, 0.0,
+                                                                        force * u * integral, 0.0};
                 for (int v = 0; v < SANegStateLayout::N_VARIABLES; ++v) {
                     const double diff = r1[e](i, v) - r0[e](i, v);
                     max_err = std::max(max_err, std::abs(diff - expected[v]));
@@ -172,4 +175,181 @@ TEST(SANegFreestreamTest, BodyForceAddsWeightedForceAndWorkToResidual) {
         EXPECT_GT(max_expected, 1.0e-3);
         EXPECT_LT(max_err, 1.0e-12);
     }
+}
+
+namespace {
+
+std::vector<DView2> copy_sa_state(const std::vector<DView2>& src) {
+    std::vector<DView2> dst(src.size());
+    for (size_t e = 0; e < src.size(); ++e) {
+        dst[e] = DView2("sa_copy", src[e].extent(0), src[e].extent(1));
+        Kokkos::deep_copy(dst[e], src[e]);
+    }
+    return dst;
+}
+
+std::vector<DView2> make_nontrivial_sa_state(const DGMesh& mesh, double gamma, double mu) {
+    const int n_elem = mesh.get_n_elements();
+    const int n_basis = mesh.get_dg_space()->get_basis()->get_n_basis();
+    const double phi0 = mesh.get_dg_space()->get_volume_basis_values()(0, 0);
+    const Vec4 prim{1.0, 0.2, 0.0, 1.0 / gamma};
+    const Vec4 cons = primitive_to_conserved(prim, gamma);
+    const double nu_inf = sa_neg_farfield_nu_tilde(mu);
+    std::vector<DView2> state(static_cast<size_t>(n_elem));
+    for (int e = 0; e < n_elem; ++e) {
+        DView2 block("sa_loc_state", n_basis, SANegStateLayout::N_VARIABLES);
+        for (int v = 0; v < 4; ++v) {
+            block(0, v) = cons[v] / phi0;
+        }
+        block(0, SANegStateLayout::DENSITY_NU_TILDE) = nu_inf / phi0;
+        for (int i = 0; i < n_basis; ++i) {
+            const double bump = 1.0e-3 * std::sin(0.37 * (e + 1) + 0.53 * (i + 1));
+            block(i, 0) += 0.2 * bump;
+            block(i, 1) += 0.5 * bump;
+            block(i, 2) += 0.1 * bump;
+            block(i, 3) += 0.3 * bump;
+            block(i, SANegStateLayout::DENSITY_NU_TILDE) += 0.2 * nu_inf * bump;
+        }
+        state[static_cast<size_t>(e)] = block;
+    }
+    return state;
+}
+
+}  // namespace
+
+TEST(SANegLocalizedResidualTest, LocalizedFlatRhsMatchesFullRhsBitwise) {
+    constexpr double gamma = 1.4;
+    constexpr double mu = 1.0e-3;
+    const double nu_inf = sa_neg_farfield_nu_tilde(mu);
+    // 4x4 quad mesh (16 elements) so single-element perturbations are well under the 50% threshold.
+    try {
+        gmsh::clear();
+        gmsh::finalize();
+    } catch (...) {}
+    gmsh::initialize();
+    auto mesh = MeshCreator::create_rectangular_mesh(0.25, false, 0.0, 1.0, 0.0, 1.0);
+    mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 2), SANegStateLayout::N_VARIABLES);
+    const Vec4 prim{1.0, 0.2, 0.0, 1.0 / gamma};
+    const auto far_field = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, prim);
+    const auto wall_bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
+                                                                  Vec4{1.0, 0.0, 0.0, 1.0});
+    for (const auto& [name, unused] : mesh->get_boundary_tags()) {
+        (void)unused;
+        mesh->set_boundary_condition_euler(name, name == "Bottom" ? wall_bc : far_field);
+    }
+    SANegBoundaryProvider turbulence = [mesh, nu_inf](int elem_id, int face_id) {
+        if (mesh->get_face_boundary_tag(elem_id, face_id) == "Bottom") {
+            return SANegTurbulenceBoundaryData::wall();
+        }
+        return SANegTurbulenceBoundaryData::farfield(nu_inf);
+    };
+    auto wd_calls = std::make_shared<std::atomic<long>>(0);
+    auto op = std::make_shared<SANegCoupledResidualOperator>(
+        gamma, mu, 0.72, 0.9, 5.0,
+        [wd_calls](const Vec2& x) {
+            wd_calls->fetch_add(1, std::memory_order_relaxed);
+            return std::max(x[1], 0.0);
+        },
+        turbulence);
+
+    SANegCoupledSolver solver(mesh, op);
+    const auto state = make_nontrivial_sa_state(*mesh, gamma, mu);
+    const int n_basis = mesh->get_dg_space()->get_basis()->get_n_basis();
+    constexpr int n_vars = SANegStateLayout::N_VARIABLES;
+
+    struct Mode {
+        bool lifted;
+        double av_scale;
+    };
+    for (const Mode mode : {Mode{true, 0.0}, Mode{true, 0.5}, Mode{false, 0.0}}) {
+        op->set_use_lifted_gradients(mode.lifted);
+        SANegArtificialViscosity av;
+        av.scale = mode.av_scale;
+        op->set_artificial_viscosity(av);
+
+        const std::vector<double> base_flat = solver.compute_rhs_localized_flat(state);
+        const long wd_after_base = wd_calls->load();
+        const std::vector<double> base_full =
+            newton_detail::flatten(solver.compute_rhs(state), n_basis, n_vars);
+        EXPECT_EQ(wd_calls->load(), wd_after_base);  // cached O(1) wall distances
+        ASSERT_EQ(base_flat.size(), base_full.size());
+        for (size_t i = 0; i < base_flat.size(); ++i) {
+            EXPECT_EQ(std::memcmp(&base_flat[i], &base_full[i], sizeof(double)), 0)
+                << "base dof=" << i;
+        }
+
+        // Sequential probes on distinct elements & variables (mean flow + SA variable).
+        const long long loc_before = solver.localized_evaluations();
+        for (int elem : {0, 5}) {
+            for (int var : {1, 4}) {
+                auto perturbed = copy_sa_state(state);
+                perturbed[static_cast<size_t>(elem)](0, var) +=
+                    1.0e-6 * (1.0 + std::abs(perturbed[static_cast<size_t>(elem)](0, var)));
+                const std::vector<double> loc_flat = solver.compute_rhs_localized_flat(perturbed);
+                const auto loc_state = solver.compute_rhs_localized(perturbed);
+                const std::vector<double> loc_state_flat =
+                    newton_detail::flatten(loc_state, n_basis, n_vars);
+                const std::vector<double> ref_full =
+                    newton_detail::flatten(solver.compute_rhs(perturbed), n_basis, n_vars);
+                // Re-prime base at `state` for next probe.
+                (void)solver.compute_rhs(state);
+                ASSERT_EQ(loc_flat.size(), ref_full.size());
+                for (size_t i = 0; i < loc_flat.size(); ++i) {
+                    EXPECT_EQ(std::memcmp(&loc_flat[i], &ref_full[i], sizeof(double)), 0)
+                        << "elem=" << elem << " var=" << var << " dof=" << i;
+                    EXPECT_EQ(std::memcmp(&loc_state_flat[i], &ref_full[i], sizeof(double)), 0)
+                        << "state elem=" << elem << " var=" << var << " dof=" << i;
+                }
+            }
+        }
+        EXPECT_GT(solver.localized_evaluations(), loc_before);
+        EXPECT_EQ(wd_calls->load(), wd_after_base);
+    }
+
+    // Settings change must invalidate the localized base automatically.
+    op->set_use_lifted_gradients(true);
+    (void)solver.compute_rhs_localized_flat(state);
+    op->set_body_force_x(0.5);
+    const std::vector<double> after_force_loc = solver.compute_rhs_localized_flat(state);
+    const std::vector<double> after_force_full =
+        newton_detail::flatten(solver.compute_rhs(state), n_basis, n_vars);
+    for (size_t i = 0; i < after_force_loc.size(); ++i) {
+        EXPECT_EQ(std::memcmp(&after_force_loc[i], &after_force_full[i], sizeof(double)), 0);
+    }
+}
+
+TEST(SANegLocalizedResidualTest, LocalizedRhsReturnValueDoesNotAliasBaseCache) {
+    constexpr double gamma = 1.4;
+    constexpr double mu = 1.0e-3;
+    const double nu_inf = sa_neg_farfield_nu_tilde(mu);
+    auto mesh = make_quad_mesh(1);
+    const Vec4 prim{1.0, 0.2, 0.0, 1.0 / gamma};
+    const auto far_field = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, prim);
+    for (const auto& [name, unused] : mesh->get_boundary_tags()) {
+        (void)unused;
+        mesh->set_boundary_condition_euler(name, far_field);
+    }
+    auto op = std::make_shared<SANegCoupledResidualOperator>(
+        gamma, mu, 0.72, 0.9, 5.0, [](const Vec2&) { return 1.0; },
+        [nu_inf](int, int) { return SANegTurbulenceBoundaryData::farfield(nu_inf); });
+    SANegCoupledSolver solver(mesh, op);
+    const auto state = make_nontrivial_sa_state(*mesh, gamma, mu);
+
+    (void)solver.compute_rhs(state);  // prime base
+    auto pert = copy_sa_state(state);
+    pert[0](0, 1) += 1.0e-5;
+    auto loc1 = solver.compute_rhs_localized(pert);
+    const double saved_unaff = loc1[3](0, 0);
+    // Mutate an unaffected element in the returned State.
+    loc1[3](0, 0) = -9999.0;
+    const auto loc2 = solver.compute_rhs_localized(pert);
+    EXPECT_DOUBLE_EQ(loc2[3](0, 0), saved_unaff);
+
+    // Subsequent compute_rhs on another state must not mutate loc2.
+    auto other = copy_sa_state(state);
+    for (auto& blk : other) {
+        blk(0, 1) += 0.05;
+    }
+    (void)solver.compute_rhs(other);
+    EXPECT_DOUBLE_EQ(loc2[3](0, 0), saved_unaff);
 }

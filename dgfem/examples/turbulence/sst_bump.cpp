@@ -1071,6 +1071,16 @@ int main(int argc, char** argv) {
             ptc.gmres_block_operator =
                 config.get<bool>("solver", "ptc_gmres_block_operator", ptc.gmres_block_operator);
             ptc.gmres_ortho = config.get<std::string>("solver", "ptc_gmres_ortho", ptc.gmres_ortho);
+            ptc.gmres_adaptive_tol =
+                config.get<bool>("solver", "ptc_gmres_adaptive_tol", ptc.gmres_adaptive_tol);
+            ptc.gmres_ew_eta_max =
+                config.get<double>("solver", "ptc_gmres_ew_eta_max", ptc.gmres_ew_eta_max);
+            ptc.gmres_ew_gamma =
+                config.get<double>("solver", "ptc_gmres_ew_gamma", ptc.gmres_ew_gamma);
+            ptc.gmres_ew_alpha =
+                config.get<double>("solver", "ptc_gmres_ew_alpha", ptc.gmres_ew_alpha);
+            ptc.gmres_ew_min_tol =
+                config.get<double>("solver", "ptc_gmres_ew_min_tol", ptc.gmres_ew_min_tol);
             ptc.line_coupling_ratio =
                 config.get<double>("solver", "ptc_line_coupling_ratio", ptc.line_coupling_ratio);
             ptc.jfnk_precond_age =
