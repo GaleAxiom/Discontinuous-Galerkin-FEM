@@ -225,6 +225,9 @@ struct SSTLogOmegaEvaluation {
     /// True when log_omega < log_omega_r0 with the limiter ON (counted; with the smooth max the
     /// closure already departs from omega slightly above the bound, see limited_state_smoothing).
     bool realizability_clipped = false;
+    /// True when omega_floor > 0 and log_omega entered the smooth floor band
+    /// (log_omega < ln(omega_floor / omega_ref) + omega_floor_smoothing).
+    bool omega_floor_clipped = false;
     /// d log_omega_r / d log_omega: 1 (limiter inactive) or 0 (clipped) for the exact max, the
     /// smooth-max weight in (0, 1) otherwise (used by the point-implicit Jacobian).
     double d_log_omega_r_d_log_omega = 1.0;
@@ -237,6 +240,8 @@ struct SSTModelActivationCounts {
     std::int64_t production_limited = 0;
     /// Log-omega realizability limiter activations (omega < 3 lambda_max, spec L4).
     std::int64_t omega_realizability_clipped = 0;
+    /// Log-omega lower-floor activations (log_omega < ln(omega_floor/omega_ref) + smoothing).
+    std::int64_t omega_floor_clipped = 0;
 };
 
 /** Thread-safe activation counters shared by all copies of one SSTFrozenMeanModel. */
@@ -245,6 +250,7 @@ struct SSTModelActivationCounters {
     std::atomic<std::int64_t> k_clipped{0};
     std::atomic<std::int64_t> production_limited{0};
     std::atomic<std::int64_t> omega_realizability_clipped{0};
+    std::atomic<std::int64_t> omega_floor_clipped{0};
 };
 
 /**
@@ -267,13 +273,15 @@ public:
         return {counters_->evaluations.load(std::memory_order_relaxed),
                 counters_->k_clipped.load(std::memory_order_relaxed),
                 counters_->production_limited.load(std::memory_order_relaxed),
-                counters_->omega_realizability_clipped.load(std::memory_order_relaxed)};
+                counters_->omega_realizability_clipped.load(std::memory_order_relaxed),
+                counters_->omega_floor_clipped.load(std::memory_order_relaxed)};
     }
     void reset_activation_counts() const noexcept {
         counters_->evaluations.store(0, std::memory_order_relaxed);
         counters_->k_clipped.store(0, std::memory_order_relaxed);
         counters_->production_limited.store(0, std::memory_order_relaxed);
         counters_->omega_realizability_clipped.store(0, std::memory_order_relaxed);
+        counters_->omega_floor_clipped.store(0, std::memory_order_relaxed);
     }
 
     /** rho*omega closure (TMR SST, exact). */
@@ -454,6 +462,97 @@ public:
     }
 
     /**
+     * Smooth C^1 lower floor on omega_r (physical omega units, default 0 = OFF, bit-identical).
+     *
+     * In the continuous SST-Vm PDE, pure free-stream decay satisfies d(omega)/dt = -beta_2 omega^2,
+     * so omega can never drop below the analytical outflow free-stream value omega_fs(x_max).
+     * Under-resolved DG polynomials across sharp wake edges can undershoot ln(omega) far below
+     * ln(omega_fs), where negative cross-diffusion S_CD ~ (grad k . grad ln(omega)) * exp(-ln w)
+     * triggers an exponential runaway (dS_CD/d(ln w) = -S_CD -> +inf).
+     *
+     * Setting omega_floor << omega_fs(x_max) (with transition half-width delta in ln-omega units)
+     * bounds omega_r >= omega_floor via a C^1 quadratic Hermite splice that is EXACTLY
+     * log_omega_r = log_omega for all omega >= exp(delta) * omega_floor (zero perturbation
+     * anywhere physical) and exactly log_omega_r = ln(omega_floor / omega_ref) for
+     * omega <= exp(-delta) * omega_floor (zero destabilizing exp(-ln w) feedback).
+     */
+    [[nodiscard]] double omega_floor() const noexcept { return omega_floor_; }
+    [[nodiscard]] double omega_floor_smoothing() const noexcept { return omega_floor_smoothing_; }
+    void set_omega_floor(double omega_floor, double smoothing = 0.5) {
+        if (!is_finite_strict(omega_floor) || !(omega_floor >= 0.0)) {
+            throw std::invalid_argument("sst.omega_floor must be finite and >= 0");
+        }
+        if (!is_finite_strict(smoothing) || !(smoothing >= 0.0)) {
+            throw std::invalid_argument("sst.omega_floor_smoothing must be finite and >= 0");
+        }
+        omega_floor_ = omega_floor;
+        omega_floor_smoothing_ = smoothing;
+    }
+
+    /**
+     * C^1 exact-above-threshold lower floor in ln-omega space:
+     *   f(x) = x                                          for x >= x_min + delta
+     *        = x_min                                      for x <= x_min - delta
+     *        = x_min + delta * t^2,  t = (x - (x_min - delta)) / (2 delta)  in between.
+     * Monotone (f' = t in [0, 1]), convex, C^{1,1} globally, and f(x) >= max(x, x_min).
+     */
+    [[nodiscard]] static double smooth_log_omega_floor(double log_omega, double log_omega_min,
+                                                       double delta,
+                                                       double* deriv = nullptr) noexcept {
+        if (delta <= 0.0) {
+            if (log_omega >= log_omega_min) {
+                if (deriv != nullptr) {
+                    *deriv = 1.0;
+                }
+                return log_omega;
+            }
+            if (deriv != nullptr) {
+                *deriv = 0.0;
+            }
+            return log_omega_min;
+        }
+        if (log_omega >= log_omega_min + delta) {
+            if (deriv != nullptr) {
+                *deriv = 1.0;
+            }
+            return log_omega;
+        }
+        if (log_omega <= log_omega_min - delta) {
+            if (deriv != nullptr) {
+                *deriv = 0.0;
+            }
+            return log_omega_min;
+        }
+        const double t = (log_omega - (log_omega_min - delta)) / (2.0 * delta);
+        if (deriv != nullptr) {
+            *deriv = t;
+        }
+        return log_omega_min + delta * t * t;
+    }
+
+    /**
+     * C^1 monotone smoothstep gate in [0, 1] paired with smooth_log_omega_floor:
+     *   g(x) = 1                     for x >= x_min + delta  (exact PDE everywhere physical)
+     *        = 0                     for x <= x_min - delta  (suppresses destabilizing negative
+     *                                                         cross-diffusion pumping below floor)
+     *        = 3 t^2 - 2 t^3,  t = (x - (x_min - delta)) / (2 delta)  in between.
+     */
+    [[nodiscard]] static double smooth_log_omega_floor_gate(double log_omega, double log_omega_min,
+                                                            double delta) noexcept {
+        if (delta <= 0.0) {
+            return log_omega >= log_omega_min ? 1.0 : 0.0;
+        }
+        if (log_omega >= log_omega_min + delta) {
+            return 1.0;
+        }
+        if (log_omega <= log_omega_min - delta) {
+            return 0.0;
+        }
+        const double t = (log_omega - (log_omega_min - delta)) / (2.0 * delta);
+        return t * t * (3.0 - 2.0 * t);
+    }
+
+    /**
      * TEST HOOK (spec L12 O8): force F1 to a fixed value in both closures (e.g. F1 = 1 for the
      * beta1 near-wall exact solution with k = 0, where the literal model gives F1 = 0). Not a
      * model option; std::nullopt (default) restores the model's F1.
@@ -533,6 +632,8 @@ private:
     double k_delta_ = 0.0;
     double switch_smoothing_ = 0.0;
     double limited_state_smoothing_ = 0.0;
+    double omega_floor_ = 0.0;
+    double omega_floor_smoothing_ = 0.5;
     std::optional<double> blending_override_;
     std::shared_ptr<SSTModelActivationCounters> counters_ =
         std::make_shared<SSTModelActivationCounters>();

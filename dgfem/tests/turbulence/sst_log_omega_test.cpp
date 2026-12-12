@@ -721,3 +721,138 @@ TEST(SSTLogOmegaTest, LimitedStateSmoothMaxIsContinuouslyDifferentiable) {
     far.log_omega = b - 5.0;
     EXPECT_NEAR(model.evaluate_log_omega(far).log_omega_r, b, delta * delta / 10.0);
 }
+
+TEST(SSTLogOmegaTest, OmegaFloorZeroIsBitIdenticalToDefault) {
+    const SSTFrozenMeanModel ref(SSTProductionForm::VORTICITY, SSTRealizabilityLimiter::OFF);
+    SSTFrozenMeanModel floored(SSTProductionForm::VORTICITY, SSTRealizabilityLimiter::OFF);
+    floored.set_omega_floor(0.0, 0.5);
+
+    SSTLogOmegaState s;
+    s.density = 1.05;
+    s.turbulent_kinetic_energy = 1.2e-5;
+    s.omega_ref = 1.0;
+    s.log_omega = -10.0;
+    s.molecular_viscosity = 1.5e-7;
+    s.wall_distance = 0.08;
+    s.strain_xx = 0.2;
+    s.strain_yy = -0.2;
+    s.strain_xy = 0.5;
+    s.vorticity = 1.1;
+    s.grad_turbulent_kinetic_energy = {-1.0e-5, 2.0e-5};
+    s.grad_log_omega = {0.3, -1.5};
+
+    const auto a = ref.evaluate_log_omega(s);
+    const auto b = floored.evaluate_log_omega(s);
+    EXPECT_EQ(a.omega_r, b.omega_r);
+    EXPECT_EQ(a.log_omega_r, b.log_omega_r);
+    EXPECT_EQ(a.d_log_omega_r_d_log_omega, b.d_log_omega_r_d_log_omega);
+    EXPECT_EQ(a.sources.cross_diffusion, b.sources.cross_diffusion);
+    EXPECT_FALSE(b.omega_floor_clipped);
+    EXPECT_EQ(floored.activation_counts().omega_floor_clipped, 0);
+}
+
+TEST(SSTLogOmegaTest, OmegaFloorSmoothBlendIsC1ExactAboveThresholdAndMatchesFaceClosure) {
+    SSTFrozenMeanModel model(SSTProductionForm::VORTICITY, SSTRealizabilityLimiter::OFF);
+    const double omega_min = 0.005;
+    const double delta = 0.5;
+    model.set_omega_floor(omega_min, delta);
+
+    SSTLogOmegaState base;
+    base.density = 1.0;
+    base.turbulent_kinetic_energy = 5.0e-8;
+    base.omega_ref = 1.0;
+    base.molecular_viscosity = 1.5e-7;
+    base.wall_distance = 5.0;
+    base.strain_xx = 0.1;
+    base.strain_yy = -0.1;
+    base.strain_xy = 0.3;
+    base.vorticity = 0.8;
+    base.grad_turbulent_kinetic_energy = {0.0, -1.0e-4};
+    base.grad_log_omega = {0.0, 2.0};
+
+    const double lw_min = std::log(omega_min / base.omega_ref);
+    // Above lw_min + delta: bitwise exact to unfloored model and zero floor activations.
+    const SSTFrozenMeanModel exact(SSTProductionForm::VORTICITY, SSTRealizabilityLimiter::OFF);
+    for (double lw : {lw_min + delta, lw_min + delta + 1.0e-6, -2.0, 0.0, 4.0}) {
+        auto s = base;
+        s.log_omega = lw;
+        const auto ev = model.evaluate_log_omega(s);
+        const auto ex = exact.evaluate_log_omega(s);
+        EXPECT_FALSE(ev.omega_floor_clipped);
+        EXPECT_EQ(ev.log_omega_r, ex.log_omega_r);
+        EXPECT_EQ(ev.omega_r, ex.omega_r);
+        EXPECT_EQ(ev.sources.cross_diffusion, ex.sources.cross_diffusion);
+        EXPECT_EQ(ev.d_log_omega_r_d_log_omega, 1.0);
+    }
+    EXPECT_EQ(model.activation_counts().omega_floor_clipped, 0);
+
+    // Below lw_min - delta: exact floor omega_r == omega_min, zero derivative, negative S_CD gated
+    // to 0 while positive S_CD stays unscaled.
+    for (double lw : {lw_min - delta, lw_min - 2.0, -12.0}) {
+        auto s = base;
+        s.log_omega = lw;
+        const auto ev = model.evaluate_log_omega(s);
+        EXPECT_TRUE(ev.omega_floor_clipped);
+        EXPECT_DOUBLE_EQ(ev.log_omega_r, lw_min);
+        EXPECT_NEAR(ev.omega_r, omega_min, 1.0e-15);
+        EXPECT_DOUBLE_EQ(ev.d_log_omega_r_d_log_omega, 0.0);
+        // base has grad_k . grad_lw < 0 (negative cross-diffusion) and F1 < 1, so gated to 0.
+        EXPECT_LT(ev.closure.coefficients.F1, 0.9);
+        EXPECT_DOUBLE_EQ(ev.sources.cross_diffusion, 0.0);
+        EXPECT_DOUBLE_EQ(ev.closure.sources.cross_diffusion_omega, 0.0);
+
+        // Positive cross-diffusion stays unscaled and stabilizing even below the floor.
+        auto sp = s;
+        sp.grad_log_omega = {0.0, -2.0};
+        const auto evp = model.evaluate_log_omega(sp);
+        EXPECT_LT(evp.closure.coefficients.F1, 0.9);
+        EXPECT_GT(evp.sources.cross_diffusion, 0.0);
+        EXPECT_NEAR(evp.sources.cross_diffusion * evp.omega_r,
+                    evp.closure.sources.cross_diffusion_omega, 1.0e-15);
+    }
+
+    // Across the blend band: C^1 continuity and face-closure consistency.
+    const double step = 0.02;
+    for (int i = -60; i <= 60; ++i) {
+        auto s = base;
+        s.log_omega = lw_min + step * i;
+        const auto ev = model.evaluate_log_omega(s);
+        EXPECT_GE(ev.log_omega_r, std::max(s.log_omega, lw_min) - 1.0e-15);
+        EXPECT_GE(ev.d_log_omega_r_d_log_omega, 0.0);
+        EXPECT_LE(ev.d_log_omega_r_d_log_omega, 1.0);
+        const double h = 1.0e-6;
+        auto sp = s;
+        auto sm = s;
+        sp.log_omega += h;
+        sm.log_omega -= h;
+        const double fd =
+            (model.evaluate_log_omega(sp).log_omega_r - model.evaluate_log_omega(sm).log_omega_r) /
+            (2.0 * h);
+        EXPECT_NEAR(ev.d_log_omega_r_d_log_omega, fd, 1.0e-6);
+
+        const auto face = model.evaluate_face_coefficients_log_omega(
+            s.density, s.turbulent_kinetic_energy, s.log_omega, s.omega_ref, s.molecular_viscosity,
+            s.wall_distance, s.strain_xx, s.strain_yy, s.strain_xy, s.vorticity,
+            s.grad_turbulent_kinetic_energy, s.grad_log_omega);
+        EXPECT_EQ(face.omega_r, ev.omega_r);
+        EXPECT_EQ(face.turbulent_viscosity, ev.closure.coefficients.turbulent_viscosity);
+        EXPECT_EQ(face.diffusion_k, ev.closure.coefficients.diffusion_k);
+        EXPECT_EQ(face.diffusion_omega, ev.closure.coefficients.diffusion_omega);
+    }
+}
+
+TEST(SSTLogOmegaTest, OmegaFloorComposesWithRealizabilityLimiter) {
+    SSTFrozenMeanModel model(SSTProductionForm::VORTICITY, SSTRealizabilityLimiter::ON);
+    model.set_limited_state_smoothing(0.1);
+    model.set_omega_floor(0.05, 0.5);
+    auto s = limited_state_shear(0.5);
+    s.log_omega = -10.0;  // far below both floor (0.05) and realizability bound
+    const auto ev = model.evaluate_log_omega(s);
+    EXPECT_TRUE(ev.omega_floor_clipped);
+    EXPECT_GE(ev.omega_r, std::max(0.05, 3.0 * ev.lambda_max) * (1.0 - 1.0e-12));
+    EXPECT_DOUBLE_EQ(ev.d_log_omega_r_d_log_omega, 0.0);
+    EXPECT_THROW(model.set_omega_floor(-0.01, 0.5), std::invalid_argument);
+    EXPECT_THROW(model.set_omega_floor(std::numeric_limits<double>::quiet_NaN(), 0.5),
+                 std::invalid_argument);
+    EXPECT_THROW(model.set_omega_floor(0.01, -0.1), std::invalid_argument);
+}

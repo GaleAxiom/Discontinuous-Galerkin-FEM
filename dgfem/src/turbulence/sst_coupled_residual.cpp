@@ -3107,7 +3107,7 @@ DynVec SSTCoupledResidualOperator::source_jacobian_diag(int elem_id, const DView
                                       ? -SSTFrozenMeanModel::beta_star() * point.omega_r
                                       : 0.0;
             const double omega_rate =
-                model_.limited_state_smoothing() > 0.0
+                (model_.limited_state_smoothing() > 0.0 || model_.omega_floor() > 0.0)
                     ? -point.evaluation.coefficients.beta * point.omega_r * point.d_log_omega_r
                 : point.realizability_clipped ? 0.0
                                               : -point.evaluation.coefficients.beta * point.omega_r;

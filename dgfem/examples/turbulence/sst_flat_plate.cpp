@@ -689,6 +689,24 @@ int main(int argc, char** argv) {
                 op->set_model(model);
             }
         }
+        {
+            const double omega_floor = config.get<double>("sst", "omega_floor", 0.0);
+            const double omega_floor_smoothing =
+                config.get<double>("sst", "omega_floor_smoothing", 0.5);
+            if (!is_finite_strict(omega_floor) || omega_floor != 0.0 ||
+                !is_finite_strict(omega_floor_smoothing) || omega_floor_smoothing < 0.0) {
+                SSTFrozenMeanModel model = op->model();
+                model.set_omega_floor(omega_floor, omega_floor_smoothing);
+                op->set_model(model);
+                if (model.omega_floor() > 0.0) {
+                    std::cout << "sst.omega_floor=" << model.omega_floor()
+                              << " smoothing=" << model.omega_floor_smoothing()
+                              << " (exact above omega="
+                              << model.omega_floor() * std::exp(model.omega_floor_smoothing())
+                              << ", omega_inf=" << inf.omega << ")\n";
+                }
+            }
+        }
         SSTCoupledSolver solver(mesh, op);
 
         // --- initial state: free stream, optional linear no-slip ramp, or restart ---

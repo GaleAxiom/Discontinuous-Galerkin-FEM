@@ -246,7 +246,16 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate_closure(double rho, double 
 SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate(const SSTFrozenMeanState& state) const {
     validate(state);
     const double rho = state.density;
-    const double omega = state.specific_dissipation_rate;
+    double omega = state.specific_dissipation_rate;
+    if (omega_floor_ > 0.0) {
+        const double log_omega = std::log(omega);
+        const double log_omega_min = std::log(omega_floor_);
+        if (log_omega < log_omega_min + omega_floor_smoothing_) {
+            omega =
+                std::exp(smooth_log_omega_floor(log_omega, log_omega_min, omega_floor_smoothing_));
+            counters_->omega_floor_clipped.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     const double grad_dot =
         dot(state.grad_turbulent_kinetic_energy, state.grad_specific_dissipation_rate);
     const double cd_kw_raw = 2.0 * rho * sigma_omega2() * grad_dot / omega;
@@ -265,6 +274,19 @@ SSTLogOmegaEvaluation SSTFrozenMeanModel::evaluate_log_omega(const SSTLogOmegaSt
     SSTLogOmegaEvaluation result;
     result.omega = state.omega_ref * std::exp(state.log_omega);
     result.lambda_max = strain_lambda_max(state.strain_xx, state.strain_yy, state.strain_xy);
+    double base_log_omega = state.log_omega;
+    double base_omega = result.omega;
+    double d_floor = 1.0;
+    if (omega_floor_ > 0.0) {
+        const double log_omega_min = std::log(omega_floor_ / state.omega_ref);
+        result.omega_floor_clipped = state.log_omega < log_omega_min + omega_floor_smoothing_;
+        if (result.omega_floor_clipped) {
+            base_log_omega = smooth_log_omega_floor(state.log_omega, log_omega_min,
+                                                    omega_floor_smoothing_, &d_floor);
+            base_omega = state.omega_ref * std::exp(base_log_omega);
+            counters_->omega_floor_clipped.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     // Realizability / Bassi et al. (2005) limited state (spec L4, derived bound, O3).
     // Model Reynolds stress (Boussinesq, our mu_t): R_ij = rho u_i'u_j' = 2/3 rho k_bar delta_ij -
     // 2 mu_t S*_ij, S* = S - div(u)/3 I. Bassi's criterion: normal stresses R_ii >= 0 in EVERY
@@ -280,20 +302,20 @@ SSTLogOmegaEvaluation SSTFrozenMeanModel::evaluate_log_omega(const SSTLogOmegaSt
     result.log_omega_r0 = (limiter_on && result.lambda_max > 0.0)
                               ? std::log(3.0 * result.lambda_max / state.omega_ref)
                               : -std::numeric_limits<double>::infinity();
-    result.realizability_clipped = limiter_on && state.log_omega < result.log_omega_r0;
+    result.realizability_clipped = limiter_on && base_log_omega < result.log_omega_r0;
     const double delta = limited_state_smoothing_;
     if (limiter_on && delta > 0.0 && result.lambda_max > 0.0) {
         // C^1 smooth max in ln-omega units (see limited_state_smoothing()).
-        const double a = state.log_omega;
+        const double a = base_log_omega;
         const double b = result.log_omega_r0;
         const double root = std::sqrt((a - b) * (a - b) + delta * delta);
         result.log_omega_r = 0.5 * (a + b + root);
-        result.d_log_omega_r_d_log_omega = 0.5 * (1.0 + (a - b) / root);
+        result.d_log_omega_r_d_log_omega = 0.5 * (1.0 + (a - b) / root) * d_floor;
         result.omega_r = state.omega_ref * std::exp(result.log_omega_r);
     } else {
-        result.log_omega_r = result.realizability_clipped ? result.log_omega_r0 : state.log_omega;
-        result.omega_r = result.realizability_clipped ? 3.0 * result.lambda_max : result.omega;
-        result.d_log_omega_r_d_log_omega = result.realizability_clipped ? 0.0 : 1.0;
+        result.log_omega_r = result.realizability_clipped ? result.log_omega_r0 : base_log_omega;
+        result.omega_r = result.realizability_clipped ? 3.0 * result.lambda_max : base_omega;
+        result.d_log_omega_r_d_log_omega = result.realizability_clipped ? 0.0 : d_floor;
     }
     if (!is_finite_strict(result.omega) || !(result.omega > 0.0)) {
         throw std::invalid_argument("SST omega_ref exp(log omega) must be finite and positive");
@@ -318,8 +340,17 @@ SSTLogOmegaEvaluation SSTFrozenMeanModel::evaluate_log_omega(const SSTLogOmegaSt
     // rho*omega-unit cross diffusion D_omegak = 2 (1-F1) rho sigma_w2 grad k . grad omega/omega.
     result.closure.cross_diffusion_coefficient =
         2.0 * (1.0 - coefficients.F1) * rho * sigma_omega2() / omega_r;
-    result.closure.sources.cross_diffusion_omega =
-        2.0 * (1.0 - coefficients.F1) * rho * sigma_omega2() * grad_dot;
+    double cd_omega = 2.0 * (1.0 - coefficients.F1) * rho * sigma_omega2() * grad_dot;
+    if (result.omega_floor_clipped && cd_omega < 0.0) {
+        // Below the physical free-stream floor, negative cross-diffusion acts as un-upwinded
+        // advection in ln(omega) with cell Peclet number Pe_CD ~ 2(1-F1)|grad k|*dy/k > 1,
+        // pumping ln(omega) -> -infinity even when omega_r is floored. Gate only the destabilizing
+        // negative branch by the C^1 smoothstep in [0, 1] (exact 1.0 for omega >= e^delta w_floor).
+        const double log_omega_min = std::log(omega_floor_ / state.omega_ref);
+        cd_omega *=
+            smooth_log_omega_floor_gate(state.log_omega, log_omega_min, omega_floor_smoothing_);
+    }
+    result.closure.sources.cross_diffusion_omega = cd_omega;
 
     // Sources of the rho*log_omega equation: the omega sources divided by omega_r, plus the exact
     // image of the omega diffusion, Gamma_omega |grad log_omega|^2 (spec L2/L3).
@@ -414,8 +445,21 @@ SSTFaceCoefficients SSTFrozenMeanModel::evaluate_face_coefficients(double rho, d
         !is_finite_strict(grad_omega[0]) || !is_finite_strict(grad_omega[1])) {
         throw std::invalid_argument("SST turbulence gradients must be finite");
     }
-    const double cd_kw_raw = 2.0 * rho * sigma_omega2() * dot(grad_k, grad_omega) / omega;
-    return eval_face_closure_core(*this, rho, k_input, omega, mu, d, vorticity, cd_kw_raw);
+    double omega_eff = omega;
+    if (omega_floor_ > 0.0) {
+        const double log_omega = std::log(omega);
+        const double log_omega_min = std::log(omega_floor_);
+        if (log_omega < log_omega_min + omega_floor_smoothing_) {
+            omega_eff =
+                std::exp(smooth_log_omega_floor(log_omega, log_omega_min, omega_floor_smoothing_));
+        }
+    }
+    const double cd_kw_raw = 2.0 * rho * sigma_omega2() * dot(grad_k, grad_omega) / omega_eff;
+    SSTFaceCoefficients out =
+        eval_face_closure_core(*this, rho, k_input, omega_eff, mu, d, vorticity, cd_kw_raw);
+    out.omega = omega;
+    out.omega_r = omega_eff;
+    return out;
 }
 
 SSTFaceCoefficients SSTFrozenMeanModel::evaluate_face_coefficients_log_omega(
@@ -443,18 +487,27 @@ SSTFaceCoefficients SSTFrozenMeanModel::evaluate_face_coefficients_log_omega(
     if (!is_finite_strict(omega) || !(omega > 0.0)) {
         throw std::invalid_argument("SST omega_ref exp(log omega) must be finite and positive");
     }
+    double base_log_omega = log_omega;
     double omega_r = omega;
+    if (omega_floor_ > 0.0) {
+        const double log_omega_min = std::log(omega_floor_ / omega_ref);
+        if (log_omega < log_omega_min + omega_floor_smoothing_) {
+            base_log_omega =
+                smooth_log_omega_floor(log_omega, log_omega_min, omega_floor_smoothing_);
+            omega_r = omega_ref * std::exp(base_log_omega);
+        }
+    }
     if (realizability_ == SSTRealizabilityLimiter::ON) {
         const double lambda_max = strain_lambda_max(strain_xx, strain_yy, strain_xy);
         if (lambda_max > 0.0) {
             const double log_omega_r0 = std::log(3.0 * lambda_max / omega_ref);
             const double delta = limited_state_smoothing_;
             if (delta > 0.0) {
-                const double a = log_omega;
+                const double a = base_log_omega;
                 const double b = log_omega_r0;
                 const double root = std::sqrt((a - b) * (a - b) + delta * delta);
                 omega_r = omega_ref * std::exp(0.5 * (a + b + root));
-            } else if (log_omega < log_omega_r0) {
+            } else if (base_log_omega < log_omega_r0) {
                 omega_r = 3.0 * lambda_max;
             }
         }
