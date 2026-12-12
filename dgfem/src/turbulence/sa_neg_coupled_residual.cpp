@@ -9,6 +9,7 @@
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
 #include "dgfem/solver/element_adjacency.hpp"
+#include "dgfem/solver/first_error.hpp"
 #include "dgfem/weak_forms/body_force_source.hpp"
 #include "dgfem/weak_forms/numeric_floors.hpp"
 #include "dgfem/weak_forms/sipg_adjoint.hpp"
@@ -847,17 +848,23 @@ void SANegCoupledResidualOperator::accumulate_lift_rhs(const std::vector<DView2>
                                                        const DGMesh& mesh,
                                                        const std::vector<int>& elements) const {
     const auto& interior = mesh.get_interior_faces();
+    FirstError error;
     Kokkos::parallel_for("sa_neg_lift_rhs", elements.size(), [&](const std::size_t k) {
         const int e = elements[k];
-        zero_in_place(lift_rhs_[e]);
-        for (const int f : element_interior_faces_[e]) {
-            add_interior_face_lift_rhs(state, mesh, f, interior[f].elem_L == e,
-                                       interior[f].elem_R == e);
-        }
-        for (const int b : element_boundary_faces_[e]) {
-            add_boundary_face_lift_rhs(state, mesh, b);
+        try {
+            zero_in_place(lift_rhs_[e]);
+            for (const int f : element_interior_faces_[e]) {
+                add_interior_face_lift_rhs(state, mesh, f, interior[f].elem_L == e,
+                                           interior[f].elem_R == e);
+            }
+            for (const int b : element_boundary_faces_[e]) {
+                add_boundary_face_lift_rhs(state, mesh, b);
+            }
+        } catch (...) {
+            error.capture(static_cast<std::size_t>(e));
         }
     });
+    error.rethrow();
 }
 
 void SANegCoupledResidualOperator::solve_element_lift(int elem_id, const DView2& state) const {
@@ -1739,11 +1746,21 @@ inline void apply_mass_inverse_element_flat(const DView2& minv, const DView2& re
     }
 }
 
+std::shared_ptr<DGMesh>
+require_sa_solver_inputs(const std::shared_ptr<DGMesh>& mesh,
+                         const std::shared_ptr<SANegCoupledResidualOperator>& op) {
+    if (!mesh || !mesh->get_dg_space() || !op) {
+        throw std::invalid_argument(
+            "SANegCoupledSolver requires an initialized DGMesh and residual operator");
+    }
+    return mesh;
+}
+
 }  // namespace
 
 SANegCoupledSolver::SANegCoupledSolver(std::shared_ptr<DGMesh> mesh,
                                        std::shared_ptr<SANegCoupledResidualOperator> op)
-    : mesh_(std::move(mesh)), op_(std::move(op)), assembler_(mesh_, op_),
+    : mesh_(require_sa_solver_inputs(mesh, op)), op_(std::move(op)), assembler_(mesh_, op_),
       mass_inverse_blocks_(assembler_.assemble_mass_inverse_blocks()),
       adjacency_(build_face_adjacency(*mesh_)) {
     const int n_elem = mesh_->get_n_elements();
@@ -1919,13 +1936,19 @@ std::vector<double> SANegCoupledSolver::stability_rates(const State& state) cons
     const auto space = mesh_->get_dg_space();
     const int n_elem = mesh_->get_n_elements();
     std::vector<double> rates(static_cast<size_t>(n_elem));
+    FirstError error;
     Kokkos::parallel_for("sa_neg_stability_rates",
                          Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, n_elem),
                          [&](const int e) {
-                             rates[static_cast<size_t>(e)] = op_->local_stability_rate(
-                                 e, state[static_cast<size_t>(e)], mesh_->get_element_data(e),
-                                 space, element_h_[static_cast<size_t>(e)]);
+                             try {
+                                 rates[static_cast<size_t>(e)] = op_->local_stability_rate(
+                                     e, state[static_cast<size_t>(e)], mesh_->get_element_data(e),
+                                     space, element_h_[static_cast<size_t>(e)]);
+                             } catch (...) {
+                                 error.capture(static_cast<std::size_t>(e));
+                             }
                          });
+    error.rethrow();
     return rates;
 }
 

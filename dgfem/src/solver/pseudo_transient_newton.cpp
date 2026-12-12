@@ -2001,7 +2001,7 @@ PseudoTransientNewtonSolver::PseudoTransientNewtonSolver(PseudoTransientConfig c
         if (!(config_.gmres_ew_eta_max > 0.0 && config_.gmres_ew_eta_max < 1.0) ||
             !(config_.gmres_ew_gamma > 0.0 && config_.gmres_ew_gamma <= 1.0) ||
             !(config_.gmres_ew_alpha > 1.0 && config_.gmres_ew_alpha <= 2.0) ||
-            !(config_.gmres_ew_min_tol >= 0.0) || !std::isfinite(config_.gmres_ew_min_tol) ||
+            !(config_.gmres_ew_min_tol >= 0.0) || !is_finite_strict(config_.gmres_ew_min_tol) ||
             !(eta_min > 0.0 && eta_min <= config_.gmres_ew_eta_max)) {
             throw std::invalid_argument(
                 "PseudoTransientConfig: invalid Eisenstat-Walker parameters "
@@ -2518,7 +2518,8 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
             if (config_.constrained) {
                 std::cout << " amax=" << alpha_max_used << " ls=" << halvings;
             }
-            if (config_.gmres_adaptive_tol && !jfnk) {
+            if (config_.gmres_adaptive_tol && !jfnk &&
+                config_.linear_solver != PTCLinearSolver::KLU2) {
                 std::cout << " eta=" << try_gmres_tol;
             }
             std::cout << std::endl;
