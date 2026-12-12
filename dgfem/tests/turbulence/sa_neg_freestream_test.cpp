@@ -539,3 +539,25 @@ TEST(SANegLocalizedResidualTest, FusedColorProbeJacobianMatchesNonFusedBitwiseP1
         EXPECT_EQ(bit_diffs, 0) << "order=" << order << " max_abs_diff=" << max_abs_diff;
     }
 }
+
+TEST(SANegModelTest, FaceCoefficientsMatchFullModelEvaluateBitwise) {
+    SANegModel model;
+    for (double nt : {-2.5e-4, -1.0e-7, 0.0, 1.0e-6, 3.5e-3, 1.2e-1}) {
+        SANegPointInput in{};
+        in.rho = 1.08;
+        in.nu_tilde = nt;
+        in.mu = 1.5e-5;
+        in.vorticity = 42.0;
+        in.wall_distance = 0.013;
+        in.grad_nu_tilde = {0.1, -0.2};
+        in.grad_rho = {-0.03, 0.04};
+        const SANegPointOutput full = model.evaluate(in);
+        const SANegFaceCoefficients fc =
+            model.evaluate_face_coefficients(in.rho, in.nu_tilde, in.mu);
+        EXPECT_EQ(std::memcmp(&fc.chi, &full.chi, sizeof(double)), 0) << "nt=" << nt;
+        EXPECT_EQ(std::memcmp(&fc.mu_t, &full.mu_t, sizeof(double)), 0) << "nt=" << nt;
+        EXPECT_EQ(
+            std::memcmp(&fc.diffusion_coefficient, &full.diffusion_coefficient, sizeof(double)), 0)
+            << "nt=" << nt;
+    }
+}

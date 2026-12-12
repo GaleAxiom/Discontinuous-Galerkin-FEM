@@ -272,8 +272,8 @@ struct SANegCoupledResidualOperator::PointData {
 };
 
 struct SANegCoupledResidualOperator::TurbulentFlux {
-    DynVec F = DynVec(4);
-    DynVec G = DynVec(4);
+    double F[4] = {};
+    double G[4] = {};
 };
 
 SANegCoupledResidualOperator::SANegCoupledResidualOperator(
@@ -492,6 +492,56 @@ SANegCoupledResidualOperator::evaluate_point(const DynVec& state, const GradUDyn
                                               {model_grad_v[0], model_grad_v[1]});
     }
     result.model = model_.evaluate(input);
+    return result;
+}
+
+SANegCoupledResidualOperator::PointData
+SANegCoupledResidualOperator::evaluate_face_point(const DynVec& state,
+                                                  const GradUDyn& gradient) const {
+    if (state.size() != kSAVariables || gradient.size() != kSAVariables) {
+        throw std::invalid_argument(
+            "SA-neg coupled point data requires a five-state and five gradients");
+    }
+    for (int v = 0; v < kSAVariables; ++v) {
+        if (!is_finite_strict(state[v])) {
+            throw NonPhysicalStateError("SA-neg state contains a non-finite value");
+        }
+    }
+    const double rho = state[0];
+    if (!(rho > 0.0)) {
+        throw NonPhysicalStateError("SA-neg density must be positive");
+    }
+    const MeanGradients mean = mean_gradients(state, gradient, gamma_);
+    const double pressure =
+        (gamma_ - 1.0) *
+        (state[3] -
+         0.5 * rho * (mean.velocity[0] * mean.velocity[0] + mean.velocity[1] * mean.velocity[1]));
+    if (!is_finite_strict(pressure) || !(pressure > 0.0)) {
+        throw NonPhysicalStateError("SA-neg pressure must be positive");
+    }
+    const double nu_tilde = state[kNuT] / rho;
+    const Vec2 grad_rho = gradient[0];
+    const Vec2 grad_nu_tilde = (gradient[kNuT] - nu_tilde * grad_rho) * (1.0 / rho);
+
+    const SANegFaceCoefficients fc =
+        model_.evaluate_face_coefficients(rho, nu_tilde, molecular_viscosity_);
+
+    PointData result;
+    result.density = rho;
+    result.nu_tilde = nu_tilde;
+    result.velocity = mean.velocity;
+    result.grad_u = mean.grad_u;
+    result.grad_v = mean.grad_v;
+    result.grad_temperature = mean.grad_temperature;
+    result.pressure = pressure;
+    result.grad_nu_tilde = grad_nu_tilde;
+    if (model_.variants().qcr2000) {
+        result.qcr_o_xy =
+            sa_qcr2000_rotation({mean.grad_u[0], mean.grad_u[1]}, {mean.grad_v[0], mean.grad_v[1]});
+    }
+    result.model.chi = fc.chi;
+    result.model.mu_t = fc.mu_t;
+    result.model.diffusion_coefficient = fc.diffusion_coefficient;
     return result;
 }
 
@@ -1088,6 +1138,31 @@ void SANegCoupledResidualOperator::prepare_residual(const std::vector<DView2>& s
             }
         }
     });
+    // Snapshot base interior-face trace jumps once per full prepare_residual so fused FD probes
+    // only recompute jumps on changed interior faces (~40% of faces) and read base jumps on the
+    // rest (100% bitwise identical).
+    prepare_selective_lift_buffers(mesh);
+    const int n_if_base = static_cast<int>(mesh.get_interior_faces().size());
+    const int n_fq_base = lift_face_n_fq_;
+    const size_t base_jumps_needed =
+        static_cast<size_t>(n_if_base) * static_cast<size_t>(n_fq_base) * 4;
+    if (base_lift_face_jumps_.size() < base_jumps_needed) {
+        base_lift_face_jumps_.assign(base_jumps_needed, 0.0);
+    }
+    if (n_if_base > 0) {
+        FirstError jump_error;
+        Kokkos::parallel_for("sa_neg_snapshot_base_lift_jumps", n_if_base, [&](const int f) {
+            try {
+                compute_interior_face_lift_jump_into(state, mesh, f, 0x0Fu,
+                                                     base_lift_face_jumps_.data() +
+                                                         static_cast<size_t>(f) *
+                                                             static_cast<size_t>(n_fq_base) * 4);
+            } catch (...) {
+                jump_error.capture(static_cast<std::size_t>(f));
+            }
+        });
+        jump_error.rethrow();
+    }
     lift_generation_ = mesh.generation();
     lift_settings_generation_ = settings_generation_;
 }
@@ -1107,12 +1182,16 @@ bool SANegCoupledResidualOperator::can_prepare_local(const std::vector<DView2>& 
     if (!use_lifted_gradients_) {
         return true;
     }
+    const int n_if = static_cast<int>(mesh.get_interior_faces().size());
+    const size_t base_jumps_needed =
+        static_cast<size_t>(n_if) * static_cast<size_t>(lift_face_n_fq_) * 4;
     return lift_generation_ == mesh.generation() &&
            lift_settings_generation_ == settings_generation_ &&
            static_cast<int>(lift_.size()) == n_elem &&
            static_cast<int>(base_lift_.size()) == n_elem &&
            static_cast<int>(lift_rhs_.size()) == n_elem &&
            static_cast<int>(mass_inverse_.size()) == n_elem &&
+           base_lift_face_jumps_.size() >= base_jumps_needed &&
            (n_elem == 0 || lift_[0].lift.extent(0) > 0);
 }
 
@@ -1189,6 +1268,18 @@ void SANegCoupledResidualOperator::compute_interior_face_lift_jump(const std::ve
     if (lift_bits == 0) {
         return;
     }
+    const int n_fq = lift_face_n_fq_;
+    double* dst_face =
+        lift_face_jumps_.data() + static_cast<size_t>(face_index) * static_cast<size_t>(n_fq) * 4;
+    compute_interior_face_lift_jump_into(state, mesh, face_index, lift_bits, dst_face);
+}
+
+void SANegCoupledResidualOperator::compute_interior_face_lift_jump_into(
+    const std::vector<DView2>& state, const DGMesh& mesh, int face_index, std::uint8_t lift_bits,
+    double* dst_face) const {
+    if (lift_bits == 0) {
+        return;
+    }
     const auto& face = mesh.get_interior_faces()[static_cast<size_t>(face_index)];
     const FaceData& fL = mesh.get_element_face_data(face.elem_L, face.face_L);
     const FaceData& fR = mesh.get_element_face_data(face.elem_R, face.face_R);
@@ -1196,8 +1287,6 @@ void SANegCoupledResidualOperator::compute_interior_face_lift_jump(const std::ve
     const DView2& sR = state[static_cast<size_t>(face.elem_R)];
     const int n_basis = static_cast<int>(sL.extent(0));
     const int n_fq = lift_face_n_fq_;
-    double* dst_face =
-        lift_face_jumps_.data() + static_cast<size_t>(face_index) * static_cast<size_t>(n_fq) * 4;
     for (int q = 0; q < n_fq; ++q) {
         const int q_R = face.permutation.extent(0) > 0 ? face.permutation(q) : q;
         double* jq = dst_face + static_cast<size_t>(q) * 4;
@@ -1218,7 +1307,8 @@ void SANegCoupledResidualOperator::compute_interior_face_lift_jump(const std::ve
 }
 
 void SANegCoupledResidualOperator::gather_and_solve_element_lift_selective(
-    const std::vector<DView2>& state, const DGMesh& mesh, int e, std::uint8_t var_mask) const {
+    const std::vector<DView2>& state, const DGMesh& mesh, int e, std::uint8_t var_mask,
+    const int* iface_changed_slot, const double* probe_face_jumps, bool use_base_jumps) const {
     static_assert(std::is_same_v<DView2::array_layout, Kokkos::LayoutRight>);
     const size_t ue = static_cast<size_t>(e);
     const DView2& state_e = state[ue];
@@ -1257,6 +1347,21 @@ void SANegCoupledResidualOperator::gather_and_solve_element_lift_selective(
     const DView1& face_weights = mesh.get_dg_space()->get_face_quad()->weights;
     const int n_fq = lift_face_n_fq_;
     const DView2& m_inv = mass_inverse_[ue];
+    auto face_jump_ptr = [&](int f) -> const double* {
+        if (iface_changed_slot != nullptr && probe_face_jumps != nullptr) {
+            const int s_f = iface_changed_slot[f];
+            if (s_f >= 0) {
+                return probe_face_jumps + static_cast<size_t>(s_f) * static_cast<size_t>(n_fq) * 4;
+            }
+            return base_lift_face_jumps_.data() +
+                   static_cast<size_t>(f) * static_cast<size_t>(n_fq) * 4;
+        }
+        if (use_base_jumps) {
+            return base_lift_face_jumps_.data() +
+                   static_cast<size_t>(f) * static_cast<size_t>(n_fq) * 4;
+        }
+        return lift_face_jumps_.data() + static_cast<size_t>(f) * static_cast<size_t>(n_fq) * 4;
+    };
 
     // Fast stack-allocated path for interior elements (no boundary faces, n_basis <= 64).
     if (element_boundary_faces_[ue].empty() && n_basis <= 64 && m_inv.span_is_contiguous() &&
@@ -1268,8 +1373,7 @@ void SANegCoupledResidualOperator::gather_and_solve_element_lift_selective(
             const auto& face = interior[static_cast<size_t>(f)];
             const FaceData& fL = mesh.get_element_face_data(face.elem_L, face.face_L);
             const double length = scalar_of(fL.length);
-            const double* __restrict__ face_j =
-                lift_face_jumps_.data() + static_cast<size_t>(f) * static_cast<size_t>(n_fq) * 4;
+            const double* __restrict__ face_j = face_jump_ptr(f);
             auto accum_side = [&](const DView2& phi_f, const Vec2& normal, double sign_j,
                                   bool permute) {
                 const double nx = normal[0];
@@ -1407,8 +1511,7 @@ void SANegCoupledResidualOperator::gather_and_solve_element_lift_selective(
         const auto& face = interior[static_cast<size_t>(f)];
         const FaceData& fL = mesh.get_element_face_data(face.elem_L, face.face_L);
         const double length = scalar_of(fL.length);
-        const double* face_j =
-            lift_face_jumps_.data() + static_cast<size_t>(f) * static_cast<size_t>(n_fq) * 4;
+        const double* face_j = face_jump_ptr(f);
         if (face.elem_L == e) {
             const Vec2 normal_L = to_vec2(fL.normal);
             for (int q = 0; q < n_fq; ++q) {
@@ -1682,10 +1785,8 @@ void SANegCoupledResidualOperator::volume_residual_pass_into(
         zero_in_place(residual);
     }
     if (pass != AssemblyPass::TURBULENT_ONLY) {
-        const DView2 mean = extract_mean(state);
-        add_first_four(residual, laminar_form_.volume_residual(elem_id, mean, elem_data, dg_space));
-        add_first_four(residual,
-                       laminar_form_.viscous_volume_residual(elem_id, mean, elem_data, dg_space));
+        laminar_form_.add_laminar_volume_residual_into(elem_id, state, elem_data, dg_space,
+                                                       residual);
         if (body_force_x_ != 0.0) {
             DView2 residual_handle = residual;  // shallow handle: the helper takes a mutable ref
             add_constant_body_force_source(residual_handle, state, dg_space, elem_data,
@@ -1900,22 +2001,17 @@ void SANegCoupledResidualOperator::interior_face_residual_pass_into(
         zero_in_place(residual_R);
     }
     if (pass != AssemblyPass::TURBULENT_ONLY) {
-        const DView2 mean_L = extract_mean(state_L);
-        const DView2 mean_R = extract_mean(state_R, 1);
-        auto inviscid = laminar_form_.interior_face_residual(
-            elem_L, elem_R, mean_L, mean_R, face_data_L, face_data_R, dg_space, permutation);
-        add_first_four(residual_L, std::get<0>(inviscid));
-        add_first_four(residual_R, std::get<1>(inviscid));
-        auto viscous = laminar_form_.viscous_interior_face_residual(
-            elem_L, elem_R, mean_L, mean_R, face_data_L, face_data_R, dg_space, permutation);
-        add_first_four(residual_L, std::get<0>(viscous));
-        add_first_four(residual_R, std::get<1>(viscous));
+        laminar_form_.add_laminar_interior_face_residual_into(elem_L, elem_R, state_L, state_R,
+                                                              face_data_L, face_data_R, dg_space,
+                                                              permutation, residual_L, residual_R);
     }
     if (pass == AssemblyPass::LAMINAR_ONLY) {
         return;
     }
 
     const Vec2 normal = to_vec2(face_data_L.normal);
+    const double nx = normal[0];
+    const double ny = normal[1];
     const double face_length = scalar_of(face_data_L.length);
     const double h_L = std::max(scalar_of(face_data_L.h_perp), kMeshSizeFloor);
     const double h_R = std::max(scalar_of(face_data_R.h_perp), kMeshSizeFloor);
@@ -1925,8 +2021,15 @@ void SANegCoupledResidualOperator::interior_face_residual_pass_into(
     const DView1& weights = dg_space->get_face_quad()->weights;
     const DView2& phi_L = face_data_L.phi;
     const DView2& phi_R = face_data_R.phi;
+    const DView2& dphi_L = face_data_L.dphi_dx_face;
+    const DView2& dphi_R = face_data_R.dphi_dx_face;
     const int p = dg_space->get_order();
     const double theta = laminar_form_.get_symmetry_parameter();
+    const double penalty_factor = penalty_prefactor_ * (p + 1) * (p + 1) / h_mean;
+    const double gm1 = gamma_ - 1.0;
+    const double cond_prefactor = gamma_ / (turbulent_prandtl_ * gm1);
+    const bool use_qcr = model_.variants().qcr2000;
+    const double ccr1 = model_.constants().ccr1;
     // Artificial viscosity: SIPG with eps_f = (eps_L + eps_R)/2 in the penalty.
     const double eps_L = element_av(elem_L);
     const double eps_R = element_av(elem_R);
@@ -1934,80 +2037,165 @@ void SANegCoupledResidualOperator::interior_face_residual_pass_into(
     const double penalty_av =
         penalty_prefactor_ * (p + 1) * (p + 1) * 0.5 * (eps_L + eps_R) / std::min(h_L, h_R);
 
-    const double* face_wd_L = find_cached_face_wall_dist(elem_L, face_data_L);
-    const double* face_wd_R = find_cached_face_wall_dist(elem_R, face_data_R);
     GradUDyn grad_L(kSAVariables);
     GradUDyn grad_R(kSAVariables);
     DynVec U_L(kSAVariables);
     DynVec U_R(kSAVariables);
+    static_assert(std::is_same_v<DView2::array_layout, Kokkos::LayoutRight>);
+    const bool fast = residual_L.span_is_contiguous() && residual_R.span_is_contiguous() &&
+                      phi_L.span_is_contiguous() && phi_R.span_is_contiguous() &&
+                      dphi_L.span_is_contiguous() && dphi_R.span_is_contiguous();
+    double* __restrict__ rL_ptr = residual_L.data();
+    double* __restrict__ rR_ptr = residual_R.data();
+    const double* __restrict__ phiL_ptr = phi_L.data();
+    const double* __restrict__ phiR_ptr = phi_R.data();
+    const double* __restrict__ dpL_ptr = dphi_L.data();
+    const double* __restrict__ dpR_ptr = dphi_R.data();
+    const bool has_perm = permutation.extent(0) > 0;
+    const bool has_theta = (theta != 0.0);
+
+    auto turb_jump_flux = [&](const PointData& pt, const double J[4], double GJx[4],
+                              double GJy[4]) noexcept {
+        const double mu_t = turbulent_flux_scale_ * pt.model.mu_t;
+        const double lambda_t = -2.0 * mu_t / 3.0;
+        const double rho = pt.density;
+        const double rho_inv = 1.0 / rho;
+        const double u = pt.velocity[0];
+        const double v = pt.velocity[1];
+        const double ju = (J[1] - u * J[0]) * rho_inv;
+        const double jv = (J[2] - v * J[0]) * rho_inv;
+        const double jdiv = ju * nx + jv * ny;
+        double tau_xx = 2.0 * mu_t * (ju * nx) + lambda_t * jdiv;
+        double tau_yy = 2.0 * mu_t * (jv * ny) + lambda_t * jdiv;
+        double tau_xy = mu_t * (ju * ny + jv * nx);
+        if (use_qcr) {
+            const SAStress2 qcr =
+                sa_qcr2000_correct(SAStress2{tau_xx, tau_xy, tau_yy}, pt.qcr_o_xy, ccr1);
+            tau_xx = qcr.xx;
+            tau_xy = qcr.xy;
+            tau_yy = qcr.yy;
+        }
+        const double k2 = u * u + v * v;
+        const double jp = gm1 * (J[3] - 0.5 * k2 * J[0] - rho * (u * ju + v * jv));
+        const double jT = (rho * jp - pt.pressure * J[0]) * (rho_inv * rho_inv);
+        const double cond = mu_t * cond_prefactor;
+        const double qx = -cond * (jT * nx);
+        const double qy = -cond * (jT * ny);
+        GJx[1] = tau_xx;
+        GJx[2] = tau_xy;
+        GJx[3] = u * tau_xx + v * tau_xy - qx;
+        GJy[1] = tau_xy;
+        GJy[2] = tau_yy;
+        GJy[3] = u * tau_xy + v * tau_yy - qy;
+    };
+
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
-        const int q_R = permutation.extent(0) > 0 ? permutation(q) : q;
-        interpolate_and_gradient(state_L, phi_L, face_data_L.dphi_dx_face, q, U_L, grad_L);
-        interpolate_and_gradient(state_R, phi_R, face_data_R.dphi_dx_face, q_R, U_R, grad_R);
-        const double* wd_L_ptr =
-            (face_wd_L != nullptr && q < n_face_quad_cached_) ? &face_wd_L[q] : nullptr;
-        const double* wd_R_ptr =
-            (face_wd_R != nullptr && q_R < n_face_quad_cached_) ? &face_wd_R[q_R] : nullptr;
-        const PointData point_L =
-            evaluate_point(U_L, grad_L, row2(face_data_L.quad_points, q), nullptr, wd_L_ptr);
-        const PointData point_R =
-            evaluate_point(U_R, grad_R, row2(face_data_R.quad_points, q_R), nullptr, wd_R_ptr);
+        const int q_R = has_perm ? permutation(q) : q;
+        interpolate_and_gradient(state_L, phi_L, dphi_L, q, U_L, grad_L);
+        interpolate_and_gradient(state_R, phi_R, dphi_R, q_R, U_R, grad_R);
+        const PointData point_L = evaluate_face_point(U_L, grad_L);
+        const PointData point_R = evaluate_face_point(U_R, grad_R);
         const TurbulentFlux turbulent_L = turbulent_flux(point_L);
         const TurbulentFlux turbulent_R = turbulent_flux(point_R);
-        // Advection: scalar Rusanov continuity mass flux (bitwise identical to rusanov_flux[0])
-        // times upwinded nu_tilde (free-stream preserving).
         const double c_L = std::sqrt(gamma_ * point_L.pressure / point_L.density);
         const double c_R = std::sqrt(gamma_ * point_R.pressure / point_R.density);
-        const double un_L = point_L.velocity[0] * normal[0] + point_L.velocity[1] * normal[1];
-        const double un_R = point_R.velocity[0] * normal[0] + point_R.velocity[1] * normal[1];
+        const double un_L = point_L.velocity[0] * nx + point_L.velocity[1] * ny;
+        const double un_R = point_R.velocity[0] * nx + point_R.velocity[1] * ny;
         const double s_max = std::max(std::abs(un_L) + c_L, std::abs(un_R) + c_R);
-        const double fn_L = U_L[1] * normal[0] + U_L[2] * normal[1];
-        const double fn_R = U_R[1] * normal[0] + U_R[2] * normal[1];
+        const double fn_L = U_L[1] * nx + U_L[2] * ny;
+        const double fn_R = U_R[1] * nx + U_R[2] * ny;
         const double mass_flux = 0.5 * (fn_L + fn_R) - 0.5 * s_max * (U_R[0] - U_L[0]);
         const double flux_nu = mass_flux * (mass_flux >= 0.0 ? point_L.nu_tilde : point_R.nu_tilde);
-        // SIPG diffusion of nu_tilde: penalty with the face-average D and min(h_perp).
         const double D_L = point_L.model.diffusion_coefficient;
         const double D_R = point_R.model.diffusion_coefficient;
         const double penalty_nu = penalty_prefactor_ * (p + 1) * (p + 1) *
                                   std::max(0.5 * (D_L + D_R), 0.0) / std::min(h_L, h_R);
         const double weight = weights[q] * face_length * 0.5;
         const double jump_nu = point_R.nu_tilde - point_L.nu_tilde;
-        const double avg_flux_nu = 0.5 * (D_L * dot(point_L.grad_nu_tilde, normal) +
-                                          D_R * dot(point_R.grad_nu_tilde, normal));
-        const DynVec turbulent_flux_average = 0.5 * ((turbulent_L.F + turbulent_R.F) * normal[0] +
-                                                     (turbulent_L.G + turbulent_R.G) * normal[1]);
-        const GradUDyn& jump_n = jump_gradient_scratch(first_four(U_L) - first_four(U_R), normal);
-        const MeanGradients jump_L = mean_gradients(U_L, jump_n, gamma_);
-        const MeanGradients jump_R = mean_gradients(U_R, jump_n, gamma_);
-        const TurbulentFlux GJ_L =
-            turbulent_flux(point_L, point_L.velocity, jump_L.grad_u, jump_L.grad_v,
-                           jump_L.grad_temperature, /*include_heat_flux=*/true);
-        const TurbulentFlux GJ_R =
-            turbulent_flux(point_R, point_R.velocity, jump_R.grad_u, jump_R.grad_v,
-                           jump_R.grad_temperature, /*include_heat_flux=*/true);
-        const double penalty_factor = penalty_prefactor_ * (p + 1) * (p + 1) / h_mean;
-        const DynVec turbulent_penalty = (-0.5 * penalty_factor) * ((GJ_L.F + GJ_R.F) * normal[0] +
-                                                                    (GJ_L.G + GJ_R.G) * normal[1]);
+        const double avg_flux_nu =
+            0.5 * (D_L * (point_L.grad_nu_tilde[0] * nx + point_L.grad_nu_tilde[1] * ny) +
+                   D_R * (point_R.grad_nu_tilde[0] * nx + point_R.grad_nu_tilde[1] * ny));
 
-        for (int i = 0; i < n_basis; ++i) {
-            const double v_L = phi_L(q, i);
-            const double v_R = phi_R(q_R, i);
-            const Vec2 grad_test_L = row2(face_data_L.dphi_dx_face, q * n_basis + i);
-            const Vec2 grad_test_R = row2(face_data_R.dphi_dx_face, q_R * n_basis + i);
-            const double test_flux_L = D_L * dot(grad_test_L, normal);
-            const double test_flux_R = D_R * dot(grad_test_R, normal);
-            for (int v = 1; v < 4; ++v) {
-                residual_L(i, v) +=
-                    weight * v_L * (turbulent_flux_average[v] + turbulent_penalty[v]);
-                residual_R(i, v) -=
-                    weight * v_R * (turbulent_flux_average[v] + turbulent_penalty[v]);
+        const double J[4] = {U_L[0] - U_R[0], U_L[1] - U_R[1], U_L[2] - U_R[2], U_L[3] - U_R[3]};
+        double GJLx[4], GJLy[4], GJRx[4], GJRy[4];
+        turb_jump_flux(point_L, J, GJLx, GJLy);
+        turb_jump_flux(point_R, J, GJRx, GJRy);
+
+        const double pen_s = -0.5 * penalty_factor;
+        const double tnet1 = 0.5 * ((turbulent_L.F[1] + turbulent_R.F[1]) * nx +
+                                    (turbulent_L.G[1] + turbulent_R.G[1]) * ny) +
+                             pen_s * ((GJLx[1] + GJRx[1]) * nx + (GJLy[1] + GJRy[1]) * ny);
+        const double tnet2 = 0.5 * ((turbulent_L.F[2] + turbulent_R.F[2]) * nx +
+                                    (turbulent_L.G[2] + turbulent_R.G[2]) * ny) +
+                             pen_s * ((GJLx[2] + GJRx[2]) * nx + (GJLy[2] + GJRy[2]) * ny);
+        const double tnet3 = 0.5 * ((turbulent_L.F[3] + turbulent_R.F[3]) * nx +
+                                    (turbulent_L.G[3] + turbulent_R.G[3]) * ny) +
+                             pen_s * ((GJLx[3] + GJRx[3]) * nx + (GJLy[3] + GJRy[3]) * ny);
+
+        const double fnu_net = avg_flux_nu - flux_nu + penalty_nu * jump_nu;
+        const double adj = 0.5 * theta * weight;
+        const double dL_half_jn = 0.5 * D_L * jump_nu;
+        const double dR_half_jn = 0.5 * D_R * jump_nu;
+
+        if (fast) {
+            const double* __restrict__ pL_q = phiL_ptr + static_cast<size_t>(q) * n_basis;
+            const double* __restrict__ pR_q = phiR_ptr + static_cast<size_t>(q_R) * n_basis;
+            const double* __restrict__ gL_q = dpL_ptr + static_cast<size_t>(q) * n_basis * 2;
+            const double* __restrict__ gR_q = dpR_ptr + static_cast<size_t>(q_R) * n_basis * 2;
+            for (int i = 0; i < n_basis; ++i) {
+                const double wvL = weight * pL_q[i];
+                const double wvR = weight * pR_q[i];
+                const double gLx = gL_q[2 * i];
+                const double gLy = gL_q[2 * i + 1];
+                const double gRx = gR_q[2 * i];
+                const double gRy = gR_q[2 * i + 1];
+                const double gnL = gLx * nx + gLy * ny;
+                const double gnR = gRx * nx + gRy * ny;
+                double* __restrict__ rL = rL_ptr + static_cast<size_t>(i) * kSAVariables;
+                double* __restrict__ rR = rR_ptr + static_cast<size_t>(i) * kSAVariables;
+                if (has_theta) {
+                    rL[1] += wvL * tnet1 + adj * (gLx * GJLx[1] + gLy * GJLy[1]);
+                    rL[2] += wvL * tnet2 + adj * (gLx * GJLx[2] + gLy * GJLy[2]);
+                    rL[3] += wvL * tnet3 + adj * (gLx * GJLx[3] + gLy * GJLy[3]);
+                    rR[1] += -wvR * tnet1 + adj * (gRx * GJRx[1] + gRy * GJRy[1]);
+                    rR[2] += -wvR * tnet2 + adj * (gRx * GJRx[2] + gRy * GJRy[2]);
+                    rR[3] += -wvR * tnet3 + adj * (gRx * GJRx[3] + gRy * GJRy[3]);
+                } else {
+                    rL[1] += wvL * tnet1;
+                    rL[2] += wvL * tnet2;
+                    rL[3] += wvL * tnet3;
+                    rR[1] -= wvR * tnet1;
+                    rR[2] -= wvR * tnet2;
+                    rR[3] -= wvR * tnet3;
+                }
+                rL[kNuT] += wvL * fnu_net - weight * dL_half_jn * gnL;
+                rR[kNuT] += -wvR * fnu_net - weight * dR_half_jn * gnR;
             }
-            residual_L(i, kNuT) -= weight * v_L * flux_nu;
-            residual_R(i, kNuT) += weight * v_R * flux_nu;
-            residual_L(i, kNuT) += weight * (v_L * avg_flux_nu - 0.5 * test_flux_L * jump_nu -
-                                             penalty_nu * v_L * (-jump_nu));
-            residual_R(i, kNuT) += weight * (-v_R * avg_flux_nu - 0.5 * test_flux_R * jump_nu +
-                                             penalty_nu * v_R * (-jump_nu));
+        } else {
+            for (int i = 0; i < n_basis; ++i) {
+                const double wvL = weight * phi_L(q, i);
+                const double wvR = weight * phi_R(q_R, i);
+                const Vec2 grad_test_L = row2(dphi_L, q * n_basis + i);
+                const Vec2 grad_test_R = row2(dphi_R, q_R * n_basis + i);
+                const double gnL = grad_test_L[0] * nx + grad_test_L[1] * ny;
+                const double gnR = grad_test_R[0] * nx + grad_test_R[1] * ny;
+                residual_L(i, 1) += wvL * tnet1;
+                residual_L(i, 2) += wvL * tnet2;
+                residual_L(i, 3) += wvL * tnet3;
+                residual_R(i, 1) -= wvR * tnet1;
+                residual_R(i, 2) -= wvR * tnet2;
+                residual_R(i, 3) -= wvR * tnet3;
+                if (has_theta) {
+                    residual_L(i, 1) += adj * (grad_test_L[0] * GJLx[1] + grad_test_L[1] * GJLy[1]);
+                    residual_L(i, 2) += adj * (grad_test_L[0] * GJLx[2] + grad_test_L[1] * GJLy[2]);
+                    residual_L(i, 3) += adj * (grad_test_L[0] * GJLx[3] + grad_test_L[1] * GJLy[3]);
+                    residual_R(i, 1) += adj * (grad_test_R[0] * GJRx[1] + grad_test_R[1] * GJRy[1]);
+                    residual_R(i, 2) += adj * (grad_test_R[0] * GJRx[2] + grad_test_R[1] * GJRy[2]);
+                    residual_R(i, 3) += adj * (grad_test_R[0] * GJRx[3] + grad_test_R[1] * GJRy[3]);
+                }
+                residual_L(i, kNuT) += wvL * fnu_net - weight * dL_half_jn * gnL;
+                residual_R(i, kNuT) += -wvR * fnu_net - weight * dR_half_jn * gnR;
+            }
         }
         if (av_active) {
             for (int v = 0; v < kSAVariables; ++v) {
@@ -2017,10 +2205,8 @@ void SANegCoupledResidualOperator::interior_face_residual_pass_into(
                 for (int i = 0; i < n_basis; ++i) {
                     const double v_L = phi_L(q, i);
                     const double v_R = phi_R(q_R, i);
-                    const double test_flux_L =
-                        eps_L * dot(row2(face_data_L.dphi_dx_face, q * n_basis + i), normal);
-                    const double test_flux_R =
-                        eps_R * dot(row2(face_data_R.dphi_dx_face, q_R * n_basis + i), normal);
+                    const double test_flux_L = eps_L * dot(row2(dphi_L, q * n_basis + i), normal);
+                    const double test_flux_R = eps_R * dot(row2(dphi_R, q_R * n_basis + i), normal);
                     residual_L(i, v) +=
                         weight * (v_L * avg_flux - 0.5 * theta * test_flux_L * jump +
                                   penalty_av * v_L * jump);
@@ -2029,12 +2215,6 @@ void SANegCoupledResidualOperator::interior_face_residual_pass_into(
                                   penalty_av * v_R * jump);
                 }
             }
-        }
-        if (theta != 0.0) {
-            add_adjoint_consistency_term(residual_L, face_data_L.dphi_dx_face, q, n_basis,
-                                         0.5 * theta * weight, GJ_L.F, GJ_L.G, 1, 4);
-            add_adjoint_consistency_term(residual_R, face_data_R.dphi_dx_face, q_R, n_basis,
-                                         0.5 * theta * weight, GJ_R.F, GJ_R.G, 1, 4);
         }
     }
 }
@@ -2073,11 +2253,8 @@ void SANegCoupledResidualOperator::boundary_face_residual_pass_into(
         zero_in_place(residual);
     }
     if (pass != AssemblyPass::TURBULENT_ONLY) {
-        const DView2 mean = extract_mean(state);
-        add_first_four(residual, laminar_form_.boundary_face_residual(elem_id, mean, face_data,
-                                                                      mean_boundary, dg_space));
-        add_first_four(residual, laminar_form_.viscous_boundary_face_residual(
-                                     elem_id, mean, face_data, mean_boundary, dg_space));
+        laminar_form_.add_laminar_boundary_face_residual_into(elem_id, state, face_data,
+                                                              mean_boundary, dg_space, residual);
     }
     if (pass == AssemblyPass::LAMINAR_ONLY) {
         return;
@@ -2092,15 +2269,14 @@ void SANegCoupledResidualOperator::boundary_face_residual_pass_into(
     const int p = dg_space->get_order();
     const double theta = laminar_form_.get_symmetry_parameter();
     const DView1& weights = dg_space->get_face_quad()->weights;
-    const double* face_wd = find_cached_face_wall_dist(elem_id, face_data);
     GradUDyn gradient_L(kSAVariables);
     DynVec U_L(kSAVariables);
+    const double pen_scale = -penalty_prefactor_ * (p + 1) * (p + 1) / h_mean;
+    const bool has_theta = (theta != 0.0);
     for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
         const Vec2 x = row2(face_data.quad_points, q);
         interpolate_and_gradient(state, face_data.phi, face_data.dphi_dx_face, q, U_L, gradient_L);
-        const double* wd_ptr =
-            (face_wd != nullptr && q < n_face_quad_cached_) ? &face_wd[q] : nullptr;
-        const PointData point = evaluate_point(U_L, gradient_L, x, nullptr, wd_ptr);
+        const PointData point = evaluate_face_point(U_L, gradient_L);
         // Mean-flow turbulent terms: identical to SSTCoupledResidualOperator (laminar viscous
         // boundary state U_b, mu_t frozen at the interior trace; no turbulent heat flux at an
         // adiabatic wall).
@@ -2112,9 +2288,6 @@ void SANegCoupledResidualOperator::boundary_face_residual_pass_into(
             point, boundary_gradients.velocity, boundary_gradients.grad_u,
             boundary_gradients.grad_v, boundary_gradients.grad_temperature, boundary.heat_flux);
         const DynVec mean_R = mean_ghost(U_L, normal, x, mean_boundary);
-        // Upwind the scalar advective flux consistently with the continuity equation's numerical
-        // mass flux (Rusanov continuity flux). On a symmetry/slip wall the exact continuity mass
-        // flux is zero, so keep the interior trace to avoid roundoff-sign flips on oblique walls.
         const double mass_flux = laminar_form_.rusanov_flux(first_four(U_L), mean_R, normal)[0];
         const bool interior_upwind =
             mass_flux >= 0.0 || mean_boundary->get_type() == BCTypeEuler::SLIP_WALL;
@@ -2126,34 +2299,34 @@ void SANegCoupledResidualOperator::boundary_face_residual_pass_into(
         const MeanGradients jump = mean_gradients(U_b, jump_n, gamma_);
         const TurbulentFlux GJ = turbulent_flux(point, jump.velocity, jump.grad_u, jump.grad_v,
                                                 jump.grad_temperature, boundary.heat_flux);
-        const DynVec turbulent_penalty = (-penalty_prefactor_ * (p + 1) * (p + 1) / h_mean) *
-                                         (GJ.F * normal[0] + GJ.G * normal[1]);
         const double weight = weights[q] * face_length * 0.5;
-        if (theta != 0.0) {
-            add_adjoint_consistency_term(residual, face_data.dphi_dx_face, q, n_basis,
-                                         theta * weight, GJ.F, GJ.G, 1, 4);
-        }
         const double datum = turbulence_boundary.evaluate_diffusion_data(x);
 
         std::array<double, 4> turb_flux_n{};
         for (int variable = 1; variable < 4; ++variable) {
-            turb_flux_n[variable] = turbulent.F[variable] * normal[0] +
-                                    turbulent.G[variable] * normal[1] + turbulent_penalty[variable];
+            const double pen_v =
+                pen_scale * (GJ.F[variable] * normal[0] + GJ.G[variable] * normal[1]);
+            turb_flux_n[variable] =
+                turbulent.F[variable] * normal[0] + turbulent.G[variable] * normal[1] + pen_v;
         }
         if (mean_boundary->get_type() == BCTypeEuler::SLIP_WALL) {
-            // Symmetry / free-slip: zero tangential turbulent shear and zero turbulent energy flux.
             const double normal_traction = turb_flux_n[1] * normal[0] + turb_flux_n[2] * normal[1];
             turb_flux_n[1] = normal_traction * normal[0];
             turb_flux_n[2] = normal_traction * normal[1];
             turb_flux_n[3] = 0.0;
         }
 
+        const double adj = theta * weight;
         for (int i = 0; i < n_basis; ++i) {
             const double v = face_data.phi(q, i);
             const Vec2 grad_test = row2(face_data.dphi_dx_face, q * n_basis + i);
             const double test_flux = D * dot(grad_test, normal);
             for (int variable = 1; variable < 4; ++variable) {
                 residual(i, variable) += weight * v * turb_flux_n[variable];
+                if (has_theta) {
+                    residual(i, variable) +=
+                        adj * (grad_test[0] * GJ.F[variable] + grad_test[1] * GJ.G[variable]);
+                }
             }
             residual(i, kNuT) -= weight * v * flux_nu;
             switch (turbulence_boundary.diffusion_type) {
@@ -2254,11 +2427,11 @@ SANegCoupledResidualOperator::compute_wall_momentum_flux_diagnostic(
         const MeanGradients jump = mean_gradients(boundary.state, jump_n, gamma_);
         const TurbulentFlux GJ = turbulent_flux(point, jump.velocity, jump.grad_u, jump.grad_v,
                                                 jump.grad_temperature, boundary.heat_flux);
-        const DynVec penalty = (-penalty_prefactor_ * (p + 1) * (p + 1) / h_mean) *
-                               (GJ.F * normal[0] + GJ.G * normal[1]);
+        const double pen_scale = -penalty_prefactor_ * (p + 1) * (p + 1) / h_mean;
+        const double penalty1 = pen_scale * (GJ.F[1] * normal[0] + GJ.G[1] * normal[1]);
         const double weight = weights[q] * face_length * 0.5;
         turbulent_consistency += weight * (physical.F[1] * normal[0] + physical.G[1] * normal[1]);
-        turbulent_penalty += weight * penalty[1];
+        turbulent_penalty += weight * penalty1;
         sum_weight += weight;
     }
     if (sum_weight <= 0.0) {
@@ -2843,31 +3016,23 @@ bool SANegCoupledSolver::probe_color_jacobian(const ColorProbeTopology& topo, in
         const auto& coupled_vel = op_->elem_has_coupled_vel_bface(*mesh_);
         const auto& noslip_bf = op_->elem_has_noslip_bface(*mesh_);
         const auto& dir_bf = op_->elem_has_dirichlet_bface(*mesh_);
-        std::vector<std::uint8_t> face_flag(n_if, 0);
-        std::vector<char> face_seen(n_if, 0);
-        ccache.lift_ifaces.clear();
-        ccache.coupled_vel_lift_ifaces.clear();
-        for (int e : topo.affected) {
-            const size_t ue = static_cast<size_t>(e);
-            const std::uint8_t ef = (coupled_vel[ue] != 0 ? 1u : 0u) |
-                                    (noslip_bf[ue] != 0 ? 2u : 0u) | (dir_bf[ue] != 0 ? 4u : 0u);
-            for (int f : elem_ifaces[ue]) {
-                const size_t uf = static_cast<size_t>(f);
-                if (face_seen[uf] == 0) {
-                    face_seen[uf] = 1;
-                    ccache.lift_ifaces.push_back(f);
-                }
-                face_flag[uf] |= ef;
-            }
+        ccache.changed_iface_flags.resize(ccache.changed_ifaces.size());
+        for (size_t k = 0; k < ccache.changed_ifaces.size(); ++k) {
+            const auto& face = interior_faces[static_cast<size_t>(ccache.changed_ifaces[k])];
+            const size_t eL = static_cast<size_t>(face.elem_L);
+            const size_t eR = static_cast<size_t>(face.elem_R);
+            const std::uint8_t fl = ((coupled_vel[eL] != 0 || coupled_vel[eR] != 0) ? 1u : 0u) |
+                                    ((noslip_bf[eL] != 0 || noslip_bf[eR] != 0) ? 2u : 0u) |
+                                    ((dir_bf[eL] != 0 || dir_bf[eR] != 0) ? 4u : 0u);
+            ccache.changed_iface_flags[k] = fl;
         }
-        std::sort(ccache.lift_ifaces.begin(), ccache.lift_ifaces.end());
-        ccache.lift_iface_flags.resize(ccache.lift_ifaces.size());
-        for (size_t k = 0; k < ccache.lift_ifaces.size(); ++k) {
-            const std::uint8_t fl = face_flag[static_cast<size_t>(ccache.lift_ifaces[k])];
-            ccache.lift_iface_flags[k] = fl;
-            if ((fl & 1u) != 0) {
-                ccache.coupled_vel_lift_ifaces.push_back(ccache.lift_ifaces[k]);
-            }
+        std::vector<int> elem_group_slot(static_cast<size_t>(n_elem), -1);
+        for (size_t g = 0; g < topo.group.size(); ++g) {
+            elem_group_slot[static_cast<size_t>(topo.group[g])] = static_cast<int>(g);
+        }
+        ccache.affected_group_slot.resize(topo.affected.size());
+        for (size_t k = 0; k < topo.affected.size(); ++k) {
+            ccache.affected_group_slot[k] = elem_group_slot[static_cast<size_t>(topo.affected[k])];
         }
     }
 
@@ -2889,18 +3054,36 @@ bool SANegCoupledSolver::probe_color_jacobian(const ColorProbeTopology& topo, in
             }
         }
     };
+    const std::uint8_t var_mask = static_cast<std::uint8_t>(1u << var_idx);
+    const SANegCoupledResidualOperator& op = *op_;
+    const bool any_lift = op.use_lifted_gradients();
+    const std::uint8_t base_lift_bits = op.active_lift_bits_for_var(var_mask, false, false, false);
     const bool do_laminar = var_idx < 4;
-    if (!do_laminar) {
+    // When base_lift_bits == 0 (v == 3 rho*E, or non-lifted gradients), NO interior-face lift jump
+    // changes -> non-group elements have bit-identical state and lifts, so volume & lift run ONLY
+    // on topo.group!
+    const bool vol_group_only = (base_lift_bits == 0);
+    if (!do_laminar || !vol_group_only) {
+        // Needed on v == 4 (skip all laminar terms) and on v == 0,1,2 non-group elements (skip 80%
+        // of laminar volume terms). Computed lazily once per Jacobian refresh.
         ensure_base_laminar_cache(n_basis, n_vars);
     }
+    const size_t n_grp = topo.group.size();
     const size_t n_aff = topo.affected.size();
     const size_t n_chg_if = ccache.changed_ifaces.size();
     const size_t n_chg_bf = ccache.changed_bfaces.size();
+    const int n_fq = static_cast<int>(dg_space->get_face_quad()->weights.extent(0));
     op_->reserve_thread_scratch(n_basis, n_vq);
-    if (op_->use_lifted_gradients()) {
+    if (any_lift) {
         op_->prepare_selective_lift_buffers(*mesh_);
+        if (base_lift_bits != 0) {
+            const size_t jump_needed = n_chg_if * static_cast<size_t>(n_fq) * 4;
+            if (probe_lift_face_jumps_.size() < jump_needed) {
+                probe_lift_face_jumps_.resize(jump_needed);
+            }
+        }
     }
-    size_flat_views(probe_vol_flat_, probe_vol_views_, n_aff);
+    size_flat_views(probe_vol_flat_, probe_vol_views_, vol_group_only ? n_grp : n_aff);
     size_flat_views(probe_face_L_flat_, probe_face_L_views_, n_chg_if);
     size_flat_views(probe_face_R_flat_, probe_face_R_views_, n_chg_if);
     size_flat_views(probe_bface_flat_, probe_bface_views_, n_chg_bf);
@@ -2924,12 +3107,7 @@ bool SANegCoupledSolver::probe_color_jacobian(const ColorProbeTopology& topo, in
         }
     } restore_guard{topo.group, base_state_, probe_state_, basis_idx, var_idx};
 
-    const std::uint8_t var_mask = static_cast<std::uint8_t>(1u << var_idx);
-    const SANegCoupledResidualOperator& op = *op_;
-    const bool any_lift = op.use_lifted_gradients();
-    const std::uint8_t base_lift_bits = op.active_lift_bits_for_var(var_mask, false, false, false);
-    const std::uint8_t coupled_only_bits =
-        op.active_lift_bits_for_var(var_mask, true, false, false);
+    const auto& base_vol = assembler_.base_volume();
     const auto& base_fL = assembler_.base_face_L();
     const auto& base_fR = assembler_.base_face_R();
     const auto& base_bf = assembler_.base_bface();
@@ -2945,6 +3123,8 @@ bool SANegCoupledSolver::probe_color_jacobian(const ColorProbeTopology& topo, in
     double* __restrict__ pbf_base = probe_bface_flat_.data();
     const int* __restrict__ if_slot = ccache.iface_changed_slot.data();
     const int* __restrict__ bf_slot = ccache.bface_changed_slot.data();
+    const int* __restrict__ aff_grp = ccache.affected_group_slot.data();
+    double* __restrict__ probe_jumps = probe_lift_face_jumps_.data();
 
     const int team_size = std::max(
         1, std::min(static_cast<int>(Kokkos::DefaultHostExecutionSpace().concurrency()), 64));
@@ -2955,51 +3135,52 @@ bool SANegCoupledSolver::probe_color_jacobian(const ColorProbeTopology& topo, in
 
     Kokkos::parallel_for(
         "sa_neg_fused_color_probe", TeamPolicy(1, team_size), [&](const MemberType& team) {
-            // Stage 1: Variable-selective & face-centric BR2 lift.
+            // Stage 1: Variable-selective, face-centric, topologically pruned BR2 lift.
             if (any_lift) {
                 if (base_lift_bits != 0) {
                     Kokkos::parallel_for(
-                        Kokkos::TeamThreadRange(team, ccache.lift_ifaces.size()),
-                        [&](const std::size_t k) {
-                            const int f = ccache.lift_ifaces[k];
-                            const std::uint8_t fl = ccache.lift_iface_flags[k];
+                        Kokkos::TeamThreadRange(team, n_chg_if), [&](const std::size_t k) {
+                            const int f = ccache.changed_ifaces[k];
+                            const std::uint8_t fl = ccache.changed_iface_flags[k];
                             const std::uint8_t bits = op.active_lift_bits_for_var(
                                 var_mask, (fl & 1u) != 0, (fl & 2u) != 0, (fl & 4u) != 0);
                             try {
-                                op.compute_interior_face_lift_jump(probe_state_, *mesh_, f, bits);
+                                op.compute_interior_face_lift_jump_into(
+                                    probe_state_, *mesh_, f, bits,
+                                    probe_jumps + k * static_cast<size_t>(n_fq) * 4);
                             } catch (...) {
                                 failed.store(true, std::memory_order_relaxed);
                                 error.capture(static_cast<std::size_t>(f));
                             }
                         });
                     team.team_barrier();
-                } else if (coupled_only_bits != 0 && !ccache.coupled_vel_lift_ifaces.empty()) {
+                    if (!failed.load(std::memory_order_relaxed)) {
+                        Kokkos::parallel_for(
+                            Kokkos::TeamThreadRange(team, n_aff), [&](const std::size_t k) {
+                                const int e = topo.affected[k];
+                                try {
+                                    op.gather_and_solve_element_lift_selective(
+                                        probe_state_, *mesh_, e, var_mask, if_slot, probe_jumps,
+                                        /*use_base_jumps=*/true);
+                                } catch (...) {
+                                    failed.store(true, std::memory_order_relaxed);
+                                    error.capture(static_cast<std::size_t>(e));
+                                }
+                            });
+                    }
+                } else {
                     Kokkos::parallel_for(
-                        Kokkos::TeamThreadRange(team, ccache.coupled_vel_lift_ifaces.size()),
-                        [&](const std::size_t k) {
-                            const int f = ccache.coupled_vel_lift_ifaces[k];
+                        Kokkos::TeamThreadRange(team, n_grp), [&](const std::size_t g) {
+                            const int e = topo.group[g];
                             try {
-                                op.compute_interior_face_lift_jump(probe_state_, *mesh_, f,
-                                                                   coupled_only_bits);
+                                op.gather_and_solve_element_lift_selective(
+                                    probe_state_, *mesh_, e, var_mask, nullptr, nullptr,
+                                    /*use_base_jumps=*/true);
                             } catch (...) {
                                 failed.store(true, std::memory_order_relaxed);
-                                error.capture(static_cast<std::size_t>(f));
+                                error.capture(static_cast<std::size_t>(e));
                             }
                         });
-                    team.team_barrier();
-                }
-                if (!failed.load(std::memory_order_relaxed)) {
-                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_aff),
-                                         [&](const std::size_t k) {
-                                             const int e = topo.affected[k];
-                                             try {
-                                                 op.gather_and_solve_element_lift_selective(
-                                                     probe_state_, *mesh_, e, var_mask);
-                                             } catch (...) {
-                                                 failed.store(true, std::memory_order_relaxed);
-                                                 error.capture(static_cast<std::size_t>(e));
-                                             }
-                                         });
                 }
                 team.team_barrier();
             }
@@ -3008,28 +3189,57 @@ bool SANegCoupledSolver::probe_color_jacobian(const ColorProbeTopology& topo, in
                 return;
             }
 
-            // Stage 2: Volume + interior face + boundary face residuals (ALL for v < 4; cached
-            // laminar seed + TURBULENT_ONLY for v == 4 so laminar NS is skipped 100% bitwise).
-            const auto pass = do_laminar
-                                  ? SANegCoupledResidualOperator::AssemblyPass::ALL
-                                  : SANegCoupledResidualOperator::AssemblyPass::TURBULENT_ONLY;
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_aff), [&](const std::size_t k) {
-                const int e = topo.affected[k];
-                const size_t ue = static_cast<size_t>(e);
-                try {
-                    if (!do_laminar) {
-                        std::memcpy(pv_base + k * static_cast<size_t>(n_local),
-                                    lam_vol_base + ue * static_cast<size_t>(n_local),
-                                    static_cast<size_t>(n_local) * sizeof(double));
-                    }
-                    op.volume_residual_pass_into(e, probe_state_[ue], mesh_->get_element_data(e),
-                                                 dg_space, probe_vol_views_[k], pass,
-                                                 /*init_zero=*/do_laminar);
-                } catch (...) {
-                    failed.store(true, std::memory_order_relaxed);
-                    error.capture(ue);
-                }
-            });
+            // Stage 2: Volume + interior face + boundary face residuals (topologically pruned:
+            // laminar volume ALWAYS runs on topo.group only; on vol_group_only, full volume runs
+            // on topo.group only and non-group elements read assembler_.base_volume()[e]).
+            const auto face_pass = do_laminar
+                                       ? SANegCoupledResidualOperator::AssemblyPass::ALL
+                                       : SANegCoupledResidualOperator::AssemblyPass::TURBULENT_ONLY;
+            if (vol_group_only) {
+                Kokkos::parallel_for(
+                    Kokkos::TeamThreadRange(team, n_grp), [&](const std::size_t g) {
+                        const int e = topo.group[g];
+                        const size_t ue = static_cast<size_t>(e);
+                        try {
+                            if (!do_laminar) {
+                                std::memcpy(pv_base + g * static_cast<size_t>(n_local),
+                                            lam_vol_base + ue * static_cast<size_t>(n_local),
+                                            static_cast<size_t>(n_local) * sizeof(double));
+                            }
+                            op.volume_residual_pass_into(e, probe_state_[ue],
+                                                         mesh_->get_element_data(e), dg_space,
+                                                         probe_vol_views_[g], face_pass,
+                                                         /*init_zero=*/do_laminar);
+                        } catch (...) {
+                            failed.store(true, std::memory_order_relaxed);
+                            error.capture(ue);
+                        }
+                    });
+            } else {
+                Kokkos::parallel_for(
+                    Kokkos::TeamThreadRange(team, n_aff), [&](const std::size_t k) {
+                        const int e = topo.affected[k];
+                        const size_t ue = static_cast<size_t>(e);
+                        const bool eval_lam = do_laminar && (aff_grp[k] >= 0);
+                        try {
+                            if (!eval_lam) {
+                                std::memcpy(pv_base + k * static_cast<size_t>(n_local),
+                                            lam_vol_base + ue * static_cast<size_t>(n_local),
+                                            static_cast<size_t>(n_local) * sizeof(double));
+                            }
+                            op.volume_residual_pass_into(
+                                e, probe_state_[ue], mesh_->get_element_data(e), dg_space,
+                                probe_vol_views_[k],
+                                eval_lam
+                                    ? SANegCoupledResidualOperator::AssemblyPass::ALL
+                                    : SANegCoupledResidualOperator::AssemblyPass::TURBULENT_ONLY,
+                                /*init_zero=*/eval_lam);
+                        } catch (...) {
+                            failed.store(true, std::memory_order_relaxed);
+                            error.capture(ue);
+                        }
+                    });
+            }
 
             Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_chg_if), [&](const std::size_t k) {
                 const int f = ccache.changed_ifaces[k];
@@ -3049,7 +3259,7 @@ bool SANegCoupledSolver::probe_color_jacobian(const ColorProbeTopology& topo, in
                         probe_state_[face.elem_R],
                         mesh_->get_element_face_data(face.elem_L, face.face_L),
                         mesh_->get_element_face_data(face.elem_R, face.face_R), dg_space,
-                        face.permutation, probe_face_L_views_[k], probe_face_R_views_[k], pass,
+                        face.permutation, probe_face_L_views_[k], probe_face_R_views_[k], face_pass,
                         /*init_zero=*/do_laminar);
                 } catch (...) {
                     failed.store(true, std::memory_order_relaxed);
@@ -3072,7 +3282,7 @@ bool SANegCoupledSolver::probe_color_jacobian(const ColorProbeTopology& topo, in
                         elem_id, face_id, probe_state_[elem_id],
                         mesh_->get_element_face_data(elem_id, face_id),
                         mesh_->get_boundary_condition_euler(elem_id, face_id), dg_space,
-                        probe_bface_views_[k], pass, /*init_zero=*/do_laminar);
+                        probe_bface_views_[k], face_pass, /*init_zero=*/do_laminar);
                 } catch (...) {
                     failed.store(true, std::memory_order_relaxed);
                     error.capture(ub);
@@ -3093,6 +3303,7 @@ bool SANegCoupledSolver::probe_color_jacobian(const ColorProbeTopology& topo, in
                 }
                 const int e = topo.affected[k];
                 const size_t ue = static_cast<size_t>(e);
+                const int gslot = aff_grp[k];
                 const double eps = eps_of_elem[static_cast<size_t>(topo.responsible[k])];
                 const double* __restrict__ f0_e = F0.data() + ue * static_cast<size_t>(n_local);
                 const DView2& minv = mass_inverse_blocks_[ue];
@@ -3106,7 +3317,10 @@ bool SANegCoupledSolver::probe_color_jacobian(const ColorProbeTopology& topo, in
                     rt = heap_rt.data();
                 }
 
-                const double* __restrict__ pv = pv_base + k * static_cast<size_t>(n_local);
+                const double* __restrict__ pv =
+                    vol_group_only ? (gslot >= 0 ? (pv_base + static_cast<size_t>(gslot) * n_local)
+                                                 : base_vol[ue].data())
+                                   : (pv_base + k * static_cast<size_t>(n_local));
                 for (int m = 0; m < n_local; ++m) {
                     rt[m] = pv[m];
                 }

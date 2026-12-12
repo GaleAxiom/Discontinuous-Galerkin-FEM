@@ -1021,15 +1021,21 @@ private:
             }
         }
     }
-    /** 4-row register-blocked y -= A x (bitwise identical c-order per row). */
-    void gemv_sub(const double* a, const double* x, double* y) const noexcept {
+    /** y -= A x: BLAS DGEMV (row-major A == col-major A^T) for n >= 36, 4-row unroll below. */
+    void gemv_sub(const double* __restrict__ a, const double* __restrict__ x,
+                  double* __restrict__ y) const noexcept {
         const int n = n_;
+        if (n >= kLapackInvertThreshold) {
+            Teuchos::BLAS<int, double> blas;
+            blas.GEMV(Teuchos::TRANS, n, n, -1.0, a, n, x, 1, 1.0, y, 1);
+            return;
+        }
         int r = 0;
         for (; r + 3 < n; r += 4) {
-            const double* r0 = a + static_cast<size_t>(r) * n;
-            const double* r1 = r0 + n;
-            const double* r2 = r1 + n;
-            const double* r3 = r2 + n;
+            const double* __restrict__ r0 = a + static_cast<size_t>(r) * n;
+            const double* __restrict__ r1 = r0 + n;
+            const double* __restrict__ r2 = r1 + n;
+            const double* __restrict__ r3 = r2 + n;
             double s0 = 0.0;
             double s1 = 0.0;
             double s2 = 0.0;
@@ -1048,22 +1054,28 @@ private:
         }
         for (; r < n; ++r) {
             double acc = 0.0;
-            const double* ar = a + static_cast<size_t>(r) * n;
+            const double* __restrict__ ar = a + static_cast<size_t>(r) * n;
             for (int c = 0; c < n; ++c) {
                 acc += ar[c] * x[c];
             }
             y[r] -= acc;
         }
     }
-    /** 4-row register-blocked y = A x (bitwise identical c-order per row). */
-    void gemv_mul(const double* a, const double* x, double* y) const noexcept {
+    /** y = A x: BLAS DGEMV (row-major A == col-major A^T) for n >= 36, 4-row unroll below. */
+    void gemv_mul(const double* __restrict__ a, const double* __restrict__ x,
+                  double* __restrict__ y) const noexcept {
         const int n = n_;
+        if (n >= kLapackInvertThreshold) {
+            Teuchos::BLAS<int, double> blas;
+            blas.GEMV(Teuchos::TRANS, n, n, 1.0, a, n, x, 1, 0.0, y, 1);
+            return;
+        }
         int r = 0;
         for (; r + 3 < n; r += 4) {
-            const double* r0 = a + static_cast<size_t>(r) * n;
-            const double* r1 = r0 + n;
-            const double* r2 = r1 + n;
-            const double* r3 = r2 + n;
+            const double* __restrict__ r0 = a + static_cast<size_t>(r) * n;
+            const double* __restrict__ r1 = r0 + n;
+            const double* __restrict__ r2 = r1 + n;
+            const double* __restrict__ r3 = r2 + n;
             double s0 = 0.0;
             double s1 = 0.0;
             double s2 = 0.0;
@@ -1082,7 +1094,7 @@ private:
         }
         for (; r < n; ++r) {
             double acc = 0.0;
-            const double* ar = a + static_cast<size_t>(r) * n;
+            const double* __restrict__ ar = a + static_cast<size_t>(r) * n;
             for (int c = 0; c < n; ++c) {
                 acc += ar[c] * x[c];
             }

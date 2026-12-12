@@ -234,9 +234,14 @@ public:
     void prepare_selective_lift_buffers(const DGMesh& mesh) const;
     void compute_interior_face_lift_jump(const std::vector<DView2>& state, const DGMesh& mesh,
                                          int face_index, std::uint8_t lift_bits) const;
+    void compute_interior_face_lift_jump_into(const std::vector<DView2>& state, const DGMesh& mesh,
+                                              int face_index, std::uint8_t lift_bits,
+                                              double* dst_face) const;
     void gather_and_solve_element_lift_selective(const std::vector<DView2>& state,
-                                                 const DGMesh& mesh, int e,
-                                                 std::uint8_t var_mask) const;
+                                                 const DGMesh& mesh, int e, std::uint8_t var_mask,
+                                                 const int* iface_changed_slot = nullptr,
+                                                 const double* probe_face_jumps = nullptr,
+                                                 bool use_base_jumps = false) const;
 
     [[nodiscard]] SSTLogOmegaGradientSource log_omega_gradient_source() const noexcept {
         return gradient_source_;
@@ -346,17 +351,20 @@ public:
     // without mutating shared assembly_pass_).
     void volume_residual_pass_into(int elem_id, const DView2& state, const ElementData& elem_data,
                                    const std::shared_ptr<DGSpace>& dg_space, const DView2& out,
-                                   AssemblyPass pass) const;
+                                   AssemblyPass pass, bool record_diagnostics = true) const;
     void interior_face_residual_pass_into(int elem_L, int elem_R, const DView2& state_L,
                                           const DView2& state_R, const FaceData& face_data_L,
                                           const FaceData& face_data_R,
                                           const std::shared_ptr<DGSpace>& dg_space,
                                           const IView1& permutation, const DView2& out_L,
-                                          const DView2& out_R, AssemblyPass pass) const;
-    void boundary_face_residual_pass_into(
-        int elem_id, int face_id, const DView2& state, const FaceData& face_data,
-        const std::shared_ptr<BoundaryConditionEuler>& mean_boundary,
-        const std::shared_ptr<DGSpace>& dg_space, const DView2& out, AssemblyPass pass) const;
+                                          const DView2& out_R, AssemblyPass pass, int face_L = -1,
+                                          int face_R = -1, bool record_diagnostics = true) const;
+    void
+    boundary_face_residual_pass_into(int elem_id, int face_id, const DView2& state,
+                                     const FaceData& face_data,
+                                     const std::shared_ptr<BoundaryConditionEuler>& mean_boundary,
+                                     const std::shared_ptr<DGSpace>& dg_space, const DView2& out,
+                                     AssemblyPass pass, bool record_diagnostics = true) const;
 
     [[nodiscard]] double gamma() const noexcept { return gamma_; }
     [[nodiscard]] double molecular_viscosity() const noexcept { return molecular_viscosity_; }
@@ -450,12 +458,14 @@ private:
                                            const Vec2& x, const Vec2* lifted_grad_phi5 = nullptr,
                                            const std::array<Vec2, 2>* model_grad_uv = nullptr,
                                            const std::array<Vec2, 2>* cd_grads = nullptr,
-                                           const double* precomputed_raw_wall_dist = nullptr) const;
+                                           const double* precomputed_raw_wall_dist = nullptr,
+                                           bool record_diagnostics = true) const;
     /** Face-only fast path: populates only fields consumed by face fluxes (skips volume sources,
      *  switch masks, and atomic diagnostic counters; bitwise identical transport coefficients). */
-    [[nodiscard]] PointData
-    evaluate_face_point(const DynVec& state, const GradUDyn& gradient, const Vec2& x,
-                        const double* precomputed_raw_wall_dist = nullptr) const;
+    [[nodiscard]] PointData evaluate_face_point(const DynVec& state, const GradUDyn& gradient,
+                                                const Vec2& x,
+                                                const double* precomputed_raw_wall_dist = nullptr,
+                                                bool record_diagnostics = true) const;
     [[nodiscard]] bool uses_lifted_gradient() const noexcept;
     [[nodiscard]] bool uses_lifted_velocity_gradient() const noexcept {
         return model_velocity_gradient_ == SSTModelVelocityGradient::LIFTED;
@@ -507,8 +517,9 @@ private:
         const Vec2* lifted_grad_phi5, const std::array<Vec2, 2>& model_grad_uv) const;
     /// Wall distance (floored); quadrature points of the last prepared mesh come from flat arrays
     /// (hot path) or the coordinate hash cache (standalone diagnostic calls).
-    [[nodiscard]] double floored_wall_distance(const Vec2& x) const;
-    [[nodiscard]] double floored_wall_distance_from_raw(double raw) const;
+    [[nodiscard]] double floored_wall_distance(const Vec2& x, bool record_diagnostics = true) const;
+    [[nodiscard]] double floored_wall_distance_from_raw(double raw,
+                                                        bool record_diagnostics = true) const;
     [[nodiscard]] const double*
     find_cached_face_wall_dist(int elem_id, const FaceData& face_data) const noexcept;
     using PointKey = std::array<std::uint64_t, 2>;
@@ -579,6 +590,8 @@ private:
     mutable std::vector<DView2> lift_rhs_;
     /// Flat per-(interior_face, q, 6) trace jump scratch for face-centric BR2 lift.
     mutable std::vector<double> lift_face_jumps_;
+    /// Snapshot of base interior-face trace jumps populated once per full prepare_residual.
+    mutable std::vector<double> base_lift_face_jumps_;
     mutable int lift_face_n_fq_ = 0;
     mutable std::vector<char> elem_has_coupled_vel_bface_;
     mutable std::vector<char> elem_has_noslip_bface_;

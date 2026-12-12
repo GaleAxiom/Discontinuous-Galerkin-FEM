@@ -94,6 +94,12 @@ struct SANegPointOutput {
     double compressibility_destruction = 0.0;  ///< C5 rho nu~^2 |grad u|^2 / a^2 (SA-comp), else 0
 };
 
+struct SANegFaceCoefficients {
+    double chi = 0.0;
+    double mu_t = 0.0;
+    double diffusion_coefficient = 0.0;
+};
+
 class SANegModel {
 public:
     /** Wall-distance floor: d is replaced by max(d, kMinWallDistance) to keep all terms finite. */
@@ -103,6 +109,10 @@ public:
                         SANegVariants variants = {});
 
     [[nodiscard]] SANegPointOutput evaluate(const SANegPointInput& in) const;
+    /// Face-only transport coefficients (chi, mu_t, diffusion_coefficient): bitwise identical to
+    /// evaluate() while skipping production, destruction, r, g, fw, and ft2.
+    [[nodiscard]] SANegFaceCoefficients evaluate_face_coefficients(double rho, double nu_tilde,
+                                                                   double mu) const;
     [[nodiscard]] const SANegConstants& constants() const { return c_; }
     [[nodiscard]] bool include_ft2() const { return include_ft2_; }
     [[nodiscard]] const SANegVariants& variants() const { return variants_; }

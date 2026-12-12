@@ -112,10 +112,14 @@ SANegPointOutput SANegModel::evaluate(const SANegPointInput& in) const {
         if (denom > 0.0 && nt < kRClip * denom) {
             r = nt / denom;
         }
-        const double r6 = std::pow(r, 6);
+        const double r2 = r * r;
+        const double r6 = r2 * r2 * r2;
         const double g = r + c_.cw2 * (r6 - r);
-        const double cw3_6 = std::pow(c_.cw3, 6);
-        const double fw = g * std::pow((1.0 + cw3_6) / (std::pow(g, 6) + cw3_6), 1.0 / 6.0);
+        const double cw3_2 = c_.cw3 * c_.cw3;
+        const double cw3_6 = cw3_2 * cw3_2 * cw3_2;
+        const double g2 = g * g;
+        const double g6 = g2 * g2 * g2;
+        const double fw = g * std::pow((1.0 + cw3_6) / (g6 + cw3_6), 1.0 / 6.0);
 
         P = c_.cb1 * (1.0 - ft2) * S_tilde * nt;
         D = (c_.cw1() * fw - c_.cb1 * ft2 / kappa2) * nt_over_d2;
@@ -147,6 +151,24 @@ SANegPointOutput SANegModel::evaluate(const SANegPointInput& in) const {
         out.destruction += comp;
         out.source -= comp;
     }
+    return out;
+}
+
+SANegFaceCoefficients SANegModel::evaluate_face_coefficients(double rho, double nu_tilde,
+                                                             double mu) const {
+    require_positive_finite(rho, "rho");
+    require_positive_finite(mu, "mu");
+    require_finite(nu_tilde, "nu_tilde");
+
+    const double nu = mu / rho;
+    const double chi = nu_tilde / nu;
+    const double chi3 = chi * chi * chi;
+    const double fn = (nu_tilde >= 0.0) ? 1.0 : ((c_.cn1 + chi3) / (c_.cn1 - chi3));
+
+    SANegFaceCoefficients out{};
+    out.chi = chi;
+    out.mu_t = sa_neg_eddy_viscosity(rho, nu_tilde, mu, c_);
+    out.diffusion_coefficient = (mu + rho * nu_tilde * fn) / c_.sigma;
     return out;
 }
 

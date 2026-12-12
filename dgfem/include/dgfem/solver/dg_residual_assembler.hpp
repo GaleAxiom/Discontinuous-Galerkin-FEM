@@ -61,6 +61,7 @@ public:
 
     /// Read-only accessors to the cached base evaluation (used by fused color-probe callers).
     [[nodiscard]] bool has_valid_base() const noexcept;
+    [[nodiscard]] const std::vector<DView2>& base_volume() const noexcept { return base_volume_; }
     [[nodiscard]] const std::vector<DView2>& base_face_L() const noexcept { return face_buf_L_; }
     [[nodiscard]] const std::vector<DView2>& base_face_R() const noexcept { return face_buf_R_; }
     [[nodiscard]] const std::vector<DView2>& base_bface() const noexcept { return bface_buf_; }

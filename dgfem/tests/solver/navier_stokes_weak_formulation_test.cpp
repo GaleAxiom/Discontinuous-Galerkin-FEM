@@ -1504,3 +1504,126 @@ TEST(NavierStokesWeakFormulationTest, ObliqueSubsonicInflowTotalUsesOutwardFaceN
         EXPECT_NEAR(viscous.state[v], expected_cons[v], 1e-14) << "component " << v;
     }
 }
+
+TEST(NavierStokesWeakFormulationTest, FusedLaminarResidualsMatchEulerPlusNavierStokesAcrossAllBCs) {
+    const double gamma = 1.4;
+    const double mu = 2.5e-3;
+    const double prandtl = 0.72;
+    const double sigma0 = 5.0;
+    auto mesh = create_test_mesh();
+    auto space = std::make_shared<DGSpace>(mesh->get_element_type(), 2);
+    mesh->initialize_dg_space(space, 4);
+    const int n_basis = space->get_basis()->get_n_basis();
+    const auto weak_form =
+        std::make_shared<NavierStokesWeakFormulation>(gamma, mu, prandtl, sigma0);
+
+    // Build two distinct non-uniform P2 states in both 4-var and 6-var layouts (cols 4..5 garbage
+    // to verify fused kernels strictly touch columns 0..3).
+    DView2 u4_L("u4_L", n_basis, 4);
+    DView2 u4_R("u4_R", n_basis, 4);
+    DView2 u6_L("u6_L", n_basis, 6);
+    DView2 u6_R("u6_R", n_basis, 6);
+    const Vec4 base_L = primitive_to_conserved(Vec4{1.05, 0.28, -0.07, 0.92 / gamma}, gamma);
+    const Vec4 base_R = primitive_to_conserved(Vec4{0.97, 0.21, 0.05, 1.04 / gamma}, gamma);
+    for (int i = 0; i < n_basis; ++i) {
+        const double s = (i == 0) ? 1.0 : 0.015 * static_cast<double>(i);
+        for (int v = 0; v < 4; ++v) {
+            const double val_L = (i == 0) ? base_L[v] : s * (0.1 + 0.07 * v);
+            const double val_R = (i == 0) ? base_R[v] : -s * (0.08 + 0.05 * v);
+            u4_L(i, v) = val_L;
+            u4_R(i, v) = val_R;
+            u6_L(i, v) = val_L;
+            u6_R(i, v) = val_R;
+        }
+        u6_L(i, 4) = 1.23e-4 * (i + 1);
+        u6_L(i, 5) = 7.89 * (i + 1);
+        u6_R(i, 4) = -4.56e-4 * (i + 1);
+        u6_R(i, 5) = -3.21 * (i + 1);
+    }
+
+    // 1. Volume residual (4-var & 6-var)
+    const ElementData& ed = mesh->get_element_data(0);
+    const DView2 ref_v_inv = weak_form->volume_residual(0, u4_L, ed, space);
+    const DView2 ref_v_vis = weak_form->viscous_volume_residual(0, u4_L, ed, space);
+    DView2 fused_v("fused_v", n_basis, 6);
+    Kokkos::deep_copy(fused_v, 0.0);
+    weak_form->add_laminar_volume_residual_into(0, u6_L, ed, space, fused_v);
+    for (int i = 0; i < n_basis; ++i) {
+        for (int v = 0; v < 4; ++v) {
+            const double ref = ref_v_inv(i, v) + ref_v_vis(i, v);
+            EXPECT_NEAR(fused_v(i, v), ref, 1e-13 * (1.0 + std::abs(ref)))
+                << "vol i=" << i << " v=" << v;
+        }
+        EXPECT_DOUBLE_EQ(fused_v(i, 4), 0.0);
+        EXPECT_DOUBLE_EQ(fused_v(i, 5), 0.0);
+    }
+
+    // 2. Interior face residual
+    ASSERT_FALSE(mesh->get_interior_faces().empty());
+    const auto& iface = mesh->get_interior_faces()[0];
+    const FaceData& fd_L = mesh->get_element_face_data(iface.elem_L, iface.face_L);
+    const FaceData& fd_R = mesh->get_element_face_data(iface.elem_R, iface.face_R);
+    auto [ref_iL, ref_iR] = weak_form->interior_face_residual(
+        iface.elem_L, iface.elem_R, u4_L, u4_R, fd_L, fd_R, space, iface.permutation);
+    auto [ref_vL, ref_vR] = weak_form->viscous_interior_face_residual(
+        iface.elem_L, iface.elem_R, u4_L, u4_R, fd_L, fd_R, space, iface.permutation);
+    DView2 fused_L("fused_L", n_basis, 6);
+    DView2 fused_R("fused_R", n_basis, 6);
+    Kokkos::deep_copy(fused_L, 0.0);
+    Kokkos::deep_copy(fused_R, 0.0);
+    weak_form->add_laminar_interior_face_residual_into(iface.elem_L, iface.elem_R, u6_L, u6_R, fd_L,
+                                                       fd_R, space, iface.permutation, fused_L,
+                                                       fused_R);
+    for (int i = 0; i < n_basis; ++i) {
+        for (int v = 0; v < 4; ++v) {
+            const double rL = ref_iL(i, v) + ref_vL(i, v);
+            const double rR = ref_iR(i, v) + ref_vR(i, v);
+            EXPECT_NEAR(fused_L(i, v), rL, 1e-13 * (1.0 + std::abs(rL)))
+                << "iface L i=" << i << " v=" << v;
+            EXPECT_NEAR(fused_R(i, v), rR, 1e-13 * (1.0 + std::abs(rR)))
+                << "iface R i=" << i << " v=" << v;
+        }
+        EXPECT_DOUBLE_EQ(fused_L(i, 4), 0.0);
+        EXPECT_DOUBLE_EQ(fused_R(i, 5), 0.0);
+    }
+
+    // 3. Boundary face residual across all 7 Euler/NS BC variants
+    ASSERT_FALSE(mesh->get_boundary_faces().empty());
+    const auto [b_elem, b_face] = mesh->get_boundary_faces()[0];
+    const FaceData& bfd = mesh->get_element_face_data(b_elem, b_face);
+
+    auto bc_noslip_iso = make_no_slip_bc(1.0, 1.0 / gamma);
+    bc_noslip_iso->set_isothermal_wall_temperature(1.35 / gamma);
+    const SubsonicInflowTotalData inflow_data =
+        freestream_total_inflow_data(1.0, 1.0 / gamma, 0.2, gamma, 1.0, Vec2{1.0, 0.0});
+    const std::vector<std::shared_ptr<BoundaryConditionEuler>> bcs = {
+        make_no_slip_bc(1.0, 1.0 / gamma),
+        bc_noslip_iso,
+        std::make_shared<BoundaryConditionEuler>(BCTypeEuler::SLIP_WALL,
+                                                 Vec4{1.0, 0.0, 0.0, 1.0 / gamma}),
+        make_far_field_bc(Vec4{1.0, 0.25, 0.02, 1.0 / gamma}),
+        std::make_shared<BoundaryConditionEuler>(BCTypeEuler::OUTFLOW,
+                                                 Vec4{1.0, 0.25, 0.0, 1.0 / gamma}),
+        make_subsonic_inflow_total_bc(inflow_data),
+        std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD_RIEMANN,
+                                                 Vec4{1.0, 0.25, 0.02, 1.0 / gamma}),
+    };
+    for (size_t idx = 0; idx < bcs.size(); ++idx) {
+        const DView2 ref_bi = weak_form->boundary_face_residual(b_elem, u4_L, bfd, bcs[idx], space);
+        const DView2 ref_bv =
+            weak_form->viscous_boundary_face_residual(b_elem, u4_L, bfd, bcs[idx], space);
+        DView2 fused_b("fused_b", n_basis, 6);
+        Kokkos::deep_copy(fused_b, 0.0);
+        weak_form->add_laminar_boundary_face_residual_into(b_elem, u6_L, bfd, bcs[idx], space,
+                                                           fused_b);
+        for (int i = 0; i < n_basis; ++i) {
+            for (int v = 0; v < 4; ++v) {
+                const double rb = ref_bi(i, v) + ref_bv(i, v);
+                EXPECT_NEAR(fused_b(i, v), rb, 1e-13 * (1.0 + std::abs(rb)))
+                    << "bc idx=" << idx << " i=" << i << " v=" << v;
+            }
+            EXPECT_DOUBLE_EQ(fused_b(i, 4), 0.0);
+            EXPECT_DOUBLE_EQ(fused_b(i, 5), 0.0);
+        }
+    }
+}
