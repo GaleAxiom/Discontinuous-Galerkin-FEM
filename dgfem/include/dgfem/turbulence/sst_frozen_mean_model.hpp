@@ -208,7 +208,7 @@ struct SSTLogOmegaEvaluation {
     double omega = 0.0;    ///< omega_ref e^{log_omega} (unclipped, informational)
     double omega_r = 0.0;  ///< omega used by the closure
     double log_omega_r = 0.0;
-    /// ln(3 lambda_max/omega_ref), -infinity when lambda_max <= 0.
+    /// ln(3 lambda_max/omega_ref), or -infinity when realizability == OFF or lambda_max <= 0.
     double log_omega_r0 = 0.0;
     double lambda_max = 0.0;  ///< largest eigenvalue of S* = S - div(u)/3 I (3x3, 2D mean flow)
     /// True when log_omega < log_omega_r0 with the limiter ON (counted; with the smooth max the

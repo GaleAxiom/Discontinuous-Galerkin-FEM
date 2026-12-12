@@ -1,4 +1,5 @@
 #include <cmath>
+#include <cstring>
 #include <dgfem/time_integration/colored_fd_jacobian.hpp>
 
 #include <algorithm>
@@ -301,6 +302,27 @@ TEST(ShiftedBlockJacobianOperatorTest, MatchesCrsMatrixApplyAndHandlesAlphaBetaA
             }
         }
     }
+
+    // In-place aliased apply (X and Y are the same MultiVector) must match out-of-place bitwise.
+    block_op.apply(X, Y_block);
+    TpetraMultiVector X_inplace(X, Teuchos::Copy);
+    block_op.apply(X_inplace, X_inplace);
+    {
+        auto yb = Y_block.getLocalViewHost(Tpetra::Access::ReadOnly);
+        auto yi = X_inplace.getLocalViewHost(Tpetra::Access::ReadOnly);
+        for (int col = 0; col < 2; ++col) {
+            for (int i = 0; i < n_dofs; ++i) {
+                const double a = yi(i, col);
+                const double b = yb(i, col);
+                EXPECT_EQ(std::memcmp(&a, &b, sizeof(double)), 0) << "col=" << col << " i=" << i;
+            }
+        }
+    }
+
+    // Empty multivector (0 columns) is a safe no-op.
+    TpetraMultiVector X_empty(map, 0);
+    TpetraMultiVector Y_empty(map, 0);
+    EXPECT_NO_THROW(block_op.apply(X_empty, Y_empty));
 }
 
 TEST(KokkosMathStrictFiniteTest, BranchlessIsFiniteStrictHandlesAllIeee754EdgeCases) {

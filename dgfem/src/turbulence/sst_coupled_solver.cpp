@@ -87,17 +87,19 @@ SSTCoupledSolver::State SSTCoupledSolver::compute_rhs(const State& state) const 
                                 SSTCoupledResidualOperator::AssemblyPass::TURBULENT_ONLY);
         r_turb = turb_assembler_.assemble(state);
     }
-    // Cache the base laminar state & residual for localized probes.
+    // Cache the base laminar/turbulent state & residuals for localized probes.
     const size_t n_elem = state.size();
     const size_t nb = n_elem > 0 ? state[0].extent(0) : 0;
     const size_t nv = n_elem > 0 ? state[0].extent(1) : 0;
     base_laminar_state_.resize(n_elem);
     base_laminar_residual_.resize(n_elem);
+    base_turb_residual_.resize(n_elem);
     base_rhs_.resize(n_elem);
     for (size_t e = 0; e < n_elem; ++e) {
         if (base_laminar_state_[e].extent(0) != nb || base_laminar_state_[e].extent(1) != nv) {
             base_laminar_state_[e] = DView2("sst_base_lam_state", nb, nv);
             base_laminar_residual_[e] = DView2("sst_base_lam_res", nb, nv);
+            base_turb_residual_[e] = DView2("sst_base_turb_res", nb, nv);
             base_rhs_[e] = DView2("sst_base_rhs", nb, nv);
         }
     }
@@ -110,10 +112,12 @@ SSTCoupledSolver::State SSTCoupledSolver::compute_rhs(const State& state) const 
             DView2& rt = r_turb[static_cast<size_t>(e)];
             DView2& bs = base_laminar_state_[static_cast<size_t>(e)];
             DView2& br = base_laminar_residual_[static_cast<size_t>(e)];
+            DView2& bt = base_turb_residual_[static_cast<size_t>(e)];
             for (size_t i = 0; i < nb; ++i) {
                 for (size_t v = 0; v < nv; ++v) {
                     bs(i, v) = s(i, v);
                     br(i, v) = rl(i, v);
+                    bt(i, v) = rt(i, v);
                 }
                 for (size_t v = 0; v < 4; ++v) {
                     rt(i, v) += rl(i, v);
@@ -184,8 +188,17 @@ bool SSTCoupledSolver::assemble_localized_scratch(const State& state, bool& mean
         return false;
     }
     mean_changed_out = (mean_changed > 0);
+    localized_turb_mark_.assign(n_elem, 0);
+    localized_lam_mark_.assign(n_elem, 0);
+    localized_union_mark_.assign(n_elem, 0);
+    affected_out.clear();
+    affected_out.reserve(localized_turb_affected_.size());
+    for (int e : localized_turb_affected_) {
+        localized_turb_mark_[static_cast<size_t>(e)] = 1;
+        localized_union_mark_[static_cast<size_t>(e)] = 1;
+        affected_out.push_back(e);
+    }
     if (!mean_changed_out) {
-        affected_out = localized_turb_affected_;
         return true;
     }
     bool lam_local = false;
@@ -197,14 +210,6 @@ bool SSTCoupledSolver::assemble_localized_scratch(const State& state, bool& mean
     }
     if (!lam_local) {
         return false;
-    }
-    localized_lam_mark_.assign(n_elem, 0);
-    localized_union_mark_.assign(n_elem, 0);
-    affected_out.clear();
-    affected_out.reserve(localized_turb_affected_.size());
-    for (int e : localized_turb_affected_) {
-        localized_union_mark_[static_cast<size_t>(e)] = 1;
-        affected_out.push_back(e);
     }
     for (int e : localized_lam_affected_) {
         localized_lam_mark_[static_cast<size_t>(e)] = 1;
@@ -226,61 +231,69 @@ SSTCoupledSolver::State SSTCoupledSolver::compute_rhs_localized(const State& sta
     const size_t n_elem = state.size();
     const int n_basis = n_elem > 0 ? static_cast<int>(state[0].extent(0)) : 0;
     const int n_vars = n_elem > 0 ? static_cast<int>(state[0].extent(1)) : 0;
-    // Unaffected elements share immutable base_rhs_ views; allocate fresh Views only for affected.
+    // Allocate owned Views for every element so callers mutating the returned State (e.g.
+    // freeze_mean_flow/freeze_turbulence) never alias base_rhs_, and later compute_rhs() calls
+    // never overwrite previously returned localized States.
     State result(n_elem);
     for (size_t e = 0; e < n_elem; ++e) {
-        result[e] = base_rhs_[e];
+        result[e] = DView2(Kokkos::view_alloc(Kokkos::WithoutInitializing, "sst_rhs_local"),
+                           n_basis, n_vars);
     }
-    for (int e : affected) {
-        result[static_cast<size_t>(e)] = DView2(
-            Kokkos::view_alloc(Kokkos::WithoutInitializing, "sst_rhs_local"), n_basis, n_vars);
-    }
-    Kokkos::parallel_for("sst_rhs_local_mass_inv",
-                         Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, affected.size()),
-                         [&](const size_t k) {
-                             const int e = affected[k];
-                             const DView2& rt = localized_turb_buf_[static_cast<size_t>(e)];
-                             const DView2& rl =
-                                 (mean_changed && localized_lam_mark_[static_cast<size_t>(e)] != 0)
-                                     ? localized_lam_buf_[static_cast<size_t>(e)]
-                                     : base_laminar_residual_[static_cast<size_t>(e)];
-                             const DView2& minv = mass_inverse_blocks_[static_cast<size_t>(e)];
-                             DView2& out = result[static_cast<size_t>(e)];
-                             double total[64 * 6];
-                             if (n_basis <= 64 && n_vars == 6) {
-                                 for (int j = 0; j < n_basis; ++j) {
-                                     for (int v = 0; v < 4; ++v) {
-                                         total[j * 6 + v] = rt(j, v) + rl(j, v);
-                                     }
-                                     total[j * 6 + 4] = rt(j, 4);
-                                     total[j * 6 + 5] = rt(j, 5);
-                                 }
-                                 for (int i = 0; i < n_basis; ++i) {
-                                     double acc[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                                     for (int j = 0; j < n_basis; ++j) {
-                                         const double mij = minv(i, j);
-                                         for (int v = 0; v < 6; ++v) {
-                                             acc[v] += mij * total[j * 6 + v];
-                                         }
-                                     }
-                                     for (int v = 0; v < 6; ++v) {
-                                         out(i, v) = acc[v];
-                                     }
-                                 }
-                             } else {
-                                 for (int i = 0; i < n_basis; ++i) {
-                                     for (int v = 0; v < n_vars; ++v) {
-                                         double acc = 0.0;
-                                         for (int j = 0; j < n_basis; ++j) {
-                                             const double rjv =
-                                                 v < 4 ? (rt(j, v) + rl(j, v)) : rt(j, v);
-                                             acc += minv(i, j) * rjv;
-                                         }
-                                         out(i, v) = acc;
-                                     }
-                                 }
-                             }
-                         });
+    Kokkos::parallel_for(
+        "sst_rhs_local_mass_inv",
+        Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, static_cast<int>(n_elem)),
+        [&](const int e) {
+            const size_t ue = static_cast<size_t>(e);
+            DView2& out = result[ue];
+            if (localized_union_mark_[ue] == 0) {
+                const DView2& base = base_rhs_[ue];
+                for (int i = 0; i < n_basis; ++i) {
+                    for (int v = 0; v < n_vars; ++v) {
+                        out(i, v) = base(i, v);
+                    }
+                }
+                return;
+            }
+            const DView2& rt =
+                localized_turb_mark_[ue] != 0 ? localized_turb_buf_[ue] : base_turb_residual_[ue];
+            const DView2& rl = (mean_changed && localized_lam_mark_[ue] != 0)
+                                   ? localized_lam_buf_[ue]
+                                   : base_laminar_residual_[ue];
+            const DView2& minv = mass_inverse_blocks_[ue];
+            if (n_basis <= 64 && n_vars == 6) {
+                double total[64 * 6];
+                for (int j = 0; j < n_basis; ++j) {
+                    for (int v = 0; v < 4; ++v) {
+                        total[j * 6 + v] = rt(j, v) + rl(j, v);
+                    }
+                    total[j * 6 + 4] = rt(j, 4);
+                    total[j * 6 + 5] = rt(j, 5);
+                }
+                for (int i = 0; i < n_basis; ++i) {
+                    double acc[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                    for (int j = 0; j < n_basis; ++j) {
+                        const double mij = minv(i, j);
+                        for (int v = 0; v < 6; ++v) {
+                            acc[v] += mij * total[j * 6 + v];
+                        }
+                    }
+                    for (int v = 0; v < 6; ++v) {
+                        out(i, v) = acc[v];
+                    }
+                }
+            } else {
+                for (int i = 0; i < n_basis; ++i) {
+                    for (int v = 0; v < n_vars; ++v) {
+                        double acc = 0.0;
+                        for (int j = 0; j < n_basis; ++j) {
+                            const double rjv = v < 4 ? (rt(j, v) + rl(j, v)) : rt(j, v);
+                            acc += minv(i, j) * rjv;
+                        }
+                        out(i, v) = acc;
+                    }
+                }
+            }
+        });
     return result;
 }
 
@@ -300,16 +313,17 @@ std::vector<double> SSTCoupledSolver::compute_rhs_localized_flat(const State& st
     Kokkos::parallel_for("sst_rhs_local_flat_mass_inv",
                          Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, affected.size()),
                          [&](const size_t k) {
-                             const int e = affected[k];
-                             const DView2& rt = localized_turb_buf_[static_cast<size_t>(e)];
-                             const DView2& rl =
-                                 (mean_changed && localized_lam_mark_[static_cast<size_t>(e)] != 0)
-                                     ? localized_lam_buf_[static_cast<size_t>(e)]
-                                     : base_laminar_residual_[static_cast<size_t>(e)];
-                             const DView2& minv = mass_inverse_blocks_[static_cast<size_t>(e)];
-                             double* out = out_flat.data() + static_cast<size_t>(e) * stride;
-                             double total[64 * 6];
+                             const size_t ue = static_cast<size_t>(affected[k]);
+                             const DView2& rt = localized_turb_mark_[ue] != 0
+                                                    ? localized_turb_buf_[ue]
+                                                    : base_turb_residual_[ue];
+                             const DView2& rl = (mean_changed && localized_lam_mark_[ue] != 0)
+                                                    ? localized_lam_buf_[ue]
+                                                    : base_laminar_residual_[ue];
+                             const DView2& minv = mass_inverse_blocks_[ue];
+                             double* out = out_flat.data() + ue * stride;
                              if (n_basis <= 64 && n_vars == 6) {
+                                 double total[64 * 6];
                                  for (int j = 0; j < n_basis; ++j) {
                                      for (int v = 0; v < 4; ++v) {
                                          total[j * 6 + v] = rt(j, v) + rl(j, v);

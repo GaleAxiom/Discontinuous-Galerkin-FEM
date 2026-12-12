@@ -342,6 +342,7 @@ inline void set_row2(DView2& m, int i, const Vec2& v) {
 // infinite or NaN iff all 11 exponent bits (bits 62..52) are set. Pure integer bit ops compile
 // to ~2 instructions and stay immune even to external -ffast-math / -ffinite-math-only flags.
 [[nodiscard]] inline bool is_finite_strict(double x) noexcept {
+    static_assert(std::numeric_limits<double>::is_iec559);
     static_assert(sizeof(double) == sizeof(std::uint64_t));
     std::uint64_t bits = 0;
     std::memcpy(&bits, &x, sizeof(bits));

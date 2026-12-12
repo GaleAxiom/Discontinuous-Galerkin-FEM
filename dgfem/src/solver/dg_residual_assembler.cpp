@@ -287,7 +287,22 @@ bool DGResidualAssembler::assemble_localized_into(const std::vector<DView2>& sta
     for (int e = 0; e < n_elem; ++e) {
         const DView2& a = state[e];
         const DView2& b = base_state_[e];
-        if (std::memcmp(a.data(), b.data(), a.span() * sizeof(double)) != 0) {
+        bool differs = false;
+        if (a.span_is_contiguous() && b.span_is_contiguous()) {
+            differs = std::memcmp(a.data(), b.data(), a.span() * sizeof(double)) != 0;
+        } else {
+            for (size_t i = 0; i < a.extent(0) && !differs; ++i) {
+                for (size_t j = 0; j < a.extent(1); ++j) {
+                    const double av = a(i, j);
+                    const double bv = b(i, j);
+                    if (std::memcmp(&av, &bv, sizeof(double)) != 0) {
+                        differs = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (differs) {
             changed_.push_back(e);
         }
     }

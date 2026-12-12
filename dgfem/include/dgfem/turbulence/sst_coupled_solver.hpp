@@ -141,12 +141,14 @@ private:
     mutable std::uint64_t base_laminar_settings_generation_ = 0;
     mutable State base_laminar_state_;
     mutable State base_laminar_residual_;
+    mutable State base_turb_residual_;
     mutable State base_rhs_;
     mutable std::vector<double> base_rhs_flat_;
     mutable State localized_turb_buf_;
     mutable State localized_lam_buf_;
     mutable std::vector<int> localized_turb_affected_;
     mutable std::vector<int> localized_lam_affected_;
+    mutable std::vector<char> localized_turb_mark_;
     mutable std::vector<char> localized_lam_mark_;
     mutable std::vector<char> localized_union_mark_;
     std::vector<DView2> mass_inverse_blocks_;

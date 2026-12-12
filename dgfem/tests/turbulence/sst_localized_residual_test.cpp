@@ -315,3 +315,34 @@ TEST(SSTLocalizedResidualTest, LocalizedFlatRhsMatchesFullRhsBitwise) {
         }
     }
 }
+
+TEST(SSTLocalizedResidualTest, LocalizedRhsReturnValueDoesNotAliasBaseCache) {
+    Case c = make_case();
+    // Prime base at c.state.
+    (void)c.solver->compute_rhs_localized(c.state);
+    auto perturbed = copy_state(c.state);
+    perturbed[0](0, 4) += 1.0e-6 * (1.0 + std::abs(perturbed[0](0, 4)));
+
+    // 1. Mutating the returned State (both affected and unaffected elements) must NOT corrupt
+    //    base_rhs_ or subsequent compute_rhs_localized() calls.
+    auto first = c.solver->compute_rhs_localized(perturbed);
+    const auto snapshot_first = copy_state(first);
+    for (auto& blk : first) {
+        for (size_t i = 0; i < blk.extent(0); ++i) {
+            for (size_t v = 0; v < blk.extent(1); ++v) {
+                blk(i, v) = -99999.0;
+            }
+        }
+    }
+    const auto second = c.solver->compute_rhs_localized(perturbed);
+    EXPECT_EQ(bit_differences(second, snapshot_first), 0);
+
+    // 2. A later full compute_rhs() on a different state must NOT overwrite a previously
+    //    returned localized State held by the caller.
+    auto other = copy_state(c.state);
+    for (auto& blk : other) {
+        blk(0, 0) *= 1.05;
+    }
+    (void)c.solver->compute_rhs(other);
+    EXPECT_EQ(bit_differences(second, snapshot_first), 0);
+}

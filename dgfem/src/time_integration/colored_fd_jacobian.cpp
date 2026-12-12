@@ -149,21 +149,29 @@ void ShiftedBlockJacobianOperator::apply(const TpetraMultiVector& X, TpetraMulti
         Y.getLocalLength() != n || Y.getNumVectors() != X.getNumVectors()) {
         throw std::invalid_argument("ShiftedBlockJacobianOperator: size mismatch (update() first)");
     }
+    if (n == 0 || X.getNumVectors() == 0) {
+        return;
+    }
+    const bool aliased = (&X == &Y);
+    const bool plain = (alpha == 1.0 && beta == 0.0 && !aliased);
     auto xv = X.getLocalViewHost(Tpetra::Access::ReadOnly);
-    const bool plain = alpha == 1.0 && beta == 0.0;
     auto yv = plain ? Y.getLocalViewHost(Tpetra::Access::OverwriteAll)
                     : Y.getLocalViewHost(Tpetra::Access::ReadWrite);
     for (size_t col = 0; col < X.getNumVectors(); ++col) {
         // Multivector columns are contiguous (LayoutLeft).
         const double* x = &xv(0, col);
         double* y = &yv(0, col);
-        if (plain) {
+        if (plain && x != y) {
             jacobian_->apply_shifted_negative(x, y, shift_);
         } else {
             work_.resize(n);
             jacobian_->apply_shifted_negative(x, work_.data(), shift_);
-            for (size_t i = 0; i < n; ++i) {
-                y[i] = alpha * work_[i] + (beta == 0.0 ? 0.0 : beta * y[i]);
+            if (alpha == 1.0 && beta == 0.0) {
+                std::copy(work_.begin(), work_.end(), y);
+            } else {
+                for (size_t i = 0; i < n; ++i) {
+                    y[i] = alpha * work_[i] + (beta == 0.0 ? 0.0 : beta * y[i]);
+                }
             }
         }
     }
