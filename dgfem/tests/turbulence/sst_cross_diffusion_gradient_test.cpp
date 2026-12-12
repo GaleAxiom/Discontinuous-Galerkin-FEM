@@ -446,11 +446,10 @@ TEST(SSTCrossDiffusionGradientTest, ConsistentUsesTheGradientOfTheClippedK) {
     EXPECT_GT(max_lifted, 1.0e-20);
 }
 
-// W52 sa_neg_style + LIFTED_CONSISTENT: clip_consistent_cd_gradients scales grad k by
-// dk_plus/dk (C^1 continuation), so CD_kw = max((dk_plus/dk) CD_lifted, 1e-20) with CD_lifted the
-// plain LIFTED value (same lifted gradients, floored). The shifted
-// k - 3 and k_delta = 3 sample k < 0 (factor 0), 0 < k < k_delta (factor in (0, 1)) and k > k_delta
-// (factor 1); the factor equals the central finite difference of the closure's k_plus.
+// W52 sa_neg_style + LIFTED_CONSISTENT: CD_kw in arg1 uses the un-zeroed lifted grad k (matching
+// the floored k_cd = smooth_k_cd(k, k_delta) so F1 stays smooth across k = 0 without a t^-12
+// cliff that flips F1 from 0 to 1 at the boundary-layer edge), while the omega cross-diffusion
+// source is scaled by dk_plus/dk so k <= 0 pockets contribute zero source.
 TEST(SSTCrossDiffusionGradientTest, SaNegStyleConsistentUsesTheGradientOfKPlus) {
     const auto variable = SSTOmegaVariable::RHO_LOG_OMEGA;
     const double delta = 3.0;
@@ -483,11 +482,11 @@ TEST(SSTCrossDiffusionGradientTest, SaNegStyleConsistentUsesTheGradientOfKPlus) 
             const auto b = lifted->channel_point_data(e, state[e], elem, space, q);
             const double k = a.turbulent_kinetic_energy;
             const double factor = SSTFrozenMeanModel::smooth_k_plus_derivative(k, delta);
-            // (Where the lifted grad k . grad omega <= 0, both CD_kw are at the 1e-20 floor.)
-            const bool at_floor = b.cross_diffusion_kw <= 1.0e-20;
-            const double expected =
-                at_floor ? 1.0e-20 : std::max(factor * b.cross_diffusion_kw, 1.0e-20);
-            EXPECT_NEAR(a.cross_diffusion_kw, expected, 1e-12 * expected) << "k=" << k;
+            // CD_kw (and therefore F1) matches the un-zeroed lifted gradient everywhere so
+            // arg1 = 4 rho sigma_w2 k_cd / (CD_kw d^2) stays smooth across k = 0.
+            EXPECT_NEAR(a.cross_diffusion_kw, b.cross_diffusion_kw, 1e-12 * b.cross_diffusion_kw)
+                << "k=" << k;
+            EXPECT_NEAR(a.F1, b.F1, 1e-12) << "k=" << k;
             // The factor is d k_plus/dk of the closure (central finite difference).
             const auto k_closure = [&](double kk) {
                 SSTLogOmegaState s;
@@ -504,7 +503,7 @@ TEST(SSTCrossDiffusionGradientTest, SaNegStyleConsistentUsesTheGradientOfKPlus) 
                 << "k=" << k;
             if (k < 0.0) {
                 ++n_negative;
-                EXPECT_EQ(a.cross_diffusion_kw, 1.0e-20);
+                EXPECT_EQ(factor, 0.0);
             } else if (k < delta) {
                 ++n_blend;
                 EXPECT_GT(factor, 0.0);  // 2 q q' on the blend is NOT <= 1 (max ~1.9)
@@ -512,12 +511,26 @@ TEST(SSTCrossDiffusionGradientTest, SaNegStyleConsistentUsesTheGradientOfKPlus) 
             } else {
                 ++n_above;
                 EXPECT_EQ(factor, 1.0);
-                EXPECT_NEAR(a.cross_diffusion_kw, b.cross_diffusion_kw,
-                            1e-12 * b.cross_diffusion_kw);
             }
         }
     }
     EXPECT_GT(n_negative, 0);
     EXPECT_GT(n_blend, 0);
     EXPECT_GT(n_above, 0);
+
+    // Check that the omega-equation residual actually differs where k < delta (because the
+    // cross-diffusion source is scaled by dk_plus/dk, vanishing for k <= 0) and agrees where
+    // k >= delta everywhere in an element.
+    double max_omega_diff = 0.0;
+    for (int e = 0; e < mesh->get_n_elements(); ++e) {
+        const auto& elem = mesh->get_element_data(e);
+        const DView2 rc = consistent->volume_residual(e, state[e], elem, space);
+        const DView2 rl = lifted->volume_residual(e, state[e], elem, space);
+        for (int i = 0; i < static_cast<int>(rc.extent(0)); ++i) {
+            max_omega_diff =
+                std::max(max_omega_diff, std::abs(rc(i, SSTStateLayout::DENSITY_OMEGA) -
+                                                  rl(i, SSTStateLayout::DENSITY_OMEGA)));
+        }
+    }
+    EXPECT_GT(max_omega_diff, 1e-6);
 }

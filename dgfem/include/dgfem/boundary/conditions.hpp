@@ -78,7 +78,9 @@ freestream_total_inflow_data(double rho, double p, double mach, double gamma,
  *      gives the quadratic (k^2 + a) c_b^2 - 2 R+ c_b + (R+^2 - a k^2 c0^2)/a = 0, whose
  *      physical (larger) root is
  *        c_b = [R+ + |k| sqrt((k^2 + a) c0^2 - R+^2/a)] / (k^2 + a),
- *      clamped to [c0 sqrt((gamma-1)/(gamma+1)), c0] (0 <= M_b <= 1; negative discriminant -> 0).
+ *      with stagnation guard R+ >= a c0 -> c_b = c0 (M_b = 0), sonic guard
+ *      R+ <= (a + k) c_sonic -> c_b = c_sonic = c0 sqrt(2/(gamma+1)) (M_b = 1),
+ *      and clamped to [c_sonic, c0] (0 <= M_b <= 1; negative discriminant -> 0).
  *   3. Isentropic relations: T_b = T0 c_b^2/c0^2, p_b = p0 (T_b/T0)^(gamma/(gamma-1)),
  *      rho_b = p_b/(R T_b), q = sqrt(a (c0^2 - c_b^2)), (u_b, v_b) = q d.
  * For an interior state equal to the free stream whose totals are (p0, T0) and whose velocity

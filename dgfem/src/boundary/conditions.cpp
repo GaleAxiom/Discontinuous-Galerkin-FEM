@@ -128,17 +128,27 @@ Vec4 subsonic_inflow_total_primitive(const Vec4& interior_primitive, const Vec2&
     const double k = d[0] * outward_normal[0] + d[1] * outward_normal[1];
     const double c0_sq = gamma * data.gas_constant * data.total_temperature;
     const double c0 = std::sqrt(c0_sq);
-    const double denom = k * k + a;
-    const double disc = std::max(denom * c0_sq - r_plus * r_plus / a, 0.0);
-    double c_b = (r_plus + std::abs(k) * std::sqrt(disc)) / denom;
-    const double c_sonic = c0 * std::sqrt((gamma - 1.0) / (gamma + 1.0));
-    c_b = std::clamp(c_b, c_sonic, c0);
+    const double c_sonic = c0 * std::sqrt(2.0 / (gamma + 1.0));
+    double c_b = c0;
+    if (r_plus >= a * c0) {
+        // Stagnation bound: R+(q) = k q + a sqrt(c0^2 - q^2/a) <= a c0 for k <= 0, q >= 0.
+        // Without this guard the squared quadratic yields an extraneous reversed-flow root.
+        c_b = c0;
+    } else if (k < 0.0 && r_plus <= (a + k) * c_sonic) {
+        // Sonic (choked) bound: R+(c_sonic) = (a + k) c_sonic at M_b = 1.
+        c_b = c_sonic;
+    } else {
+        const double denom = k * k + a;
+        const double disc = std::max(denom * c0_sq - r_plus * r_plus / a, 0.0);
+        c_b = (r_plus + std::abs(k) * std::sqrt(disc)) / denom;
+        c_b = std::clamp(c_b, c_sonic, c0);
+    }
 
-    const double ratio = c_b * c_b / c0_sq;  // T_b / T0
+    const double ratio = (c_b >= c0) ? 1.0 : (c_b * c_b / c0_sq);  // T_b / T0
     const double T_b = data.total_temperature * ratio;
     const double p_b = data.total_pressure * std::pow(ratio, gamma / (gamma - 1.0));
     const double rho_b = p_b / (data.gas_constant * T_b);
-    const double q = std::sqrt(std::max(a * (c0_sq - c_b * c_b), 0.0));
+    const double q = (c_b >= c0) ? 0.0 : std::sqrt(std::max(a * (c0_sq - c_b * c_b), 0.0));
     return Vec4{rho_b, q * d[0], q * d[1], p_b};
 }
 

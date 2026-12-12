@@ -436,6 +436,49 @@ FDJacobianStats assemble_colored_fd_jacobian(
     std::size_t error_index = std::numeric_limits<std::size_t>::max();
     std::exception_ptr error;
 
+    std::vector<double> elem_var_floor;
+    if (options.element_local_variable_floor) {
+        std::vector<double> var_sq(static_cast<size_t>(n_vars), 0.0);
+        const double inv_cnt = 1.0 / static_cast<double>(std::max(n_elem * n_basis, 1));
+        for (size_t j = 0; j < u_flat.size(); ++j) {
+            var_sq[j % static_cast<size_t>(n_vars)] += u_flat[j] * u_flat[j];
+        }
+        std::vector<double> min_floor(static_cast<size_t>(n_vars), 0.0);
+        std::vector<char> use_local(static_cast<size_t>(n_vars), 0);
+        for (int v = 0; v < n_vars; ++v) {
+            const double rms = std::sqrt(var_sq[static_cast<size_t>(v)] * inv_cnt);
+            if (rms > 0.0 && rms < options.floor(v)) {
+                use_local[static_cast<size_t>(v)] = 1;
+                min_floor[static_cast<size_t>(v)] = 1.0e-6 * rms;
+            } else {
+                min_floor[static_cast<size_t>(v)] = options.floor(v);
+            }
+        }
+        elem_var_floor.resize(static_cast<size_t>(n_elem) * n_vars);
+        for (int e = 0; e < n_elem; ++e) {
+            for (int v = 0; v < n_vars; ++v) {
+                if (use_local[static_cast<size_t>(v)]) {
+                    double m = 0.0;
+                    for (int b = 0; b < n_basis; ++b) {
+                        const size_t idx = (static_cast<size_t>(e) * n_basis + b) * n_vars + v;
+                        m = std::max(m, std::abs(u_flat[idx]));
+                    }
+                    elem_var_floor[static_cast<size_t>(e) * n_vars + v] =
+                        std::max(m, min_floor[static_cast<size_t>(v)]);
+                } else {
+                    elem_var_floor[static_cast<size_t>(e) * n_vars + v] = options.floor(v);
+                }
+            }
+        }
+    }
+    const auto dof_eps = [&](int e, int i, int v) -> double {
+        const size_t j = (static_cast<size_t>(e) * n_basis + i) * n_vars + v;
+        const double fl = options.element_local_variable_floor
+                              ? elem_var_floor[static_cast<size_t>(e) * n_vars + v]
+                              : options.floor(v);
+        return options.fd_eps_rel * std::max(std::abs(u_flat[j]), fl);
+    };
+
     for (int i = 0; i < n_basis; ++i) {
         for (int v = 0; v < n_vars; ++v) {
             for (const std::vector<int>& group : coloring.groups) {
@@ -454,8 +497,7 @@ FDJacobianStats assemble_colored_fd_jacobian(
                         [&](const std::size_t k) {
                             const int e = group[k];
                             const size_t j = (static_cast<size_t>(e) * n_basis + i) * n_vars + v;
-                            const double eps = options.fd_eps_rel *
-                                               std::max(std::abs(u_flat[j]), options.floor(v));
+                            const double eps = dof_eps(e, i, v);
                             try {
                                 group_eps[k] = choose_feasible_eps(
                                     u_state, n_elem, n_basis, n_vars, static_cast<int>(j), eps,
@@ -482,8 +524,7 @@ FDJacobianStats assemble_colored_fd_jacobian(
                     if (parallel_probes) {
                         fe = group_eps[k];
                     } else {
-                        const double eps =
-                            options.fd_eps_rel * std::max(std::abs(u_flat[j]), options.floor(v));
+                        const double eps = dof_eps(e, i, v);
                         fe = choose_feasible_eps(u_state, n_elem, n_basis, n_vars,
                                                  static_cast<int>(j), eps, max_physical_step,
                                                  scratch, options.element_step_fraction);
@@ -555,7 +596,7 @@ FDJacobianStats assemble_colored_fd_jacobian(
     // just its column (bounded cost: 2 evaluations per flagged DOF, i.e. per DOF next to a bound).
     for (const auto& [e, i, v] : central_dofs) {
         const size_t j = (static_cast<size_t>(e) * n_basis + i) * n_vars + v;
-        const double eps = options.fd_eps_rel * std::max(std::abs(u_flat[j]), options.floor(v));
+        const double eps = dof_eps(e, i, v);
         const FeasibleEps fe =
             choose_feasible_eps(u_state, n_elem, n_basis, n_vars, static_cast<int>(j), eps,
                                 max_physical_step, scratch, options.element_step_fraction);

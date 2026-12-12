@@ -175,3 +175,45 @@ TEST(ColoredFDJacobianTest, ChooseFeasibleEpsFullStateAndElementPredicatesAgree)
     }
     EXPECT_EQ(central, 2);
 }
+
+TEST(ColoredFDJacobianTest, ElementLocalVariableFloorResolvesMultiScaleDerivatives) {
+    // Variable 0 spans 5 orders of magnitude across elements (e=0: 3e-9, e=1: 1e-4), and the
+    // residual F(u) = ln(u) has curvature scale O(u) -- mimicking SST F1's 1/k sensitivity near
+    // k_inf ~ 3e-9. With a global floor 1e-4, the probe eps=1e-12 is ~3e-4 of u in e=0, causing
+    // huge O(1) derivative error; element_local_variable_floor scales e=0's probe to 3e-17 and
+    // recovers dF/du = 1/u to < 1e-6 relative error in both elements.
+    const std::vector<std::vector<int>> adjacency{{1}, {0}};
+    const int n_elem = 2;
+    const int n_basis = 1;
+    const int n_vars = 1;
+    const std::vector<double> u_flat{3.0e-9, 1.0e-4};
+    std::vector<DView2> u_state(n_elem);
+    for (int e = 0; e < n_elem; ++e) {
+        u_state[e] = DView2("u", n_basis, n_vars);
+        u_state[e](0, 0) = u_flat[static_cast<size_t>(e)];
+    }
+    const FlatResidualFunction F = [](const std::vector<double>& x) {
+        std::vector<double> y(x.size());
+        for (size_t i = 0; i < x.size(); ++i) {
+            y[i] = std::log(x[i]);
+        }
+        return y;
+    };
+    const std::vector<double> F0 = F(u_flat);
+    const ElementColoring coloring = make_distance2_coloring(adjacency);
+    newton_detail::StateVector pert, delta;
+    int last = -1;
+    newton_detail::NewtonScratch scratch{pert, delta, last};
+
+    FDJacobianOptions opts{1.0e-8};
+    opts.variable_floor = {1.0e-4};
+    opts.element_local_variable_floor = true;
+    ElementBlockJacobian jac(adjacency, n_basis, n_vars);
+    (void)assemble_colored_fd_jacobian(u_flat, u_state, F0, F, coloring, adjacency, nullptr, opts,
+                                       scratch, jac);
+    for (int e = 0; e < n_elem; ++e) {
+        const double exact = 1.0 / u_flat[static_cast<size_t>(e)];
+        const double got = jac.at(e, 0, 0, 0);
+        EXPECT_NEAR(got, exact, 1.0e-6 * exact) << "elem=" << e;
+    }
+}

@@ -631,7 +631,8 @@ void write_ptc_history_row(std::ostream& out, long long global_step, const Pseud
  */
 void run_jacobian_check(const PseudoTransientProblem& problem, const State& state,
                         const std::shared_ptr<DGMesh>& mesh, const std::string& output_dir,
-                        double fd_eps_rel, unsigned seed, int n_vectors, bool variable_floor) {
+                        double fd_eps_rel, unsigned seed, int n_vectors, bool variable_floor,
+                        double fd_floor_min) {
     const int n_elem = static_cast<int>(state.size());
     const int n_basis = static_cast<int>(state[0].extent(0));
     const int n_vars = static_cast<int>(state[0].extent(1));
@@ -680,7 +681,8 @@ void run_jacobian_check(const PseudoTransientProblem& problem, const State& stat
     std::cout << "jacobian_check: assembling coloured FD Jacobian (fd_eps_rel=" << fd_eps_rel
               << ")\n";
     const auto t0 = std::chrono::steady_clock::now();
-    const auto jmatvec = ptc_fd_jacobian_matvec(problem, state, fd_eps_rel, variable_floor);
+    const auto jmatvec =
+        ptc_fd_jacobian_matvec(problem, state, fd_eps_rel, variable_floor, fd_floor_min);
     std::cout << "jacobian_check: Jacobian assembled in "
               << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()
               << " s\n";
@@ -989,8 +991,8 @@ int main(int argc, char** argv) {
             }
             throw std::runtime_error("unexpected SA boundary face on the flat plate: " + tag);
         };
-        // sa.compressibility_correction / sa.qcr2000: on|off (default off; TMR "SA-comp",
-        // "SA-QCR2000").
+        // sa.ft2 / sa.compressibility_correction / sa.qcr2000: on|off (default off; TMR "SA-neg",
+        // "SA-neg-noft2", "SA-comp", "SA-QCR2000").
         const auto on_off = [&config](const char* key) {
             const std::string value = config.get<std::string>("sa", key, "off");
             if (value != "on" && value != "off") {
@@ -998,6 +1000,7 @@ int main(int argc, char** argv) {
             }
             return value == "on";
         };
+        const bool include_ft2 = on_off("ft2");
         SANegVariants sa_variants;
         sa_variants.compressibility_correction = on_off("compressibility_correction");
         sa_variants.qcr2000 = on_off("qcr2000");
@@ -1007,7 +1010,7 @@ int main(int argc, char** argv) {
             // physics.turbulent_flux_scale: 1 = RANS (default); 0 = laminar mean flow.
             config.get<double>("physics", "turbulent_flux_scale", 1.0),
             SANegCoupledResidualOperator::kDefaultWallDistanceFloor,
-            SANegModel(SANegConstants{}, /*include_ft2=*/false, sa_variants));
+            SANegModel(SANegConstants{}, include_ft2, sa_variants));
         {
             // sa.model_gradient: lifted (default) | broken.
             const std::string gradient = config.get<std::string>("sa", "model_gradient", "lifted");
@@ -1094,6 +1097,7 @@ int main(int argc, char** argv) {
         ptc.max_steps = config.get<int>("solver", "ptc_max_steps", 50);
         ptc.slow_growth_tolerance = config.get<double>("solver", "ptc_slow_growth_tolerance", 0.0);
         ptc.slow_growth_factor = config.get<double>("solver", "ptc_slow_growth_factor", 1.2);
+        ptc.fd_eps_rel = config.get<double>("solver", "ptc_fd_eps_rel", ptc.fd_eps_rel);
         ptc.fd_variable_floor = config.get<bool>("solver", "ptc_fd_variable_floor", true);
         ptc.fd_floor_min = config.get<double>("solver", "ptc_fd_floor_min", ptc.fd_floor_min);
         ptc.criterion.relative_tol = config.get<double>("solver", "ptc_rel_tol", 1.0e-10);
@@ -1242,19 +1246,18 @@ int main(int argc, char** argv) {
         // no PTC (run_jacobian_check).
         if (const char* eig = std::getenv("DGFEM_EIG_SIGMA")) {
             ptc_report_rightmost_eigenvalues(
-                problem, state, ptc.fd_eps_rel, true, std::stod(eig),
+                problem, state, ptc.fd_eps_rel, ptc.fd_variable_floor, std::stod(eig),
                 std::getenv("DGFEM_EIG_KRYLOV") ? std::atoi(std::getenv("DGFEM_EIG_KRYLOV")) : 60,
-                12, output_dir + "/eigenvector.csv", std::cout);
+                12, output_dir + "/eigenvector.csv", std::cout, ptc.fd_floor_min);
             gmsh::finalize();
             return 0;
         }
         if (config.get<bool>("solver", "jacobian_check", false)) {
             run_jacobian_check(
-                problem, state, mesh, output_dir,
-                config.get<double>("solver", "ptc_fd_eps_rel", ptc.fd_eps_rel),
+                problem, state, mesh, output_dir, ptc.fd_eps_rel,
                 static_cast<unsigned>(config.get<int>("solver", "jacobian_check_seed", 12345)),
-                config.get<int>("solver", "jacobian_check_vectors", 3),
-                config.get<bool>("solver", "ptc_fd_variable_floor", true));
+                config.get<int>("solver", "jacobian_check_vectors", 3), ptc.fd_variable_floor,
+                ptc.fd_floor_min);
             gmsh::finalize();
             return 0;
         }
@@ -1436,7 +1439,8 @@ int main(int argc, char** argv) {
         const NuTildeScan nu_scan = scan_nu_tilde(*mesh, state);
         {
             std::ofstream out(output_dir + "/sa_flat_plate_summary.csv");
-            out << std::setprecision(12) << "# model=SA-neg\n"
+            out << std::setprecision(12) << "# model=SA-neg ft2=" << (include_ft2 ? "on" : "off")
+                << "\n"
                 << "# solver_method=" << method << " constrained=" << (ptc.constrained ? 1 : 0)
                 << " max_relative_change=" << ptc.max_relative_change
                 << " nu_tilde_change_floor=" << nu_tilde_change_floor << "\n"
@@ -1462,12 +1466,16 @@ int main(int argc, char** argv) {
                 << final_rhs << ',' << (converged ? 1 : 0) << ',' << completed << ','
                 << metrics.cf_097 << ',' << metrics.cf_190 << ',' << metrics.c_d << '\n';
         }
-        std::cout << "SA flat plate model=SA-neg elements=" << mesh->get_n_elements()
-                  << " steps=" << completed << " rhs_inf=" << final_rhs
-                  << " cf(0.97)=" << metrics.cf_097 << " cf(1.90)=" << metrics.cf_190
-                  << " C_D=" << metrics.c_d << " max y+_1(x>0.1)=" << max_y_plus_1
+        std::cout << "SA flat plate model=SA-neg ft2=" << (include_ft2 ? "on" : "off")
+                  << " elements=" << mesh->get_n_elements() << " steps=" << completed
+                  << " rhs_inf=" << final_rhs << " cf(0.97)=" << metrics.cf_097
+                  << " cf(1.90)=" << metrics.cf_190 << " C_D=" << metrics.c_d
+                  << " max y+_1(x>0.1)=" << max_y_plus_1
                   << " negative_nu_tilde_points=" << nu_scan.negative
                   << " converged=" << (converged ? 1 : 0) << "\n";
+        if (!converged) {
+            status = 2;
+        }
     } catch (const std::exception& error) {
         std::cerr << "sa_flat_plate failed: " << error.what() << '\n';
         status = 1;

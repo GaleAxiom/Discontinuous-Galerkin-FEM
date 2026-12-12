@@ -323,14 +323,10 @@ inline void set_row2(DView2& m, int i, const Vec2& v) {
     return s;
 }
 
-// This project's Release build uses -ffast-math (see dgfem/CMakeLists.txt), which implies
-// -ffinite-math-only: the compiler is then permitted to assume no NaN/Inf ever occurs, and can
-// legally miscompile ANY NaN-sensitive check -- not just std::isfinite/isnan, but even the
-// classic `x != x` idiom (GCC's own docs for -ffinite-math-only say as much). `#pragma clang
-// optimize off` disables optimization (including fast-math) for this one function, making its
-// floating-point comparisons behave per strict IEEE-754 semantics regardless of the rest of the
-// project's build flags. All divergence/sanity checks in this codebase should route through
-// this rather than a bare std::isfinite() call, which is unreliable in a -ffast-math build.
+// Strict IEEE-754 finiteness check. Even though dgfem/CMakeLists.txt now compiles Release
+// with strict IEEE flags (-O3 -fno-math-errno -fno-trapping-math, without -ffast-math /
+// -ffinite-math-only), `#pragma clang optimize off` keeps this helper immune to any
+// external fast-math flags so divergence/convergence checks can never be optimized away.
 #pragma clang optimize off
 [[nodiscard]] inline bool is_finite_strict(double x) {
     return x == x && x != std::numeric_limits<double>::infinity() &&

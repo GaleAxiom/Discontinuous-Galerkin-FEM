@@ -682,10 +682,8 @@ TEST(NavierStokesWeakFormulationTest, ShearFlowBoundaryFaceResidualMatchesAnalyt
     auto mesh = setup.mesh;
     auto space = setup.space;
     const auto& u_coeffs = setup.u_coeffs;
-    auto shear_bc =
-        std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, [](const Vec2& x) {
-            return Vec4{1.0, x[1], 0.0, 1.0};
-        });
+    auto shear_bc = std::make_shared<BoundaryConditionEuler>(
+        BCTypeEuler::FAR_FIELD, [](const Vec2& x) { return Vec4{1.0, x[1], 0.0, 1.0}; });
     set_all_boundaries(mesh, shear_bc);
     mesh->build_precomputed_faces();
     set_all_boundaries(mesh, shear_bc);
@@ -1407,4 +1405,102 @@ TEST(NavierStokesWeakFormulationTest,
         ++n_checked;
     }
     EXPECT_EQ(n_checked, 1);
+}
+
+TEST(NavierStokesWeakFormulationTest, SlipWallProjectsViscousTractionToNormalAndZeroesEnergyFlux) {
+    // On a symmetry / slip wall (y = 0, outward normal n = (0, -1)), a flow with nonzero
+    // shear du/dy, normal strain dv/dy, and normal temperature gradient dT/dy must produce
+    // zero tangential viscous traction (Fn[1] = 0), nonzero normal viscous traction
+    // (Fn[2] = tau_yy * n_y), and zero viscous energy flux (Fn[3] = 0).
+    const double gamma = 1.4;
+    const double mu = 1.0e-2;
+    auto mesh = create_single_quad_mesh();
+    auto space = std::make_shared<DGSpace>("quad", 1);
+    mesh->initialize_dg_space(space, 4);
+    auto slip_bc =
+        std::make_shared<BoundaryConditionEuler>(BCTypeEuler::SLIP_WALL, Vec4{1.0, 0.2, 0.0, 1.0});
+    set_all_boundaries(mesh, slip_bc);
+    auto weak_form = std::make_shared<NavierStokesWeakFormulation>(gamma, mu, 0.72, 5.0);
+
+    const int n_basis = space->get_basis()->get_n_basis();
+    const auto basis = space->get_basis();
+    const double phi0 = basis->evaluate(Vec2{0.0, 0.0})[0];
+    // Linear field with nonzero du/dy, dv/dy, and dT/dy (so tau_xy != 0, tau_yy != 0, q_y != 0).
+    DView2 coeffs("slip_state", n_basis, 4);
+    const auto& elem = mesh->get_element_data(0);
+    const auto& vol_w = space->get_volume_quad()->weights;
+    const DView2& vol_phi = space->get_volume_basis_values();
+    std::vector<double> mass(static_cast<size_t>(n_basis * n_basis), 0.0);
+    std::vector<double> rhs(static_cast<size_t>(n_basis * 4), 0.0);
+    for (int q = 0; q < static_cast<int>(vol_w.extent(0)); ++q) {
+        const double w = vol_w(q) * std::abs(elem.J_det_vol(q, 0));
+        const double y = elem.quad_points_vol(q, 1);
+        const Vec4 prim{1.0, 0.2 + 0.5 * y, 0.3 * y, 1.0 + 0.4 * y};
+        const Vec4 cons = primitive_to_conserved(prim, gamma);
+        for (int i = 0; i < n_basis; ++i) {
+            for (int j = 0; j < n_basis; ++j) {
+                mass[i * n_basis + j] += w * vol_phi(q, i) * vol_phi(q, j);
+            }
+            for (int v = 0; v < 4; ++v) {
+                rhs[i * 4 + v] += w * vol_phi(q, i) * cons[v];
+            }
+        }
+    }
+    for (int i = 0; i < n_basis; ++i) {
+        for (int v = 0; v < 4; ++v) {
+            coeffs(i, v) = rhs[i * 4 + v] / mass[i * n_basis + i];
+        }
+    }
+
+    int checked = 0;
+    for (const auto& face : mesh->get_boundary_face_data()) {
+        const auto& fd = mesh->get_element_face_data(face.elem_L, face.face_L);
+        if (fd.normal(1, 0) > -0.5) {
+            continue;  // bottom symmetry face (n = (0, -1))
+        }
+        const DView2 r_visc = weak_form->viscous_boundary_face_residual(face.elem_L, coeffs, fd,
+                                                                        face.bc_euler, space);
+        // Zero tangential x-momentum shear and zero viscous energy flux for every test function.
+        for (int i = 0; i < n_basis; ++i) {
+            EXPECT_NEAR(r_visc(i, 0), 0.0, 1e-15);
+            EXPECT_NEAR(r_visc(i, 1), 0.0, 1e-14);
+            EXPECT_NEAR(r_visc(i, 3), 0.0, 1e-14);
+        }
+        // Normal viscous stress tau_yy = (4/3) mu (dv/dy) = (4/3) * mu * 0.3, times n_y = -1.
+        const double expected_fn_y = -(4.0 / 3.0) * mu * 0.3;
+        const double measured_fn_y = r_visc(0, 2) / (phi0 * fd.length(0, 0));
+        EXPECT_NEAR(measured_fn_y, expected_fn_y, 1e-12);
+        ++checked;
+    }
+    EXPECT_EQ(checked, 1);
+}
+
+TEST(NavierStokesWeakFormulationTest, ObliqueSubsonicInflowTotalUsesOutwardFaceNormal) {
+    const double gamma = 1.4;
+    NavierStokesWeakFormulation weak_form(gamma, 1.0e-3, 0.72, 5.0);
+    // Oblique prescribed inflow direction (+30 deg) on a vertical face (outward normal (-1, 0)).
+    const double angle = 0.52;
+    const Vec2 direction{std::cos(angle), std::sin(angle)};
+    const Vec2 outward_normal{-1.0, 0.0};
+    const SubsonicInflowTotalData data =
+        freestream_total_inflow_data(1.0, 1.0 / gamma, 0.25, gamma, 1.0, direction);
+    const auto bc = make_subsonic_inflow_total_bc(data);
+
+    // Perturbed interior state so normal-aligned vs oblique outward normal produce distinct states.
+    const Vec4 prim_i{1.03, 0.18, 0.04, 0.96 / gamma};
+    const Vec4 cons_i = primitive_to_conserved(prim_i, gamma);
+    const DynVec u_i{cons_i[0], cons_i[1], cons_i[2], cons_i[3]};
+
+    const auto viscous = weak_form.viscous_boundary_state(u_i, Vec2{0.0, 0.0}, bc, outward_normal);
+    const Vec4 expected_cons = primitive_to_conserved(
+        subsonic_inflow_total_primitive(prim_i, outward_normal, data, gamma), gamma);
+    const Vec4 wrong_aligned_cons = primitive_to_conserved(
+        subsonic_inflow_total_primitive(prim_i, Vec2{-direction[0], -direction[1]}, data, gamma),
+        gamma);
+
+    // Verify the test actually separates the two normals and viscous matches the true face normal.
+    EXPECT_GT(std::abs(expected_cons[1] - wrong_aligned_cons[1]), 1e-4);
+    for (int v = 0; v < 4; ++v) {
+        EXPECT_NEAR(viscous.state[v], expected_cons[v], 1e-14) << "component " << v;
+    }
 }

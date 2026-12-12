@@ -177,6 +177,9 @@ struct PseudoTransientConfig {
     /// Lower bound of the per-variable floor: probe >= fd_eps_rel*fd_floor_min, so the FD
     /// difference stays above residual round-off when the residual is large (impulsive start).
     double fd_floor_min = 1.0e-4;
+    /// Element-local FD probe floor for small-magnitude multi-scale variables (see
+    /// FDJacobianOptions::element_local_variable_floor). Off by default (bit-identical legacy).
+    bool fd_element_local_floor = false;
     PTCLinearSolver linear_solver = PTCLinearSolver::KLU2;
     int iluk_level = 1;
     double gmres_tol = 1.0e-10;
@@ -414,7 +417,8 @@ private:
  */
 [[nodiscard]] std::function<void(const std::vector<double>&, std::vector<double>&)>
 ptc_fd_jacobian_matvec(const PseudoTransientProblem& problem, const std::vector<DView2>& u,
-                       double fd_eps_rel, bool variable_floor = false);
+                       double fd_eps_rel, bool variable_floor = false,
+                       double fd_floor_min = 1.0e-4);
 
 /** Element mass matrices (n_basis x n_basis) from the inverse blocks a solver already holds. */
 [[nodiscard]] std::vector<DView2> mass_matrices_from_inverse(const std::vector<DView2>& inverse);
@@ -441,7 +445,8 @@ conserved_equation_scales(const std::vector<DView2>& state, const std::vector<DV
  */
 void ptc_report_jacobian_consistency(const PseudoTransientProblem& problem,
                                      const std::vector<DView2>& u, double fd_eps_rel,
-                                     bool variable_floor, int n_vectors, std::ostream& out);
+                                     bool variable_floor, int n_vectors, std::ostream& out,
+                                     double fd_floor_min = 1.0e-4);
 
 /**
  * Diagnostic (W32): eigenvalues of J = d(problem.rhs)/du at u with the largest real part, by
@@ -453,6 +458,7 @@ void ptc_report_jacobian_consistency(const PseudoTransientProblem& problem,
 void ptc_report_rightmost_eigenvalues(const PseudoTransientProblem& problem,
                                       const std::vector<DView2>& u, double fd_eps_rel,
                                       bool variable_floor, double sigma, int n_krylov, int n_report,
-                                      const std::string& csv_path, std::ostream& out);
+                                      const std::string& csv_path, std::ostream& out,
+                                      double fd_floor_min = 1.0e-4);
 
 }  // namespace dgfem

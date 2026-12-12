@@ -127,6 +127,15 @@ private:
     [[nodiscard]] State apply_mass_inverse(State residual) const;
     mutable DView2 rhs_scratch_;
     DGResidualAssembler assembler_;
+    DGResidualAssembler turb_assembler_;
+    // Cached full laminar residual for fast localized re-evaluation: when only turbulence
+    // variables (k, omega) change (e.g. col=4,5 FD Jacobian probes), laminar terms are unchanged
+    // and reused without re-assembling.
+    mutable bool base_laminar_valid_ = false;
+    mutable std::uint64_t base_laminar_mesh_generation_ = 0;
+    mutable std::uint64_t base_laminar_settings_generation_ = 0;
+    mutable State base_laminar_state_;
+    mutable State base_laminar_residual_;
     std::vector<DView2> mass_inverse_blocks_;
     std::vector<std::vector<int>> element_adjacency_;
     mutable SSTStepControlStats stats_;

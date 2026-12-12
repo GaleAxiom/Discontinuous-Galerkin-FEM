@@ -1509,7 +1509,7 @@ private:
 };
 
 bool all_finite(const std::vector<double>& v) {
-    return std::all_of(v.begin(), v.end(), [](double x) { return std::isfinite(x); });
+    return std::all_of(v.begin(), v.end(), [](double x) { return is_finite_strict(x); });
 }
 
 }  // namespace
@@ -1722,6 +1722,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         if (config_.fd_variable_floor) {
             fd_options.variable_floor = fd_variable_floor_of(u, n_vars, config_.fd_floor_min);
         }
+        fd_options.element_local_variable_floor = config_.fd_element_local_floor;
         assemble_colored_fd_jacobian(u, u_state, F, residual, coloring, problem.adjacency,
                                      feasibility, fd_options, scratch, jacobian);
         if (!linear) {
@@ -1926,7 +1927,10 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
             }
             if (!failed) {
                 const double rhat_trial = monitor.scaled_l2(norms(F_new, n_vars));
-                if (rhat_trial > config_.max_residual_growth * rhat_old) {
+                if (!is_finite_strict(rhat_trial)) {
+                    failed = true;
+                    why = "non-finite trial residual norm";
+                } else if (rhat_trial > config_.max_residual_growth * rhat_old) {
                     failed = true;
                     why = "residual growth";
                 } else if (config_.max_cumulative_growth > 0.0 &&
@@ -2159,7 +2163,7 @@ double relative_change_fraction(const std::vector<DView2>& u, const std::vector<
 
 std::function<void(const std::vector<double>&, std::vector<double>&)>
 ptc_fd_jacobian_matvec(const PseudoTransientProblem& problem, const std::vector<DView2>& u,
-                       double fd_eps_rel, bool variable_floor) {
+                       double fd_eps_rel, bool variable_floor, double fd_floor_min) {
     if (!problem.rhs || u.empty() ||
         static_cast<int>(problem.adjacency.size()) != static_cast<int>(u.size())) {
         throw std::invalid_argument("ptc_fd_jacobian_matvec: rhs/state/adjacency mismatch");
@@ -2184,7 +2188,7 @@ ptc_fd_jacobian_matvec(const PseudoTransientProblem& problem, const std::vector<
     FDJacobianOptions fd_options{fd_eps_rel};
     fd_options.element_step_fraction = problem.fd_element_feasibility;
     if (variable_floor) {
-        fd_options.variable_floor = fd_variable_floor_of(u_flat, n_vars, 1.0e-4);
+        fd_options.variable_floor = fd_variable_floor_of(u_flat, n_vars, fd_floor_min);
     }
     assemble_colored_fd_jacobian(u_flat, u_state, F0, residual, coloring, problem.adjacency,
                                  feasibility, fd_options, scratch, *jacobian);
@@ -2254,7 +2258,8 @@ std::vector<double> conserved_equation_scales(const std::vector<DView2>& state,
 
 void ptc_report_jacobian_consistency(const PseudoTransientProblem& problem,
                                      const std::vector<DView2>& u, double fd_eps_rel,
-                                     bool variable_floor, int n_vectors, std::ostream& out) {
+                                     bool variable_floor, int n_vectors, std::ostream& out,
+                                     double fd_floor_min) {
     const int n_elem = static_cast<int>(u.size());
     const int n_basis = static_cast<int>(u[0].extent(0));
     const int n_vars = static_cast<int>(u[0].extent(1));
@@ -2264,7 +2269,7 @@ void ptc_report_jacobian_consistency(const PseudoTransientProblem& problem,
         return flatten(problem.rhs(unflatten(flat, n_elem, n_basis, n_vars)), n_basis, n_vars);
     };
     const std::vector<double> F0 = rhs(u_flat);
-    const auto J = ptc_fd_jacobian_matvec(problem, u, fd_eps_rel, variable_floor);
+    const auto J = ptc_fd_jacobian_matvec(problem, u, fd_eps_rel, variable_floor, fd_floor_min);
     const std::vector<double> scale = fd_variable_floor_of(u_flat, n_vars, 1.0e-300);
     std::mt19937 gen(12345);
     std::uniform_real_distribution<double> dist(-1.0, 1.0);
@@ -2312,7 +2317,8 @@ void ptc_report_jacobian_consistency(const PseudoTransientProblem& problem,
 void ptc_report_rightmost_eigenvalues(const PseudoTransientProblem& problem,
                                       const std::vector<DView2>& u, double fd_eps_rel,
                                       bool variable_floor, double sigma, int n_krylov, int n_report,
-                                      const std::string& csv_path, std::ostream& out) {
+                                      const std::string& csv_path, std::ostream& out,
+                                      double fd_floor_min) {
     const int n_elem = static_cast<int>(u.size());
     const int n_basis = static_cast<int>(u[0].extent(0));
     const int n_vars = static_cast<int>(u[0].extent(1));
@@ -2333,7 +2339,7 @@ void ptc_report_rightmost_eigenvalues(const PseudoTransientProblem& problem,
     FDJacobianOptions fd_options{fd_eps_rel};
     fd_options.element_step_fraction = problem.fd_element_feasibility;
     if (variable_floor) {
-        fd_options.variable_floor = fd_variable_floor_of(u_flat, n_vars, 1.0e-4);
+        fd_options.variable_floor = fd_variable_floor_of(u_flat, n_vars, fd_floor_min);
     }
     assemble_colored_fd_jacobian(u_flat, u_state, F0, residual, coloring, problem.adjacency,
                                  feasibility, fd_options, scratch, jacobian);

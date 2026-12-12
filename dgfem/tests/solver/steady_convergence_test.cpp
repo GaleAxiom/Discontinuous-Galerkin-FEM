@@ -278,3 +278,24 @@ TEST(SteadyResidualMonitorTest, PresetReferenceReplacesTheMeasuredOne) {
     criterion.preset_reference = {1.0, -1.0};
     EXPECT_THROW(SteadyResidualMonitor{criterion}, std::invalid_argument);
 }
+
+TEST(SteadyResidualMonitorTest, NanAndInfResidualsNeverReportConverged) {
+    SteadyConvergenceCriterion criterion;
+    criterion.relative_tol = 1.0e-6;
+    criterion.absolute_tol = 1.0e-6;
+    SteadyResidualMonitor monitor(criterion);
+    const auto& r0 = monitor.record(0, {1.0, 2.0});
+    EXPECT_FALSE(r0.converged);
+
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double pinf = std::numeric_limits<double>::infinity();
+    const auto& r_nan = monitor.record(1, {qnan, 0.0});
+    EXPECT_FALSE(r_nan.converged);
+    EXPECT_FALSE(std::isfinite(r_nan.max_relative));
+    EXPECT_FALSE(std::isfinite(r_nan.total_l2));
+    EXPECT_FALSE(std::isfinite(r_nan.scaled_l2));
+
+    const auto& r_inf = monitor.record(2, {0.0, pinf});
+    EXPECT_FALSE(r_inf.converged);
+    EXPECT_FALSE(std::isfinite(r_inf.max_relative));
+}

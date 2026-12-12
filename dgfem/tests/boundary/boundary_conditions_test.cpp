@@ -344,6 +344,46 @@ TEST(SubsonicInflowTotalTest, FreestreamTotalInflowDataGeneralGasConstant) {
     EXPECT_THROW((void)freestream_total_inflow_data(rho, p, -0.1, gamma), std::invalid_argument);
 }
 
+TEST(SubsonicInflowTotalTest, ChokedInflowClampsAtSonicMachOne) {
+    // Drive the outgoing invariant R+ = u_i.n + 2 c_i/(gamma-1) well below its sonic value so the
+    // quadratic root falls below c* = c0 sqrt(2/(gamma+1)) and must clamp to M_b = 1.
+    const SubsonicInflowTotalData data = tmr_inflow_data();
+    const Vec2 normal{-1.0, 0.0};
+    const double c0 = std::sqrt(kGammaInflow * data.gas_constant * data.total_temperature);
+    const double c_star = c0 * std::sqrt(2.0 / (kGammaInflow + 1.0));
+
+    // High inflow speed + low interior pressure -> low R+ -> choked boundary state.
+    const Vec4 interior{1.0, 2.5, 0.0, 0.05};
+    const Vec4 boundary = subsonic_inflow_total_primitive(interior, normal, data, kGammaInflow);
+
+    const double c_b = std::sqrt(kGammaInflow * boundary[3] / boundary[0]);
+    const double q_b = std::hypot(boundary[1], boundary[2]);
+    EXPECT_NEAR(c_b, c_star, 1e-13 * c_star);
+    EXPECT_NEAR(q_b / c_b, 1.0, 1e-13);
+
+    const TotalState t = totals_of(boundary, data.gas_constant);
+    EXPECT_NEAR(t.p0, data.total_pressure, 1e-12 * data.total_pressure);
+    EXPECT_NEAR(t.T0, data.total_temperature, 1e-12 * data.total_temperature);
+}
+
+TEST(SubsonicInflowTotalTest, SuperStagnationInvariantClampsToStagnation) {
+    // When R+ = u_i.n + a c_i >= a c0 (exceeding the maximum attainable subsonic inflow
+    // invariant), the squared quadratic would yield an extraneous reversed-flow root; the
+    // physical boundary state must clamp to stagnation (q = 0, M_b = 0, T_b = T0, p_b = p0).
+    const SubsonicInflowTotalData data = tmr_inflow_data();
+    const Vec2 normal{-1.0, 0.0};
+    const double c0 = std::sqrt(kGammaInflow * data.gas_constant * data.total_temperature);
+    // Construct an interior state with R+ = 5.4 > a * c0 = 5.01996.
+    const double c_i = 1.1;  // a * c_i = 5.5, u_i.n = -0.1 -> R+ = 5.4
+    const Vec4 interior{1.0, 0.1, 0.0, c_i * c_i / kGammaInflow};
+    const Vec4 boundary = subsonic_inflow_total_primitive(interior, normal, data, kGammaInflow);
+
+    EXPECT_NEAR(boundary[1], 0.0, 1e-14);
+    EXPECT_NEAR(boundary[2], 0.0, 1e-14);
+    EXPECT_NEAR(boundary[3], data.total_pressure, 1e-12 * data.total_pressure);
+    EXPECT_NEAR(std::sqrt(kGammaInflow * boundary[3] / boundary[0]), c0, 1e-12 * c0);
+}
+
 // ---------------------------------------------------------------------------
 // FAR_FIELD_RIEMANN: characteristic far field via the normal Riemann invariants
 // ---------------------------------------------------------------------------

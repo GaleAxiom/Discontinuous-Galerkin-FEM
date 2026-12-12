@@ -24,7 +24,7 @@ namespace dgfem {
 SSTCoupledSolver::SSTCoupledSolver(std::shared_ptr<DGMesh> mesh,
                                    std::shared_ptr<SSTCoupledResidualOperator> residual_operator)
     : mesh_(std::move(mesh)), residual_operator_(std::move(residual_operator)),
-      assembler_(mesh_, residual_operator_),
+      assembler_(mesh_, residual_operator_), turb_assembler_(mesh_, residual_operator_),
       mass_inverse_blocks_(assembler_.assemble_mass_inverse_blocks()) {
     if (!mesh_ || !mesh_->get_dg_space() || !residual_operator_) {
         throw std::invalid_argument("SST coupled solver requires a mesh and residual operator");
@@ -58,14 +58,126 @@ void SSTCoupledSolver::validate_timesteps(const State& state, const std::vector<
     }
 }
 
+namespace {
+struct AssemblyPassGuard {
+    const SSTCoupledResidualOperator& op;
+    explicit AssemblyPassGuard(const SSTCoupledResidualOperator& o,
+                               SSTCoupledResidualOperator::AssemblyPass p)
+        : op(o) {
+        op.set_assembly_pass(p);
+    }
+    ~AssemblyPassGuard() { op.set_assembly_pass(SSTCoupledResidualOperator::AssemblyPass::ALL); }
+};
+}  // namespace
+
 SSTCoupledSolver::State SSTCoupledSolver::compute_rhs(const State& state) const {
     validate_state(state, "state");
-    return apply_mass_inverse(assembler_.assemble(state));
+    // Assemble laminar (inviscid + viscous) and turbulent residuals in separate gathers so
+    // O(p_inf) hydrostatic pressure cancels across element faces before O(mu_t) turbulent
+    // stresses are added (avoids 10+ digits of rounding loss in dR_{mom,E}/d(k, log_omega)).
+    State r_lam;
+    {
+        AssemblyPassGuard guard(*residual_operator_,
+                                SSTCoupledResidualOperator::AssemblyPass::LAMINAR_ONLY);
+        r_lam = assembler_.assemble(state);
+    }
+    State r_turb;
+    {
+        AssemblyPassGuard guard(*residual_operator_,
+                                SSTCoupledResidualOperator::AssemblyPass::TURBULENT_ONLY);
+        r_turb = turb_assembler_.assemble(state);
+    }
+    // Cache the base laminar state & residual for localized turbulence-only probes.
+    const size_t n_elem = state.size();
+    base_laminar_state_.resize(n_elem);
+    base_laminar_residual_.resize(n_elem);
+    for (size_t e = 0; e < n_elem; ++e) {
+        const size_t nb = state[e].extent(0);
+        const size_t nv = state[e].extent(1);
+        if (base_laminar_state_[e].extent(0) != nb || base_laminar_state_[e].extent(1) != nv) {
+            base_laminar_state_[e] = DView2("sst_base_lam_state", nb, nv);
+            base_laminar_residual_[e] = DView2("sst_base_lam_res", nb, nv);
+        }
+        for (size_t i = 0; i < nb; ++i) {
+            for (size_t v = 0; v < nv; ++v) {
+                base_laminar_state_[e](i, v) = state[e](i, v);
+                base_laminar_residual_[e](i, v) = r_lam[e](i, v);
+            }
+            for (size_t v = 0; v < 4; ++v) {
+                r_turb[e](i, v) += r_lam[e](i, v);
+            }
+        }
+    }
+    base_laminar_valid_ = true;
+    base_laminar_mesh_generation_ = mesh_->generation();
+    base_laminar_settings_generation_ = residual_operator_->settings_generation();
+    return apply_mass_inverse(std::move(r_turb));
 }
 
 SSTCoupledSolver::State SSTCoupledSolver::compute_rhs_localized(const State& state) const {
     validate_state(state, "state");
-    return apply_mass_inverse(assembler_.assemble_localized(state));
+    const size_t n_elem = state.size();
+    const bool cache_ok =
+        base_laminar_valid_ && base_laminar_state_.size() == n_elem &&
+        base_laminar_mesh_generation_ == mesh_->generation() &&
+        base_laminar_settings_generation_ == residual_operator_->settings_generation();
+    if (!cache_ok) {
+        return compute_rhs(state);
+    }
+    // Count elements whose mean-flow DOFs (v = 0..3) changed vs the cached base.
+    size_t mean_changed = 0;
+    for (size_t e = 0; e < n_elem; ++e) {
+        bool diff = false;
+        const size_t nb = state[e].extent(0);
+        for (size_t i = 0; i < nb && !diff; ++i) {
+            for (size_t v = 0; v < 4; ++v) {
+                if (state[e](i, v) != base_laminar_state_[e](i, v)) {
+                    diff = true;
+                    break;
+                }
+            }
+        }
+        if (diff) {
+            ++mean_changed;
+        }
+    }
+    if (2 * mean_changed > n_elem) {
+        return compute_rhs(state);
+    }
+    State r_turb;
+    {
+        AssemblyPassGuard guard(*residual_operator_,
+                                SSTCoupledResidualOperator::AssemblyPass::TURBULENT_ONLY);
+        r_turb = turb_assembler_.assemble_localized(state);
+    }
+    if (mean_changed == 0) {
+        // Turbulence-only perturbation (e.g. col=4,5 FD Jacobian probes): laminar residual is
+        // bitwise unchanged from the cached base.
+        for (size_t e = 0; e < n_elem; ++e) {
+            const size_t nb = r_turb[e].extent(0);
+            for (size_t i = 0; i < nb; ++i) {
+                for (size_t v = 0; v < 4; ++v) {
+                    r_turb[e](i, v) += base_laminar_residual_[e](i, v);
+                }
+            }
+        }
+        return apply_mass_inverse(std::move(r_turb));
+    }
+    State r_lam;
+    {
+        AssemblyPassGuard guard(*residual_operator_,
+                                SSTCoupledResidualOperator::AssemblyPass::LAMINAR_ONLY);
+        r_lam = assembler_.assemble_localized(state);
+    }
+    for (size_t e = 0; e < n_elem; ++e) {
+        const size_t nb = r_turb[e].extent(0);
+        for (size_t i = 0; i < nb; ++i) {
+            for (size_t v = 0; v < 4; ++v) {
+                r_turb[e](i, v) += r_lam[e](i, v);
+            }
+        }
+    }
+    return apply_mass_inverse(std::move(r_turb));
 }
 
 SSTCoupledSolver::State SSTCoupledSolver::apply_mass_inverse(State residual) const {
@@ -357,6 +469,8 @@ PseudoTransientProblem SSTCoupledSolver::make_pseudo_transient_problem() const {
     // one colour's elements of the last fully evaluated state, so only their neighbourhood is
     // recomputed. The base is reset here: operator/mesh settings may have changed since.
     assembler_.invalidate_base();
+    turb_assembler_.invalidate_base();
+    base_laminar_valid_ = false;
     problem.rhs = [this](const State& current) { return compute_rhs_localized(current); };
     problem.stability_rates = [this](const State& current) {
         return local_stability_rates(current);

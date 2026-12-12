@@ -276,6 +276,15 @@ public:
         ++settings_generation_;
     }
 
+    /**
+     * Sub-assembly selector used by SSTCoupledSolver to sum laminar (inviscid + viscous) and
+     * turbulent residuals separately so hydrostatic pressure (~p_inf) cancels across element faces
+     * before O(mu_t) turbulent stresses are added. Default ALL keeps direct callers unchanged.
+     */
+    enum class AssemblyPass { ALL, LAMINAR_ONLY, TURBULENT_ONLY };
+    void set_assembly_pass(AssemblyPass pass) const noexcept { assembly_pass_ = pass; }
+    [[nodiscard]] AssemblyPass assembly_pass() const noexcept { return assembly_pass_; }
+
     [[nodiscard]] DView2 volume_residual(int elem_id, const DView2& state,
                                          const ElementData& elem_data,
                                          std::shared_ptr<DGSpace> dg_space) const override;
@@ -511,6 +520,7 @@ private:
     mutable std::vector<DView2> mass_inverse_;
     /// prepare_residual's per-element lift right-hand sides, reused across calls (serial only).
     std::uint64_t settings_generation_ = 0;
+    mutable AssemblyPass assembly_pass_ = AssemblyPass::ALL;
     mutable std::vector<DView2> lift_rhs_;
     /// Raw wall distance per quadrature point (exact coordinate bits) of the mesh generation
     /// wall_distance_generation_; written only in prepare_residual (serial), read-only in the

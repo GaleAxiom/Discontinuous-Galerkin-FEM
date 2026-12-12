@@ -383,16 +383,22 @@ SSTCoupledResidualOperator::PointData SSTCoupledResidualOperator::evaluate_point
         result.omega_r = log_evaluation.omega_r;
         result.realizability_clipped = log_evaluation.realizability_clipped;
         result.d_log_omega_r = log_evaluation.d_log_omega_r_d_log_omega;
-        result.source_phi5 = log_evaluation.sources.total();
-        if (lifted_grad_phi5 != nullptr) {
-            // O1 (BR2): Gamma_omega |grad lw|^2 with the lifted gradient; the other terms keep
-            // the broken gradient (spec L2/L3).
-            const auto& sources = log_evaluation.sources;
-            result.source_phi5 = sources.production - sources.destruction +
-                                 sources.cross_diffusion +
-                                 result.evaluation.coefficients.diffusion_omega *
-                                     dot(*lifted_grad_phi5, *lifted_grad_phi5);
-        }
+        // SA_NEG_STYLE + LIFTED_CONSISTENT: CD_kw in arg1 uses the un-zeroed lifted grad k
+        // (matching the floored k_cd = smooth_k_cd(k, k_delta) and avoiding a t^-12 F1 cliff
+        // at boundary-layer-edge crossings), while the omega cross-diffusion source uses
+        // grad(k_plus) = (dk_plus/dk) grad k so k <= 0 pockets contribute zero source.
+        const double cd_source_scale = (cd_grads != nullptr && uses_consistent_cross_diffusion() &&
+                                        model_.negative_k() == SSTNegativeK::SA_NEG_STYLE)
+                                           ? model_.closure_k_derivative(k)
+                                           : 1.0;
+        result.evaluation.sources.cross_diffusion_omega *= cd_source_scale;
+        const auto& sources = log_evaluation.sources;
+        const double cd_source = sources.cross_diffusion * cd_source_scale;
+        const double grad_source = lifted_grad_phi5 != nullptr
+                                       ? result.evaluation.coefficients.diffusion_omega *
+                                             dot(*lifted_grad_phi5, *lifted_grad_phi5)
+                                       : sources.gradient;
+        result.source_phi5 = sources.production - sources.destruction + cd_source + grad_source;
         return result;
     }
 
@@ -413,6 +419,10 @@ SSTCoupledResidualOperator::PointData SSTCoupledResidualOperator::evaluate_point
     model_state.grad_turbulent_kinetic_energy = cd_grads != nullptr ? (*cd_grads)[0] : grad_k;
     model_state.grad_specific_dissipation_rate = cd_grads != nullptr ? (*cd_grads)[1] : grad_phi5;
     result.evaluation = model_.evaluate(model_state);
+    if (cd_grads != nullptr && uses_consistent_cross_diffusion() &&
+        model_.negative_k() == SSTNegativeK::SA_NEG_STYLE) {
+        result.evaluation.sources.cross_diffusion_omega *= model_.closure_k_derivative(k);
+    }
     result.omega = phi5;
     result.grad_omega = grad_phi5;
     result.omega_r = phi5;
@@ -854,6 +864,9 @@ SSTCoupledResidualOperator::add_interior_face_lift_rhs(const std::vector<DView2>
 
 void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& state,
                                                   const DGMesh& mesh) const {
+    if (assembly_pass_ == AssemblyPass::LAMINAR_ONLY) {
+        return;
+    }
     const bool lift_log_omega = uses_lifted_gradient();
     const bool lift_velocity = uses_lifted_velocity_gradient();
     const bool lift_cd = uses_lifted_cross_diffusion();
@@ -1025,6 +1038,9 @@ void SSTCoupledResidualOperator::accumulate_lift_rhs(const std::vector<DView2>& 
 bool SSTCoupledResidualOperator::prepare_residual_local(const std::vector<DView2>& state,
                                                         const DGMesh& mesh,
                                                         const std::vector<int>& elements) const {
+    if (assembly_pass_ == AssemblyPass::LAMINAR_ONLY) {
+        return true;
+    }
     const bool lift_log_omega = uses_lifted_gradient();
     const bool lift_velocity = uses_lifted_velocity_gradient();
     const bool lift_cd = uses_lifted_cross_diffusion();
@@ -1294,7 +1310,7 @@ std::array<Vec2, 2> SSTCoupledResidualOperator::cross_diffusion_gradients_at(con
     }
     const Vec2 grad_k = (1.0 / rho) * (grad_rho_k - (rho_k / rho) * grad_rho) + lift_k;
     const Vec2 grad_phi5 = (1.0 / rho) * (grad_rho_phi5 - (rho_phi5 / rho) * grad_rho) + lift_phi5;
-    if (uses_consistent_cross_diffusion()) {
+    if (uses_consistent_cross_diffusion() && model_.negative_k() != SSTNegativeK::SA_NEG_STYLE) {
         return clip_consistent_cd_gradients(grad_k, grad_phi5, rho_k / rho);
     }
     return {grad_k, grad_phi5};
@@ -1361,11 +1377,16 @@ void SSTCoupledResidualOperator::volume_residual_into(int elem_id, const DView2&
     const int n_basis = static_cast<int>(state.extent(0));
     zero_in_place(residual);
     const DView2 mean = extract_mean(state);
-    add_first_four(residual, laminar_form_.volume_residual(elem_id, mean, elem_data, dg_space));
-    add_first_four(residual,
-                   laminar_form_.viscous_volume_residual(elem_id, mean, elem_data, dg_space));
-    if (body_force_x_ != 0.0) {
-        add_constant_body_force_source(residual, state, dg_space, elem_data, body_force_x_);
+    if (assembly_pass_ != AssemblyPass::TURBULENT_ONLY) {
+        add_first_four(residual, laminar_form_.volume_residual(elem_id, mean, elem_data, dg_space));
+        add_first_four(residual,
+                       laminar_form_.viscous_volume_residual(elem_id, mean, elem_data, dg_space));
+        if (body_force_x_ != 0.0) {
+            add_constant_body_force_source(residual, state, dg_space, elem_data, body_force_x_);
+        }
+    }
+    if (assembly_pass_ == AssemblyPass::LAMINAR_ONLY) {
+        return;
     }
 
     const DView1& weights = dg_space->get_volume_quad()->weights;
@@ -1448,14 +1469,19 @@ void SSTCoupledResidualOperator::interior_face_residual_into(
     zero_in_place(residual_R);
     const DView2 mean_L = extract_mean(state_L);
     const DView2 mean_R = extract_mean(state_R, 1);
-    auto inviscid = laminar_form_.interior_face_residual(
-        elem_L, elem_R, mean_L, mean_R, face_data_L, face_data_R, dg_space, permutation);
-    add_first_four(residual_L, std::get<0>(inviscid));
-    add_first_four(residual_R, std::get<1>(inviscid));
-    auto viscous = laminar_form_.viscous_interior_face_residual(
-        elem_L, elem_R, mean_L, mean_R, face_data_L, face_data_R, dg_space, permutation);
-    add_first_four(residual_L, std::get<0>(viscous));
-    add_first_four(residual_R, std::get<1>(viscous));
+    if (assembly_pass_ != AssemblyPass::TURBULENT_ONLY) {
+        auto inviscid = laminar_form_.interior_face_residual(
+            elem_L, elem_R, mean_L, mean_R, face_data_L, face_data_R, dg_space, permutation);
+        add_first_four(residual_L, std::get<0>(inviscid));
+        add_first_four(residual_R, std::get<1>(inviscid));
+        auto viscous = laminar_form_.viscous_interior_face_residual(
+            elem_L, elem_R, mean_L, mean_R, face_data_L, face_data_R, dg_space, permutation);
+        add_first_four(residual_L, std::get<0>(viscous));
+        add_first_four(residual_R, std::get<1>(viscous));
+    }
+    if (assembly_pass_ == AssemblyPass::LAMINAR_ONLY) {
+        return;
+    }
 
     const Vec2 normal = to_vec2(face_data_L.normal);
     const double face_length = scalar_of(face_data_L.length);
@@ -1611,10 +1637,15 @@ void SSTCoupledResidualOperator::boundary_face_residual_into(
     const int n_basis = static_cast<int>(state.extent(0));
     zero_in_place(residual);
     const DView2 mean = extract_mean(state);
-    add_first_four(residual, laminar_form_.boundary_face_residual(elem_id, mean, face_data,
-                                                                  mean_boundary, dg_space));
-    add_first_four(residual, laminar_form_.viscous_boundary_face_residual(elem_id, mean, face_data,
-                                                                          mean_boundary, dg_space));
+    if (assembly_pass_ != AssemblyPass::TURBULENT_ONLY) {
+        add_first_four(residual, laminar_form_.boundary_face_residual(elem_id, mean, face_data,
+                                                                      mean_boundary, dg_space));
+        add_first_four(residual, laminar_form_.viscous_boundary_face_residual(
+                                     elem_id, mean, face_data, mean_boundary, dg_space));
+    }
+    if (assembly_pass_ == AssemblyPass::LAMINAR_ONLY) {
+        return;
+    }
 
     const Vec2 normal = to_vec2(face_data.normal);
     const double face_length = scalar_of(face_data.length);
@@ -1649,28 +1680,19 @@ void SSTCoupledResidualOperator::boundary_face_residual_into(
             point, boundary_gradients.velocity, boundary_gradients.grad_u,
             boundary_gradients.grad_v, boundary_gradients.grad_temperature, boundary.heat_flux);
         const DynVec mean_R = mean_ghost(U_L, normal, x, mean_boundary);
-        const Vec4 primitive_R =
-            conserved_to_primitive(Vec4{mean_R[0], mean_R[1], mean_R[2], mean_R[3]}, gamma_);
-        const double un_L = dot(point.velocity, normal);
-        const double un_R = primitive_R[1] * normal[0] + primitive_R[2] * normal[1];
-        // Advective ghost: prescribed inflow data where the mean flow enters (beta.n < 0), the
-        // interior trace otherwise (extrapolated outflow, spec "Boundary data contract"). The
-        // diffusive data below are a separate datum and are never used as an advective ghost.
-        // A slip wall reflects the normal velocity (un_R = -un_L), so its mean normal velocity
-        // vanishes only to rounding; a relative tolerance keeps such faces non-inflow.
-        constexpr double kInflowTolerance = 1.0e-10;
-        const bool inflow =
-            0.5 * (un_L + un_R) < -kInflowTolerance * std::max(std::abs(un_L), std::abs(un_R));
-        const double k_R = inflow ? turbulence_boundary.evaluate_k_inflow(x) : point.k;
-        // Boundary omega data are physical omega; column 5 carries omega or ln(omega/omega_ref).
-        const double omega_R =
-            inflow ? transported_omega(turbulence_boundary.evaluate_omega_inflow(x)) : point.phi5;
         // R1: continuity mass flux through this boundary face (the laminar form's Rusanov flux
-        // with the same mean ghost) times the upwinded specific scalar (ghost value on inflow).
+        // with the same mean ghost) times the upwinded specific scalar. Using mass_flux as the
+        // single upwinding criterion keeps turbulence advection consistent with continuity; on a
+        // symmetry/slip wall the exact mass flux is zero, so keep the interior trace.
         const double mass_flux = laminar_form_.rusanov_flux(first_four(U_L), mean_R, normal)[0];
-        const bool interior_upwind = mass_flux >= 0.0;
-        const double flux_k = mass_flux * (interior_upwind ? point.k : k_R);
-        const double flux_omega = mass_flux * (interior_upwind ? point.phi5 : omega_R);
+        const bool interior_upwind =
+            mass_flux >= 0.0 || mean_boundary->get_type() == BCTypeEuler::SLIP_WALL;
+        const double flux_k =
+            mass_flux * (interior_upwind ? point.k : turbulence_boundary.evaluate_k_inflow(x));
+        const double flux_omega =
+            mass_flux * (interior_upwind
+                             ? point.phi5
+                             : transported_omega(turbulence_boundary.evaluate_omega_inflow(x)));
         const double penalty_k =
             penalty_prefactor_ * (p + 1) * (p + 1) * point.evaluation.coefficients.diffusion_k / h;
         const double penalty_omega = penalty_prefactor_ * (p + 1) * (p + 1) *
@@ -1696,6 +1718,19 @@ void SSTCoupledResidualOperator::boundary_face_residual_into(
                 ? transported_omega(omega_datum)
                 : omega_datum;
 
+        std::array<double, 4> turb_flux_n{};
+        for (int variable = 1; variable < 4; ++variable) {
+            turb_flux_n[variable] = turbulent.F[variable] * normal[0] +
+                                    turbulent.G[variable] * normal[1] + turbulent_penalty[variable];
+        }
+        if (mean_boundary->get_type() == BCTypeEuler::SLIP_WALL) {
+            // Symmetry / free-slip: zero tangential turbulent shear and zero turbulent energy flux.
+            const double normal_traction = turb_flux_n[1] * normal[0] + turb_flux_n[2] * normal[1];
+            turb_flux_n[1] = normal_traction * normal[0];
+            turb_flux_n[2] = normal_traction * normal[1];
+            turb_flux_n[3] = 0.0;
+        }
+
         for (int i = 0; i < n_basis; ++i) {
             const double v = face_data.phi(q, i);
             const Vec2 grad_test = row2(face_data.dphi_dx_face, q * n_basis + i);
@@ -1704,9 +1739,7 @@ void SSTCoupledResidualOperator::boundary_face_residual_into(
             const double test_flux_omega =
                 point.evaluation.coefficients.diffusion_omega * dot(grad_test, normal);
             for (int variable = 1; variable < 4; ++variable) {
-                const double physical_flux =
-                    turbulent.F[variable] * normal[0] + turbulent.G[variable] * normal[1];
-                residual(i, variable) += weight * v * (physical_flux + turbulent_penalty[variable]);
+                residual(i, variable) += weight * v * turb_flux_n[variable];
             }
             residual(i, SSTStateLayout::DENSITY_K) -= weight * v * flux_k;
             residual(i, SSTStateLayout::DENSITY_OMEGA) -= weight * v * flux_omega;

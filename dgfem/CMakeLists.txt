@@ -85,9 +85,12 @@ add_library(dgfem ${DGFEM_SOURCES})
 # to hard errors would need its own separate cleanup pass rather than being bundled here.
 target_compile_options(dgfem PRIVATE -Wall -Wextra)
 
-# Compiler optimization flags
+# Compiler optimization flags.
+# Avoid -ffast-math / -ffinite-math-only: Release builds must preserve IEEE-754 NaN/Inf
+# semantics so convergence monitors, admissibility checks, and residual guards cannot report
+# convergence or accept steps on non-finite values.
 target_compile_options(dgfem PRIVATE
-    $<$<CONFIG:Release>:-O3 -ffast-math>
+    $<$<CONFIG:Release>:-O3 -fno-math-errno -fno-trapping-math>
     $<$<CONFIG:Release>:$<$<BOOL:${DGFEM_NATIVE_ARCH}>:-march=native>>
     $<$<CONFIG:Debug>:-O0 -g>
 )

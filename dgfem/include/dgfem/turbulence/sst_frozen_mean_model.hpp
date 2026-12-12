@@ -78,7 +78,10 @@ enum class SSTRealizabilityLimiter { ON, OFF };
  *        0 for k <= 0 and exactly k for k >= k_delta (so the model is unchanged there),
  *        except the arg1 CD branch, which uses the floored k_cd >= k_delta/2 (smooth_k_cd(),
  *        keeps F1 = 1 at the wall where k <= 0);
- *      * with lifted_consistent cross diffusion, grad k_plus = (dk_plus/dk) grad k enters CD_kw.
+ *      * with lifted_consistent cross diffusion, un-scaled lifted grad k enters CD_kw in arg1
+ *        (consistent with the floored k_cd, keeping F1 smooth across k = 0 at the boundary-layer
+ *        edge), while grad k_plus = (dk_plus/dk) grad k enters the omega cross-diffusion source
+ *        so k <= 0 pockets contribute zero source.
  *    For k < 0: k_plus = 0, so mu_t = 0, P_k = 0, D_k = beta* rho omega k < 0 (a source
  *    -D_k > 0 pushing k back to 0) and the k diffusion coefficient is mu + sigma_k mu_t = mu > 0:
  *    the k equation is linear, dissipative and restoring in the k < 0 region (the SA-neg

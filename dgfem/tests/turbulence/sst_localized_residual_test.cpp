@@ -150,6 +150,22 @@ TEST(SSTLocalizedResidualTest, LocalizedEvaluationIsBitwiseTheFullEvaluation) {
     EXPECT_GT(c.solver->assembler().full_evaluations(), full0);
 }
 
+TEST(SSTLocalizedResidualTest, TurbulenceOnlyPerturbationSkipsLaminarAssemblyBitwise) {
+    Case c = make_case();
+    (void)c.solver->compute_rhs_localized(c.state);  // primes laminar + turbulent caches
+    SSTCoupledSolver::State perturbed = copy_state(c.state);
+    perturbed[12](0, SSTStateLayout::DENSITY_K) *= 1.0 + 1.0e-6;
+    perturbed[12](1, SSTStateLayout::DENSITY_LOG_OMEGA) -= 1.0e-6;
+    const long long lam_local_before = c.solver->assembler().localized_evaluations();
+    const long long lam_full_before = c.solver->assembler().full_evaluations();
+    const auto localized = c.solver->compute_rhs_localized(perturbed);
+    // Mean-flow variables (0..3) were unchanged, so laminar_assembler must not run at all.
+    EXPECT_EQ(c.solver->assembler().localized_evaluations(), lam_local_before);
+    EXPECT_EQ(c.solver->assembler().full_evaluations(), lam_full_before);
+    const auto full = c.solver->compute_rhs(perturbed);
+    EXPECT_EQ(bit_differences(localized, full), 0);
+}
+
 TEST(SSTLocalizedResidualTest, SettingAndBoundaryChangesDiscardTheBase) {
     Case c = make_case();
     (void)c.solver->compute_rhs_localized(c.state);  // base at the reference state

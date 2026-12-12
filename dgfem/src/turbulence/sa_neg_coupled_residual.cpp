@@ -1040,16 +1040,14 @@ void SANegCoupledResidualOperator::boundary_face_residual_into(
             point, boundary_gradients.velocity, boundary_gradients.grad_u,
             boundary_gradients.grad_v, boundary_gradients.grad_temperature, boundary.heat_flux);
         const DynVec mean_R = mean_ghost(U_L, normal, x, mean_boundary);
-        const Vec4 primitive_R =
-            conserved_to_primitive(Vec4{mean_R[0], mean_R[1], mean_R[2], mean_R[3]}, gamma_);
-        const double un_L = dot(point.velocity, normal);
-        const double un_R = primitive_R[1] * normal[0] + primitive_R[2] * normal[1];
-        constexpr double kInflowTolerance = 1.0e-10;
-        const bool inflow =
-            0.5 * (un_L + un_R) < -kInflowTolerance * std::max(std::abs(un_L), std::abs(un_R));
-        const double nu_R = inflow ? turbulence_boundary.evaluate_inflow(x) : point.nu_tilde;
+        // Upwind the scalar advective flux consistently with the continuity equation's numerical
+        // mass flux (Rusanov continuity flux). On a symmetry/slip wall the exact continuity mass
+        // flux is zero, so keep the interior trace to avoid roundoff-sign flips on oblique walls.
         const double mass_flux = laminar_form_.rusanov_flux(first_four(U_L), mean_R, normal)[0];
-        const double flux_nu = mass_flux * (mass_flux >= 0.0 ? point.nu_tilde : nu_R);
+        const bool interior_upwind =
+            mass_flux >= 0.0 || mean_boundary->get_type() == BCTypeEuler::SLIP_WALL;
+        const double flux_nu =
+            mass_flux * (interior_upwind ? point.nu_tilde : turbulence_boundary.evaluate_inflow(x));
         const double D = point.model.diffusion_coefficient;
         const double penalty_nu = penalty_prefactor_ * (p + 1) * (p + 1) * std::max(D, 0.0) / h;
         const GradUDyn& jump_n = jump_gradient_scratch(first_four(U_L) - U_b, normal);
@@ -1065,14 +1063,25 @@ void SANegCoupledResidualOperator::boundary_face_residual_into(
         }
         const double datum = turbulence_boundary.evaluate_diffusion_data(x);
 
+        std::array<double, 4> turb_flux_n{};
+        for (int variable = 1; variable < 4; ++variable) {
+            turb_flux_n[variable] = turbulent.F[variable] * normal[0] +
+                                    turbulent.G[variable] * normal[1] + turbulent_penalty[variable];
+        }
+        if (mean_boundary->get_type() == BCTypeEuler::SLIP_WALL) {
+            // Symmetry / free-slip: zero tangential turbulent shear and zero turbulent energy flux.
+            const double normal_traction = turb_flux_n[1] * normal[0] + turb_flux_n[2] * normal[1];
+            turb_flux_n[1] = normal_traction * normal[0];
+            turb_flux_n[2] = normal_traction * normal[1];
+            turb_flux_n[3] = 0.0;
+        }
+
         for (int i = 0; i < n_basis; ++i) {
             const double v = face_data.phi(q, i);
             const Vec2 grad_test = row2(face_data.dphi_dx_face, q * n_basis + i);
             const double test_flux = D * dot(grad_test, normal);
             for (int variable = 1; variable < 4; ++variable) {
-                const double physical_flux =
-                    turbulent.F[variable] * normal[0] + turbulent.G[variable] * normal[1];
-                residual(i, variable) += weight * v * (physical_flux + turbulent_penalty[variable]);
+                residual(i, variable) += weight * v * turb_flux_n[variable];
             }
             residual(i, kNuT) -= weight * v * flux_nu;
             switch (turbulence_boundary.diffusion_type) {

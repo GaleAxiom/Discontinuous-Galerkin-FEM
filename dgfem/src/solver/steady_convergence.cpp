@@ -5,6 +5,8 @@
 
 #include "dgfem/solver/steady_convergence.hpp"
 
+#include "dgfem/kokkos_math.hpp"
+
 #include <cmath>
 
 #include <algorithm>
@@ -25,19 +27,19 @@ SteadyResidualMonitor::SteadyResidualMonitor(SteadyConvergenceCriterion criterio
         throw std::invalid_argument("SteadyConvergenceCriterion: reference_floor_rel must be >= 0");
     }
     for (double scale : criterion_.equation_scales) {
-        if (!(std::isfinite(scale) && scale > 0.0)) {
+        if (!(is_finite_strict(scale) && scale > 0.0)) {
             throw std::invalid_argument(
                 "SteadyConvergenceCriterion: equation_scales must be finite and positive");
         }
     }
     for (double scale : criterion_.preset_reference) {
-        if (!(std::isfinite(scale) && scale > 0.0)) {
+        if (!(is_finite_strict(scale) && scale > 0.0)) {
             throw std::invalid_argument(
                 "SteadyConvergenceCriterion: preset_reference must be finite and positive");
         }
     }
     for (double scale : criterion_.reference_scales) {
-        if (!(std::isfinite(scale) && scale > 0.0)) {
+        if (!(is_finite_strict(scale) && scale > 0.0)) {
             throw std::invalid_argument(
                 "SteadyConvergenceCriterion: reference_scales must be finite and positive");
         }
@@ -73,7 +75,7 @@ const SteadyResidualRecord& SteadyResidualMonitor::record(int iteration,
             reference_.assign(n, 0.0);
         }
         for (size_t v = 0; v < n; ++v) {
-            if (std::isfinite(r[v])) {
+            if (is_finite_strict(r[v])) {
                 reference_[v] = std::max(reference_[v], r[v]);
             }
         }
@@ -95,29 +97,38 @@ const SteadyResidualRecord& SteadyResidualMonitor::record(int iteration,
     double sum_sq = 0.0;
     double rms = 0.0;
     double max_abs = 0.0;
+    bool all_finite = true;
     for (size_t v = 0; v < n; ++v) {
+        if (!is_finite_strict(r[v])) {
+            all_finite = false;
+            rec.normalized[v] = std::numeric_limits<double>::infinity();
+            rec.max_relative = std::numeric_limits<double>::infinity();
+            max_abs = std::numeric_limits<double>::infinity();
+            continue;
+        }
         sum_sq += r[v] * r[v];
         const double scale =
             criterion_.reference_scales.empty() ? reference_[v] : criterion_.reference_scales[v];
         rec.normalized[v] = r[v] / scale;
         rms += rec.normalized[v] * rec.normalized[v];
-        rec.max_relative = std::max(rec.max_relative, r[v] / reference_[v]);
-        max_abs = std::max(max_abs, criterion_.reference_scales.empty()
-                                        ? r[v]
-                                        : r[v] / criterion_.reference_scales[v]);
-        if (!std::isfinite(r[v])) {
-            rec.max_relative = std::numeric_limits<double>::infinity();
-            max_abs = std::numeric_limits<double>::infinity();
+        if (all_finite) {
+            rec.max_relative = std::max(rec.max_relative, r[v] / reference_[v]);
+            max_abs = std::max(max_abs, criterion_.reference_scales.empty()
+                                            ? r[v]
+                                            : r[v] / criterion_.reference_scales[v]);
         }
     }
-    rec.total_l2 = std::sqrt(sum_sq);
-    rec.scaled_l2 = scaled_l2(r);
-    rec.normalized_rms = std::sqrt(rms / static_cast<double>(n));
+    rec.total_l2 = all_finite ? std::sqrt(sum_sq) : std::numeric_limits<double>::infinity();
+    rec.scaled_l2 = all_finite ? scaled_l2(r) : std::numeric_limits<double>::infinity();
+    rec.normalized_rms = all_finite ? std::sqrt(rms / static_cast<double>(n))
+                                    : std::numeric_limits<double>::infinity();
 
     const bool rel_enabled = criterion_.relative_tol > 0.0;
     const bool abs_enabled = criterion_.absolute_tol > 0.0;
-    const bool rel_ok = rel_enabled && rec.max_relative <= criterion_.relative_tol;
-    const bool abs_ok = abs_enabled && max_abs <= criterion_.absolute_tol;
+    const bool rel_ok = all_finite && rel_enabled && is_finite_strict(rec.max_relative) &&
+                        rec.max_relative <= criterion_.relative_tol;
+    const bool abs_ok = all_finite && abs_enabled && is_finite_strict(max_abs) &&
+                        max_abs <= criterion_.absolute_tol;
     if (criterion_.require_both && rel_enabled && abs_enabled) {
         rec.converged = rel_ok && abs_ok;
     } else {

@@ -114,6 +114,12 @@ struct FDJacobianOptions {
     /// instead of the full-state max_physical_step. Leave empty for full-state-only predicates
     /// (e.g. SST, whose validate_state needs the full state).
     ElementStepFractionFunction element_step_fraction;
+    /// Element-local perturbation floor for small-magnitude multi-scale variables: when true,
+    /// any variable whose global RMS satisfies 0 < rms < floor(v) (e.g. SST rho*k spanning
+    /// k_inf ~ 1e-9 to k_bl ~ 1e-4) uses max(max_b |u(e,b,v)|, 1e-6 * rms) as its per-element
+    /// floor instead of floor(v), avoiding O(1) truncation errors in low-k regions while keeping
+    /// O(1e-4) boundary-layer cells well above round-off. Default false (bit-identical legacy).
+    bool element_local_variable_floor = false;
     [[nodiscard]] double floor(int v) const {
         return variable_floor.empty() ? 1.0 : variable_floor[static_cast<size_t>(v)];
     }

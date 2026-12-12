@@ -655,8 +655,8 @@ int main(int argc, char** argv) {
             // sst.negative_k (W52): clip (default, D7 k_bar, bit-identical) | sa_neg_style
             // (Allmaras, Johnson & Spalart 2012 rules transferred to k: raw-k destruction, C^1
             // k_plus elsewhere; see SSTNegativeK). sst.k_delta: ABSOLUTE blend width in k units
-            // (k/a_inf^2 here), default 1e-3 k_inf; results should be insensitive to it (check with a
-            // k_delta sweep). Only read for sa_neg_style; sst.k_clip_smoothing is ignored then.
+            // (k/a_inf^2 here), default 1e-3 k_inf; results should be insensitive to it (check with
+            // a k_delta sweep). Only read for sa_neg_style; sst.k_clip_smoothing is ignored then.
             const SSTNegativeK negative_k =
                 parse_sst_negative_k(config.get<std::string>("sst", "negative_k", "clip"));
             warn_k_clip_smoothing_ignored(negative_k,
@@ -775,6 +775,8 @@ int main(int argc, char** argv) {
             // rho k ~ 1e-8 was ~100 % of the value (inaccurate Jacobian columns).
             ptc.fd_variable_floor = config.get<bool>("solver", "ptc_fd_variable_floor", true);
             ptc.fd_floor_min = config.get<double>("solver", "ptc_fd_floor_min", ptc.fd_floor_min);
+            ptc.fd_element_local_floor =
+                config.get<bool>("solver", "ptc_fd_element_local_floor", true);
             ptc.criterion.relative_tol = config.get<double>("solver", "ptc_rel_tol", 1.0e-10);
             ptc.jacobian_max_age = config.get<int>("solver", "ptc_jacobian_max_age", 1);
             ptc.time_limit_seconds = config.get<double>("solver", "ptc_time_limit", 0.0);
@@ -1211,6 +1213,9 @@ int main(int argc, char** argv) {
                   << " k_clips=" << solver_counts.k_clipped
                   << " realizability_clips=" << solver_counts.omega_realizability_clipped
                   << " converged=" << (converged ? 1 : 0) << "\n";
+        if (method == "ptc" && !converged) {
+            status = 2;
+        }
     } catch (const std::exception& error) {
         std::cerr << "sst_flat_plate failed: " << error.what() << '\n';
         status = 1;

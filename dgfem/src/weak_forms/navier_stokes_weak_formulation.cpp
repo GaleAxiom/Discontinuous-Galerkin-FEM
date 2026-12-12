@@ -178,20 +178,22 @@ NavierStokesWeakFormulation::viscous_boundary_state(
         break;
     }
     case BCTypeEuler::SLIP_WALL:
-        // A true free-slip/symmetry viscous wall has zero tangential shear and zero normal flux,
-        // not a Dirichlet pin toward an arbitrary stored value: keep the interior trace so the
-        // penalty and adjoint jumps are zero. (No example/test exercises a viscous SLIP_WALL.)
+        // Symmetry / free-slip viscous wall: zero tangential shear, zero normal heat flux, and
+        // zero normal velocity (so zero viscous energy flux). Keep the interior trace for U_bc so
+        // the Dirichlet penalty/adjoint jumps are zero, and project the consistency traction in
+        // viscous_boundary_face_residual().
+        result.heat_flux = false;
         break;
     case BCTypeEuler::SUBSONIC_INFLOW_TOTAL: {
         // Treated like FAR_FIELD: a prescribed (Dirichlet) state, here the total-condition inflow
-        // state of conditions.hpp. This signature carries no face normal, so the outward normal
-        // is taken as -direction: exact for an inflow face normal to the prescribed direction
-        // (e.g. the TMR bump inflow x = -25 with direction +x), where it equals the convective
-        // ghost state of euler_weak_formulation.cpp.
+        // state of conditions.hpp. Uses the face's outward normal when provided (matching the
+        // convective ghost state of euler_weak_formulation.cpp on oblique inlets too), falling
+        // back to -direction only if called without a face normal.
         const SubsonicInflowTotalData& inflow = bc->get_subsonic_inflow_total();
         const Vec4 U_L4{U_interior[0], U_interior[1], U_interior[2], U_interior[3]};
         const Vec4 W_L4 = conserved_to_primitive(U_L4, get_gamma());
-        const Vec2 normal{-inflow.direction[0], -inflow.direction[1]};
+        const Vec2 normal =
+            outward_normal ? *outward_normal : Vec2{-inflow.direction[0], -inflow.direction[1]};
         const Vec4 U_in = primitive_to_conserved(
             subsonic_inflow_total_primitive(W_L4, normal, inflow, get_gamma()), get_gamma());
         for (int v = 0; v < 4; ++v) {
@@ -482,6 +484,15 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
         // the common flux so the net effect is still a damping "+sigma*(U_bc-U_L)" pulling U_L
         // toward the boundary value.
         DynVec Fn = (Fv_L * normal[0] + Gv_L * normal[1]) + penalty;
+        if (bc && bc->get_type() == BCTypeEuler::SLIP_WALL) {
+            // Symmetry / free-slip viscous boundary: zero tangential shear (keep only normal
+            // viscous traction (tau . n) . n * n) and zero viscous energy flux (u . n = 0,
+            // tau_nt = 0, q . n = 0).
+            const double normal_traction = Fn[1] * normal[0] + Fn[2] * normal[1];
+            Fn[1] = normal_traction * normal[0];
+            Fn[2] = normal_traction * normal[1];
+            Fn[3] = 0.0;
+        }
         double w_q = weights(q, 0) * face_length * 0.5;
 
         for (int i = 0; i < n_basis; ++i) {
