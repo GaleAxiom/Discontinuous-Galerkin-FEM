@@ -1,4 +1,5 @@
 #include <cmath>
+#include <cstring>
 #include <dgfem/turbulence/sst_frozen_mean_model.hpp>
 
 #include <algorithm>
@@ -683,9 +684,8 @@ TEST(SSTFrozenMeanModelTest, SaNegStyleF1NearZeroKWithOrdinaryCrossDiffusion) {
     const double omega = 50.0;
     const double nu = 1.0e-3 / rho;
     const double visc = 500.0 * nu / (d * d * omega);
-    const double branch =
-        4.0 * rho * SSTFrozenMeanModel::sigma_omega2() * (0.5 * delta) /
-        (at_zero.cross_diffusion_kw * d * d);
+    const double branch = 4.0 * rho * SSTFrozenMeanModel::sigma_omega2() * (0.5 * delta) /
+                          (at_zero.cross_diffusion_kw * d * d);
     const double expected = std::tanh(std::pow(std::min(visc, branch), 4.0));
     EXPECT_NEAR(at_zero.coefficients.F1, expected, 1e-14);
     EXPECT_LT(at_zero.coefficients.F1, 0.5);  // not pinned to 1 (small delta, CD_kw > 0)
@@ -710,5 +710,83 @@ TEST(SSTFrozenMeanModelTest, SaNegStyleF1NearZeroKWithOrdinaryCrossDiffusion) {
     const double h = 1e-9 * delta;
     for (double k0 : {0.0, delta}) {
         EXPECT_NEAR(f1(k0 - h).coefficients.F1, f1(k0 + h).coefficients.F1, 1e-8) << "k0=" << k0;
+    }
+}
+
+TEST(SSTFrozenMeanModelTest, EvaluateFaceCoefficientsMatchesFullEvaluationBitwise) {
+    for (SSTNegativeK neg_mode : {SSTNegativeK::CLIP, SSTNegativeK::SA_NEG_STYLE}) {
+        for (SSTRealizabilityLimiter real_mode :
+             {SSTRealizabilityLimiter::ON, SSTRealizabilityLimiter::OFF}) {
+            for (double sw : {0.0, 1.0e-3}) {
+                SSTFrozenMeanModel model(SSTProductionForm::VORTICITY);
+                model.set_realizability(real_mode);
+                model.set_switch_smoothing(sw);
+                if (neg_mode == SSTNegativeK::SA_NEG_STYLE) {
+                    model.set_negative_k(neg_mode, 1.0e-4);
+                }
+                for (double k_val : {-2.0e-4, 5.0e-5, 0.02}) {
+                    SSTLogOmegaState ls;
+                    ls.density = 1.15;
+                    ls.turbulent_kinetic_energy = k_val;
+                    ls.log_omega = 3.2;
+                    ls.omega_ref = 1.5;
+                    ls.molecular_viscosity = 1.0e-4;
+                    ls.wall_distance = 0.015;
+                    ls.strain_xx = 12.0;
+                    ls.strain_yy = -10.0;
+                    ls.strain_xy = 45.0;
+                    ls.vorticity = 90.0;
+                    ls.grad_turbulent_kinetic_energy = {0.3, -1.2};
+                    ls.grad_log_omega = {-2.5, 4.1};
+
+                    const auto full_log = model.evaluate_log_omega(ls);
+                    const auto face_log = model.evaluate_face_coefficients_log_omega(
+                        ls.density, ls.turbulent_kinetic_energy, ls.log_omega, ls.omega_ref,
+                        ls.molecular_viscosity, ls.wall_distance, ls.strain_xx, ls.strain_yy,
+                        ls.strain_xy, ls.vorticity, ls.grad_turbulent_kinetic_energy,
+                        ls.grad_log_omega);
+                    EXPECT_EQ(std::memcmp(&face_log.omega, &full_log.omega, sizeof(double)), 0);
+                    EXPECT_EQ(std::memcmp(&face_log.omega_r, &full_log.omega_r, sizeof(double)), 0);
+                    EXPECT_EQ(std::memcmp(&face_log.turbulent_viscosity,
+                                          &full_log.closure.coefficients.turbulent_viscosity,
+                                          sizeof(double)),
+                              0);
+                    EXPECT_EQ(std::memcmp(&face_log.diffusion_k,
+                                          &full_log.closure.coefficients.diffusion_k,
+                                          sizeof(double)),
+                              0);
+                    EXPECT_EQ(std::memcmp(&face_log.diffusion_omega,
+                                          &full_log.closure.coefficients.diffusion_omega,
+                                          sizeof(double)),
+                              0);
+
+                    SSTFrozenMeanState fs;
+                    fs.density = ls.density;
+                    fs.turbulent_kinetic_energy = k_val;
+                    fs.specific_dissipation_rate = full_log.omega;
+                    fs.molecular_viscosity = ls.molecular_viscosity;
+                    fs.wall_distance = ls.wall_distance;
+                    fs.strain_rate = 50.0;
+                    fs.vorticity = ls.vorticity;
+                    fs.velocity_divergence = 2.0;
+                    fs.grad_turbulent_kinetic_energy = ls.grad_turbulent_kinetic_energy;
+                    fs.grad_specific_dissipation_rate = {15.0, -30.0};
+                    const auto full = model.evaluate(fs);
+                    const auto face = model.evaluate_face_coefficients(
+                        fs.density, fs.turbulent_kinetic_energy, fs.specific_dissipation_rate,
+                        fs.molecular_viscosity, fs.wall_distance, fs.vorticity,
+                        fs.grad_turbulent_kinetic_energy, fs.grad_specific_dissipation_rate);
+                    EXPECT_EQ(std::memcmp(&face.turbulent_viscosity,
+                                          &full.coefficients.turbulent_viscosity, sizeof(double)),
+                              0);
+                    EXPECT_EQ(std::memcmp(&face.diffusion_k, &full.coefficients.diffusion_k,
+                                          sizeof(double)),
+                              0);
+                    EXPECT_EQ(std::memcmp(&face.diffusion_omega, &full.coefficients.diffusion_omega,
+                                          sizeof(double)),
+                              0);
+                }
+            }
+        }
     }
 }

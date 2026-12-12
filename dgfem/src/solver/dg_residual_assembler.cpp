@@ -107,6 +107,12 @@ void DGResidualAssembler::validate_state(const std::vector<DView2>& state) const
     }
 }
 
+bool DGResidualAssembler::has_valid_base() const noexcept {
+    return base_valid_ && static_cast<int>(base_state_.size()) == mesh_->get_n_elements() &&
+           base_mesh_generation_ == mesh_->generation() &&
+           base_settings_generation_ == op_->settings_generation();
+}
+
 void DGResidualAssembler::build_element_face_lists() const {
     const int n_elem = mesh_->get_n_elements();
     if (face_lists_generation_ == mesh_->generation() &&

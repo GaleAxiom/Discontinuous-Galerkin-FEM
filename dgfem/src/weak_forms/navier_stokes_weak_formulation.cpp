@@ -258,10 +258,7 @@ NavierStokesWeakFormulation::viscous_volume_residual(int elem_id, const DView2& 
     accumulate_volume_residual(
         u_coeffs_elem, phi, dphi_dx, weights, detJ, /*sign=*/-1.0,
         [this, elem_id, &dphi_dx, &u_coeffs_elem, n_basis, n_vars](int q, const DynVec& U_q) {
-            // Reused per-thread buffer (no heap allocation per quadrature point; same values).
-            static thread_local GradUDyn grad_U_buffer;
-            grad_U_buffer.assign(static_cast<size_t>(n_vars), Vec2{0.0, 0.0});
-            GradUDyn& grad_U = grad_U_buffer;
+            GradUDyn grad_U(static_cast<size_t>(n_vars), Vec2{0.0, 0.0});
             for (int i = 0; i < n_basis; ++i) {
                 Vec2 grad_phi_i{dphi_dx(q * n_basis + i, 0), dphi_dx(q * n_basis + i, 1)};
                 for (int v = 0; v < n_vars; ++v) {
@@ -301,52 +298,36 @@ std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_re
     int n_quad = static_cast<int>(weights.extent(0));
     int order = dg_space->get_order();
 
+    const double sigma =
+        compute_penalty_parameter(order, penalty_length_scale(face_data_L, face_data_R));
+
     for (int q = 0; q < n_quad; ++q) {
         int qR = permutation.size() > 0 ? permutation[q] : q;
 
         DynVec U_L_q(n_vars);
         DynVec U_R_q(n_vars);
+        GradUDyn grad_UL(static_cast<size_t>(n_vars), Vec2{0.0, 0.0});
+        GradUDyn grad_UR(static_cast<size_t>(n_vars), Vec2{0.0, 0.0});
 
         for (int i = 0; i < n_basis; ++i) {
-            double p_L = phi_L(q, i);
-            double p_R = phi_R(qR, i);
+            const double p_L = phi_L(q, i);
+            const double p_R = phi_R(qR, i);
+            const Vec2 grad_phi_i_L = row2(grad_phi_L, q * n_basis + i);
+            const Vec2 grad_phi_i_R = row2(grad_phi_R, qR * n_basis + i);
             for (int v = 0; v < n_vars; ++v) {
-                U_L_q[v] += p_L * u_coeffs_L(i, v);
-                U_R_q[v] += p_R * u_coeffs_R(i, v);
-            }
-        }
-
-        // Reused per-thread buffer (no heap allocation per quadrature point; same values).
-        static thread_local GradUDyn grad_UL_buffer;
-        grad_UL_buffer.assign(static_cast<size_t>(n_vars), Vec2{0.0, 0.0});
-        GradUDyn& grad_UL = grad_UL_buffer;
-        // Reused per-thread buffer (no heap allocation per quadrature point; same values).
-        static thread_local GradUDyn grad_UR_buffer;
-        grad_UR_buffer.assign(static_cast<size_t>(n_vars), Vec2{0.0, 0.0});
-        GradUDyn& grad_UR = grad_UR_buffer;
-
-        for (int i = 0; i < n_basis; ++i) {
-            Vec2 grad_phi_i_L = row2(grad_phi_L, q * n_basis + i);
-            Vec2 grad_phi_i_R = row2(grad_phi_R, qR * n_basis + i);
-            for (int v = 0; v < n_vars; ++v) {
-                grad_UL[v][0] += u_coeffs_L(i, v) * grad_phi_i_L[0];
-                grad_UL[v][1] += u_coeffs_L(i, v) * grad_phi_i_L[1];
-                grad_UR[v][0] += u_coeffs_R(i, v) * grad_phi_i_R[0];
-                grad_UR[v][1] += u_coeffs_R(i, v) * grad_phi_i_R[1];
+                const double uL = u_coeffs_L(i, v);
+                const double uR = u_coeffs_R(i, v);
+                U_L_q[v] += p_L * uL;
+                U_R_q[v] += p_R * uR;
+                grad_UL[v][0] += uL * grad_phi_i_L[0];
+                grad_UL[v][1] += uL * grad_phi_i_L[1];
+                grad_UR[v][0] += uR * grad_phi_i_R[0];
+                grad_UR[v][1] += uR * grad_phi_i_R[1];
             }
         }
 
         auto [Fv_L, Gv_L] = compute_viscous_fluxes(elem_L, U_L_q, grad_UL);
         auto [Fv_R, Gv_R] = compute_viscous_fluxes(elem_R, U_R_q, grad_UR);
-
-        // Penalty length scale: h_perp (element extent perpendicular to the face), not the
-        // face's own length -- see penalty_length_scale's doc comment. Identical on isotropic
-        // quads; required for coercivity on anisotropic (wall-graded) cells. Confirmed via a
-        // diagnostic ablation NOT to be the driver of the flat-plate wall-shear regression
-        // (reverting this to face_length produced a bit-identical result), so this shape-robust
-        // formula is kept on its own SIPG-theory merits.
-        const double sigma =
-            compute_penalty_parameter(order, penalty_length_scale(face_data_L, face_data_R));
 
         // True average of the two elements' physical viscous fluxes dotted with L's outward
         // normal (both sides evaluated against the SAME normal direction for consistency). The
@@ -365,9 +346,8 @@ std::tuple<DView2, DView2> NavierStokesWeakFormulation::viscous_interior_face_re
         // inviscid flux. The former scalar sigma [U] acted on the density jump with strength
         // sigma0 mu (p+1)^2/h: for mu = O(1) that forced a continuous-Galerkin-like density
         // (checkerboard error, suboptimal rates in the box MMS). sigma / mu is C_IP (p+1)^2/h.
-        static thread_local GradUDyn jump_n_buffer;
-        jump_gradient_into(U_L_q - U_R_q, normal, jump_n_buffer);
-        const GradUDyn& jump_n = jump_n_buffer;
+        GradUDyn jump_n;
+        jump_gradient_into(U_L_q - U_R_q, normal, jump_n);
         const auto [GJ_L_x, GJ_L_y] = compute_viscous_fluxes(elem_L, U_L_q, jump_n);
         const auto [GJ_R_x, GJ_R_y] = compute_viscous_fluxes(elem_R, U_R_q, jump_n);
         const DynVec penalty =
@@ -433,22 +413,15 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
 
     for (int q = 0; q < n_quad; ++q) {
         DynVec U_L_q(n_vars);
+        GradUDyn grad_UL(static_cast<size_t>(n_vars), Vec2{0.0, 0.0});
         for (int i = 0; i < n_basis; ++i) {
-            double p = phi(q, i);
+            const double p = phi(q, i);
+            const Vec2 grad_phi_i = row2(grad_phi, q * n_basis + i);
             for (int v = 0; v < n_vars; ++v) {
-                U_L_q[v] += p * u_coeffs(i, v);
-            }
-        }
-
-        // Reused per-thread buffer (no heap allocation per quadrature point; same values).
-        static thread_local GradUDyn grad_UL_buffer;
-        grad_UL_buffer.assign(static_cast<size_t>(n_vars), Vec2{0.0, 0.0});
-        GradUDyn& grad_UL = grad_UL_buffer;
-        for (int i = 0; i < n_basis; ++i) {
-            Vec2 grad_phi_i = row2(grad_phi, q * n_basis + i);
-            for (int v = 0; v < n_vars; ++v) {
-                grad_UL[v][0] += u_coeffs(i, v) * grad_phi_i[0];
-                grad_UL[v][1] += u_coeffs(i, v) * grad_phi_i[1];
+                const double u = u_coeffs(i, v);
+                U_L_q[v] += p * u;
+                grad_UL[v][0] += u * grad_phi_i[0];
+                grad_UL[v][1] += u * grad_phi_i[1];
             }
         }
 
@@ -464,9 +437,8 @@ DView2 NavierStokesWeakFormulation::viscous_boundary_face_residual(
         // adiabatic wall the full vector is kept (W3b): without the heat flux its energy row is
         // the work u_wall . (momentum penalty), zero on a stationary wall; zeroing it broke the
         // symmetry with the adjoint term's energy row on a moving wall.
-        static thread_local GradUDyn jump_n_buffer;
-        jump_gradient_into(U_L_q - U_bc, normal, jump_n_buffer);
-        const GradUDyn& jump_n = jump_n_buffer;
+        GradUDyn jump_n;
+        jump_gradient_into(U_L_q - U_bc, normal, jump_n);
         const auto [GJ_x, GJ_y] = compute_viscous_fluxes(elem_id, U_bc, jump_n, boundary.heat_flux);
         const DynVec penalty = (-sigma / mu_) * (GJ_x * normal[0] + GJ_y * normal[1]);
         // Consistency flux at the boundary state on every boundary (Hartmann & Houston's
@@ -564,9 +536,10 @@ std::pair<double, double> NavierStokesWeakFormulation::compute_wall_momentum_flu
             compute_viscous_fluxes(elem_id, boundary.state, grad_UL, boundary.heat_flux);
 
         double consistency = Fv_wall[1] * normal[0] + Gv_wall[1] * normal[1];
-        const auto [GJ_x, GJ_y] = compute_viscous_fluxes(
-            elem_id, boundary.state, jump_gradient(U_L_q - boundary.state, normal),
-            boundary.heat_flux);
+        GradUDyn jump_n;
+        jump_gradient_into(U_L_q - boundary.state, normal, jump_n);
+        const auto [GJ_x, GJ_y] =
+            compute_viscous_fluxes(elem_id, boundary.state, jump_n, boundary.heat_flux);
         double penalty = (-sigma / mu_) * (GJ_x[1] * normal[0] + GJ_y[1] * normal[1]);
 
         double w_q = weights(q, 0) * face_length * 0.5;

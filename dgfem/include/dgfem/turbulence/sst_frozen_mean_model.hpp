@@ -171,6 +171,17 @@ struct SSTFrozenMeanSources {
     }
 };
 
+/** Transport-only coefficients needed on interior and boundary faces (skips volume sources,
+ *  switch masks, and atomic diagnostic counters; bitwise identical to SSTFrozenMeanCoefficients).
+ */
+struct SSTFaceCoefficients {
+    double omega = 0.0;
+    double omega_r = 0.0;
+    double turbulent_viscosity = 0.0;
+    double diffusion_k = 0.0;
+    double diffusion_omega = 0.0;
+};
+
 /** Complete frozen-mean SST evaluation at one quadrature point. */
 struct SSTFrozenMeanEvaluation {
     SSTFrozenMeanCoefficients coefficients;
@@ -457,6 +468,21 @@ public:
     /** Largest eigenvalue of S* = S - div/3 I for a 2D mean flow (3x3, S_zz = 0), spec L4. */
     [[nodiscard]] static double strain_lambda_max(double strain_xx, double strain_yy,
                                                   double strain_xy) noexcept;
+
+    /** Face-only transport coefficients (mu_t, D_k, D_omega) for rho*omega path: bitwise identical
+     *  to evaluate() without computing sources, switch masks, or updating atomic counters. */
+    [[nodiscard]] SSTFaceCoefficients
+    evaluate_face_coefficients(double rho, double k_input, double omega, double mu, double d,
+                               double vorticity, const Vec2& grad_k, const Vec2& grad_omega) const;
+
+    /** Face-only transport coefficients (mu_t, D_k, D_omega) for rho*log_omega path: bitwise
+     *  identical to evaluate_log_omega() without computing sources, switch masks, or updating
+     *  atomic counters. */
+    [[nodiscard]] SSTFaceCoefficients
+    evaluate_face_coefficients_log_omega(double rho, double k_input, double log_omega,
+                                         double omega_ref, double mu, double d, double strain_xx,
+                                         double strain_yy, double strain_xy, double vorticity,
+                                         const Vec2& grad_k, const Vec2& grad_log_omega) const;
 
     [[nodiscard]] SSTProductionForm production_form() const noexcept { return production_form_; }
     [[nodiscard]] const char* variant_name() const noexcept {

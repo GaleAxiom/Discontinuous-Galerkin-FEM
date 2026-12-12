@@ -10,6 +10,7 @@
 #include <cstring>
 #include <dgfem/core/mesh.hpp>
 #include <dgfem/core/space.hpp>
+#include <dgfem/solver/element_adjacency.hpp>
 #include <dgfem/time_integration/colored_fd_jacobian.hpp>
 #include <dgfem/time_integration/newton_integrator_detail.hpp>
 #include <dgfem/turbulence/sst_coupled_solver.hpp>
@@ -38,7 +39,7 @@ struct Case {
 /** 5 x 5 p = 1 box, far field everywhere; k/omega Dirichlet except Neumann on the right side;
  *  log-omega path with every lifted option (lifted velocity gradient, BR2 log-omega gradient,
  *  lifted_consistent CD_kw incl. the Neumann correction), so the localized pre-pass is used. */
-Case make_case() {
+Case make_case(int order = 1, bool mixed_bcs = false) {
     try {
         gmsh::clear();
         gmsh::finalize();
@@ -46,12 +47,30 @@ Case make_case() {
     gmsh::initialize();
     Case c;
     c.mesh = MeshCreator::create_rectangular_mesh(0.2, false, 0.0, 1.0, 0.0, 1.0);
-    c.mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", 1), 6);
+    c.mesh->initialize_dg_space(std::make_shared<DGSpace>("quad", order), 6);
     const Vec4 primitive{1.0, 0.3, 0.0, 1.0};
     const auto bc = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD, primitive);
-    for (const auto& [name, unused] : c.mesh->get_boundary_tags()) {
-        (void)unused;
-        c.mesh->set_boundary_condition_euler(name, bc);
+    if (mixed_bcs) {
+        SubsonicInflowTotalData inflow;
+        inflow.total_pressure = 1.0 * std::pow(1.0 + 0.2 * (0.3 * 0.3 / 1.4), 3.5);
+        inflow.total_temperature = 1.0 * (1.0 + 0.2 * (0.3 * 0.3 / 1.4));
+        inflow.direction = Vec2{1.0, 0.0};
+        const auto bc_inflow = std::make_shared<BoundaryConditionEuler>(inflow);
+        const auto bc_riemann =
+            std::make_shared<BoundaryConditionEuler>(BCTypeEuler::FAR_FIELD_RIEMANN, primitive);
+        const auto bc_wall = std::make_shared<BoundaryConditionEuler>(BCTypeEuler::NO_SLIP_WALL,
+                                                                      Vec4{1.0, 0.0, 0.0, 1.0});
+        const auto bc_outflow =
+            std::make_shared<BoundaryConditionEuler>(BCTypeEuler::OUTFLOW, primitive);
+        c.mesh->set_boundary_condition_euler("Left", bc_inflow);
+        c.mesh->set_boundary_condition_euler("Top", bc_riemann);
+        c.mesh->set_boundary_condition_euler("Bottom", bc_wall);
+        c.mesh->set_boundary_condition_euler("Right", bc_outflow);
+    } else {
+        for (const auto& [name, unused] : c.mesh->get_boundary_tags()) {
+            (void)unused;
+            c.mesh->set_boundary_condition_euler(name, bc);
+        }
     }
     const auto mesh = c.mesh;
     SSTBoundaryProvider turbulence_boundaries = [mesh](int e, int f) {
@@ -345,4 +364,123 @@ TEST(SSTLocalizedResidualTest, LocalizedRhsReturnValueDoesNotAliasBaseCache) {
     }
     (void)c.solver->compute_rhs(other);
     EXPECT_EQ(bit_differences(second, snapshot_first), 0);
+}
+
+TEST(SSTLocalizedResidualTest, VariableSelectiveBr2LiftMatchesFullPrepareBitwiseForAllVars) {
+    // Mixed BCs include SUBSONIC_INFLOW_TOTAL (Left), FAR_FIELD_RIEMANN (Top), NO_SLIP_WALL
+    // (Bottom), OUTFLOW+Neumann CD (Right) so every boundary coupling path is exercised!
+    for (int order : {1, 2}) {
+        SCOPED_TRACE(order);
+        Case c = make_case(order, /*mixed_bcs=*/true);
+        Case ref_c = make_case(order, /*mixed_bcs=*/true);
+        const auto space = c.mesh->get_dg_space();
+        const auto adj = build_face_adjacency(*c.mesh);
+        // Prime full base lift once.
+        c.op->prepare_residual(c.state, *c.mesh);
+
+        // Perturb both an inflow/wall boundary element (0) and an interior element (12),
+        // sequentially across all 6 variables WITHOUT re-priming base lift in between.
+        for (int e_pert : {0, 12}) {
+            std::vector<int> affected{e_pert};
+            for (int nb : adj[static_cast<size_t>(e_pert)]) {
+                affected.push_back(nb);
+            }
+            std::sort(affected.begin(), affected.end());
+            for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+                auto pert = copy_state(c.state);
+                pert[static_cast<size_t>(e_pert)](0, v) +=
+                    1.0e-5 * (1.0 + std::abs(pert[static_cast<size_t>(e_pert)](0, v)));
+                ASSERT_TRUE(c.op->prepare_residual_local_selective(
+                    pert, *c.mesh, affected, static_cast<std::uint8_t>(1u << v)));
+                std::vector<DView2> vol_sel;
+                for (int e : affected) {
+                    vol_sel.push_back(
+                        c.op->volume_residual(e, pert[e], c.mesh->get_element_data(e), space));
+                }
+                ref_c.op->prepare_residual(pert, *ref_c.mesh);
+                std::vector<DView2> vol_ref;
+                for (int e : affected) {
+                    vol_ref.push_back(ref_c.op->volume_residual(
+                        e, pert[e], ref_c.mesh->get_element_data(e), ref_c.mesh->get_dg_space()));
+                }
+                EXPECT_EQ(bit_differences(vol_sel, vol_ref), 0)
+                    << "order=" << order << " e_pert=" << e_pert << " var=" << v;
+            }
+        }
+    }
+}
+
+TEST(SSTLocalizedResidualTest, FusedColorProbeJacobianMatchesNonFusedBitwiseP1AndP2) {
+    for (int order : {1, 2}) {
+        SCOPED_TRACE(order);
+        Case c = make_case(order, /*mixed_bcs=*/true);
+        const PseudoTransientProblem problem = c.solver->make_pseudo_transient_problem();
+        ASSERT_TRUE(static_cast<bool>(problem.color_probe_jacobian));
+        const int n_elem = c.mesh->get_n_elements();
+        const int n_basis = c.mesh->get_dg_space()->get_basis()->get_n_basis();
+        constexpr int n_vars = SSTStateLayout::N_VARIABLES;
+        const ElementColoring coloring = make_distance2_coloring(problem.adjacency);
+
+        using namespace newton_detail;
+        const std::vector<double> u = flatten(c.state, n_basis, n_vars);
+        SSTCoupledSolver::State pert;
+        SSTCoupledSolver::State delta;
+        int last = -1;
+        NewtonScratch scratch{pert, delta, last};
+        const FlatResidualFunction F = [&](const std::vector<double>& flat) {
+            unflatten_into(flat, n_elem, n_basis, n_vars, scratch.pert_state);
+            return problem.rhs_flat(scratch.pert_state);
+        };
+        const std::vector<double> F0 = F(u);
+
+        FDJacobianOptions ref_opts{1.0e-7};
+        ref_opts.element_step_fraction = problem.fd_element_feasibility;
+        ElementBlockJacobian j_ref(problem.adjacency, n_basis, n_vars);
+        const FDJacobianStats s_ref =
+            assemble_colored_fd_jacobian(u, c.state, F0, F, coloring, problem.adjacency,
+                                         problem.fd_feasibility, ref_opts, scratch, j_ref);
+
+        FDJacobianOptions fused_opts = ref_opts;
+        fused_opts.color_probe_jacobian = problem.color_probe_jacobian;
+        ElementBlockJacobian j_fused(problem.adjacency, n_basis, n_vars);
+        const FDJacobianStats s_fused =
+            assemble_colored_fd_jacobian(u, c.state, F0, F, coloring, problem.adjacency,
+                                         problem.fd_feasibility, fused_opts, scratch, j_fused);
+
+        EXPECT_EQ(s_fused.residual_evaluations, s_ref.residual_evaluations);
+        long long bit_diffs = 0;
+        double max_abs_diff = 0.0;
+        double max_rel_diff = 0.0;
+        int first_e = -1, first_s = -1, first_r = -1, first_k = -1;
+        double first_a = 0.0, first_b = 0.0;
+        for (int e = 0; e < n_elem; ++e) {
+            for (size_t s = 0; s < j_ref.column_elements(e).size(); ++s) {
+                for (int r = 0; r < j_ref.n_local(); ++r) {
+                    for (int k = 0; k < j_ref.n_local(); ++k) {
+                        const double a = j_ref.at(e, static_cast<int>(s), r, k);
+                        const double b = j_fused.at(e, static_cast<int>(s), r, k);
+                        const double d = std::abs(a - b);
+                        max_abs_diff = std::max(max_abs_diff, d);
+                        max_rel_diff =
+                            std::max(max_rel_diff, d / std::max({1.0, std::abs(a), std::abs(b)}));
+                        if (std::memcmp(&a, &b, sizeof(double)) != 0) {
+                            if (first_e < 0) {
+                                first_e = e;
+                                first_s = static_cast<int>(s);
+                                first_r = r;
+                                first_k = k;
+                                first_a = a;
+                                first_b = b;
+                            }
+                            ++bit_diffs;
+                        }
+                    }
+                }
+            }
+        }
+        EXPECT_EQ(bit_diffs, 0) << "order=" << order << " max_abs_diff=" << max_abs_diff
+                                << " max_rel_diff=" << max_rel_diff << " first=(" << first_e << ","
+                                << first_s << "," << first_r << "," << first_k << ") a=" << first_a
+                                << " b=" << first_b;
+    }
 }

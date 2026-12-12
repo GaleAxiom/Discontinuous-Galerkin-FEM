@@ -40,17 +40,15 @@ void accumulate_volume_residual(const DView2& u_coeffs_elem, const DView2& phi,
     const int n_quad = static_cast<int>(weights.extent(0));
 
     ensure_zeroed_scratch(R_vol_out, n_basis, n_vars);
-    if (static_cast<int>(U_quad_scratch.extent(0)) != n_quad ||
-        static_cast<int>(U_quad_scratch.extent(1)) != n_vars) {
-        U_quad_scratch = DView2("U_quad", n_quad, n_vars);
-    }
-
-    gemm('N', 'N', 1.0, phi, u_coeffs_elem, 0.0, U_quad_scratch);
+    (void)U_quad_scratch;
 
     for (int q = 0; q < n_quad; ++q) {
         DynVec U_q(n_vars);
-        for (int v = 0; v < n_vars; ++v) {
-            U_q[v] = U_quad_scratch(q, v);
+        for (int i = 0; i < n_basis; ++i) {
+            const double phi_qi = phi(q, i);
+            for (int v = 0; v < n_vars; ++v) {
+                U_q[v] += phi_qi * u_coeffs_elem(i, v);
+            }
         }
         auto [F_q, G_q] = flux_fn(q, U_q);
         const double w = weights[q] * std::abs(J_det(q, 0));

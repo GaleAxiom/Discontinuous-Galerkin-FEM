@@ -19,9 +19,79 @@ namespace dgfem {
 /// (compute_primitive_gradients) -- unrelated to DynVec's job one layer up (see GradUDyn below).
 using GradU4 = std::array<Vec2, 4>;
 
-/// Gradient of the four conserved variables. Plain std::vector keeps the assembly code compatible
-/// with the existing quadrature helpers while the weak form validates the fixed state width.
-using GradUDyn = std::vector<Vec2>;
+/// Stack-allocated small vector of physical-space gradients (mirroring DynVec's inline storage):
+/// zero heap allocation for n_vars <= 8 (Euler/NS/SA/SST), spilling to std::vector only if > 8.
+class GradUDyn {
+public:
+    static constexpr std::size_t kInlineCapacity = 8;
+
+    GradUDyn() = default;
+    explicit GradUDyn(std::size_t n, Vec2 val = Vec2{0.0, 0.0}) : n_(n) {
+        if (n_ > kInlineCapacity) {
+            heap_.assign(n_, val);
+        } else {
+            for (std::size_t i = 0; i < n_; ++i) {
+                inline_[i] = val;
+            }
+        }
+    }
+    GradUDyn(std::initializer_list<Vec2> vals) : n_(vals.size()) {
+        if (n_ > kInlineCapacity) {
+            heap_.assign(vals.begin(), vals.end());
+        } else {
+            std::size_t i = 0;
+            for (const Vec2& v : vals) {
+                inline_[i++] = v;
+            }
+        }
+    }
+    GradUDyn(const std::vector<Vec2>& vals) : n_(vals.size()) {
+        if (n_ > kInlineCapacity) {
+            heap_ = vals;
+        } else {
+            for (std::size_t i = 0; i < n_; ++i) {
+                inline_[i] = vals[i];
+            }
+        }
+    }
+
+    void assign(std::size_t n, Vec2 val) {
+        n_ = n;
+        if (n_ > kInlineCapacity) {
+            heap_.assign(n_, val);
+        } else {
+            for (std::size_t i = 0; i < n_; ++i) {
+                inline_[i] = val;
+            }
+        }
+    }
+    void resize(std::size_t n) {
+        n_ = n;
+        if (n_ > kInlineCapacity) {
+            heap_.resize(n_);
+        }
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept { return n_; }
+    [[nodiscard]] bool empty() const noexcept { return n_ == 0; }
+    [[nodiscard]] Vec2* data() noexcept {
+        return n_ > kInlineCapacity ? heap_.data() : inline_.data();
+    }
+    [[nodiscard]] const Vec2* data() const noexcept {
+        return n_ > kInlineCapacity ? heap_.data() : inline_.data();
+    }
+    [[nodiscard]] Vec2& operator[](std::size_t i) noexcept { return data()[i]; }
+    [[nodiscard]] const Vec2& operator[](std::size_t i) const noexcept { return data()[i]; }
+    [[nodiscard]] Vec2* begin() noexcept { return data(); }
+    [[nodiscard]] Vec2* end() noexcept { return data() + n_; }
+    [[nodiscard]] const Vec2* begin() const noexcept { return data(); }
+    [[nodiscard]] const Vec2* end() const noexcept { return data() + n_; }
+
+private:
+    std::size_t n_ = 0;
+    std::array<Vec2, kInlineCapacity> inline_{};
+    std::vector<Vec2> heap_;
+};
 
 /**
  * @brief Navier-Stokes weak formulation with laminar viscous fluxes, symmetric interior penalty

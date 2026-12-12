@@ -910,6 +910,7 @@ int main(int argc, char** argv) {
             // only k and omega evolve on the (initial / restart) mean flow.
             if (config.get<bool>("physics", "freeze_mean_flow", false)) {
                 problem.rhs_flat = {};
+                problem.color_probe_jacobian = {};
                 problem.rhs = [rhs = problem.rhs](const SSTCoupledSolver::State& current) {
                     auto r = rhs(current);
                     for (auto& block : r) {
@@ -924,6 +925,7 @@ int main(int argc, char** argv) {
             }
             if (config.get<bool>("physics", "freeze_turbulence", false)) {
                 problem.rhs_flat = {};
+                problem.color_probe_jacobian = {};
                 problem.rhs = [rhs = problem.rhs](const SSTCoupledSolver::State& current) {
                     auto r = rhs(current);
                     for (auto& block : r) {

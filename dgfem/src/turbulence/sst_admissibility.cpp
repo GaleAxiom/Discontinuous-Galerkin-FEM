@@ -329,4 +329,119 @@ double SSTAdmissibility::max_admissible_step(const std::vector<DView2>& state,
     return lower;
 }
 
+double SSTAdmissibility::max_admissible_step_element(const DView2& state_e, const DView2& delta_e,
+                                                     const DGSpace& dg_space,
+                                                     const SSTAdmissibilityOptions& options) {
+    validate_options(options);
+    if (!dg_space.get_basis()) {
+        throw std::invalid_argument("SST max_admissible_step_element requires a DG space");
+    }
+    const int n_basis = dg_space.get_basis()->get_n_basis();
+    if (static_cast<int>(state_e.extent(0)) != n_basis ||
+        static_cast<int>(state_e.extent(1)) != SSTStateLayout::N_VARIABLES ||
+        static_cast<int>(delta_e.extent(0)) != n_basis ||
+        static_cast<int>(delta_e.extent(1)) != SSTStateLayout::N_VARIABLES) {
+        throw std::invalid_argument(
+            "SST max_admissible_step_element requires (n_basis, 6) state and delta views");
+    }
+
+    const DView2& vol_phi = dg_space.get_volume_basis_values();
+    const auto& face_phis = dg_space.get_face_basis_values();
+    const double fraction = options.fraction_to_boundary;
+    const bool log_path = options.omega_variable == SSTOmegaVariable::RHO_LOG_OMEGA;
+    const bool check_step_limit = log_path && std::isfinite(options.log_omega_step_limit);
+
+    // Check one (base, candidate) quadrature point pair.
+    auto check_table = [&](const DView2& phi, double alpha, bool check_base,
+                           bool& base_ok) -> bool {
+        const int n_q = static_cast<int>(phi.extent(0));
+        for (int q = 0; q < n_q; ++q) {
+            DynVec u_q(SSTStateLayout::N_VARIABLES);
+            DynVec c_q(SSTStateLayout::N_VARIABLES);
+            for (int v = 0; v < SSTStateLayout::N_VARIABLES; ++v) {
+                double ub = 0.0;
+                double uc = 0.0;
+                for (int b = 0; b < n_basis; ++b) {
+                    const double p = phi(q, b);
+                    const double s = state_e(b, v);
+                    ub += p * s;
+                    uc += p * (s + alpha * delta_e(b, v));
+                }
+                u_q[v] = ub;
+                c_q[v] = uc;
+            }
+            const PointMetrics bm = evaluate_point(SSTStateLayout::unpack(u_q), options);
+            if (!bm.admissible) {
+                base_ok = false;
+                return false;
+            }
+            const PointMetrics cm = evaluate_point(SSTStateLayout::unpack(c_q), options);
+            if (!cm.admissible) {
+                if (check_base) {
+                    // Finish validating base on remaining points only if caller needs base check.
+                    return false;
+                }
+                return false;
+            }
+            const bool omega_margin =
+                !log_path && cm.specific_dissipation_rate < fraction * bm.specific_dissipation_rate;
+            const bool log_omega_trust_region =
+                check_step_limit &&
+                std::abs(cm.log_omega - bm.log_omega) > options.log_omega_step_limit;
+            if (cm.density < fraction * bm.density || cm.pressure < fraction * bm.pressure ||
+                omega_margin || log_omega_trust_region) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Fast path: check base admissibility and alpha = 1.0 in one single pass (99.9%+ of probes).
+    bool base_ok = true;
+    bool alpha1_ok = check_table(vol_phi, 1.0, true, base_ok);
+    for (size_t f = 0; alpha1_ok && f < face_phis.size(); ++f) {
+        alpha1_ok = check_table(face_phis[f], 1.0, true, base_ok);
+    }
+    if (!base_ok) {
+        throw std::invalid_argument("SST max_admissible_step requires an admissible base state");
+    }
+    if (alpha1_ok) {
+        return 1.0;
+    }
+
+    // Verify remaining base points before bisecting (matches max_admissible_step contract).
+    auto verify_base_table = [&](const DView2& phi) {
+        const int n_q = static_cast<int>(phi.extent(0));
+        for (int q = 0; q < n_q; ++q) {
+            const PointMetrics bm = evaluate_point(
+                SSTStateLayout::unpack(reconstruct(state_e, nullptr, 0.0, phi, q)), options);
+            if (!bm.admissible) {
+                throw std::invalid_argument(
+                    "SST max_admissible_step requires an admissible base state");
+            }
+        }
+    };
+    verify_base_table(vol_phi);
+    for (const DView2& fphi : face_phis) {
+        verify_base_table(fphi);
+    }
+
+    double lower = 0.0;
+    double upper = 1.0;
+    constexpr int kMaxBisections = 60;
+    for (int iteration = 0; iteration < kMaxBisections; ++iteration) {
+        const double midpoint = 0.5 * (lower + upper);
+        bool ok = check_table(vol_phi, midpoint, false, base_ok);
+        for (size_t f = 0; ok && f < face_phis.size(); ++f) {
+            ok = check_table(face_phis[f], midpoint, false, base_ok);
+        }
+        if (ok) {
+            lower = midpoint;
+        } else {
+            upper = midpoint;
+        }
+    }
+    return lower;
+}
+
 }  // namespace dgfem

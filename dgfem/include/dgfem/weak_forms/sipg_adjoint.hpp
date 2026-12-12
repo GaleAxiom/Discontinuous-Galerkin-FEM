@@ -53,7 +53,8 @@ inline constexpr double kSIPGSymmetry = 1.0;
 
 /** jump_gradient written into a caller-owned (reused) buffer: same values, no allocation once
  *  the buffer has grown to jump.size(). */
-inline void jump_gradient_into(const DynVec& jump, const Vec2& normal, std::vector<Vec2>& out) {
+template <typename GradVec>
+inline void jump_gradient_into(const DynVec& jump, const Vec2& normal, GradVec& out) {
     out.assign(static_cast<size_t>(jump.size()), Vec2{0.0, 0.0});
     for (int v = 0; v < static_cast<int>(jump.size()); ++v) {
         out[v] = jump[v] * normal;

@@ -57,6 +57,21 @@ public:
     /// Evaluation counters (diagnostics): full evaluations and localized re-evaluations.
     [[nodiscard]] long long full_evaluations() const noexcept { return n_full_; }
     [[nodiscard]] long long localized_evaluations() const noexcept { return n_localized_; }
+    void record_localized_evaluation() const noexcept { ++n_localized_; }
+
+    /// Read-only accessors to the cached base evaluation (used by fused color-probe callers).
+    [[nodiscard]] bool has_valid_base() const noexcept;
+    [[nodiscard]] const std::vector<DView2>& base_face_L() const noexcept { return face_buf_L_; }
+    [[nodiscard]] const std::vector<DView2>& base_face_R() const noexcept { return face_buf_R_; }
+    [[nodiscard]] const std::vector<DView2>& base_bface() const noexcept { return bface_buf_; }
+    [[nodiscard]] const std::vector<std::vector<int>>& element_interior_faces() const {
+        build_element_face_lists();
+        return element_interior_faces_;
+    }
+    [[nodiscard]] const std::vector<std::vector<int>>& element_boundary_faces() const {
+        build_element_face_lists();
+        return element_boundary_faces_;
+    }
 
     [[nodiscard]] std::vector<DView2> assemble_mass_inverse_blocks() const;
 

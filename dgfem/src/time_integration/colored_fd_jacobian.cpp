@@ -543,13 +543,72 @@ FDJacobianStats assemble_colored_fd_jacobian(
         return options.fd_eps_rel * std::max(std::abs(u_flat[j]), fl);
     };
 
+    // Precompute per-color topology (affected, responsible, jacobian slot) once per Jacobian
+    // refresh instead of rebuilding it on every (basis, var, color) probe.
+    const size_t n_colors = coloring.groups.size();
+    std::vector<ColorProbeTopology> color_topos(n_colors);
+    for (size_t c = 0; c < n_colors; ++c) {
+        const std::vector<int>& group = coloring.groups[c];
+        ColorProbeTopology& topo = color_topos[c];
+        topo.color_id = static_cast<int>(c);
+        topo.group = group;
+        if (group.empty()) {
+            continue;
+        }
+        for (int e : group) {
+            in_group[e] = 1;
+        }
+        topo.affected.reserve(group.size() * 5);
+        for (int e : group) {
+            if (!visited[e]) {
+                visited[e] = 1;
+                topo.affected.push_back(e);
+            }
+            for (int nbr : adjacency[e]) {
+                if (nbr >= 0 && nbr < n_elem && !visited[nbr]) {
+                    visited[nbr] = 1;
+                    topo.affected.push_back(nbr);
+                }
+            }
+        }
+        std::sort(topo.affected.begin(), topo.affected.end());
+        topo.responsible.resize(topo.affected.size(), -1);
+        topo.jacobian_slot.resize(topo.affected.size(), -1);
+        for (size_t k = 0; k < topo.affected.size(); ++k) {
+            const int e_row = topo.affected[k];
+            int resp = -1;
+            if (in_group[e_row]) {
+                resp = e_row;
+            } else {
+                for (int nbr : adjacency[e_row]) {
+                    if (nbr >= 0 && nbr < n_elem && in_group[nbr]) {
+                        resp = nbr;
+                        break;
+                    }
+                }
+            }
+            topo.responsible[k] = resp;
+            if (resp >= 0) {
+                topo.jacobian_slot[k] = jacobian.slot(e_row, resp);
+            }
+        }
+        for (int e : topo.affected) {
+            visited[e] = 0;
+        }
+        for (int e : group) {
+            in_group[e] = 0;
+        }
+    }
+
     // Reuse a single probe buffer across all (i, v, colour) probes: perturb only `group` indices
     // in place and restore them immediately after the residual call.
     std::vector<double> u_pert_flat = u_flat;
-    std::vector<int> affected;
+    bool color_probe_base_verified = false;
     for (int i = 0; i < n_basis; ++i) {
         for (int v = 0; v < n_vars; ++v) {
-            for (const std::vector<int>& group : coloring.groups) {
+            const int local_col = i * n_vars + v;
+            for (const ColorProbeTopology& topo : color_topos) {
+                const std::vector<int>& group = topo.group;
                 if (group.empty()) {
                     continue;
                 }
@@ -585,7 +644,6 @@ FDJacobianStats assemble_colored_fd_jacobian(
                 }
                 for (size_t k = 0; k < group.size(); ++k) {
                     const int e = group[k];
-                    in_group[e] = 1;
                     const size_t j = (static_cast<size_t>(e) * n_basis + i) * n_vars + v;
                     FeasibleEps fe;
                     if (parallel_probes) {
@@ -600,7 +658,21 @@ FDJacobianStats assemble_colored_fd_jacobian(
                         central_dofs.emplace_back(e, i, v);
                     }
                     eps_of_elem[e] = fe.eps_fwd;
-                    u_pert_flat[j] += fe.eps_fwd;
+                }
+
+                if (options.color_probe_jacobian) {
+                    const bool ok = options.color_probe_jacobian(
+                        topo, i, v, u_state, !color_probe_base_verified, eps_of_elem, F0, jacobian);
+                    if (ok) {
+                        color_probe_base_verified = true;
+                        ++stats.residual_evaluations;
+                        continue;
+                    }
+                }
+
+                for (int e : group) {
+                    const size_t j = (static_cast<size_t>(e) * n_basis + i) * n_vars + v;
+                    u_pert_flat[j] += eps_of_elem[e];
                 }
 
                 const std::vector<double> F_pert = F(u_pert_flat);
@@ -613,54 +685,17 @@ FDJacobianStats assemble_colored_fd_jacobian(
                     u_pert_flat[j] = u_flat[j];
                 }
 
-                // Only this colour's elements and their face neighbours can have a changed
-                // residual (single-hop coupling).
-                affected.clear();
-                affected.reserve(group.size() * 5);
-                for (int e : group) {
-                    if (!visited[e]) {
-                        visited[e] = 1;
-                        affected.push_back(e);
-                    }
-                    for (int nbr : adjacency[e]) {
-                        if (nbr >= 0 && nbr < n_elem && !visited[nbr]) {
-                            visited[nbr] = 1;
-                            affected.push_back(nbr);
-                        }
-                    }
-                }
-
-                const int local_col = i * n_vars + v;
-                for (int e_row : affected) {
-                    int responsible = -1;
-                    if (in_group[e_row]) {
-                        responsible = e_row;
-                    } else {
-                        for (int nbr : adjacency[e_row]) {
-                            if (nbr >= 0 && nbr < n_elem && in_group[nbr]) {
-                                responsible = nbr;
-                                break;
-                            }
-                        }
-                    }
-                    if (responsible < 0) {
-                        continue;
-                    }
-                    const int s = jacobian.slot(e_row, responsible);
+                for (size_t k = 0; k < topo.affected.size(); ++k) {
+                    const int s = topo.jacobian_slot[k];
                     if (s < 0) {
                         continue;
                     }
-                    const double eps = eps_of_elem[responsible];
+                    const int e_row = topo.affected[k];
+                    const double eps = eps_of_elem[topo.responsible[k]];
                     for (int r = 0; r < n_local; ++r) {
                         const size_t row = static_cast<size_t>(e_row) * n_local + r;
                         jacobian.at(e_row, s, r, local_col) = (F_pert[row] - F0[row]) / eps;
                     }
-                }
-                for (int e : affected) {
-                    visited[e] = 0;
-                }
-                for (int e : group) {
-                    in_group[e] = 0;
                 }
             }
         }

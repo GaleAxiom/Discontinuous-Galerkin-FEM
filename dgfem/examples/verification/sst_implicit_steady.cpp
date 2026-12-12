@@ -814,6 +814,7 @@ int run_mms(const std::filesystem::path& out, const Args& args) {
 
     PseudoTransientProblem problem = base_solver.make_pseudo_transient_problem();
     problem.rhs_flat = {};
+    problem.color_probe_jacobian = {};
     problem.rhs = rhs;
     PseudoTransientConfig config;
     config.criterion.relative_tol = args.num("rel_tol", 1.0e-12);

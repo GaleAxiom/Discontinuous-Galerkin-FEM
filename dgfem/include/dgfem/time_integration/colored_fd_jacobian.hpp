@@ -38,6 +38,29 @@ using FlatResidualFunction = std::function<std::vector<double>(const std::vector
 using StepFractionFunction =
     std::function<double(const std::vector<DView2>&, const std::vector<DView2>&)>;
 
+class ElementBlockJacobian;
+
+/** Precomputed per-color topology for fast fused FD Jacobian probes. */
+struct ColorProbeTopology {
+    int color_id = 0;
+    std::vector<int> group;        ///< perturbed elements of this color
+    std::vector<int> affected;     ///< unique elements: group U face-neighbors(group)
+    std::vector<int> responsible;  ///< for each k in affected: unique elem in group
+    std::vector<int>
+        jacobian_slot;  ///< for each k in affected: jacobian.slot(affected[k], responsible[k])
+};
+
+/**
+ * Optional fused color-probe callback: perturbs `topo.group` at `(basis_idx, var_idx)` by
+ * `eps_of_elem[e]`, evaluates the localized perturbed residual on `topo.affected`, and writes
+ * column `basis_idx * n_vars + var_idx` of `(F_pert - F0) / eps` directly into `jacobian`.
+ * Returns true if handled; false falls back to the generic FlatResidualFunction path.
+ */
+using ColorProbeJacobianFunction = std::function<bool(
+    const ColorProbeTopology& topo, int basis_idx, int var_idx, const std::vector<DView2>& u_state,
+    bool verify_base, const std::vector<double>& eps_of_elem, const std::vector<double>& F0,
+    ElementBlockJacobian& jacobian)>;
+
 /**
  * Dense-block sparse matrix on the element face-adjacency pattern: block row e has the column
  * blocks {e} u adjacency[e] (e first), each n_local x n_local, row-major in the local DOF index
@@ -157,6 +180,8 @@ struct FDJacobianOptions {
     /// floor instead of floor(v), avoiding O(1) truncation errors in low-k regions while keeping
     /// O(1e-4) boundary-layer cells well above round-off. Default false (bit-identical legacy).
     bool element_local_variable_floor = false;
+    /// Optional fused color-probe evaluator (see ColorProbeJacobianFunction).
+    ColorProbeJacobianFunction color_probe_jacobian;
     [[nodiscard]] double floor(int v) const {
         return variable_floor.empty() ? 1.0 : variable_floor[static_cast<size_t>(v)];
     }

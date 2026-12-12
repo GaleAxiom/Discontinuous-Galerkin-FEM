@@ -48,6 +48,13 @@ public:
     /// Zero-View-alloc flattened equivalent of compute_rhs_localized (DOF order
     /// (e * n_basis + i) * n_vars + v) for PseudoTransientProblem::rhs_flat.
     [[nodiscard]] std::vector<double> compute_rhs_localized_flat(const State& state) const;
+    /// Single-TeamPolicy fused color-probe evaluator for colored FD Jacobian assembly
+    /// (PseudoTransientProblem::color_probe_jacobian). Returns false to fall back to rhs_flat.
+    [[nodiscard]] bool probe_color_jacobian(const ColorProbeTopology& topo, int basis_idx,
+                                            int var_idx, const State& u_state, bool verify_base,
+                                            const std::vector<double>& eps_of_elem,
+                                            const std::vector<double>& F0,
+                                            ElementBlockJacobian& jacobian) const;
     [[nodiscard]] State advance(const State& state, const std::vector<double>& dt) const;
     [[nodiscard]] State advance_point_implicit(const State& state,
                                                const std::vector<double>& dt) const;
@@ -140,6 +147,7 @@ private:
     mutable std::uint64_t base_laminar_mesh_generation_ = 0;
     mutable std::uint64_t base_laminar_settings_generation_ = 0;
     mutable State base_laminar_state_;
+    mutable State probe_state_;
     mutable State base_laminar_residual_;
     mutable State base_turb_residual_;
     mutable State base_rhs_;
@@ -151,6 +159,36 @@ private:
     mutable std::vector<char> localized_turb_mark_;
     mutable std::vector<char> localized_lam_mark_;
     mutable std::vector<char> localized_union_mark_;
+    // Precomputed per-color face topology and compact contiguous per-probe buffers.
+    struct ColorFaceTopology {
+        std::uint64_t group_hash = 0;
+        std::size_t group_size = 0;
+        std::vector<int> changed_ifaces;
+        std::vector<int> changed_bfaces;
+        std::vector<int> iface_changed_slot;
+        std::vector<int> bface_changed_slot;
+        std::vector<int> lift_ifaces;
+        std::vector<std::uint8_t> lift_iface_flags;
+        std::vector<int> coupled_vel_lift_ifaces;
+    };
+    mutable std::uint64_t color_face_cache_generation_ = 0;
+    mutable std::vector<ColorFaceTopology> color_face_cache_;
+    mutable std::vector<double> probe_vol_turb_flat_;
+    mutable std::vector<double> probe_face_turb_L_flat_;
+    mutable std::vector<double> probe_face_turb_R_flat_;
+    mutable std::vector<double> probe_bface_turb_flat_;
+    mutable std::vector<double> probe_vol_lam_flat_;
+    mutable std::vector<double> probe_face_lam_L_flat_;
+    mutable std::vector<double> probe_face_lam_R_flat_;
+    mutable std::vector<double> probe_bface_lam_flat_;
+    mutable State probe_vol_turb_views_;
+    mutable State probe_face_turb_L_views_;
+    mutable State probe_face_turb_R_views_;
+    mutable State probe_bface_turb_views_;
+    mutable State probe_vol_lam_views_;
+    mutable State probe_face_lam_L_views_;
+    mutable State probe_face_lam_R_views_;
+    mutable State probe_bface_lam_views_;
     std::vector<DView2> mass_inverse_blocks_;
     std::vector<std::vector<int>> element_adjacency_;
     mutable SSTStepControlStats stats_;

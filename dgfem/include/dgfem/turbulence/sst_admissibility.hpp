@@ -102,6 +102,15 @@ public:
                                                     const std::vector<DView2>& delta,
                                                     std::shared_ptr<DGSpace> dg_space,
                                                     const SSTAdmissibilityOptions& options = {});
+
+    /**
+     * @brief Zero-allocation single-element variant of max_admissible_step (thread-safe; skips
+     *        heap std::vector wrapping for element-local FD feasibility probes).
+     */
+    [[nodiscard]] static double
+    max_admissible_step_element(const DView2& state_e, const DView2& delta_e,
+                                const DGSpace& dg_space,
+                                const SSTAdmissibilityOptions& options = {});
 };
 
 // Free-function aliases keep the small helper convenient for residual-context callbacks while

@@ -7,6 +7,7 @@
 
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
+#include "dgfem/solver/first_error.hpp"
 #include "dgfem/turbulence/sst_state_layout.hpp"
 #include "dgfem/weak_forms/body_force_source.hpp"
 #include "dgfem/weak_forms/numeric_floors.hpp"
@@ -46,8 +47,62 @@ DynVec interpolate(const DView2& coefficients, const DView2& phi, int q) {
 /** Fused state + gradient interpolation at quad point q into thread-local GradUDyn scratch. */
 void interpolate_and_gradient(const DView2& coefficients, const DView2& phi, const DView2& dphi_dx,
                               int q, DynVec& state_out, GradUDyn& grad_out) {
+    static_assert(std::is_same_v<DView2::array_layout, Kokkos::LayoutRight>);
     const int n_basis = static_cast<int>(coefficients.extent(0));
     const int n_vars = static_cast<int>(coefficients.extent(1));
+    if (n_vars == 6 && coefficients.span_is_contiguous() && phi.span_is_contiguous() &&
+        dphi_dx.span_is_contiguous()) {
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0, s5 = 0.0;
+        double gx0 = 0.0, gx1 = 0.0, gx2 = 0.0, gx3 = 0.0, gx4 = 0.0, gx5 = 0.0;
+        double gy0 = 0.0, gy1 = 0.0, gy2 = 0.0, gy3 = 0.0, gy4 = 0.0, gy5 = 0.0;
+        const double* __restrict__ c_ptr = coefficients.data();
+        const double* __restrict__ phi_q = phi.data() + static_cast<size_t>(q) * n_basis;
+        const double* __restrict__ dp_q = dphi_dx.data() + static_cast<size_t>(q) * n_basis * 2;
+        for (int i = 0; i < n_basis; ++i) {
+            const double p = phi_q[i];
+            const double gx = dp_q[2 * i];
+            const double gy = dp_q[2 * i + 1];
+            const double* __restrict__ ci = c_ptr + i * 6;
+            const double c0 = ci[0], c1 = ci[1], c2 = ci[2];
+            const double c3 = ci[3], c4 = ci[4], c5 = ci[5];
+            s0 += p * c0;
+            s1 += p * c1;
+            s2 += p * c2;
+            s3 += p * c3;
+            s4 += p * c4;
+            s5 += p * c5;
+            gx0 += c0 * gx;
+            gy0 += c0 * gy;
+            gx1 += c1 * gx;
+            gy1 += c1 * gy;
+            gx2 += c2 * gx;
+            gy2 += c2 * gy;
+            gx3 += c3 * gx;
+            gy3 += c3 * gy;
+            gx4 += c4 * gx;
+            gy4 += c4 * gy;
+            gx5 += c5 * gx;
+            gy5 += c5 * gy;
+        }
+        if (state_out.size() != 6) {
+            state_out = DynVec(6);
+        }
+        state_out[0] = s0;
+        state_out[1] = s1;
+        state_out[2] = s2;
+        state_out[3] = s3;
+        state_out[4] = s4;
+        state_out[5] = s5;
+        grad_out.resize(6);
+        Vec2* __restrict__ go = grad_out.data();
+        go[0] = {gx0, gy0};
+        go[1] = {gx1, gy1};
+        go[2] = {gx2, gy2};
+        go[3] = {gx3, gy3};
+        go[4] = {gx4, gy4};
+        go[5] = {gx5, gy5};
+        return;
+    }
     state_out = DynVec(n_vars);
     grad_out.assign(static_cast<size_t>(n_vars), Vec2{0.0, 0.0});
     for (int i = 0; i < n_basis; ++i) {
@@ -515,6 +570,61 @@ SSTCoupledResidualOperator::PointData SSTCoupledResidualOperator::evaluate_point
     return result;
 }
 
+SSTCoupledResidualOperator::PointData
+SSTCoupledResidualOperator::evaluate_face_point(const DynVec& state, const GradUDyn& gradient,
+                                                const Vec2& x,
+                                                const double* precomputed_raw_wall_dist) const {
+    if (state.size() != kSSTVariables || gradient.size() != kSSTVariables) {
+        throw std::invalid_argument(
+            "SST coupled point data requires a six-state and six gradients");
+    }
+    const SSTConservativeState conserved = SSTStateLayout::unpack(state);
+    SSTStateLayout::validate(conserved, omega_variable_, omega_ref_, gamma_);
+
+    const double rho = conserved.density;
+    const double k = SSTStateLayout::turbulent_kinetic_energy(conserved);
+    const double phi5 = conserved.density_specific_dissipation_rate / rho;
+    const Vec2 grad_rho = gradient[SSTStateLayout::DENSITY];
+    const MeanGradients mean = mean_gradients(state, gradient, gamma_);
+    const Vec2 grad_u = mean.grad_u;
+    const Vec2 grad_v = mean.grad_v;
+    const double pressure = SSTStateLayout::pressure(conserved, gamma_);
+    Vec2 grad_k = gradient[SSTStateLayout::DENSITY_K] - k * grad_rho;
+    Vec2 grad_phi5 = gradient[SSTStateLayout::DENSITY_OMEGA] - phi5 * grad_rho;
+    grad_k /= rho;
+    grad_phi5 /= rho;
+    const double vorticity = std::abs(grad_v[0] - grad_u[1]);
+    const double wall_distance = precomputed_raw_wall_dist != nullptr
+                                     ? floored_wall_distance_from_raw(*precomputed_raw_wall_dist)
+                                     : floored_wall_distance(x);
+
+    PointData result;
+    result.density = rho;
+    result.k = k;
+    result.velocity = mean.velocity;
+    result.grad_u = grad_u;
+    result.grad_v = grad_v;
+    result.grad_temperature = mean.grad_temperature;
+    result.pressure = pressure;
+    result.grad_k = grad_k;
+    result.phi5 = phi5;
+    result.grad_phi5 = grad_phi5;
+
+    const SSTFaceCoefficients fc =
+        (omega_variable_ == SSTOmegaVariable::RHO_LOG_OMEGA)
+            ? model_.evaluate_face_coefficients_log_omega(
+                  rho, k, phi5, omega_ref_, molecular_viscosity_, wall_distance, grad_u[0],
+                  grad_v[1], 0.5 * (grad_u[1] + grad_v[0]), vorticity, grad_k, grad_phi5)
+            : model_.evaluate_face_coefficients(rho, k, phi5, molecular_viscosity_, wall_distance,
+                                                vorticity, grad_k, grad_phi5);
+    result.omega = fc.omega;
+    result.omega_r = fc.omega_r;
+    result.evaluation.coefficients.turbulent_viscosity = fc.turbulent_viscosity;
+    result.evaluation.coefficients.diffusion_k = fc.diffusion_k;
+    result.evaluation.coefficients.diffusion_omega = fc.diffusion_omega;
+    return result;
+}
+
 SSTCoupledResidualOperator::TurbulentFlux
 SSTCoupledResidualOperator::turbulent_flux(const PointData& point) const {
     return turbulent_flux(point, point.velocity, point.grad_u, point.grad_v, point.grad_temperature,
@@ -755,6 +865,13 @@ constexpr int kVelocityColumn = 2;
 constexpr int kCdColumn = 8;
 constexpr int kLiftColumns = 12;
 
+constexpr std::uint8_t kLiftBitLog = 1u << 0;
+constexpr std::uint8_t kLiftBitVelRho = 1u << 1;
+constexpr std::uint8_t kLiftBitVelRhoU = 1u << 2;
+constexpr std::uint8_t kLiftBitVelRhoV = 1u << 3;
+constexpr std::uint8_t kLiftBitCdK = 1u << 4;
+constexpr std::uint8_t kLiftBitCdPhi5 = 1u << 5;
+
 // Traces {rho, rho u, rho v, rho E, rho lw}.
 std::array<double, 5> lift_trace_at(const DView2& coefficients, const DView2& phi, int q) {
     const int nb = static_cast<int>(coefficients.extent(0));
@@ -860,24 +977,37 @@ SSTCoupledResidualOperator::add_interior_face_lift_rhs(const std::vector<DView2>
     }
 }
 
-[[gnu::noinline]] void SSTCoupledResidualOperator::add_boundary_face_lift_rhs(
-    const std::vector<DView2>& state, const DGMesh& mesh, int boundary_index) const {
-    const bool lift_log_omega = uses_lifted_gradient();
-    const bool lift_velocity = uses_lifted_velocity_gradient();
-    const bool lift_cd = uses_lifted_cross_diffusion();
+[[gnu::noinline]] void
+SSTCoupledResidualOperator::add_boundary_face_lift_rhs(const std::vector<DView2>& state,
+                                                       const DGMesh& mesh, int boundary_index,
+                                                       std::uint8_t lift_bits) const {
+    const bool lift_log_omega = uses_lifted_gradient() && (lift_bits & kLiftBitLog) != 0;
+    const bool do_vel_rho = uses_lifted_velocity_gradient() && (lift_bits & kLiftBitVelRho) != 0;
+    const bool do_vel_u = uses_lifted_velocity_gradient() && (lift_bits & kLiftBitVelRhoU) != 0;
+    const bool do_vel_v = uses_lifted_velocity_gradient() && (lift_bits & kLiftBitVelRhoV) != 0;
+    const bool lift_velocity = do_vel_rho || do_vel_u || do_vel_v;
+    const bool do_cd_k = uses_lifted_cross_diffusion() && (lift_bits & kLiftBitCdK) != 0;
+    const bool do_cd_phi5 = uses_lifted_cross_diffusion() && (lift_bits & kLiftBitCdPhi5) != 0;
+    if (!lift_log_omega && !lift_velocity && !do_cd_k && !do_cd_phi5) {
+        return;
+    }
     const DView1& face_weights = mesh.get_dg_space()->get_face_quad()->weights;
     const auto& [elem_id, face_id] = mesh.get_boundary_faces()[static_cast<size_t>(boundary_index)];
     const DView2& rhs = lift_rhs_[static_cast<size_t>(elem_id)];
     const FaceData& fd = mesh.get_element_face_data(elem_id, face_id);
     const double length = scalar_of(fd.length);
-    const SSTTurbulenceBoundaryData data =
-        (lift_log_omega || lift_cd) ? boundary_data(elem_id, face_id) : SSTTurbulenceBoundaryData{};
+    const SSTTurbulenceBoundaryData data = (lift_log_omega || do_cd_k || do_cd_phi5)
+                                               ? boundary_data(elem_id, face_id)
+                                               : SSTTurbulenceBoundaryData{};
     const bool log_dirichlet =
         lift_log_omega && data.omega_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET;
     const bool cd_k_dirichlet =
-        lift_cd && data.k_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET;
+        do_cd_k && data.k_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET;
     const bool cd_phi5_dirichlet =
-        lift_cd && data.omega_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET;
+        do_cd_phi5 && data.omega_diffusion_type == ScalarDiffusionBoundaryType::DIRICHLET;
+    if (!log_dirichlet && !cd_k_dirichlet && !cd_phi5_dirichlet && !lift_velocity) {
+        return;
+    }
     const auto mean_boundary =
         lift_velocity ? mesh.get_boundary_condition_euler(elem_id, face_id) : nullptr;
     for (int q = 0; q < static_cast<int>(face_weights.extent(0)); ++q) {
@@ -903,9 +1033,14 @@ SSTCoupledResidualOperator::add_interior_face_lift_rhs(const std::vector<DView2>
             const NavierStokesWeakFormulation::ViscousBoundaryState boundary =
                 laminar_form_.viscous_boundary_state(DynVec{t[0], t[1], t[2], t[3]}, x,
                                                      mean_boundary, to_vec2(fd.normal));
-            for (int c = 0; c < 3; ++c) {
-                lift_add_face(rhs, fd, q, kVelocityColumn + 2 * c, t[c] - boundary.state[c],
-                              weight);
+            if (do_vel_rho) {
+                lift_add_face(rhs, fd, q, kVelocityColumn, t[0] - boundary.state[0], weight);
+            }
+            if (do_vel_u) {
+                lift_add_face(rhs, fd, q, kVelocityColumn + 2, t[1] - boundary.state[1], weight);
+            }
+            if (do_vel_v) {
+                lift_add_face(rhs, fd, q, kVelocityColumn + 4, t[2] - boundary.state[2], weight);
             }
         }
     }
@@ -1071,6 +1206,52 @@ void SSTCoupledResidualOperator::prepare_residual(const std::vector<DView2>& sta
     if (lift_cd && uses_consistent_cross_diffusion()) {
         apply_cd_neumann_correction(state, mesh, nullptr);
     }
+    // Snapshot the complete post-Neumann-corrected lift into base_lift_ so variable-selective
+    // local probes can restore unchanged columns cleanly with zero cross-probe pollution.
+    base_lift_.resize(static_cast<size_t>(n_elem));
+    for (int e = 0; e < n_elem; ++e) {
+        LiftCache& base = base_lift_[static_cast<size_t>(e)];
+        if (lift_log_omega) {
+            reserve_view(base.lift, n_basis, 2);
+        } else {
+            base.lift = DView2();
+        }
+        if (lift_velocity) {
+            reserve_view(base.velocity_lift, n_basis, 6);
+        } else {
+            base.velocity_lift = DView2();
+        }
+        if (lift_cd) {
+            reserve_view(base.cd_lift, n_basis, 4);
+        } else {
+            base.cd_lift = DView2();
+        }
+        base.snapshot = DView2();
+    }
+    Kokkos::parallel_for("sst_copy_base_lift", n_elem, [&](const int e) {
+        const LiftCache& src = lift_[static_cast<size_t>(e)];
+        const LiftCache& dst = base_lift_[static_cast<size_t>(e)];
+        if (lift_log_omega) {
+            for (int i = 0; i < n_basis; ++i) {
+                dst.lift(i, 0) = src.lift(i, 0);
+                dst.lift(i, 1) = src.lift(i, 1);
+            }
+        }
+        if (lift_velocity) {
+            for (int i = 0; i < n_basis; ++i) {
+                for (int c = 0; c < 6; ++c) {
+                    dst.velocity_lift(i, c) = src.velocity_lift(i, c);
+                }
+            }
+        }
+        if (lift_cd) {
+            for (int i = 0; i < n_basis; ++i) {
+                for (int c = 0; c < 4; ++c) {
+                    dst.cd_lift(i, c) = src.cd_lift(i, c);
+                }
+            }
+        }
+    });
     lift_generation_ = mesh.generation();
     lift_settings_generation_ = settings_generation_;
 }
@@ -1084,6 +1265,8 @@ void SSTCoupledResidualOperator::build_element_face_lists(const DGMesh& mesh) co
     }
     element_interior_faces_.assign(static_cast<size_t>(n_elem), {});
     element_boundary_faces_.assign(static_cast<size_t>(n_elem), {});
+    elem_has_coupled_vel_bface_.assign(static_cast<size_t>(n_elem), 0);
+    elem_has_noslip_bface_.assign(static_cast<size_t>(n_elem), 0);
     const auto& interior = mesh.get_interior_faces();
     for (int f = 0; f < static_cast<int>(interior.size()); ++f) {
         element_interior_faces_[interior[f].elem_L].push_back(f);
@@ -1093,9 +1276,796 @@ void SSTCoupledResidualOperator::build_element_face_lists(const DGMesh& mesh) co
     }
     const auto& boundary = mesh.get_boundary_faces();
     for (int b = 0; b < static_cast<int>(boundary.size()); ++b) {
-        element_boundary_faces_[boundary[b].first].push_back(b);
+        const int e = boundary[b].first;
+        const int f = boundary[b].second;
+        element_boundary_faces_[e].push_back(b);
+        const auto bc = mesh.get_boundary_condition_euler(e, f);
+        if (bc) {
+            const BCTypeEuler t = bc->get_type();
+            if (t == BCTypeEuler::SUBSONIC_INFLOW_TOTAL || t == BCTypeEuler::FAR_FIELD_RIEMANN) {
+                elem_has_coupled_vel_bface_[static_cast<size_t>(e)] = 1;
+            } else if (t == BCTypeEuler::NO_SLIP_WALL) {
+                elem_has_noslip_bface_[static_cast<size_t>(e)] = 1;
+            }
+        }
     }
     face_lists_generation_ = mesh.generation();
+}
+
+std::uint8_t
+SSTCoupledResidualOperator::active_lift_bits_for_var(std::uint8_t var_mask, bool coupled_vel_bface,
+                                                     bool noslip_bface) const noexcept {
+    std::uint8_t bits = 0;
+    const bool lift_log = uses_lifted_gradient();
+    const bool lift_vel = uses_lifted_velocity_gradient();
+    const bool lift_cd = uses_lifted_cross_diffusion();
+    const bool d0 = (var_mask & (1u << 0)) != 0;
+    const bool d1 = (var_mask & (1u << 1)) != 0;
+    const bool d2 = (var_mask & (1u << 2)) != 0;
+    const bool d3 = (var_mask & (1u << 3)) != 0;
+    const bool d4 = (var_mask & (1u << 4)) != 0;
+    const bool d5 = (var_mask & (1u << 5)) != 0;
+    if (lift_log && (d0 || d5)) {
+        bits |= kLiftBitLog;
+    }
+    if (lift_vel) {
+        if (d0) {
+            bits |= kLiftBitVelRho;
+            if (noslip_bface) {
+                bits |= kLiftBitVelRhoU | kLiftBitVelRhoV;
+            }
+        }
+        if (d1) {
+            bits |= kLiftBitVelRhoU;
+        }
+        if (d2) {
+            bits |= kLiftBitVelRhoV;
+        }
+        if (coupled_vel_bface && (d0 || d1 || d2 || d3)) {
+            bits |= kLiftBitVelRho | kLiftBitVelRhoU | kLiftBitVelRhoV;
+        }
+    }
+    if (lift_cd) {
+        if (d0 || d4) {
+            bits |= kLiftBitCdK;
+        }
+        if (d0 || d5) {
+            bits |= kLiftBitCdPhi5;
+        }
+    }
+    return bits;
+}
+
+bool SSTCoupledResidualOperator::can_prepare_local(const std::vector<DView2>& state,
+                                                   const DGMesh& mesh) const noexcept {
+    const bool lift_log_omega = uses_lifted_gradient();
+    const bool lift_velocity = uses_lifted_velocity_gradient();
+    const bool lift_cd = uses_lifted_cross_diffusion();
+    if (!lift_log_omega && !lift_velocity && !lift_cd) {
+        return wall_distance_generation_ == mesh.generation();
+    }
+    const int n_elem = mesh.get_n_elements();
+    return wall_distance_generation_ == mesh.generation() &&
+           lift_generation_ == mesh.generation() &&
+           lift_settings_generation_ == settings_generation_ &&
+           static_cast<int>(state.size()) == n_elem && static_cast<int>(lift_.size()) == n_elem &&
+           static_cast<int>(base_lift_.size()) == n_elem &&
+           static_cast<int>(lift_rhs_.size()) == n_elem &&
+           static_cast<int>(mass_inverse_.size()) == n_elem &&
+           (n_elem == 0 || ((!lift_log_omega || lift_[0].lift.extent(0) > 0) &&
+                            (!lift_velocity || lift_[0].velocity_lift.extent(0) > 0) &&
+                            (!lift_cd || lift_[0].cd_lift.extent(0) > 0)));
+}
+
+const std::vector<char>&
+SSTCoupledResidualOperator::elem_has_coupled_vel_bface(const DGMesh& mesh) const {
+    build_element_face_lists(mesh);
+    return elem_has_coupled_vel_bface_;
+}
+
+const std::vector<char>&
+SSTCoupledResidualOperator::elem_has_noslip_bface(const DGMesh& mesh) const {
+    build_element_face_lists(mesh);
+    return elem_has_noslip_bface_;
+}
+
+void SSTCoupledResidualOperator::prepare_selective_lift_buffers(const DGMesh& mesh) const {
+    build_element_face_lists(mesh);
+    const int n_if = static_cast<int>(mesh.get_interior_faces().size());
+    const int n_fq = static_cast<int>(mesh.get_dg_space()->get_face_quad()->weights.extent(0));
+    lift_face_n_fq_ = n_fq;
+    const size_t needed = static_cast<size_t>(n_if) * static_cast<size_t>(n_fq) * 6;
+    if (lift_face_jumps_.size() < needed) {
+        lift_face_jumps_.assign(needed, 0.0);
+    }
+}
+
+void SSTCoupledResidualOperator::compute_interior_face_lift_jump(const std::vector<DView2>& state,
+                                                                 const DGMesh& mesh, int face_index,
+                                                                 std::uint8_t lift_bits) const {
+    if (lift_bits == 0) {
+        return;
+    }
+    const auto& face = mesh.get_interior_faces()[static_cast<size_t>(face_index)];
+    const FaceData& fL = mesh.get_element_face_data(face.elem_L, face.face_L);
+    const FaceData& fR = mesh.get_element_face_data(face.elem_R, face.face_R);
+    const DView2& sL = state[static_cast<size_t>(face.elem_L)];
+    const DView2& sR = state[static_cast<size_t>(face.elem_R)];
+    const int n_basis = static_cast<int>(sL.extent(0));
+    const int n_fq = lift_face_n_fq_;
+    const bool need_log = (lift_bits & kLiftBitLog) != 0;
+    const bool need_cd_phi5 = (lift_bits & kLiftBitCdPhi5) != 0;
+    const bool need_phi5 = need_log || need_cd_phi5;
+    const bool need_cd_k = (lift_bits & kLiftBitCdK) != 0;
+    const bool need_vel_rho = (lift_bits & kLiftBitVelRho) != 0;
+    const bool need_vel_u = (lift_bits & kLiftBitVelRhoU) != 0;
+    const bool need_vel_v = (lift_bits & kLiftBitVelRhoV) != 0;
+    const bool need_rho = need_vel_rho || need_phi5 || need_cd_k;
+    double* dst_face =
+        lift_face_jumps_.data() + static_cast<size_t>(face_index) * static_cast<size_t>(n_fq) * 6;
+    for (int q = 0; q < n_fq; ++q) {
+        const int q_R = face.permutation.extent(0) > 0 ? face.permutation(q) : q;
+        double rho_L = 0.0, rho_R = 0.0;
+        double u_L = 0.0, u_R = 0.0;
+        double v_L = 0.0, v_R = 0.0;
+        double rk_L = 0.0, rk_R = 0.0;
+        double rw_L = 0.0, rw_R = 0.0;
+        for (int i = 0; i < n_basis; ++i) {
+            const double pL = fL.phi(q, i);
+            const double pR = fR.phi(q_R, i);
+            if (need_rho) {
+                rho_L += pL * sL(i, 0);
+                rho_R += pR * sR(i, 0);
+            }
+            if (need_vel_u) {
+                u_L += pL * sL(i, 1);
+                u_R += pR * sR(i, 1);
+            }
+            if (need_vel_v) {
+                v_L += pL * sL(i, 2);
+                v_R += pR * sR(i, 2);
+            }
+            if (need_cd_k) {
+                rk_L += pL * sL(i, SSTStateLayout::DENSITY_K);
+                rk_R += pR * sR(i, SSTStateLayout::DENSITY_K);
+            }
+            if (need_phi5) {
+                rw_L += pL * sL(i, SSTStateLayout::DENSITY_LOG_OMEGA);
+                rw_R += pR * sR(i, SSTStateLayout::DENSITY_LOG_OMEGA);
+            }
+        }
+        double* jq = dst_face + static_cast<size_t>(q) * 6;
+        if (need_phi5) {
+            const double j_phi5 = 0.5 * (rw_L / rho_L - rw_R / rho_R);
+            if (need_log) {
+                jq[0] = j_phi5;
+            }
+            if (need_cd_phi5) {
+                jq[5] = j_phi5;
+            }
+        }
+        if (need_vel_rho) {
+            jq[1] = 0.5 * (rho_L - rho_R);
+        }
+        if (need_vel_u) {
+            jq[2] = 0.5 * (u_L - u_R);
+        }
+        if (need_vel_v) {
+            jq[3] = 0.5 * (v_L - v_R);
+        }
+        if (need_cd_k) {
+            jq[4] = 0.5 * (rk_L / rho_L - rk_R / rho_R);
+        }
+    }
+}
+
+void SSTCoupledResidualOperator::apply_cd_neumann_correction_for_element(
+    const std::vector<DView2>& state, const DGMesh& mesh, int elem_id,
+    std::uint8_t lift_bits) const {
+    if (!uses_lifted_cross_diffusion() || !uses_consistent_cross_diffusion()) {
+        return;
+    }
+    const bool do_k = (lift_bits & kLiftBitCdK) != 0;
+    const bool do_phi5 = (lift_bits & kLiftBitCdPhi5) != 0;
+    if (!do_k && !do_phi5) {
+        return;
+    }
+    const auto& bfaces = element_boundary_faces_[static_cast<size_t>(elem_id)];
+    if (bfaces.empty()) {
+        return;
+    }
+    const auto space = mesh.get_dg_space();
+    const int n_basis = space->get_basis()->get_n_basis();
+    const DView1& face_weights = space->get_face_quad()->weights;
+    const int n_fq = static_cast<int>(face_weights.extent(0));
+    const auto& all_bfaces = mesh.get_boundary_faces();
+    const DView2& u = state[static_cast<size_t>(elem_id)];
+    const LiftCache& cache = lift_[static_cast<size_t>(elem_id)];
+    const DView2& m_inv = mass_inverse_[static_cast<size_t>(elem_id)];
+    double stack_lx[64], stack_ly[64], stack_cx[64], stack_cy[64];
+    std::vector<double> heap_buf;
+    double* lx = stack_lx;
+    double* ly = stack_ly;
+    double* cx = stack_cx;
+    double* cy = stack_cy;
+    if (n_basis > 64) {
+        heap_buf.resize(static_cast<size_t>(n_basis) * 4);
+        lx = heap_buf.data();
+        ly = lx + n_basis;
+        cx = ly + n_basis;
+        cy = cx + n_basis;
+    }
+    for (const int b : bfaces) {
+        const int face_id = all_bfaces[static_cast<size_t>(b)].second;
+        const FaceData& fd = mesh.get_element_face_data(elem_id, face_id);
+        const SSTTurbulenceBoundaryData data = boundary_data(elem_id, face_id);
+        const double length = scalar_of(fd.length);
+        const auto zero_neumann = [&](ScalarDiffusionBoundaryType type, bool is_k) {
+            if (type != ScalarDiffusionBoundaryType::NEUMANN) {
+                return false;
+            }
+            for (int q = 0; q < n_fq; ++q) {
+                const Vec2 x = row2(fd.quad_points, q);
+                const double g = is_k ? data.evaluate_k_diffusion_data(x)
+                                      : data.evaluate_omega_diffusion_data(x);
+                if (g != 0.0) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const bool fix_k = do_k && zero_neumann(data.k_diffusion_type, true);
+        const bool fix_phi5 = do_phi5 && zero_neumann(data.omega_diffusion_type, false);
+        if (!fix_k && !fix_phi5) {
+            continue;
+        }
+        const Vec2 normal = to_vec2(fd.normal);
+        for (int j = 0; j < n_basis; ++j) {
+            cx[j] = 0.0;
+            cy[j] = 0.0;
+        }
+        for (int q = 0; q < n_fq; ++q) {
+            const double w = face_weights[q] * length * 0.5;
+            for (int j = 0; j < n_basis; ++j) {
+                cx[j] += w * fd.phi(q, j) * normal[0];
+                cy[j] += w * fd.phi(q, j) * normal[1];
+            }
+        }
+        for (int i = 0; i < n_basis; ++i) {
+            double sx = 0.0;
+            double sy = 0.0;
+            for (int j = 0; j < n_basis; ++j) {
+                sx += m_inv(i, j) * cx[j];
+                sy += m_inv(i, j) * cy[j];
+            }
+            lx[i] = sx;
+            ly[i] = sy;
+        }
+        for (const int scalar : {0, 1}) {
+            if ((scalar == 0 && !fix_k) || (scalar == 1 && !fix_phi5)) {
+                continue;
+            }
+            const int column =
+                scalar == 0 ? SSTStateLayout::DENSITY_K : SSTStateLayout::DENSITY_OMEGA;
+            double numerator = 0.0;
+            double denominator = 0.0;
+            for (int q = 0; q < n_fq; ++q) {
+                const double w = face_weights[q] * length * 0.5;
+                double rho = 0.0;
+                double rho_s = 0.0;
+                Vec2 grad_rho{0.0, 0.0};
+                Vec2 grad_rho_s{0.0, 0.0};
+                Vec2 lift_v{0.0, 0.0};
+                Vec2 unit{0.0, 0.0};
+                for (int i = 0; i < n_basis; ++i) {
+                    const double value = fd.phi(q, i);
+                    const Vec2 grad_phi = row2(fd.dphi_dx_face, q * n_basis + i);
+                    rho += value * u(i, SSTStateLayout::DENSITY);
+                    rho_s += value * u(i, column);
+                    grad_rho += u(i, SSTStateLayout::DENSITY) * grad_phi;
+                    grad_rho_s += u(i, column) * grad_phi;
+                    lift_v += value *
+                              Vec2{cache.cd_lift(i, 2 * scalar), cache.cd_lift(i, 2 * scalar + 1)};
+                    unit += value * Vec2{lx[i], ly[i]};
+                }
+                const Vec2 broken = (1.0 / rho) * (grad_rho_s - (rho_s / rho) * grad_rho);
+                numerator += w * dot(broken + lift_v, normal);
+                denominator += w * dot(unit, normal);
+            }
+            if (!(denominator > 0.0)) {
+                continue;
+            }
+            const double delta = -numerator / denominator;
+            for (int i = 0; i < n_basis; ++i) {
+                cache.cd_lift(i, 2 * scalar) += delta * lx[i];
+                cache.cd_lift(i, 2 * scalar + 1) += delta * ly[i];
+            }
+        }
+    }
+}
+
+void SSTCoupledResidualOperator::gather_and_solve_element_lift_selective(
+    const std::vector<DView2>& state, const DGMesh& mesh, int e, std::uint8_t var_mask) const {
+    const size_t ue = static_cast<size_t>(e);
+    const DView2& state_e = state[ue];
+    const int n_basis = static_cast<int>(state_e.extent(0));
+    const LiftCache& cache = lift_[ue];
+    const LiftCache& base = base_lift_[ue];
+    const bool lift_log = uses_lifted_gradient();
+    const bool lift_vel = uses_lifted_velocity_gradient();
+    const bool lift_cd = uses_lifted_cross_diffusion();
+    const std::uint8_t elem_bits = active_lift_bits_for_var(
+        var_mask, elem_has_coupled_vel_bface_[ue] != 0, elem_has_noslip_bface_[ue] != 0);
+
+    // Always refresh snapshot and restore inactive lift columns from base_lift_ (prevents any
+    // cross-probe staleness when consecutive probes perturb different variables).
+    for (int i = 0; i < n_basis; ++i) {
+        for (int v = 0; v < kSSTVariables; ++v) {
+            cache.snapshot(i, v) = state_e(i, v);
+        }
+    }
+    if (lift_log && (elem_bits & kLiftBitLog) == 0) {
+        for (int i = 0; i < n_basis; ++i) {
+            cache.lift(i, 0) = base.lift(i, 0);
+            cache.lift(i, 1) = base.lift(i, 1);
+        }
+    }
+    if (lift_vel) {
+        if ((elem_bits & kLiftBitVelRho) == 0) {
+            for (int i = 0; i < n_basis; ++i) {
+                cache.velocity_lift(i, 0) = base.velocity_lift(i, 0);
+                cache.velocity_lift(i, 1) = base.velocity_lift(i, 1);
+            }
+        }
+        if ((elem_bits & kLiftBitVelRhoU) == 0) {
+            for (int i = 0; i < n_basis; ++i) {
+                cache.velocity_lift(i, 2) = base.velocity_lift(i, 2);
+                cache.velocity_lift(i, 3) = base.velocity_lift(i, 3);
+            }
+        }
+        if ((elem_bits & kLiftBitVelRhoV) == 0) {
+            for (int i = 0; i < n_basis; ++i) {
+                cache.velocity_lift(i, 4) = base.velocity_lift(i, 4);
+                cache.velocity_lift(i, 5) = base.velocity_lift(i, 5);
+            }
+        }
+    }
+    if (lift_cd) {
+        if ((elem_bits & kLiftBitCdK) == 0) {
+            for (int i = 0; i < n_basis; ++i) {
+                cache.cd_lift(i, 0) = base.cd_lift(i, 0);
+                cache.cd_lift(i, 1) = base.cd_lift(i, 1);
+            }
+        }
+        if ((elem_bits & kLiftBitCdPhi5) == 0) {
+            for (int i = 0; i < n_basis; ++i) {
+                cache.cd_lift(i, 2) = base.cd_lift(i, 2);
+                cache.cd_lift(i, 3) = base.cd_lift(i, 3);
+            }
+        }
+    }
+    if (elem_bits == 0) {
+        return;
+    }
+
+    // Build compact list of active scalar jump slots (0..5) -> lift_rhs column 2*s.
+    int active_slots[6];
+    int n_active = 0;
+    for (int s = 0; s < 6; ++s) {
+        if ((elem_bits & static_cast<std::uint8_t>(1u << s)) != 0) {
+            active_slots[n_active++] = s;
+        }
+    }
+    const auto& interior = mesh.get_interior_faces();
+    const DView1& face_weights = mesh.get_dg_space()->get_face_quad()->weights;
+    const int n_fq = lift_face_n_fq_;
+    const DView2& m_inv = mass_inverse_[ue];
+
+    // Fast stack-allocated path for interior elements (no boundary faces, n_basis <= 64):
+    // eliminates heap lift_rhs_ traffic, specializes active column count, and flips M^{-1} to
+    // i -> j -> a for contiguous vectorization while remaining 100% bitwise identical.
+    if (element_boundary_faces_[ue].empty() && n_basis <= 64 && m_inv.span_is_contiguous()) {
+        double rhs_loc[64 * 12];
+        const int n_cols = 2 * n_active;
+        std::fill(rhs_loc, rhs_loc + static_cast<size_t>(n_basis) * n_cols, 0.0);
+        for (const int f : element_interior_faces_[ue]) {
+            const auto& face = interior[static_cast<size_t>(f)];
+            const FaceData& fL = mesh.get_element_face_data(face.elem_L, face.face_L);
+            const double length = scalar_of(fL.length);
+            const double* __restrict__ face_j =
+                lift_face_jumps_.data() + static_cast<size_t>(f) * static_cast<size_t>(n_fq) * 6;
+            auto accum_side = [&](const DView2& phi_f, const Vec2& normal, double sign_j,
+                                  bool permute) {
+                const double nx = normal[0];
+                const double ny = normal[1];
+                for (int q = 0; q < n_fq; ++q) {
+                    const int q_loc = permute ? face.permutation(q) : q;
+                    const double weight = face_weights[q] * length * 0.5;
+                    const double* __restrict__ jq = face_j + static_cast<size_t>(q) * 6;
+                    const double* __restrict__ phi_q =
+                        phi_f.data() + static_cast<size_t>(q_loc) * n_basis;
+                    if (n_active == 1) {
+                        const double wj = -weight * (sign_j * jq[active_slots[0]]);
+                        for (int i = 0; i < n_basis; ++i) {
+                            const double v0 = wj * phi_q[i];
+                            rhs_loc[2 * i + 0] += v0 * nx;
+                            rhs_loc[2 * i + 1] += v0 * ny;
+                        }
+                    } else if (n_active == 2) {
+                        const double wj0 = -weight * (sign_j * jq[active_slots[0]]);
+                        const double wj1 = -weight * (sign_j * jq[active_slots[1]]);
+                        for (int i = 0; i < n_basis; ++i) {
+                            const double p = phi_q[i];
+                            const double v0 = wj0 * p;
+                            const double v1 = wj1 * p;
+                            double* __restrict__ ri = rhs_loc + 4 * i;
+                            ri[0] += v0 * nx;
+                            ri[1] += v0 * ny;
+                            ri[2] += v1 * nx;
+                            ri[3] += v1 * ny;
+                        }
+                    } else if (n_active == 4) {
+                        const double wj0 = -weight * (sign_j * jq[active_slots[0]]);
+                        const double wj1 = -weight * (sign_j * jq[active_slots[1]]);
+                        const double wj2 = -weight * (sign_j * jq[active_slots[2]]);
+                        const double wj3 = -weight * (sign_j * jq[active_slots[3]]);
+                        for (int i = 0; i < n_basis; ++i) {
+                            const double p = phi_q[i];
+                            const double v0 = wj0 * p;
+                            const double v1 = wj1 * p;
+                            const double v2 = wj2 * p;
+                            const double v3 = wj3 * p;
+                            double* __restrict__ ri = rhs_loc + 8 * i;
+                            ri[0] += v0 * nx;
+                            ri[1] += v0 * ny;
+                            ri[2] += v1 * nx;
+                            ri[3] += v1 * ny;
+                            ri[4] += v2 * nx;
+                            ri[5] += v2 * ny;
+                            ri[6] += v3 * nx;
+                            ri[7] += v3 * ny;
+                        }
+                    } else if (n_active == 6) {
+                        const double wj0 = -weight * (sign_j * jq[0]);
+                        const double wj1 = -weight * (sign_j * jq[1]);
+                        const double wj2 = -weight * (sign_j * jq[2]);
+                        const double wj3 = -weight * (sign_j * jq[3]);
+                        const double wj4 = -weight * (sign_j * jq[4]);
+                        const double wj5 = -weight * (sign_j * jq[5]);
+                        for (int i = 0; i < n_basis; ++i) {
+                            const double p = phi_q[i];
+                            double* __restrict__ ri = rhs_loc + 12 * i;
+                            const double v0 = wj0 * p;
+                            const double v1 = wj1 * p;
+                            const double v2 = wj2 * p;
+                            const double v3 = wj3 * p;
+                            const double v4 = wj4 * p;
+                            const double v5 = wj5 * p;
+                            ri[0] += v0 * nx;
+                            ri[1] += v0 * ny;
+                            ri[2] += v1 * nx;
+                            ri[3] += v1 * ny;
+                            ri[4] += v2 * nx;
+                            ri[5] += v2 * ny;
+                            ri[6] += v3 * nx;
+                            ri[7] += v3 * ny;
+                            ri[8] += v4 * nx;
+                            ri[9] += v4 * ny;
+                            ri[10] += v5 * nx;
+                            ri[11] += v5 * ny;
+                        }
+                    } else {
+                        for (int i = 0; i < n_basis; ++i) {
+                            const double p = phi_q[i];
+                            double* __restrict__ ri = rhs_loc + i * n_cols;
+                            for (int a = 0; a < n_active; ++a) {
+                                const double val = -weight * (sign_j * jq[active_slots[a]]) * p;
+                                ri[2 * a] += val * nx;
+                                ri[2 * a + 1] += val * ny;
+                            }
+                        }
+                    }
+                }
+            };
+            if (face.elem_L == e) {
+                accum_side(fL.phi, to_vec2(fL.normal), 1.0, false);
+            }
+            if (face.elem_R == e) {
+                const FaceData& fR = mesh.get_element_face_data(face.elem_R, face.face_R);
+                accum_side(fR.phi, to_vec2(fR.normal), -1.0, face.permutation.extent(0) > 0);
+            }
+        }
+        const double* __restrict__ mi_base = m_inv.data();
+        if (n_active == 1) {
+            const int col = 2 * active_slots[0];
+            double* __restrict__ dst =
+                col < kVelocityColumn
+                    ? cache.lift.data()
+                    : (col < kCdColumn ? (cache.velocity_lift.data() + (col - kVelocityColumn))
+                                       : (cache.cd_lift.data() + (col - kCdColumn)));
+            const int dst_stride = col < kVelocityColumn ? 2 : (col < kCdColumn ? 6 : 4);
+            for (int i = 0; i < n_basis; ++i) {
+                const double* __restrict__ mi = mi_base + static_cast<size_t>(i) * n_basis;
+                double vx = 0.0, vy = 0.0;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+                for (int j = 0; j < n_basis; ++j) {
+                    const double mij = mi[j];
+                    vx += mij * rhs_loc[2 * j + 0];
+                    vy += mij * rhs_loc[2 * j + 1];
+                }
+                dst[i * dst_stride + 0] = vx;
+                dst[i * dst_stride + 1] = vy;
+            }
+        } else if (n_active == 2) {
+            const int col0 = 2 * active_slots[0];
+            const int col1 = 2 * active_slots[1];
+            double* __restrict__ d0 =
+                col0 < kVelocityColumn
+                    ? cache.lift.data()
+                    : (col0 < kCdColumn ? (cache.velocity_lift.data() + (col0 - kVelocityColumn))
+                                        : (cache.cd_lift.data() + (col0 - kCdColumn)));
+            const int s0 = col0 < kVelocityColumn ? 2 : (col0 < kCdColumn ? 6 : 4);
+            double* __restrict__ d1 =
+                col1 < kVelocityColumn
+                    ? cache.lift.data()
+                    : (col1 < kCdColumn ? (cache.velocity_lift.data() + (col1 - kVelocityColumn))
+                                        : (cache.cd_lift.data() + (col1 - kCdColumn)));
+            const int s1 = col1 < kVelocityColumn ? 2 : (col1 < kCdColumn ? 6 : 4);
+            for (int i = 0; i < n_basis; ++i) {
+                const double* __restrict__ mi = mi_base + static_cast<size_t>(i) * n_basis;
+                double x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0;
+                for (int j = 0; j < n_basis; ++j) {
+                    const double mij = mi[j];
+                    const double* __restrict__ rj = rhs_loc + 4 * j;
+                    x0 += mij * rj[0];
+                    y0 += mij * rj[1];
+                    x1 += mij * rj[2];
+                    y1 += mij * rj[3];
+                }
+                d0[i * s0 + 0] = x0;
+                d0[i * s0 + 1] = y0;
+                d1[i * s1 + 0] = x1;
+                d1[i * s1 + 1] = y1;
+            }
+        } else if (n_active == 4) {
+            double* __restrict__ dsts[4];
+            int strides[4];
+            for (int a = 0; a < 4; ++a) {
+                const int col = 2 * active_slots[a];
+                dsts[a] =
+                    col < kVelocityColumn
+                        ? cache.lift.data()
+                        : (col < kCdColumn ? (cache.velocity_lift.data() + (col - kVelocityColumn))
+                                           : (cache.cd_lift.data() + (col - kCdColumn)));
+                strides[a] = col < kVelocityColumn ? 2 : (col < kCdColumn ? 6 : 4);
+            }
+            for (int i = 0; i < n_basis; ++i) {
+                const double* __restrict__ mi = mi_base + static_cast<size_t>(i) * n_basis;
+                double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+                double a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+                for (int j = 0; j < n_basis; ++j) {
+                    const double mij = mi[j];
+                    const double* __restrict__ rj = rhs_loc + 8 * j;
+                    a0 += mij * rj[0];
+                    a1 += mij * rj[1];
+                    a2 += mij * rj[2];
+                    a3 += mij * rj[3];
+                    a4 += mij * rj[4];
+                    a5 += mij * rj[5];
+                    a6 += mij * rj[6];
+                    a7 += mij * rj[7];
+                }
+                dsts[0][i * strides[0] + 0] = a0;
+                dsts[0][i * strides[0] + 1] = a1;
+                dsts[1][i * strides[1] + 0] = a2;
+                dsts[1][i * strides[1] + 1] = a3;
+                dsts[2][i * strides[2] + 0] = a4;
+                dsts[2][i * strides[2] + 1] = a5;
+                dsts[3][i * strides[3] + 0] = a6;
+                dsts[3][i * strides[3] + 1] = a7;
+            }
+        } else if (n_active == 6) {
+            double* __restrict__ dl = cache.lift.data();
+            double* __restrict__ dv = cache.velocity_lift.data();
+            double* __restrict__ dc = cache.cd_lift.data();
+            for (int i = 0; i < n_basis; ++i) {
+                const double* __restrict__ mi = mi_base + static_cast<size_t>(i) * n_basis;
+                double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0;
+                double a6 = 0.0, a7 = 0.0, a8 = 0.0, a9 = 0.0, a10 = 0.0, a11 = 0.0;
+                for (int j = 0; j < n_basis; ++j) {
+                    const double mij = mi[j];
+                    const double* __restrict__ rj = rhs_loc + 12 * j;
+                    a0 += mij * rj[0];
+                    a1 += mij * rj[1];
+                    a2 += mij * rj[2];
+                    a3 += mij * rj[3];
+                    a4 += mij * rj[4];
+                    a5 += mij * rj[5];
+                    a6 += mij * rj[6];
+                    a7 += mij * rj[7];
+                    a8 += mij * rj[8];
+                    a9 += mij * rj[9];
+                    a10 += mij * rj[10];
+                    a11 += mij * rj[11];
+                }
+                dl[2 * i + 0] = a0;
+                dl[2 * i + 1] = a1;
+                dv[6 * i + 0] = a2;
+                dv[6 * i + 1] = a3;
+                dv[6 * i + 2] = a4;
+                dv[6 * i + 3] = a5;
+                dv[6 * i + 4] = a6;
+                dv[6 * i + 5] = a7;
+                dc[4 * i + 0] = a8;
+                dc[4 * i + 1] = a9;
+                dc[4 * i + 2] = a10;
+                dc[4 * i + 3] = a11;
+            }
+        } else {
+            for (int i = 0; i < n_basis; ++i) {
+                const double* __restrict__ mi = mi_base + static_cast<size_t>(i) * n_basis;
+                double acc[12] = {};
+                for (int j = 0; j < n_basis; ++j) {
+                    const double mij = mi[j];
+                    const double* __restrict__ rj = rhs_loc + j * n_cols;
+                    for (int c = 0; c < n_cols; ++c) {
+                        acc[c] += mij * rj[c];
+                    }
+                }
+                for (int a = 0; a < n_active; ++a) {
+                    const int col = 2 * active_slots[a];
+                    const double vx = acc[2 * a];
+                    const double vy = acc[2 * a + 1];
+                    if (col < kVelocityColumn) {
+                        cache.lift(i, 0) = vx;
+                        cache.lift(i, 1) = vy;
+                    } else if (col < kCdColumn) {
+                        cache.velocity_lift(i, col - kVelocityColumn) = vx;
+                        cache.velocity_lift(i, col - kVelocityColumn + 1) = vy;
+                    } else {
+                        cache.cd_lift(i, col - kCdColumn) = vx;
+                        cache.cd_lift(i, col - kCdColumn + 1) = vy;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    const DView2& rhs = lift_rhs_[ue];
+    for (int i = 0; i < n_basis; ++i) {
+        for (int a = 0; a < n_active; ++a) {
+            const int col = 2 * active_slots[a];
+            rhs(i, col) = 0.0;
+            rhs(i, col + 1) = 0.0;
+        }
+    }
+
+    for (const int f : element_interior_faces_[ue]) {
+        const auto& face = interior[static_cast<size_t>(f)];
+        const FaceData& fL = mesh.get_element_face_data(face.elem_L, face.face_L);
+        const double length = scalar_of(fL.length);
+        const double* face_j =
+            lift_face_jumps_.data() + static_cast<size_t>(f) * static_cast<size_t>(n_fq) * 6;
+        if (face.elem_L == e) {
+            const Vec2 normal_L = to_vec2(fL.normal);
+            for (int q = 0; q < n_fq; ++q) {
+                const double weight = face_weights[q] * length * 0.5;
+                const double* jq = face_j + static_cast<size_t>(q) * 6;
+                for (int i = 0; i < n_basis; ++i) {
+                    const double phi_qi = fL.phi(q, i);
+                    for (int a = 0; a < n_active; ++a) {
+                        const int s = active_slots[a];
+                        const double value = -weight * jq[s] * phi_qi;
+                        rhs(i, 2 * s) += value * normal_L[0];
+                        rhs(i, 2 * s + 1) += value * normal_L[1];
+                    }
+                }
+            }
+        }
+        if (face.elem_R == e) {
+            const FaceData& fR = mesh.get_element_face_data(face.elem_R, face.face_R);
+            const Vec2 normal_R = to_vec2(fR.normal);
+            for (int q = 0; q < n_fq; ++q) {
+                const int q_R = face.permutation.extent(0) > 0 ? face.permutation(q) : q;
+                const double weight = face_weights[q] * length * 0.5;
+                const double* jq = face_j + static_cast<size_t>(q) * 6;
+                for (int i = 0; i < n_basis; ++i) {
+                    const double phi_qi = fR.phi(q_R, i);
+                    for (int a = 0; a < n_active; ++a) {
+                        const int s = active_slots[a];
+                        const double value = -weight * (-jq[s]) * phi_qi;
+                        rhs(i, 2 * s) += value * normal_R[0];
+                        rhs(i, 2 * s + 1) += value * normal_R[1];
+                    }
+                }
+            }
+        }
+    }
+    for (const int b : element_boundary_faces_[ue]) {
+        add_boundary_face_lift_rhs(state, mesh, b, elem_bits);
+    }
+
+    // Solve M_e^{-1} * lift_rhs for active columns only.
+    for (int i = 0; i < n_basis; ++i) {
+        for (int a = 0; a < n_active; ++a) {
+            const int s = active_slots[a];
+            const int col = 2 * s;
+            double vx = 0.0;
+            double vy = 0.0;
+            for (int j = 0; j < n_basis; ++j) {
+                const double mij = m_inv(i, j);
+                vx += mij * rhs(j, col);
+                vy += mij * rhs(j, col + 1);
+            }
+            if (col < kVelocityColumn) {
+                cache.lift(i, 0) = vx;
+                cache.lift(i, 1) = vy;
+            } else if (col < kCdColumn) {
+                cache.velocity_lift(i, col - kVelocityColumn) = vx;
+                cache.velocity_lift(i, col - kVelocityColumn + 1) = vy;
+            } else {
+                cache.cd_lift(i, col - kCdColumn) = vx;
+                cache.cd_lift(i, col - kCdColumn + 1) = vy;
+            }
+        }
+    }
+    apply_cd_neumann_correction_for_element(state, mesh, e, elem_bits);
+}
+
+bool SSTCoupledResidualOperator::prepare_residual_local_selective(const std::vector<DView2>& state,
+                                                                  const DGMesh& mesh,
+                                                                  const std::vector<int>& elements,
+                                                                  std::uint8_t var_mask) const {
+    if (assembly_pass_ == AssemblyPass::LAMINAR_ONLY) {
+        return true;
+    }
+    if (!any_lift_enabled()) {
+        return true;
+    }
+    if (!can_prepare_local(state, mesh)) {
+        return false;
+    }
+    prepare_selective_lift_buffers(mesh);
+    local_faces_.clear();
+    for (int e : elements) {
+        const size_t ue = static_cast<size_t>(e);
+        const std::uint8_t eb = active_lift_bits_for_var(
+            var_mask, elem_has_coupled_vel_bface_[ue] != 0, elem_has_noslip_bface_[ue] != 0);
+        if (eb == 0) {
+            continue;
+        }
+        for (int f : element_interior_faces_[ue]) {
+            local_faces_.push_back(f);
+        }
+    }
+    std::sort(local_faces_.begin(), local_faces_.end());
+    local_faces_.erase(std::unique(local_faces_.begin(), local_faces_.end()), local_faces_.end());
+    const std::uint8_t union_bits = active_lift_bits_for_var(var_mask, true, true);
+    if (!local_faces_.empty() && union_bits != 0) {
+        FirstError error;
+        Kokkos::parallel_for(
+            "sst_lift_face_jumps_sel", local_faces_.size(), [&](const std::size_t k) {
+                try {
+                    compute_interior_face_lift_jump(state, mesh, local_faces_[k], union_bits);
+                } catch (...) {
+                    error.capture(k);
+                }
+            });
+        error.rethrow();
+    }
+    FirstError error;
+    Kokkos::parallel_for("sst_lift_solve_sel", elements.size(), [&](const std::size_t k) {
+        try {
+            gather_and_solve_element_lift_selective(state, mesh, elements[k], var_mask);
+        } catch (...) {
+            error.capture(k);
+        }
+    });
+    error.rethrow();
+    return true;
 }
 
 void SSTCoupledResidualOperator::accumulate_lift_rhs(const std::vector<DView2>& state,
@@ -1456,11 +2426,19 @@ void SSTCoupledResidualOperator::volume_residual_into(int elem_id, const DView2&
                                                       const ElementData& elem_data,
                                                       const std::shared_ptr<DGSpace>& dg_space,
                                                       const DView2& residual) const {
+    volume_residual_pass_into(elem_id, state, elem_data, dg_space, residual, assembly_pass_);
+}
+
+void SSTCoupledResidualOperator::volume_residual_pass_into(int elem_id, const DView2& state,
+                                                           const ElementData& elem_data,
+                                                           const std::shared_ptr<DGSpace>& dg_space,
+                                                           const DView2& residual,
+                                                           AssemblyPass pass) const {
     validate_state_shape(state);
     const int n_basis = static_cast<int>(state.extent(0));
     zero_in_place(residual);
-    const DView2 mean = extract_mean(state);
-    if (assembly_pass_ != AssemblyPass::TURBULENT_ONLY) {
+    if (pass != AssemblyPass::TURBULENT_ONLY) {
+        const DView2 mean = extract_mean(state);
         add_first_four(residual, laminar_form_.volume_residual(elem_id, mean, elem_data, dg_space));
         add_first_four(residual,
                        laminar_form_.viscous_volume_residual(elem_id, mean, elem_data, dg_space));
@@ -1468,7 +2446,7 @@ void SSTCoupledResidualOperator::volume_residual_into(int elem_id, const DView2&
             add_constant_body_force_source(residual, state, dg_space, elem_data, body_force_x_);
         }
     }
-    if (assembly_pass_ == AssemblyPass::LAMINAR_ONLY) {
+    if (pass == AssemblyPass::LAMINAR_ONLY) {
         return;
     }
 
@@ -1486,42 +2464,89 @@ void SSTCoupledResidualOperator::volume_residual_into(int elem_id, const DView2&
          vol_elem_ptrs_[static_cast<size_t>(elem_id)] == &elem_data)
             ? (vol_wall_dist_.data() + static_cast<size_t>(elem_id) * n_vq)
             : nullptr;
-    static thread_local GradUDyn grad_scratch;
-    grad_scratch.resize(kSSTVariables);
+    GradUDyn grad_scratch(kSSTVariables);
+    DynVec state_q(kSSTVariables);
+    const double* __restrict__ state_ptr = state.data();
+    const double* __restrict__ phi_base = phi.data();
+    const double* __restrict__ dphi_base = elem_data.dphi_dx_vol.data();
+    const double* __restrict__ lift_ptr = lift != nullptr ? lift->data() : nullptr;
+    const double* __restrict__ vel_lift_ptr = has_vel_lift ? cache->velocity_lift.data() : nullptr;
+    const double* __restrict__ cd_lift_ptr = lifted_cd ? cache->cd_lift.data() : nullptr;
+    double* __restrict__ res_ptr = residual.data();
     for (int q = 0; q < n_vq; ++q) {
         const Vec2 x = row2(elem_data.quad_points_vol, q);
-        // Single fused basis pass for state_q, gradient_q, BR2 lift, velocity lift, and CD lift.
-        DynVec state_q(kSSTVariables);
-        for (int v = 0; v < kSSTVariables; ++v) {
-            grad_scratch[v] = {0.0, 0.0};
-        }
-        Vec2 lift_phi5_acc{0.0, 0.0};
-        std::array<Vec2, 3> vel_grad_lifted{{{0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}}};
-        Vec2 cd_lift_k{0.0, 0.0};
-        Vec2 cd_lift_phi5{0.0, 0.0};
+        // Single fused raw-pointer basis pass for state_q, gradient_q, and all active BR2 lifts.
+        const double* __restrict__ phi_q = phi_base + static_cast<size_t>(q) * n_basis;
+        const double* __restrict__ dp_q = dphi_base + static_cast<size_t>(q) * n_basis * 2;
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0, s5 = 0.0;
+        double gx0 = 0.0, gx1 = 0.0, gx2 = 0.0, gx3 = 0.0, gx4 = 0.0, gx5 = 0.0;
+        double gy0 = 0.0, gy1 = 0.0, gy2 = 0.0, gy3 = 0.0, gy4 = 0.0, gy5 = 0.0;
+        double lp_x = 0.0, lp_y = 0.0;
+        double vg0x = 0.0, vg0y = 0.0, vg1x = 0.0, vg1y = 0.0, vg2x = 0.0, vg2y = 0.0;
+        double cdk_x = 0.0, cdk_y = 0.0, cdp_x = 0.0, cdp_y = 0.0;
         for (int i = 0; i < n_basis; ++i) {
-            const double phi_qi = phi(q, i);
-            const Vec2 grad_phi = row2(elem_data.dphi_dx_vol, q * n_basis + i);
-            for (int v = 0; v < kSSTVariables; ++v) {
-                const double c = state(i, v);
-                state_q[v] += phi_qi * c;
-                grad_scratch[v] += c * grad_phi;
+            const double p = phi_q[i];
+            const double gx = dp_q[2 * i];
+            const double gy = dp_q[2 * i + 1];
+            const double* __restrict__ si = state_ptr + i * 6;
+            const double c0 = si[0], c1 = si[1], c2 = si[2];
+            const double c3 = si[3], c4 = si[4], c5 = si[5];
+            s0 += p * c0;
+            s1 += p * c1;
+            s2 += p * c2;
+            s3 += p * c3;
+            s4 += p * c4;
+            s5 += p * c5;
+            gx0 += c0 * gx;
+            gy0 += c0 * gy;
+            gx1 += c1 * gx;
+            gy1 += c1 * gy;
+            gx2 += c2 * gx;
+            gy2 += c2 * gy;
+            gx3 += c3 * gx;
+            gy3 += c3 * gy;
+            gx4 += c4 * gx;
+            gy4 += c4 * gy;
+            gx5 += c5 * gx;
+            gy5 += c5 * gy;
+            if (lift_ptr != nullptr) {
+                lp_x += p * lift_ptr[2 * i];
+                lp_y += p * lift_ptr[2 * i + 1];
             }
-            if (lift != nullptr) {
-                lift_phi5_acc += phi_qi * Vec2{(*lift)(i, 0), (*lift)(i, 1)};
+            if (vel_lift_ptr != nullptr) {
+                const double* __restrict__ vl = vel_lift_ptr + i * 6;
+                vg0x = (vg0x + c0 * gx) + p * vl[0];
+                vg0y = (vg0y + c0 * gy) + p * vl[1];
+                vg1x = (vg1x + c1 * gx) + p * vl[2];
+                vg1y = (vg1y + c1 * gy) + p * vl[3];
+                vg2x = (vg2x + c2 * gx) + p * vl[4];
+                vg2y = (vg2y + c2 * gy) + p * vl[5];
             }
-            if (has_vel_lift) {
-                for (int c = 0; c < 3; ++c) {
-                    vel_grad_lifted[c] += state(i, c) * grad_phi;
-                    vel_grad_lifted[c] += phi_qi * Vec2{cache->velocity_lift(i, 2 * c),
-                                                        cache->velocity_lift(i, 2 * c + 1)};
-                }
-            }
-            if (lifted_cd) {
-                cd_lift_k += phi_qi * Vec2{cache->cd_lift(i, 0), cache->cd_lift(i, 1)};
-                cd_lift_phi5 += phi_qi * Vec2{cache->cd_lift(i, 2), cache->cd_lift(i, 3)};
+            if (cd_lift_ptr != nullptr) {
+                const double* __restrict__ cl = cd_lift_ptr + i * 4;
+                cdk_x += p * cl[0];
+                cdk_y += p * cl[1];
+                cdp_x += p * cl[2];
+                cdp_y += p * cl[3];
             }
         }
+        state_q[0] = s0;
+        state_q[1] = s1;
+        state_q[2] = s2;
+        state_q[3] = s3;
+        state_q[4] = s4;
+        state_q[5] = s5;
+        Vec2* __restrict__ gs_ptr = grad_scratch.data();
+        gs_ptr[0] = {gx0, gy0};
+        gs_ptr[1] = {gx1, gy1};
+        gs_ptr[2] = {gx2, gy2};
+        gs_ptr[3] = {gx3, gy3};
+        gs_ptr[4] = {gx4, gy4};
+        gs_ptr[5] = {gx5, gy5};
+        const Vec2 lift_phi5_acc{lp_x, lp_y};
+        const std::array<Vec2, 3> vel_grad_lifted{{{vg0x, vg0y}, {vg1x, vg1y}, {vg2x, vg2y}}};
+        const Vec2 cd_lift_k{cdk_x, cdk_y};
+        const Vec2 cd_lift_phi5{cdp_x, cdp_y};
         const double rho_q = state_q[SSTStateLayout::DENSITY];
         const Vec2 broken_grad_phi5 =
             (1.0 / rho_q) * (grad_scratch[SSTStateLayout::DENSITY_OMEGA] -
@@ -1571,22 +2596,29 @@ void SSTCoupledResidualOperator::volume_residual_into(int elem_id, const DView2&
         }
         const TurbulentFlux turbulent = turbulent_flux(point);
         const double weight = weights[q] * std::abs(elem_data.J_det_vol(q, 0));
+        const double tF1 = turbulent.F[1], tG1 = turbulent.G[1];
+        const double tF2 = turbulent.F[2], tG2 = turbulent.G[2];
+        const double tF3 = turbulent.F[3], tG3 = turbulent.G[3];
+        const double rk_q = s4;
+        const double rw_q = s5;
+        const double vx = point.velocity[0], vy = point.velocity[1];
+        const double dk = point.evaluation.coefficients.diffusion_k;
+        const double dw = point.evaluation.coefficients.diffusion_omega;
+        const double gkx = point.grad_k[0], gky = point.grad_k[1];
+        const double gwx = point.grad_phi5[0], gwy = point.grad_phi5[1];
+        const double src_k = point.evaluation.sources.source_k();
+        const double src_w = point.source_phi5;
         for (int i = 0; i < n_basis; ++i) {
-            const Vec2 grad_test = row2(elem_data.dphi_dx_vol, q * n_basis + i);
-            const double test = phi(q, i);
-            for (int v = 1; v < 4; ++v) {
-                residual(i, v) -=
-                    weight * (grad_test[0] * turbulent.F[v] + grad_test[1] * turbulent.G[v]);
-            }
-            residual(i, SSTStateLayout::DENSITY_K) +=
-                weight * (state_q[SSTStateLayout::DENSITY_K] * dot(point.velocity, grad_test) -
-                          point.evaluation.coefficients.diffusion_k * dot(point.grad_k, grad_test) +
-                          point.evaluation.sources.source_k() * test);
-            residual(i, SSTStateLayout::DENSITY_OMEGA) +=
-                weight *
-                (state_q[SSTStateLayout::DENSITY_OMEGA] * dot(point.velocity, grad_test) -
-                 point.evaluation.coefficients.diffusion_omega * dot(point.grad_phi5, grad_test) +
-                 point.source_phi5 * test);
+            const double gx = dp_q[2 * i];
+            const double gy = dp_q[2 * i + 1];
+            const double test = phi_q[i];
+            double* __restrict__ ri = res_ptr + i * 6;
+            ri[1] -= weight * (gx * tF1 + gy * tG1);
+            ri[2] -= weight * (gx * tF2 + gy * tG2);
+            ri[3] -= weight * (gx * tF3 + gy * tG3);
+            const double v_dot_g = vx * gx + vy * gy;
+            ri[4] += weight * (rk_q * v_dot_g - dk * (gkx * gx + gky * gy) + src_k * test);
+            ri[5] += weight * (rw_q * v_dot_g - dw * (gwx * gx + gwy * gy) + src_w * test);
         }
     }
 }
@@ -1608,14 +2640,23 @@ void SSTCoupledResidualOperator::interior_face_residual_into(
     const FaceData& face_data_L, const FaceData& face_data_R,
     const std::shared_ptr<DGSpace>& dg_space, const IView1& permutation, const DView2& residual_L,
     const DView2& residual_R) const {
+    interior_face_residual_pass_into(elem_L, elem_R, state_L, state_R, face_data_L, face_data_R,
+                                     dg_space, permutation, residual_L, residual_R, assembly_pass_);
+}
+
+void SSTCoupledResidualOperator::interior_face_residual_pass_into(
+    int elem_L, int elem_R, const DView2& state_L, const DView2& state_R,
+    const FaceData& face_data_L, const FaceData& face_data_R,
+    const std::shared_ptr<DGSpace>& dg_space, const IView1& permutation, const DView2& residual_L,
+    const DView2& residual_R, AssemblyPass pass) const {
     validate_state_shape(state_L);
     validate_state_shape(state_R);
     const int n_basis = static_cast<int>(state_L.extent(0));
     zero_in_place(residual_L);
     zero_in_place(residual_R);
-    const DView2 mean_L = extract_mean(state_L);
-    const DView2 mean_R = extract_mean(state_R, 1);
-    if (assembly_pass_ != AssemblyPass::TURBULENT_ONLY) {
+    if (pass != AssemblyPass::TURBULENT_ONLY) {
+        const DView2 mean_L = extract_mean(state_L);
+        const DView2 mean_R = extract_mean(state_R, 1);
         auto inviscid = laminar_form_.interior_face_residual(
             elem_L, elem_R, mean_L, mean_R, face_data_L, face_data_R, dg_space, permutation);
         add_first_four(residual_L, std::get<0>(inviscid));
@@ -1625,7 +2666,7 @@ void SSTCoupledResidualOperator::interior_face_residual_into(
         add_first_four(residual_L, std::get<0>(viscous));
         add_first_four(residual_R, std::get<1>(viscous));
     }
-    if (assembly_pass_ == AssemblyPass::LAMINAR_ONLY) {
+    if (pass == AssemblyPass::LAMINAR_ONLY) {
         return;
     }
 
@@ -1648,8 +2689,8 @@ void SSTCoupledResidualOperator::interior_face_residual_into(
         (n_fq == n_face_quad_cached_) ? find_cached_face_wall_dist(elem_L, face_data_L) : nullptr;
     const double* wd_R =
         (n_fq == n_face_quad_cached_) ? find_cached_face_wall_dist(elem_R, face_data_R) : nullptr;
-    static thread_local GradUDyn grad_L_buf;
-    static thread_local GradUDyn grad_R_buf;
+    GradUDyn grad_L_buf(kSSTVariables);
+    GradUDyn grad_R_buf(kSSTVariables);
     DynVec U_L(kSSTVariables);
     DynVec U_R(kSSTVariables);
 
@@ -1660,19 +2701,27 @@ void SSTCoupledResidualOperator::interior_face_residual_into(
         // Face-point closures keep the broken model velocity gradient (see
         // SSTModelVelocityGradient: a lifted one would widen the stencil beyond face neighbours).
         const PointData point_L =
-            evaluate_point(U_L, grad_L_buf, row2(face_data_L.quad_points, q), nullptr, nullptr,
-                           nullptr, wd_L != nullptr ? &wd_L[q] : nullptr);
+            evaluate_face_point(U_L, grad_L_buf, row2(face_data_L.quad_points, q),
+                                wd_L != nullptr ? &wd_L[q] : nullptr);
         const PointData point_R =
-            evaluate_point(U_R, grad_R_buf, row2(face_data_R.quad_points, q_R), nullptr, nullptr,
-                           nullptr, wd_R != nullptr ? &wd_R[q_R] : nullptr);
+            evaluate_face_point(U_R, grad_R_buf, row2(face_data_R.quad_points, q_R),
+                                wd_R != nullptr ? &wd_R[q_R] : nullptr);
         const TurbulentFlux turbulent_L = turbulent_flux(point_L);
         const TurbulentFlux turbulent_R = turbulent_flux(point_R);
         // R1 (spec L12): the rho k / rho omega advective fluxes are the discrete continuity
         // mass flux (the laminar form's Rusanov flux, first component) times the specific scalar
         // upwinded by the sign of that mass flux, so a uniform k or omega stays uniform exactly
         // when rho varies (free-stream preservation of the specific scalars).
-        const double mass_flux =
-            laminar_form_.rusanov_flux(first_four(U_L), first_four(U_R), normal)[0];
+        const double c_L = std::sqrt(gamma_ * point_L.pressure / point_L.density);
+        const double c_R = std::sqrt(gamma_ * point_R.pressure / point_R.density);
+        const double un_L = point_L.velocity[0] * normal[0] + point_L.velocity[1] * normal[1];
+        const double un_R = point_R.velocity[0] * normal[0] + point_R.velocity[1] * normal[1];
+        const double s_max = std::max(std::abs(un_L) + c_L, std::abs(un_R) + c_R);
+        const double fn_L = point_L.density * point_L.velocity[0] * normal[0] +
+                            point_L.density * point_L.velocity[1] * normal[1];
+        const double fn_R = point_R.density * point_R.velocity[0] * normal[0] +
+                            point_R.density * point_R.velocity[1] * normal[1];
+        const double mass_flux = 0.5 * (fn_L + fn_R) - 0.5 * s_max * (U_R[0] - U_L[0]);
         const bool left_upwind = mass_flux >= 0.0;
         const double flux_k = mass_flux * (left_upwind ? point_L.k : point_R.k);
         const double flux_omega = mass_flux * (left_upwind ? point_L.phi5 : point_R.phi5);
@@ -1785,6 +2834,14 @@ void SSTCoupledResidualOperator::boundary_face_residual_into(
     int elem_id, int face_id, const DView2& state, const FaceData& face_data,
     const std::shared_ptr<BoundaryConditionEuler>& mean_boundary,
     const std::shared_ptr<DGSpace>& dg_space, const DView2& residual) const {
+    boundary_face_residual_pass_into(elem_id, face_id, state, face_data, mean_boundary, dg_space,
+                                     residual, assembly_pass_);
+}
+
+void SSTCoupledResidualOperator::boundary_face_residual_pass_into(
+    int elem_id, int face_id, const DView2& state, const FaceData& face_data,
+    const std::shared_ptr<BoundaryConditionEuler>& mean_boundary,
+    const std::shared_ptr<DGSpace>& dg_space, const DView2& residual, AssemblyPass pass) const {
     validate_state_shape(state);
     if (!mean_boundary) {
         throw std::invalid_argument(
@@ -1793,14 +2850,14 @@ void SSTCoupledResidualOperator::boundary_face_residual_into(
     const SSTTurbulenceBoundaryData turbulence_boundary = boundary_data(elem_id, face_id);
     const int n_basis = static_cast<int>(state.extent(0));
     zero_in_place(residual);
-    const DView2 mean = extract_mean(state);
-    if (assembly_pass_ != AssemblyPass::TURBULENT_ONLY) {
+    if (pass != AssemblyPass::TURBULENT_ONLY) {
+        const DView2 mean = extract_mean(state);
         add_first_four(residual, laminar_form_.boundary_face_residual(elem_id, mean, face_data,
                                                                       mean_boundary, dg_space));
         add_first_four(residual, laminar_form_.viscous_boundary_face_residual(
                                      elem_id, mean, face_data, mean_boundary, dg_space));
     }
-    if (assembly_pass_ == AssemblyPass::LAMINAR_ONLY) {
+    if (pass == AssemblyPass::LAMINAR_ONLY) {
         return;
     }
 
@@ -1821,14 +2878,14 @@ void SSTCoupledResidualOperator::boundary_face_residual_into(
             bface_wd = face_wall_dist_.data() + slot * n_fq;
         }
     }
-    static thread_local GradUDyn bgrad_buf;
+    GradUDyn bgrad_buf(kSSTVariables);
     DynVec U_L(kSSTVariables);
     for (int q = 0; q < n_fq; ++q) {
         const Vec2 x = row2(face_data.quad_points, q);
         interpolate_and_gradient(state, face_data.phi, face_data.dphi_dx_face, q, U_L, bgrad_buf);
         const GradUDyn& gradient_L = bgrad_buf;
-        const PointData point = evaluate_point(U_L, gradient_L, x, nullptr, nullptr, nullptr,
-                                               bface_wd != nullptr ? &bface_wd[q] : nullptr);
+        const PointData point =
+            evaluate_face_point(U_L, gradient_L, x, bface_wd != nullptr ? &bface_wd[q] : nullptr);
         // Turbulent stress/heat flux boundary terms use the laminar viscous boundary state U_b
         // (wall velocity and interior density at a no-slip wall, T_wall at an isothermal one,
         // the prescribed state at a far field, the interior trace at slip walls and outflows),

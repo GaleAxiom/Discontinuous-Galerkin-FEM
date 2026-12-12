@@ -211,6 +211,32 @@ public:
     /// Local prepare_residual (BR2 lifts of the listed elements only; see DGResidualOperator).
     [[nodiscard]] bool prepare_residual_local(const std::vector<DView2>& state, const DGMesh& mesh,
                                               const std::vector<int>& elements) const override;
+    /// Variable-selective & face-centric local prepare_residual: var_mask bit v = 1 means
+    /// conserved variable v (0..5) may differ from the base state; unchanged lift columns are
+    /// restored from base_lift_ without recomputation (bitwise identical to full prepare_residual).
+    [[nodiscard]] bool prepare_residual_local_selective(const std::vector<DView2>& state,
+                                                        const DGMesh& mesh,
+                                                        const std::vector<int>& elements,
+                                                        std::uint8_t var_mask) const;
+
+    // Building blocks for SSTCoupledSolver's single-TeamPolicy fused color-probe pipeline.
+    [[nodiscard]] bool can_prepare_local(const std::vector<DView2>& state,
+                                         const DGMesh& mesh) const noexcept;
+    [[nodiscard]] bool any_lift_enabled() const noexcept {
+        return uses_lifted_gradient() || uses_lifted_velocity_gradient() ||
+               uses_lifted_cross_diffusion();
+    }
+    [[nodiscard]] std::uint8_t active_lift_bits_for_var(std::uint8_t var_mask,
+                                                        bool coupled_vel_bface,
+                                                        bool noslip_bface) const noexcept;
+    [[nodiscard]] const std::vector<char>& elem_has_coupled_vel_bface(const DGMesh& mesh) const;
+    [[nodiscard]] const std::vector<char>& elem_has_noslip_bface(const DGMesh& mesh) const;
+    void prepare_selective_lift_buffers(const DGMesh& mesh) const;
+    void compute_interior_face_lift_jump(const std::vector<DView2>& state, const DGMesh& mesh,
+                                         int face_index, std::uint8_t lift_bits) const;
+    void gather_and_solve_element_lift_selective(const std::vector<DView2>& state,
+                                                 const DGMesh& mesh, int e,
+                                                 std::uint8_t var_mask) const;
 
     [[nodiscard]] SSTLogOmegaGradientSource log_omega_gradient_source() const noexcept {
         return gradient_source_;
@@ -316,6 +342,21 @@ public:
                                      const std::shared_ptr<BoundaryConditionEuler>& mean_boundary,
                                      const std::shared_ptr<DGSpace>& dg_space,
                                      const DView2& out) const override;
+    // Pass-explicit allocation-free residual kernels (thread-safe inside a single TeamPolicy
+    // without mutating shared assembly_pass_).
+    void volume_residual_pass_into(int elem_id, const DView2& state, const ElementData& elem_data,
+                                   const std::shared_ptr<DGSpace>& dg_space, const DView2& out,
+                                   AssemblyPass pass) const;
+    void interior_face_residual_pass_into(int elem_L, int elem_R, const DView2& state_L,
+                                          const DView2& state_R, const FaceData& face_data_L,
+                                          const FaceData& face_data_R,
+                                          const std::shared_ptr<DGSpace>& dg_space,
+                                          const IView1& permutation, const DView2& out_L,
+                                          const DView2& out_R, AssemblyPass pass) const;
+    void boundary_face_residual_pass_into(
+        int elem_id, int face_id, const DView2& state, const FaceData& face_data,
+        const std::shared_ptr<BoundaryConditionEuler>& mean_boundary,
+        const std::shared_ptr<DGSpace>& dg_space, const DView2& out, AssemblyPass pass) const;
 
     [[nodiscard]] double gamma() const noexcept { return gamma_; }
     [[nodiscard]] double molecular_viscosity() const noexcept { return molecular_viscosity_; }
@@ -410,6 +451,11 @@ private:
                                            const std::array<Vec2, 2>* model_grad_uv = nullptr,
                                            const std::array<Vec2, 2>* cd_grads = nullptr,
                                            const double* precomputed_raw_wall_dist = nullptr) const;
+    /** Face-only fast path: populates only fields consumed by face fluxes (skips volume sources,
+     *  switch masks, and atomic diagnostic counters; bitwise identical transport coefficients). */
+    [[nodiscard]] PointData
+    evaluate_face_point(const DynVec& state, const GradUDyn& gradient, const Vec2& x,
+                        const double* precomputed_raw_wall_dist = nullptr) const;
     [[nodiscard]] bool uses_lifted_gradient() const noexcept;
     [[nodiscard]] bool uses_lifted_velocity_gradient() const noexcept {
         return model_velocity_gradient_ == SSTModelVelocityGradient::LIFTED;
@@ -441,7 +487,10 @@ private:
     void add_interior_face_lift_rhs(const std::vector<DView2>& state, const DGMesh& mesh,
                                     int face_index, bool add_L, bool add_R) const;
     void add_boundary_face_lift_rhs(const std::vector<DView2>& state, const DGMesh& mesh,
-                                    int boundary_index) const;
+                                    int boundary_index, std::uint8_t lift_bits = 0x3Fu) const;
+    void apply_cd_neumann_correction_for_element(const std::vector<DView2>& state,
+                                                 const DGMesh& mesh, int elem_id,
+                                                 std::uint8_t lift_bits) const;
     void solve_element_lift(int e, const DView2& state_e) const;
     void build_element_face_lists(const DGMesh& mesh) const;
     void accumulate_lift_rhs(const std::vector<DView2>& state, const DGMesh& mesh,
@@ -522,11 +571,17 @@ private:
     // counter is a std::atomic. model_ / laminar_form_ evaluation is const (laminar_form_ keeps
     // its own scratch in PerThreadScratch).
     mutable std::vector<LiftCache> lift_;
+    mutable std::vector<LiftCache> base_lift_;
     mutable std::vector<DView2> mass_inverse_;
     /// prepare_residual's per-element lift right-hand sides, reused across calls (serial only).
     std::uint64_t settings_generation_ = 0;
     mutable AssemblyPass assembly_pass_ = AssemblyPass::ALL;
     mutable std::vector<DView2> lift_rhs_;
+    /// Flat per-(interior_face, q, 6) trace jump scratch for face-centric BR2 lift.
+    mutable std::vector<double> lift_face_jumps_;
+    mutable int lift_face_n_fq_ = 0;
+    mutable std::vector<char> elem_has_coupled_vel_bface_;
+    mutable std::vector<char> elem_has_noslip_bface_;
     /// Raw wall distance per quadrature point (exact coordinate bits) of the mesh generation
     /// wall_distance_generation_; written only in prepare_residual (serial), read-only in the
     /// kernels.

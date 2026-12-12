@@ -331,4 +331,140 @@ SSTLogOmegaEvaluation SSTFrozenMeanModel::evaluate_log_omega(const SSTLogOmegaSt
     return result;
 }
 
+namespace {
+
+inline SSTFaceCoefficients eval_face_closure_core(const SSTFrozenMeanModel& model, double rho,
+                                                  double k_input, double omega, double mu, double d,
+                                                  double vorticity, double cd_kw_raw) {
+    const bool sa_neg = model.negative_k() == SSTNegativeK::SA_NEG_STYLE;
+    const double eps = model.k_clip_smoothing();
+    double k = 0.0;
+    double sqrt_k = 0.0;
+    if (sa_neg) {
+        k = SSTFrozenMeanModel::smooth_k_plus(k_input, model.k_delta());
+        sqrt_k = SSTFrozenMeanModel::smooth_sqrt_k_plus(k_input, model.k_delta());
+    } else {
+        k = eps > 0.0 ? 0.5 * (k_input + std::sqrt(k_input * k_input + eps * eps))
+                      : std::max(k_input, 0.0);
+        sqrt_k = std::sqrt(k);
+    }
+    const double k_cd = sa_neg ? SSTFrozenMeanModel::smooth_k_cd(k_input, model.k_delta()) : k;
+    const double nu = mu / rho;
+    const double delta = model.switch_smoothing();
+    const auto smooth_offset = [](double diff, double w) {
+        const double ad = std::abs(diff);
+        const double root = std::sqrt(diff * diff + w * w);
+        return root + ad > 0.0 ? 0.5 * w * w / (root + ad) : 0.0;
+    };
+    const auto smax = [delta, smooth_offset](double a, double b) {
+        if (delta <= 0.0) {
+            return std::max(a, b);
+        }
+        const double w = delta * std::max(std::abs(a), std::abs(b));
+        return std::max(a, b) + smooth_offset(a - b, w);
+    };
+    const auto smin = [delta, smooth_offset](double a, double b) {
+        if (delta <= 0.0) {
+            return std::min(a, b);
+        }
+        const double w = delta * std::min(std::abs(a), std::abs(b));
+        return std::min(a, b) - smooth_offset(a - b, w);
+    };
+    const double cd_kw = std::max(cd_kw_raw, 1.0e-20);
+    const double arg1 = smin(
+        smax(sqrt_k / (SSTFrozenMeanModel::beta_star() * omega * d), 500.0 * nu / (d * d * omega)),
+        4.0 * rho * SSTFrozenMeanModel::sigma_omega2() * k_cd / (cd_kw * d * d));
+    const double arg2 = smax(2.0 * sqrt_k / (SSTFrozenMeanModel::beta_star() * omega * d),
+                             500.0 * nu / (d * d * omega));
+    const double arg1_2 = arg1 * arg1;
+    const auto& ov = model.blending_override_for_testing();
+    const double F1 = ov ? *ov : std::tanh(arg1_2 * arg1_2);
+    const double F2 = std::tanh(arg2 * arg2);
+    const double sigma_k =
+        blend(SSTFrozenMeanModel::sigma_k_inner(), SSTFrozenMeanModel::sigma_k_outer(), F1);
+    const double sigma_omega =
+        blend(SSTFrozenMeanModel::sigma_omega_inner(), SSTFrozenMeanModel::sigma_omega_outer(), F1);
+    const double viscosity_denominator = smax(SSTFrozenMeanModel::a1() * omega, vorticity * F2);
+    const double mu_t = rho * SSTFrozenMeanModel::a1() * k / viscosity_denominator;
+    SSTFaceCoefficients out;
+    out.omega = omega;
+    out.omega_r = omega;
+    out.turbulent_viscosity = mu_t;
+    out.diffusion_k = mu + sigma_k * mu_t;
+    out.diffusion_omega = mu + sigma_omega * mu_t;
+    return out;
+}
+
+}  // namespace
+
+SSTFaceCoefficients SSTFrozenMeanModel::evaluate_face_coefficients(double rho, double k_input,
+                                                                   double omega, double mu,
+                                                                   double d, double vorticity,
+                                                                   const Vec2& grad_k,
+                                                                   const Vec2& grad_omega) const {
+    require_positive_finite(rho, "density");
+    if (!is_finite_strict(k_input)) {
+        throw std::invalid_argument("SST k must be finite");
+    }
+    require_positive_finite(omega, "omega");
+    require_positive_finite(mu, "molecular viscosity");
+    require_positive_finite(d, "wall distance");
+    require_nonnegative_finite(vorticity, "vorticity");
+    if (!is_finite_strict(grad_k[0]) || !is_finite_strict(grad_k[1]) ||
+        !is_finite_strict(grad_omega[0]) || !is_finite_strict(grad_omega[1])) {
+        throw std::invalid_argument("SST turbulence gradients must be finite");
+    }
+    const double cd_kw_raw = 2.0 * rho * sigma_omega2() * dot(grad_k, grad_omega) / omega;
+    return eval_face_closure_core(*this, rho, k_input, omega, mu, d, vorticity, cd_kw_raw);
+}
+
+SSTFaceCoefficients SSTFrozenMeanModel::evaluate_face_coefficients_log_omega(
+    double rho, double k_input, double log_omega, double omega_ref, double mu, double d,
+    double strain_xx, double strain_yy, double strain_xy, double vorticity, const Vec2& grad_k,
+    const Vec2& grad_log_omega) const {
+    require_positive_finite(rho, "density");
+    if (!is_finite_strict(k_input)) {
+        throw std::invalid_argument("SST k must be finite");
+    }
+    if (!is_finite_strict(log_omega)) {
+        throw std::invalid_argument("SST log omega must be finite");
+    }
+    require_positive_finite(omega_ref, "omega_ref");
+    require_positive_finite(mu, "molecular viscosity");
+    require_positive_finite(d, "wall distance");
+    require_nonnegative_finite(vorticity, "vorticity");
+    if (!is_finite_strict(strain_xx) || !is_finite_strict(strain_yy) ||
+        !is_finite_strict(strain_xy) || !is_finite_strict(grad_k[0]) ||
+        !is_finite_strict(grad_k[1]) || !is_finite_strict(grad_log_omega[0]) ||
+        !is_finite_strict(grad_log_omega[1])) {
+        throw std::invalid_argument("SST strain components and gradients must be finite");
+    }
+    const double omega = omega_ref * std::exp(log_omega);
+    if (!is_finite_strict(omega) || !(omega > 0.0)) {
+        throw std::invalid_argument("SST omega_ref exp(log omega) must be finite and positive");
+    }
+    double omega_r = omega;
+    if (realizability_ == SSTRealizabilityLimiter::ON) {
+        const double lambda_max = strain_lambda_max(strain_xx, strain_yy, strain_xy);
+        if (lambda_max > 0.0) {
+            const double log_omega_r0 = std::log(3.0 * lambda_max / omega_ref);
+            const double delta = limited_state_smoothing_;
+            if (delta > 0.0) {
+                const double a = log_omega;
+                const double b = log_omega_r0;
+                const double root = std::sqrt((a - b) * (a - b) + delta * delta);
+                omega_r = omega_ref * std::exp(0.5 * (a + b + root));
+            } else if (log_omega < log_omega_r0) {
+                omega_r = 3.0 * lambda_max;
+            }
+        }
+    }
+    const double cd_kw_raw = 2.0 * rho * sigma_omega2() * dot(grad_k, grad_log_omega);
+    SSTFaceCoefficients out =
+        eval_face_closure_core(*this, rho, k_input, omega_r, mu, d, vorticity, cd_kw_raw);
+    out.omega = omega;
+    out.omega_r = omega_r;
+    return out;
+}
+
 }  // namespace dgfem

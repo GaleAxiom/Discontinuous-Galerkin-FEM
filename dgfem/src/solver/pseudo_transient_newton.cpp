@@ -376,6 +376,18 @@ public:
         }
         build(pattern, identity);
         const size_t bs = static_cast<size_t>(n_) * n_;
+        lwork_ = std::max(1, n_ * 64);
+        if (n_ >= kLapackInvertThreshold) {
+            Teuchos::LAPACK<int, double> lapack;
+            double work_opt = 0.0;
+            int info = 0;
+            int dummy_piv = 0;
+            double dummy_a = 0.0;
+            lapack.GETRI(n_, &dummy_a, n_, &dummy_piv, &work_opt, -1, &info);
+            if (info == 0 && work_opt >= 1.0) {
+                lwork_ = std::max(lwork_, static_cast<int>(work_opt));
+            }
+        }
         factor_scratch_.for_each_slot([&](FactorScratch& sc) {
             sc.dinv.resize(bs);
             sc.aij.resize(bs);
@@ -383,6 +395,7 @@ public:
             sc.tmp.resize(bs);
             sc.piv.resize(static_cast<size_t>(n_));
             sc.apply_tmp.resize(static_cast<size_t>(n_));
+            sc.lapack_work.resize(static_cast<size_t>(lwork_));
         });
     }
 
@@ -419,44 +432,55 @@ public:
             }
         }
         const int n_levels = static_cast<int>(fwd_level_offsets_.size()) - 1;
-        FirstError error;
-        for (int lv = 0; lv < n_levels; ++lv) {
-            const int begin = fwd_level_offsets_[lv];
-            const int end = fwd_level_offsets_[lv + 1];
-            auto factor_idx = [&](const int idx) {
-                const int i = fwd_level_elems_[idx];
-                FactorScratch& sc = factor_scratch_.local();
-                std::size_t u = 0;
-                for (const Entry& ik : row_[i]) {
-                    if (ik.col >= i) {
-                        continue;
-                    }
-                    // L_ik = A_ik inv(U_kk)
-                    double* a_ik = block(i, ik.slot);
-                    std::copy(a_ik, a_ik + bs, sc.tmp.begin());
-                    gemm_set(sc.tmp.data(), block(ik.col, 0), a_ik);
-                    // A_ij -= L_ik U_kj for j > k in both patterns (precomputed list, in k order).
-                    while (u < updates_[i].size() && updates_[i][u].ik == ik.slot) {
-                        const Update& up = updates_[i][u];
-                        gemm_sub(a_ik, block(ik.col, up.kj), block(i, up.ij));
-                        ++u;
-                    }
+        auto factor_idx = [&](const int idx) {
+            const int i = fwd_level_elems_[idx];
+            FactorScratch& sc = factor_scratch_.local();
+            std::size_t u = 0;
+            for (const Entry& ik : row_[i]) {
+                if (ik.col >= i) {
+                    continue;
                 }
-                invert(block(i, 0), sc.piv.data());
-            };
-            if (end - begin >= kParallelLevelThreshold) {
-                Kokkos::parallel_for(
-                    "block_ilu_factor_level",
-                    Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(begin, end),
-                    [&](const int idx) {
-                        try {
-                            factor_idx(idx);
-                        } catch (...) {
-                            error.capture(static_cast<std::size_t>(fwd_level_elems_[idx]));
-                        }
-                    });
-                error.rethrow();
-            } else {
+                // L_ik = A_ik inv(U_kk)
+                double* a_ik = block(i, ik.slot);
+                std::copy(a_ik, a_ik + bs, sc.tmp.begin());
+                gemm_set(sc.tmp.data(), block(ik.col, 0), a_ik);
+                // A_ij -= L_ik U_kj for j > k in both patterns (precomputed list, in k order).
+                while (u < updates_[i].size() && updates_[i][u].ik == ik.slot) {
+                    const Update& up = updates_[i][u];
+                    gemm_sub(a_ik, block(ik.col, up.kj), block(i, up.ij));
+                    ++u;
+                }
+            }
+            invert(block(i, 0), sc.piv.data(), sc.lapack_work.data(), lwork_);
+        };
+        const int team_size = std::max(
+            1, std::min(static_cast<int>(Kokkos::DefaultHostExecutionSpace().concurrency()), 64));
+        if (team_size > 1 && n_elem >= kParallelLevelThreshold) {
+            using TeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultHostExecutionSpace>;
+            using MemberType = typename TeamPolicy::member_type;
+            FirstError error;
+            Kokkos::parallel_for(
+                "block_ilu_factor_wavefront", TeamPolicy(1, team_size),
+                [&](const MemberType& team) {
+                    for (int lv = 0; lv < n_levels; ++lv) {
+                        const int begin = fwd_level_offsets_[lv];
+                        const int end = fwd_level_offsets_[lv + 1];
+                        Kokkos::parallel_for(
+                            Kokkos::TeamThreadRange(team, begin, end), [&](const int idx) {
+                                try {
+                                    factor_idx(idx);
+                                } catch (...) {
+                                    error.capture(static_cast<std::size_t>(fwd_level_elems_[idx]));
+                                }
+                            });
+                        team.team_barrier();
+                    }
+                });
+            error.rethrow();
+        } else {
+            for (int lv = 0; lv < n_levels; ++lv) {
+                const int begin = fwd_level_offsets_[lv];
+                const int end = fwd_level_offsets_[lv + 1];
                 for (int idx = begin; idx < end; ++idx) {
                     factor_idx(idx);
                 }
@@ -707,7 +731,9 @@ private:
         std::vector<double> tmp;
         std::vector<int> piv;
         std::vector<double> apply_tmp;
+        std::vector<double> lapack_work;
     };
+    static constexpr int kLapackInvertThreshold = 36;
 
     /** Symbolic structure + DAG wavefront levels for elimination order perm. */
     void build(const ElementBlockJacobian& pattern, std::vector<int> perm) {
@@ -848,7 +874,7 @@ private:
             FactorScratch& sc = factor_scratch_.local();
             const int ns = static_cast<int>(weight[e].size());
             load_shifted(jacobian, shift, e, 0, sc.dinv.data());
-            invert(sc.dinv.data(), sc.piv.data());
+            invert(sc.dinv.data(), sc.piv.data(), sc.lapack_work.data(), lwork_);
             for (int s = 1; s < ns; ++s) {
                 load_shifted(jacobian, shift, e, s, sc.aij.data());
                 gemm_set(sc.dinv.data(), sc.aij.data(), sc.prod.data());
@@ -932,6 +958,12 @@ private:
     }
     /** C = A B (row-major n x n). */
     void gemm_set(const double* a, const double* b, double* c) const noexcept {
+        if (n_ >= kLapackInvertThreshold) {
+            Teuchos::BLAS<int, double> blas;
+            blas.GEMM(Teuchos::NO_TRANS, Teuchos::NO_TRANS, n_, n_, n_, 1.0, b, n_, a, n_, 0.0, c,
+                      n_);
+            return;
+        }
         std::fill(c, c + static_cast<size_t>(n_) * n_, 0.0);
         gemm_acc(a, b, c, 1.0);
     }
@@ -939,9 +971,14 @@ private:
     void gemm_sub(const double* a, const double* b, double* c) const noexcept {
         gemm_acc(a, b, c, -1.0);
     }
-    /** 4-row register-blocked row-major C += sign * A * B (bitwise identical k-order per entry). */
+    /** Row-major C += sign * A * B (BLAS DGEMM for n >= 24, 4-row blocked below). */
     void gemm_acc(const double* a, const double* b, double* c, double sign) const noexcept {
         const int n = n_;
+        if (n >= kLapackInvertThreshold) {
+            Teuchos::BLAS<int, double> blas;
+            blas.GEMM(Teuchos::NO_TRANS, Teuchos::NO_TRANS, n, n, n, sign, b, n, a, n, 1.0, c, n);
+            return;
+        }
         int r = 0;
         for (; r + 3 < n; r += 4) {
             double* c0 = c + static_cast<size_t>(r) * n;
@@ -1047,8 +1084,27 @@ private:
             y[r] = acc;
         }
     }
+    /** In-place dense inverse: LAPACK GETRF+GETRI for n >= 24 (row-major A is col-major A^T,
+     *  so (A^T)^{-1} = (A^{-1})^T in-place without transpose), Gauss-Jordan for smaller blocks. */
+    void invert(double* a, int* piv, double* lapack_work, int lwork) const {
+        if (n_ >= kLapackInvertThreshold) {
+            Teuchos::LAPACK<int, double> lapack;
+            int info = 0;
+            lapack.GETRF(n_, n_, a, n_, piv, &info);
+            if (info != 0) {
+                throw std::runtime_error("BlockILU0: singular diagonal block");
+            }
+            lapack.GETRI(n_, a, n_, piv, lapack_work, lwork, &info);
+            if (info != 0) {
+                throw std::runtime_error("BlockILU0: singular diagonal block");
+            }
+            return;
+        }
+        invert_gauss_jordan(a, piv);
+    }
+
     /** In-place Gauss-Jordan inverse with partial pivoting (thread-safe with caller piv buffer). */
-    void invert(double* a, int* piv) const {
+    void invert_gauss_jordan(double* a, int* piv) const {
         const int n = n_;
         for (int c = 0; c < n; ++c) {
             int p = c;
@@ -1101,6 +1157,7 @@ private:
 
     Teuchos::RCP<const TpetraMap> map_;
     int n_;
+    int lwork_ = 1;
     PTCBlockIluOrdering ordering_;
     int reorder_age_;
     int computes_ = 0;
@@ -2169,8 +2226,15 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
             fd_options.variable_floor = fd_variable_floor_of(u, n_vars, config_.fd_floor_min);
         }
         fd_options.element_local_variable_floor = config_.fd_element_local_floor;
-        assemble_colored_fd_jacobian(u, u_state, F, residual, coloring, problem.adjacency,
-                                     feasibility, fd_options, scratch, jacobian);
+        fd_options.color_probe_jacobian = problem.color_probe_jacobian;
+        const long long evals_before = result.residual_evaluations;
+        const FDJacobianStats fd_stats =
+            assemble_colored_fd_jacobian(u, u_state, F, residual, coloring, problem.adjacency,
+                                         feasibility, fd_options, scratch, jacobian);
+        const long long evals_via_cb = result.residual_evaluations - evals_before;
+        if (fd_stats.residual_evaluations > evals_via_cb) {
+            result.residual_evaluations += (fd_stats.residual_evaluations - evals_via_cb);
+        }
         if (!linear) {
             linear = std::make_unique<ShiftedJacobianLinearSolver>(jacobian, config_);
         }
@@ -2998,6 +3062,84 @@ void compare_block_ilu0_apply(const ElementBlockJacobian& jacobian,
     }
     serial_out.resize(static_cast<size_t>(n_dofs));
     ilu.apply_serial_reference(rhs.data(), serial_out.data());
+}
+
+double compare_block_ilu0_invert_error(int n, const std::vector<double>& row_major) {
+    if (n <= 0 || static_cast<int>(row_major.size()) != n * n) {
+        throw std::invalid_argument("compare_block_ilu0_invert_error: size mismatch");
+    }
+    std::vector<double> lap = row_major;
+    std::vector<double> gj = row_major;
+    std::vector<int> piv(static_cast<size_t>(n), 0);
+
+    // LAPACK GETRF + GETRI in-place (row-major A is col-major A^T -> (A^{-1})^T).
+    Teuchos::LAPACK<int, double> lapack;
+    int info = 0;
+    double work_opt = 0.0;
+    lapack.GETRF(n, n, lap.data(), n, piv.data(), &info);
+    if (info != 0) {
+        throw std::runtime_error("compare_block_ilu0_invert_error: GETRF singular");
+    }
+    lapack.GETRI(n, lap.data(), n, piv.data(), &work_opt, -1, &info);
+    const int lwork = std::max(1, info == 0 ? static_cast<int>(work_opt) : n * 64);
+    std::vector<double> work(static_cast<size_t>(lwork));
+    lapack.GETRI(n, lap.data(), n, piv.data(), work.data(), lwork, &info);
+    if (info != 0) {
+        throw std::runtime_error("compare_block_ilu0_invert_error: GETRI singular");
+    }
+
+    // Reference Gauss-Jordan with partial pivoting.
+    for (int c = 0; c < n; ++c) {
+        int p = c;
+        double best = std::abs(gj[static_cast<size_t>(c) * n + c]);
+        for (int r = c + 1; r < n; ++r) {
+            const double v = std::abs(gj[static_cast<size_t>(r) * n + c]);
+            if (v > best) {
+                best = v;
+                p = r;
+            }
+        }
+        piv[c] = p;
+        if (p != c) {
+            std::swap_ranges(gj.begin() + static_cast<ptrdiff_t>(c) * n,
+                             gj.begin() + static_cast<ptrdiff_t>(c + 1) * n,
+                             gj.begin() + static_cast<ptrdiff_t>(p) * n);
+        }
+        double* ac = gj.data() + static_cast<size_t>(c) * n;
+        const double inv = 1.0 / ac[c];
+        ac[c] = 1.0;
+        for (int j = 0; j < n; ++j) {
+            ac[j] *= inv;
+        }
+        for (int r = 0; r < n; ++r) {
+            if (r == c) {
+                continue;
+            }
+            double* ar = gj.data() + static_cast<size_t>(r) * n;
+            const double f = ar[c];
+            if (f == 0.0) {
+                continue;
+            }
+            ar[c] = 0.0;
+            for (int j = 0; j < n; ++j) {
+                ar[j] -= f * ac[j];
+            }
+        }
+    }
+    for (int c = n - 1; c >= 0; --c) {
+        if (piv[c] != c) {
+            for (int r = 0; r < n; ++r) {
+                std::swap(gj[static_cast<size_t>(r) * n + c],
+                          gj[static_cast<size_t>(r) * n + piv[c]]);
+            }
+        }
+    }
+
+    double max_err = 0.0;
+    for (size_t i = 0; i < lap.size(); ++i) {
+        max_err = std::max(max_err, std::abs(lap[i] - gj[i]));
+    }
+    return max_err;
 }
 
 }  // namespace ptc_detail

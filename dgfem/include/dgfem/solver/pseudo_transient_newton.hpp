@@ -71,6 +71,7 @@
 
 #include "dgfem/kokkos_math.hpp"
 #include "dgfem/solver/steady_convergence.hpp"
+#include "dgfem/time_integration/colored_fd_jacobian.hpp"
 #include "dgfem/time_integration/time_integrator_base.hpp"
 
 #include <functional>
@@ -323,6 +324,9 @@ struct PseudoTransientProblem {
     /// Optional zero-View-alloc flat equivalent of `rhs` returning flattened L(u) directly in
     /// DOF order (e * n_basis + i) * n_vars + v. Must be cleared if a caller wraps `rhs`.
     std::function<std::vector<double>(const State&)> rhs_flat;
+    /// Optional fused color-probe Jacobian callback (see ColorProbeJacobianFunction). Must be
+    /// cleared if a caller wraps `rhs`.
+    ColorProbeJacobianFunction color_probe_jacobian;
     /// Per-element explicit stability rate (1/time); the local stable dt at CFL 1 is 1/rate.
     std::function<std::vector<double>(const State&)> stability_rates;
     /// Optional: largest alpha in [0, 1] with u + alpha delta admissible (global).
@@ -495,6 +499,9 @@ void compare_block_ilu0_apply(const ElementBlockJacobian& jacobian,
                               const std::vector<double>& shift, const std::vector<double>& rhs,
                               PTCBlockIluOrdering ordering, std::vector<double>& parallel_out,
                               std::vector<double>& serial_out);
+
+/// Returns max |inv_lapack - inv_gj| for a row-major n x n dense matrix (unit test for Rank #4).
+[[nodiscard]] double compare_block_ilu0_invert_error(int n, const std::vector<double>& row_major);
 }  // namespace ptc_detail
 
 }  // namespace dgfem

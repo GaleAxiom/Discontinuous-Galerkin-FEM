@@ -8,10 +8,12 @@
 #include "dgfem/core/mesh.hpp"
 #include "dgfem/core/space.hpp"
 #include "dgfem/solver/element_adjacency.hpp"
+#include "dgfem/solver/first_error.hpp"
 #include "dgfem/time_integration/point_implicit_time_integrator.hpp"
 #include "dgfem/turbulence/sst_state_layout.hpp"
 
 #include <cmath>
+#include <cstring>
 
 #include <algorithm>
 #include <limits>
@@ -92,12 +94,14 @@ SSTCoupledSolver::State SSTCoupledSolver::compute_rhs(const State& state) const 
     const size_t nb = n_elem > 0 ? state[0].extent(0) : 0;
     const size_t nv = n_elem > 0 ? state[0].extent(1) : 0;
     base_laminar_state_.resize(n_elem);
+    probe_state_.resize(n_elem);
     base_laminar_residual_.resize(n_elem);
     base_turb_residual_.resize(n_elem);
     base_rhs_.resize(n_elem);
     for (size_t e = 0; e < n_elem; ++e) {
         if (base_laminar_state_[e].extent(0) != nb || base_laminar_state_[e].extent(1) != nv) {
             base_laminar_state_[e] = DView2("sst_base_lam_state", nb, nv);
+            probe_state_[e] = DView2("sst_probe_state", nb, nv);
             base_laminar_residual_[e] = DView2("sst_base_lam_res", nb, nv);
             base_turb_residual_[e] = DView2("sst_base_turb_res", nb, nv);
             base_rhs_[e] = DView2("sst_base_rhs", nb, nv);
@@ -111,11 +115,14 @@ SSTCoupledSolver::State SSTCoupledSolver::compute_rhs(const State& state) const 
             const DView2& rl = r_lam[static_cast<size_t>(e)];
             DView2& rt = r_turb[static_cast<size_t>(e)];
             DView2& bs = base_laminar_state_[static_cast<size_t>(e)];
+            DView2& ps = probe_state_[static_cast<size_t>(e)];
             DView2& br = base_laminar_residual_[static_cast<size_t>(e)];
             DView2& bt = base_turb_residual_[static_cast<size_t>(e)];
             for (size_t i = 0; i < nb; ++i) {
                 for (size_t v = 0; v < nv; ++v) {
-                    bs(i, v) = s(i, v);
+                    const double sv = s(i, v);
+                    bs(i, v) = sv;
+                    ps(i, v) = sv;
                     br(i, v) = rl(i, v);
                     bt(i, v) = rt(i, v);
                 }
@@ -473,24 +480,78 @@ double SSTCoupledSolver::fd_element_admissible_step(const DView2& state_e,
                                                     const DView2& delta_e) const {
     // Mirrors fd_admissible_step restricted to one element: alpha = 1 for a zero delta, else
     // min(1, max_admissible_step on that element) -- bit-identical to the full-state form.
-    bool nonzero = false;
-    for (size_t i = 0; i < delta_e.extent(0) && !nonzero; ++i) {
-        for (size_t v = 0; v < delta_e.extent(1); ++v) {
+    const int n_basis = static_cast<int>(delta_e.extent(0));
+    const int n_vars = static_cast<int>(delta_e.extent(1));
+    std::uint8_t nz_mask = 0;
+    for (int i = 0; i < n_basis; ++i) {
+        for (int v = 0; v < n_vars; ++v) {
             if (delta_e(i, v) != 0.0) {
-                nonzero = true;
-                break;
+                nz_mask |= static_cast<std::uint8_t>(1u << v);
             }
         }
     }
-    if (!nonzero) {
+    if (nz_mask == 0) {
         return 1.0;
+    }
+    // Fast path for passive v = 4 (rho*k): D7 imposes no floor or fraction-to-boundary on k; only
+    // finiteness is required, so any finite perturbation on an admissible base state has alpha = 1.
+    if (nz_mask == static_cast<std::uint8_t>(1u << SSTStateLayout::DENSITY_K)) {
+        bool finite_k = true;
+        for (int i = 0; i < n_basis; ++i) {
+            const double dk = delta_e(i, SSTStateLayout::DENSITY_K);
+            const double sk = state_e(i, SSTStateLayout::DENSITY_K);
+            if (!is_finite_strict(dk) || !is_finite_strict(sk + dk)) {
+                finite_k = false;
+                break;
+            }
+        }
+        if (finite_k) {
+            return 1.0;
+        }
+    }
+    // Fast path for v = 5 (rho*log_omega) on the log-omega path: no floor or trust-region step
+    // limit on FD probes; only finite log_omega <= log_omega_max(omega_ref) can fail.
+    if (nz_mask == static_cast<std::uint8_t>(1u << SSTStateLayout::DENSITY_OMEGA) &&
+        residual_operator_->omega_variable() == SSTOmegaVariable::RHO_LOG_OMEGA) {
+        const double omega_ref = residual_operator_->omega_ref();
+        const double lw_max = SSTStateLayout::log_omega_max(omega_ref);
+        const DGSpace& space = *mesh_->get_dg_space();
+        auto check_lw_table = [&](const DView2& phi) -> bool {
+            const int n_q = static_cast<int>(phi.extent(0));
+            for (int q = 0; q < n_q; ++q) {
+                double rho_q = 0.0;
+                double rl_q = 0.0;
+                for (int b = 0; b < n_basis; ++b) {
+                    const double p = phi(q, b);
+                    rho_q += p * state_e(b, SSTStateLayout::DENSITY);
+                    rl_q += p * (state_e(b, SSTStateLayout::DENSITY_OMEGA) +
+                                 delta_e(b, SSTStateLayout::DENSITY_OMEGA));
+                }
+                const double lw = rl_q / rho_q;
+                if (!is_finite_strict(rho_q) || !(rho_q > 0.0) || !is_finite_strict(lw) ||
+                    lw > lw_max) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        bool ok = check_lw_table(space.get_volume_basis_values());
+        for (const DView2& fphi : space.get_face_basis_values()) {
+            if (!ok) {
+                break;
+            }
+            ok = check_lw_table(fphi);
+        }
+        if (ok) {
+            return 1.0;
+        }
     }
     SSTAdmissibilityOptions options;
     options.gamma = residual_operator_->gamma();
     options.omega_variable = residual_operator_->omega_variable();
     options.omega_ref = residual_operator_->omega_ref();
-    return std::min(1.0, SSTAdmissibility::max_admissible_step({state_e}, {delta_e},
-                                                               mesh_->get_dg_space(), options));
+    return std::min(1.0, SSTAdmissibility::max_admissible_step_element(
+                             state_e, delta_e, *mesh_->get_dg_space(), options));
 }
 
 double SSTCoupledSolver::max_newton_admissible_step(const State& state, const State& delta) const {
@@ -648,9 +709,550 @@ std::vector<double> SSTCoupledSolver::element_newton_admissible_steps(const Stat
     const auto space = mesh_->get_dg_space();
     for (size_t e = 0; e < state.size(); ++e) {
         fractions[e] =
-            SSTAdmissibility::max_admissible_step({state[e]}, {delta[e]}, space, options);
+            SSTAdmissibility::max_admissible_step_element(state[e], delta[e], *space, options);
     }
     return fractions;
+}
+
+bool SSTCoupledSolver::probe_color_jacobian(const ColorProbeTopology& topo, int basis_idx,
+                                            int var_idx, const State& u_state, bool verify_base,
+                                            const std::vector<double>& eps_of_elem,
+                                            const std::vector<double>& F0,
+                                            ElementBlockJacobian& jacobian) const {
+    const int n_elem = mesh_->get_n_elements();
+    if (n_elem == 0 || topo.group.empty() || static_cast<int>(u_state.size()) != n_elem) {
+        return false;
+    }
+    const std::uint64_t mesh_gen = mesh_->generation();
+    const std::uint64_t settings_gen = residual_operator_->settings_generation();
+    auto base_ready = [&]() {
+        return base_laminar_valid_ && static_cast<int>(base_laminar_state_.size()) == n_elem &&
+               static_cast<int>(probe_state_.size()) == n_elem &&
+               base_laminar_mesh_generation_ == mesh_gen &&
+               base_laminar_settings_generation_ == settings_gen && assembler_.has_valid_base() &&
+               turb_assembler_.has_valid_base() &&
+               residual_operator_->can_prepare_local(probe_state_, *mesh_);
+    };
+    if (verify_base) {
+        bool matches = base_ready();
+        if (matches) {
+            for (int e = 0; e < n_elem && matches; ++e) {
+                const DView2& a = u_state[static_cast<size_t>(e)];
+                const DView2& b = base_laminar_state_[static_cast<size_t>(e)];
+                if (a.extent(0) != b.extent(0) || a.extent(1) != b.extent(1)) {
+                    matches = false;
+                    break;
+                }
+                if (a.span_is_contiguous() && b.span_is_contiguous()) {
+                    if (std::memcmp(a.data(), b.data(), a.span() * sizeof(double)) != 0) {
+                        matches = false;
+                        break;
+                    }
+                } else {
+                    for (size_t i = 0; i < a.extent(0) && matches; ++i) {
+                        for (size_t v = 0; v < a.extent(1); ++v) {
+                            const double av = a(i, v);
+                            const double bv = b(i, v);
+                            if (std::memcmp(&av, &bv, sizeof(double)) != 0) {
+                                matches = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!matches) {
+            (void)compute_rhs(u_state);
+        }
+    }
+    if (!base_ready()) {
+        return false;
+    }
+
+    const auto dg_space = mesh_->get_dg_space();
+    const int n_basis = dg_space->get_basis()->get_n_basis();
+    constexpr int n_vars = SSTStateLayout::N_VARIABLES;
+    const int n_local = n_basis * n_vars;
+    const int n_vq = static_cast<int>(dg_space->get_volume_quad()->weights.extent(0));
+    const auto& interior_faces = mesh_->get_interior_faces();
+    const auto& boundary_faces = mesh_->get_boundary_faces();
+    const size_t n_if = interior_faces.size();
+    const size_t n_bf = boundary_faces.size();
+    const auto& elem_ifaces = turb_assembler_.element_interior_faces();
+    const auto& elem_bfaces = turb_assembler_.element_boundary_faces();
+
+    // Precompute and cache per-color face topology once per mesh/coloring.
+    std::uint64_t ghash = 14695981039346656037ULL;
+    for (int e : topo.group) {
+        ghash ^= static_cast<std::uint64_t>(e) + 0x9e3779b97f4a7c15ULL;
+        ghash *= 1099511628211ULL;
+    }
+    if (color_face_cache_generation_ != mesh_gen) {
+        color_face_cache_.clear();
+        color_face_cache_generation_ = mesh_gen;
+    }
+    if (static_cast<size_t>(topo.color_id) >= color_face_cache_.size()) {
+        color_face_cache_.resize(static_cast<size_t>(topo.color_id) + 1);
+    }
+    ColorFaceTopology& ccache = color_face_cache_[static_cast<size_t>(topo.color_id)];
+    if (ccache.group_size != topo.group.size() || ccache.group_hash != ghash) {
+        ccache.group_size = topo.group.size();
+        ccache.group_hash = ghash;
+        ccache.iface_changed_slot.assign(n_if, -1);
+        ccache.bface_changed_slot.assign(n_bf, -1);
+        ccache.changed_ifaces.clear();
+        ccache.changed_bfaces.clear();
+        for (int e : topo.group) {
+            for (int f : elem_ifaces[static_cast<size_t>(e)]) {
+                if (ccache.iface_changed_slot[static_cast<size_t>(f)] < 0) {
+                    ccache.iface_changed_slot[static_cast<size_t>(f)] = 0;
+                    ccache.changed_ifaces.push_back(f);
+                }
+            }
+            for (int b : elem_bfaces[static_cast<size_t>(e)]) {
+                if (ccache.bface_changed_slot[static_cast<size_t>(b)] < 0) {
+                    ccache.bface_changed_slot[static_cast<size_t>(b)] = 0;
+                    ccache.changed_bfaces.push_back(b);
+                }
+            }
+        }
+        std::sort(ccache.changed_ifaces.begin(), ccache.changed_ifaces.end());
+        std::sort(ccache.changed_bfaces.begin(), ccache.changed_bfaces.end());
+        for (size_t k = 0; k < ccache.changed_ifaces.size(); ++k) {
+            ccache.iface_changed_slot[static_cast<size_t>(ccache.changed_ifaces[k])] =
+                static_cast<int>(k);
+        }
+        for (size_t k = 0; k < ccache.changed_bfaces.size(); ++k) {
+            ccache.bface_changed_slot[static_cast<size_t>(ccache.changed_bfaces[k])] =
+                static_cast<int>(k);
+        }
+
+        const auto& coupled_vel = residual_operator_->elem_has_coupled_vel_bface(*mesh_);
+        const auto& noslip_bf = residual_operator_->elem_has_noslip_bface(*mesh_);
+        std::vector<std::uint8_t> face_flag(n_if, 0);
+        std::vector<char> face_seen(n_if, 0);
+        ccache.lift_ifaces.clear();
+        ccache.coupled_vel_lift_ifaces.clear();
+        for (int e : topo.affected) {
+            const size_t ue = static_cast<size_t>(e);
+            const std::uint8_t ef =
+                (coupled_vel[ue] != 0 ? 1u : 0u) | (noslip_bf[ue] != 0 ? 2u : 0u);
+            for (int f : elem_ifaces[ue]) {
+                const size_t uf = static_cast<size_t>(f);
+                if (face_seen[uf] == 0) {
+                    face_seen[uf] = 1;
+                    ccache.lift_ifaces.push_back(f);
+                }
+                face_flag[uf] |= ef;
+            }
+        }
+        std::sort(ccache.lift_ifaces.begin(), ccache.lift_ifaces.end());
+        ccache.lift_iface_flags.resize(ccache.lift_ifaces.size());
+        for (size_t k = 0; k < ccache.lift_ifaces.size(); ++k) {
+            const std::uint8_t fl = face_flag[static_cast<size_t>(ccache.lift_ifaces[k])];
+            ccache.lift_iface_flags[k] = fl;
+            if ((fl & 1u) != 0) {
+                ccache.coupled_vel_lift_ifaces.push_back(ccache.lift_ifaces[k]);
+            }
+        }
+    }
+
+    // SERIAL: size compact contiguous flat buffers + pre-sliced unmanaged views outside TeamPolicy.
+    auto size_flat_views = [&](std::vector<double>& flat, State& views, size_t count) {
+        const size_t needed = count * static_cast<size_t>(n_local);
+        const double* old_ptr = flat.data();
+        if (flat.size() < needed) {
+            flat.resize(needed);
+        }
+        const bool ptr_changed = (flat.data() != old_ptr);
+        if (ptr_changed || views.size() < count ||
+            (count > 0 && (static_cast<int>(views[0].extent(0)) != n_basis ||
+                           static_cast<int>(views[0].extent(1)) != n_vars))) {
+            views.resize(count);
+            for (size_t idx = 0; idx < count; ++idx) {
+                views[idx] = DView2(flat.data() + idx * static_cast<size_t>(n_local),
+                                    static_cast<size_t>(n_basis), static_cast<size_t>(n_vars));
+            }
+        }
+    };
+    const bool do_laminar = var_idx < 4;
+    const size_t n_aff = topo.affected.size();
+    const size_t n_chg_if = ccache.changed_ifaces.size();
+    const size_t n_chg_bf = ccache.changed_bfaces.size();
+    residual_operator_->reserve_thread_scratch(n_basis, n_vq);
+    residual_operator_->prepare_selective_lift_buffers(*mesh_);
+    size_flat_views(probe_vol_turb_flat_, probe_vol_turb_views_, n_aff);
+    size_flat_views(probe_face_turb_L_flat_, probe_face_turb_L_views_, n_chg_if);
+    size_flat_views(probe_face_turb_R_flat_, probe_face_turb_R_views_, n_chg_if);
+    size_flat_views(probe_bface_turb_flat_, probe_bface_turb_views_, n_chg_bf);
+    if (do_laminar) {
+        size_flat_views(probe_vol_lam_flat_, probe_vol_lam_views_, n_aff);
+        size_flat_views(probe_face_lam_L_flat_, probe_face_lam_L_views_, n_chg_if);
+        size_flat_views(probe_face_lam_R_flat_, probe_face_lam_R_views_, n_chg_if);
+        size_flat_views(probe_bface_lam_flat_, probe_bface_lam_views_, n_chg_bf);
+    }
+
+    // Perturb only topo.group in place and guarantee restoration on scope exit.
+    for (int e : topo.group) {
+        probe_state_[static_cast<size_t>(e)](basis_idx, var_idx) =
+            base_laminar_state_[static_cast<size_t>(e)](basis_idx, var_idx) +
+            eps_of_elem[static_cast<size_t>(e)];
+    }
+    struct RestoreGuard {
+        const std::vector<int>& group;
+        const State& base;
+        State& probe;
+        int i;
+        int v;
+        ~RestoreGuard() {
+            for (int e : group) {
+                probe[static_cast<size_t>(e)](i, v) = base[static_cast<size_t>(e)](i, v);
+            }
+        }
+    } restore_guard{topo.group, base_laminar_state_, probe_state_, basis_idx, var_idx};
+
+    const auto& op = *residual_operator_;
+    const bool any_lift = op.any_lift_enabled();
+    const std::uint8_t var_mask = static_cast<std::uint8_t>(1u << var_idx);
+    const std::uint8_t base_lift_bits = op.active_lift_bits_for_var(var_mask, false, false);
+    const std::uint8_t coupled_only_bits = op.active_lift_bits_for_var(var_mask, true, false);
+    const auto& turb_base_fL = turb_assembler_.base_face_L();
+    const auto& turb_base_fR = turb_assembler_.base_face_R();
+    const auto& turb_base_bf = turb_assembler_.base_bface();
+    const auto& lam_base_fL = assembler_.base_face_L();
+    const auto& lam_base_fR = assembler_.base_face_R();
+    const auto& lam_base_bf = assembler_.base_bface();
+    const int local_col = basis_idx * n_vars + var_idx;
+
+    const int team_size = std::max(
+        1, std::min(static_cast<int>(Kokkos::DefaultHostExecutionSpace().concurrency()), 64));
+    using TeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultHostExecutionSpace>;
+    using MemberType = typename TeamPolicy::member_type;
+    FirstError error;
+    std::atomic<bool> failed{false};
+
+    Kokkos::parallel_for(
+        "sst_fused_color_probe", TeamPolicy(1, team_size), [&](const MemberType& team) {
+            // Stage 1: Variable-selective & face-centric BR2 lift.
+            if (any_lift) {
+                if (base_lift_bits != 0) {
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ccache.lift_ifaces.size()),
+                                         [&](const std::size_t k) {
+                                             const int f = ccache.lift_ifaces[k];
+                                             const std::uint8_t fl = ccache.lift_iface_flags[k];
+                                             const std::uint8_t bits = op.active_lift_bits_for_var(
+                                                 var_mask, (fl & 1u) != 0, (fl & 2u) != 0);
+                                             try {
+                                                 op.compute_interior_face_lift_jump(
+                                                     probe_state_, *mesh_, f, bits);
+                                             } catch (...) {
+                                                 failed.store(true, std::memory_order_relaxed);
+                                                 error.capture(static_cast<std::size_t>(f));
+                                             }
+                                         });
+                    team.team_barrier();
+                } else if (coupled_only_bits != 0 && !ccache.coupled_vel_lift_ifaces.empty()) {
+                    Kokkos::parallel_for(
+                        Kokkos::TeamThreadRange(team, ccache.coupled_vel_lift_ifaces.size()),
+                        [&](const std::size_t k) {
+                            const int f = ccache.coupled_vel_lift_ifaces[k];
+                            try {
+                                op.compute_interior_face_lift_jump(probe_state_, *mesh_, f,
+                                                                   coupled_only_bits);
+                            } catch (...) {
+                                failed.store(true, std::memory_order_relaxed);
+                                error.capture(static_cast<std::size_t>(f));
+                            }
+                        });
+                    team.team_barrier();
+                }
+
+                if (!failed.load(std::memory_order_relaxed)) {
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, topo.affected.size()),
+                                         [&](const std::size_t k) {
+                                             const int e = topo.affected[k];
+                                             try {
+                                                 op.gather_and_solve_element_lift_selective(
+                                                     probe_state_, *mesh_, e, var_mask);
+                                             } catch (...) {
+                                                 failed.store(true, std::memory_order_relaxed);
+                                                 error.capture(static_cast<std::size_t>(e));
+                                             }
+                                         });
+                }
+                team.team_barrier();
+            }
+
+            if (failed.load(std::memory_order_relaxed)) {
+                return;
+            }
+
+            // Stage 2: Volume + interior face + boundary face residuals (turbulent + laminar if
+            // var_idx < 4), all writing to disjoint compact slots -> no barrier between sub-loops.
+            Kokkos::parallel_for(
+                Kokkos::TeamThreadRange(team, topo.affected.size()), [&](const std::size_t k) {
+                    const int e = topo.affected[k];
+                    const size_t ue = static_cast<size_t>(e);
+                    try {
+                        op.volume_residual_pass_into(
+                            e, probe_state_[ue], mesh_->get_element_data(e), dg_space,
+                            probe_vol_turb_views_[k],
+                            SSTCoupledResidualOperator::AssemblyPass::TURBULENT_ONLY);
+                        if (do_laminar) {
+                            op.volume_residual_pass_into(
+                                e, probe_state_[ue], mesh_->get_element_data(e), dg_space,
+                                probe_vol_lam_views_[k],
+                                SSTCoupledResidualOperator::AssemblyPass::LAMINAR_ONLY);
+                        }
+                    } catch (...) {
+                        failed.store(true, std::memory_order_relaxed);
+                        error.capture(ue);
+                    }
+                });
+
+            Kokkos::parallel_for(
+                Kokkos::TeamThreadRange(team, ccache.changed_ifaces.size()),
+                [&](const std::size_t k) {
+                    const int f = ccache.changed_ifaces[k];
+                    const size_t uf = static_cast<size_t>(f);
+                    const auto& face = interior_faces[uf];
+                    try {
+                        op.interior_face_residual_pass_into(
+                            face.elem_L, face.elem_R, probe_state_[face.elem_L],
+                            probe_state_[face.elem_R],
+                            mesh_->get_element_face_data(face.elem_L, face.face_L),
+                            mesh_->get_element_face_data(face.elem_R, face.face_R), dg_space,
+                            face.permutation, probe_face_turb_L_views_[k],
+                            probe_face_turb_R_views_[k],
+                            SSTCoupledResidualOperator::AssemblyPass::TURBULENT_ONLY);
+                        if (do_laminar) {
+                            op.interior_face_residual_pass_into(
+                                face.elem_L, face.elem_R, probe_state_[face.elem_L],
+                                probe_state_[face.elem_R],
+                                mesh_->get_element_face_data(face.elem_L, face.face_L),
+                                mesh_->get_element_face_data(face.elem_R, face.face_R), dg_space,
+                                face.permutation, probe_face_lam_L_views_[k],
+                                probe_face_lam_R_views_[k],
+                                SSTCoupledResidualOperator::AssemblyPass::LAMINAR_ONLY);
+                        }
+                    } catch (...) {
+                        failed.store(true, std::memory_order_relaxed);
+                        error.capture(uf);
+                    }
+                });
+
+            Kokkos::parallel_for(
+                Kokkos::TeamThreadRange(team, ccache.changed_bfaces.size()),
+                [&](const std::size_t k) {
+                    const int b = ccache.changed_bfaces[k];
+                    const size_t ub = static_cast<size_t>(b);
+                    const int elem_id = boundary_faces[ub].first;
+                    const int face_id = boundary_faces[ub].second;
+                    try {
+                        op.boundary_face_residual_pass_into(
+                            elem_id, face_id, probe_state_[elem_id],
+                            mesh_->get_element_face_data(elem_id, face_id),
+                            mesh_->get_boundary_condition_euler(elem_id, face_id), dg_space,
+                            probe_bface_turb_views_[k],
+                            SSTCoupledResidualOperator::AssemblyPass::TURBULENT_ONLY);
+                        if (do_laminar) {
+                            op.boundary_face_residual_pass_into(
+                                elem_id, face_id, probe_state_[elem_id],
+                                mesh_->get_element_face_data(elem_id, face_id),
+                                mesh_->get_boundary_condition_euler(elem_id, face_id), dg_space,
+                                probe_bface_lam_views_[k],
+                                SSTCoupledResidualOperator::AssemblyPass::LAMINAR_ONLY);
+                        }
+                    } catch (...) {
+                        failed.store(true, std::memory_order_relaxed);
+                        error.capture(ub);
+                    }
+                });
+
+            team.team_barrier();
+            if (failed.load(std::memory_order_relaxed)) {
+                return;
+            }
+
+            // Stage 3: Fused gather (exact ascending face order, contiguous raw pointers) + M^{-1}
+            // + direct Jacobian column write.
+            const double* __restrict__ vt_base = probe_vol_turb_flat_.data();
+            const double* __restrict__ ftL_base = probe_face_turb_L_flat_.data();
+            const double* __restrict__ ftR_base = probe_face_turb_R_flat_.data();
+            const double* __restrict__ bft_base = probe_bface_turb_flat_.data();
+            const double* __restrict__ vl_base = probe_vol_lam_flat_.data();
+            const double* __restrict__ flL_base = probe_face_lam_L_flat_.data();
+            const double* __restrict__ flR_base = probe_face_lam_R_flat_.data();
+            const double* __restrict__ bfl_base = probe_bface_lam_flat_.data();
+            const int* __restrict__ if_slot = ccache.iface_changed_slot.data();
+            const int* __restrict__ bf_slot = ccache.bface_changed_slot.data();
+
+            Kokkos::parallel_for(
+                Kokkos::TeamThreadRange(team, topo.affected.size()), [&](const std::size_t k) {
+                    const int slot = topo.jacobian_slot[k];
+                    if (slot < 0) {
+                        return;
+                    }
+                    const int e = topo.affected[k];
+                    const size_t ue = static_cast<size_t>(e);
+                    const double eps = eps_of_elem[static_cast<size_t>(topo.responsible[k])];
+                    const double* __restrict__ f0_e = F0.data() + ue * static_cast<size_t>(n_local);
+                    const DView2& minv = mass_inverse_blocks_[ue];
+                    double* __restrict__ jac_blk = jacobian.block_data(e, slot);
+
+                    double stack_rt[64 * 6];
+                    double stack_rl[64 * 4];
+                    std::vector<double> heap_rt;
+                    std::vector<double> heap_rl;
+                    double* __restrict__ rt = stack_rt;
+                    double* __restrict__ rl = stack_rl;
+                    if (n_basis > 64) {
+                        heap_rt.resize(static_cast<size_t>(n_basis) * 6);
+                        heap_rl.resize(static_cast<size_t>(n_basis) * 4);
+                        rt = heap_rt.data();
+                        rl = heap_rl.data();
+                    }
+
+                    // Gather turbulent residual in ascending face order (bitwise identical).
+                    const double* __restrict__ vt = vt_base + k * static_cast<size_t>(n_local);
+                    for (int m = 0; m < n_local; ++m) {
+                        rt[m] = vt[m];
+                    }
+                    for (const int f : elem_ifaces[ue]) {
+                        const size_t uf = static_cast<size_t>(f);
+                        const int s_f = if_slot[uf];
+                        if (interior_faces[uf].elem_L == e) {
+                            const double* __restrict__ src =
+                                s_f >= 0 ? (ftL_base + static_cast<size_t>(s_f) * n_local)
+                                         : turb_base_fL[uf].data();
+                            for (int m = 0; m < n_local; ++m) {
+                                rt[m] += src[m];
+                            }
+                        }
+                        if (interior_faces[uf].elem_R == e) {
+                            const double* __restrict__ src =
+                                s_f >= 0 ? (ftR_base + static_cast<size_t>(s_f) * n_local)
+                                         : turb_base_fR[uf].data();
+                            for (int m = 0; m < n_local; ++m) {
+                                rt[m] += src[m];
+                            }
+                        }
+                    }
+                    for (const int b : elem_bfaces[ue]) {
+                        const size_t ub = static_cast<size_t>(b);
+                        const int s_b = bf_slot[ub];
+                        const double* __restrict__ src =
+                            s_b >= 0 ? (bft_base + static_cast<size_t>(s_b) * n_local)
+                                     : turb_base_bf[ub].data();
+                        for (int m = 0; m < n_local; ++m) {
+                            rt[m] += src[m];
+                        }
+                    }
+
+                    // Gather or load laminar residual (first 4 variables) and add into rt.
+                    if (do_laminar) {
+                        const double* __restrict__ vl = vl_base + k * static_cast<size_t>(n_local);
+                        for (int i = 0; i < n_basis; ++i) {
+                            rl[i * 4 + 0] = vl[i * 6 + 0];
+                            rl[i * 4 + 1] = vl[i * 6 + 1];
+                            rl[i * 4 + 2] = vl[i * 6 + 2];
+                            rl[i * 4 + 3] = vl[i * 6 + 3];
+                        }
+                        for (const int f : elem_ifaces[ue]) {
+                            const size_t uf = static_cast<size_t>(f);
+                            const int s_f = if_slot[uf];
+                            if (interior_faces[uf].elem_L == e) {
+                                const double* __restrict__ src =
+                                    s_f >= 0 ? (flL_base + static_cast<size_t>(s_f) * n_local)
+                                             : lam_base_fL[uf].data();
+                                for (int i = 0; i < n_basis; ++i) {
+                                    rl[i * 4 + 0] += src[i * 6 + 0];
+                                    rl[i * 4 + 1] += src[i * 6 + 1];
+                                    rl[i * 4 + 2] += src[i * 6 + 2];
+                                    rl[i * 4 + 3] += src[i * 6 + 3];
+                                }
+                            }
+                            if (interior_faces[uf].elem_R == e) {
+                                const double* __restrict__ src =
+                                    s_f >= 0 ? (flR_base + static_cast<size_t>(s_f) * n_local)
+                                             : lam_base_fR[uf].data();
+                                for (int i = 0; i < n_basis; ++i) {
+                                    rl[i * 4 + 0] += src[i * 6 + 0];
+                                    rl[i * 4 + 1] += src[i * 6 + 1];
+                                    rl[i * 4 + 2] += src[i * 6 + 2];
+                                    rl[i * 4 + 3] += src[i * 6 + 3];
+                                }
+                            }
+                        }
+                        for (const int b : elem_bfaces[ue]) {
+                            const size_t ub = static_cast<size_t>(b);
+                            const int s_b = bf_slot[ub];
+                            const double* __restrict__ src =
+                                s_b >= 0 ? (bfl_base + static_cast<size_t>(s_b) * n_local)
+                                         : lam_base_bf[ub].data();
+                            for (int i = 0; i < n_basis; ++i) {
+                                rl[i * 4 + 0] += src[i * 6 + 0];
+                                rl[i * 4 + 1] += src[i * 6 + 1];
+                                rl[i * 4 + 2] += src[i * 6 + 2];
+                                rl[i * 4 + 3] += src[i * 6 + 3];
+                            }
+                        }
+                        for (int i = 0; i < n_basis; ++i) {
+                            rt[i * 6 + 0] += rl[i * 4 + 0];
+                            rt[i * 6 + 1] += rl[i * 4 + 1];
+                            rt[i * 6 + 2] += rl[i * 4 + 2];
+                            rt[i * 6 + 3] += rl[i * 4 + 3];
+                        }
+                    } else {
+                        const double* __restrict__ base_rl = base_laminar_residual_[ue].data();
+                        for (int i = 0; i < n_basis; ++i) {
+                            rt[i * 6 + 0] += base_rl[i * 6 + 0];
+                            rt[i * 6 + 1] += base_rl[i * 6 + 1];
+                            rt[i * 6 + 2] += base_rl[i * 6 + 2];
+                            rt[i * 6 + 3] += base_rl[i * 6 + 3];
+                        }
+                    }
+
+                    // M^{-1} * total -> write Jacobian column directly.
+                    const double* __restrict__ minv_ptr = minv.data();
+                    for (int i = 0; i < n_basis; ++i) {
+                        const double* __restrict__ mi = minv_ptr + static_cast<size_t>(i) * n_basis;
+                        double acc0 = 0.0, acc1 = 0.0, acc2 = 0.0;
+                        double acc3 = 0.0, acc4 = 0.0, acc5 = 0.0;
+                        for (int j = 0; j < n_basis; ++j) {
+                            const double mij = mi[j];
+                            const double* __restrict__ rj = rt + j * 6;
+                            acc0 += mij * rj[0];
+                            acc1 += mij * rj[1];
+                            acc2 += mij * rj[2];
+                            acc3 += mij * rj[3];
+                            acc4 += mij * rj[4];
+                            acc5 += mij * rj[5];
+                        }
+                        const int r0 = i * 6;
+                        jac_blk[static_cast<size_t>(r0 + 0) * n_local + local_col] =
+                            (acc0 - f0_e[r0 + 0]) / eps;
+                        jac_blk[static_cast<size_t>(r0 + 1) * n_local + local_col] =
+                            (acc1 - f0_e[r0 + 1]) / eps;
+                        jac_blk[static_cast<size_t>(r0 + 2) * n_local + local_col] =
+                            (acc2 - f0_e[r0 + 2]) / eps;
+                        jac_blk[static_cast<size_t>(r0 + 3) * n_local + local_col] =
+                            (acc3 - f0_e[r0 + 3]) / eps;
+                        jac_blk[static_cast<size_t>(r0 + 4) * n_local + local_col] =
+                            (acc4 - f0_e[r0 + 4]) / eps;
+                        jac_blk[static_cast<size_t>(r0 + 5) * n_local + local_col] =
+                            (acc5 - f0_e[r0 + 5]) / eps;
+                    }
+                });
+        });
+    error.rethrow();
+
+    turb_assembler_.record_localized_evaluation();
+    if (do_laminar) {
+        assembler_.record_localized_evaluation();
+    }
+    return true;
 }
 
 std::vector<double> floor_turbulent_kinetic_energy_scale(std::vector<double> scales,
@@ -680,6 +1282,13 @@ PseudoTransientProblem SSTCoupledSolver::make_pseudo_transient_problem() const {
     base_laminar_valid_ = false;
     problem.rhs = [this](const State& current) { return compute_rhs_localized(current); };
     problem.rhs_flat = [this](const State& current) { return compute_rhs_localized_flat(current); };
+    problem.color_probe_jacobian =
+        [this](const ColorProbeTopology& topo, int basis_idx, int var_idx, const State& u_state,
+               bool verify_base, const std::vector<double>& eps_of_elem,
+               const std::vector<double>& F0, ElementBlockJacobian& jacobian) {
+            return probe_color_jacobian(topo, basis_idx, var_idx, u_state, verify_base, eps_of_elem,
+                                        F0, jacobian);
+        };
     problem.stability_rates = [this](const State& current) {
         return local_stability_rates(current);
     };

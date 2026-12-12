@@ -1262,3 +1262,20 @@ TEST(PseudoTransientNewtonTest, EisenstatWalkerReducesGmresItersAndMatchesSoluti
     bad.gmres_ew_min_tol = 0.5;  // > eta_max
     EXPECT_THROW((void)PseudoTransientNewtonSolver(bad), std::invalid_argument);
 }
+
+TEST(BlockILU0Test, LapackInvertMatchesGaussJordanToMachinePrecision) {
+    for (int n : {24, 54}) {
+        std::vector<double> a(static_cast<size_t>(n) * n, 0.0);
+        for (int r = 0; r < n; ++r) {
+            for (int c = 0; c < n; ++c) {
+                double v = 0.08 * std::sin(0.29 * (r + 1) + 0.61 * (c + 1));
+                if (r == c) {
+                    v += 5.0;
+                }
+                a[static_cast<size_t>(r) * n + c] = v;
+            }
+        }
+        const double err = ptc_detail::compare_block_ilu0_invert_error(n, a);
+        EXPECT_LT(err, 1.0e-13) << "n=" << n;
+    }
+}
