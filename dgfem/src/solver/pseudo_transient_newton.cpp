@@ -2034,6 +2034,10 @@ PseudoTransientNewtonSolver::PseudoTransientNewtonSolver(PseudoTransientConfig c
     if (config_.local_trust_attempts < 0) {
         throw std::invalid_argument("PseudoTransientConfig: local_trust_attempts must be >= 0");
     }
+    if (!is_finite_strict(config_.jacobian_reuse_max_cfl) || config_.jacobian_reuse_max_cfl < 0.0) {
+        throw std::invalid_argument(
+            "PseudoTransientConfig: jacobian_reuse_max_cfl must be finite and >= 0");
+    }
     if (!(config_.slow_growth_tolerance >= 0.0) ||
         (config_.slow_growth_tolerance > 0.0 &&
          (!(config_.slow_growth_factor >= 1.0) ||
@@ -2263,6 +2267,15 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
     bool ew_has_prev = false;
     double ew_prev_rhat = 0.0;
     double ew_prev_eta = ew_eta_max;
+    const bool cfl_gated_reuse =
+        !jfnk && config_.jacobian_max_age > 1 && config_.jacobian_reuse_max_cfl > 0.0;
+    bool has_prev_step = false;
+    double prev_alpha = 1.0;
+    int prev_loc = 0;
+    int prev_rejections = 0;
+    double prev_ratio = 0.0;
+    double prev_cfl = 0.0;
+    int prev_lin = 0;
     for (int step = 1; step <= config_.max_steps && !result.converged; ++step) {
         if (config_.time_limit_seconds > 0.0 && elapsed() > config_.time_limit_seconds) {
             result.status = PTCStatus::TIME_LIMIT;
@@ -2275,7 +2288,18 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
         }
         bool refreshed_this_step = false;
         const int max_age = jfnk ? config_.jfnk_precond_age : config_.jacobian_max_age;
-        if (!jacobian_valid || force_refresh || jacobian_age >= max_age) {
+        bool need_refresh = !jacobian_valid || force_refresh || jacobian_age >= max_age;
+        if (!need_refresh && cfl_gated_reuse) {
+            const int lin_gate = std::max(50, config_.gmres_max_iters / 4);
+            const bool reuse_allowed = has_prev_step && cfl <= config_.jacobian_reuse_max_cfl &&
+                                       prev_alpha >= 1.0 && prev_loc == 0 && prev_rejections == 0 &&
+                                       (prev_ratio <= 0.85 || prev_cfl <= 50.0) &&
+                                       prev_lin <= lin_gate;
+            if (!reuse_allowed) {
+                need_refresh = true;
+            }
+        }
+        if (need_refresh) {
             refresh_jacobian();
             refreshed_this_step = true;
         }
@@ -2319,6 +2343,9 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
             if (rejections > config_.max_rejections_per_step) {
                 break;
             }
+            const std::vector<double> trust_before_attempt =
+                (cfl_gated_reuse && !refreshed_this_step) ? trust : std::vector<double>{};
+            const int local_limited_before_attempt = local_limited;
             cfl_used = cfl;
             try_gmres_tol = step_gmres_tol;
             if (config_.gmres_adaptive_tol && !jfnk && rejections > 0) {
@@ -2496,6 +2523,18 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                 }
             }
             if (failed) {
+                if (cfl_gated_reuse && !refreshed_this_step && jacobian_age > 0) {
+                    if (log_) {
+                        std::cout << "PTC step " << step << " stale-J retry (" << why << ") at CFL "
+                                  << cfl << std::endl;
+                    }
+                    trust = trust_before_attempt;
+                    local_limited = local_limited_before_attempt;
+                    refresh_jacobian();
+                    refreshed_this_step = true;
+                    need_factor = true;
+                    continue;
+                }
                 ++rejections;
                 ++result.rejected_steps;
                 if (log_) {
@@ -2531,7 +2570,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
 
         const double rhat_new = rec->scaled_l2;
         const double ratio = rhat_new / rhat_old;
-        if (!jfnk && stale && ratio > config_.jacobian_refresh_ratio) {
+        if (!jfnk && !cfl_gated_reuse && stale && ratio > config_.jacobian_refresh_ratio) {
             force_refresh = true;
         }
         // JFNK: the Newton direction does not depend on the lagged preconditioner, only the
@@ -2556,6 +2595,13 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
             ew_prev_rhat = rhat_old;
             ew_prev_eta = try_gmres_tol;
         }
+        has_prev_step = true;
+        prev_alpha = alpha;
+        prev_loc = local_limited;
+        prev_rejections = rejections;
+        prev_ratio = ratio;
+        prev_cfl = cfl_used;
+        prev_lin = linear_iters;
 
         PseudoTransientStep row;
         row.step = step;

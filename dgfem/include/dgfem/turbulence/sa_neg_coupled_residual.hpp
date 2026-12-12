@@ -7,6 +7,7 @@
 
 #include "dgfem/solver/dg_residual_assembler.hpp"
 #include "dgfem/solver/dg_residual_operator.hpp"
+#include "dgfem/time_integration/colored_fd_jacobian.hpp"
 #include "dgfem/turbulence/sa_neg_model.hpp"
 #include "dgfem/turbulence/sa_neg_state_layout.hpp"
 #include "dgfem/weak_forms/navier_stokes_weak_formulation.hpp"
@@ -152,6 +153,8 @@ public:
                            std::shared_ptr<BoundaryConditionEuler> mean_boundary,
                            std::shared_ptr<DGSpace> dg_space) const override;
 
+    enum class AssemblyPass { ALL, LAMINAR_ONLY, TURBULENT_ONLY };
+
     // Allocation-free variants (see DGResidualOperator); the returning APIs above wrap these.
     void reserve_thread_scratch(int n_basis, int n_vol_quad) const override;
     void volume_residual_into(int elem_id, const DView2& state, const ElementData& elem_data,
@@ -168,6 +171,46 @@ public:
                                      const std::shared_ptr<BoundaryConditionEuler>& mean_boundary,
                                      const std::shared_ptr<DGSpace>& dg_space,
                                      const DView2& out) const override;
+
+    // Pass-explicit allocation-free residual variants (used by fused color-probe pipeline).
+    // When init_zero is false on TURBULENT_ONLY, the caller has pre-seeded `out` with the cached
+    // laminar residual so the result is bitwise identical to AssemblyPass::ALL.
+    void volume_residual_pass_into(int elem_id, const DView2& state, const ElementData& elem_data,
+                                   const std::shared_ptr<DGSpace>& dg_space, const DView2& out,
+                                   AssemblyPass pass, bool init_zero = true) const;
+    void interior_face_residual_pass_into(int elem_L, int elem_R, const DView2& state_L,
+                                          const DView2& state_R, const FaceData& face_data_L,
+                                          const FaceData& face_data_R,
+                                          const std::shared_ptr<DGSpace>& dg_space,
+                                          const IView1& permutation, const DView2& out_L,
+                                          const DView2& out_R, AssemblyPass pass,
+                                          bool init_zero = true) const;
+    void
+    boundary_face_residual_pass_into(int elem_id, int face_id, const DView2& state,
+                                     const FaceData& face_data,
+                                     const std::shared_ptr<BoundaryConditionEuler>& mean_boundary,
+                                     const std::shared_ptr<DGSpace>& dg_space, const DView2& out,
+                                     AssemblyPass pass, bool init_zero = true) const;
+
+    // Variable-selective & face-centric BR2 lift helpers (mirroring SSTCoupledResidualOperator).
+    [[nodiscard]] bool can_prepare_local(const std::vector<DView2>& state,
+                                         const DGMesh& mesh) const noexcept;
+    [[nodiscard]] std::uint8_t active_lift_bits_for_var(std::uint8_t var_mask,
+                                                        bool coupled_vel_bface, bool noslip_bface,
+                                                        bool dirichlet_bface) const noexcept;
+    [[nodiscard]] const std::vector<char>& elem_has_coupled_vel_bface(const DGMesh& mesh) const;
+    [[nodiscard]] const std::vector<char>& elem_has_noslip_bface(const DGMesh& mesh) const;
+    [[nodiscard]] const std::vector<char>& elem_has_dirichlet_bface(const DGMesh& mesh) const;
+    void prepare_selective_lift_buffers(const DGMesh& mesh) const;
+    void compute_interior_face_lift_jump(const std::vector<DView2>& state, const DGMesh& mesh,
+                                         int face_index, std::uint8_t lift_bits) const;
+    void gather_and_solve_element_lift_selective(const std::vector<DView2>& state,
+                                                 const DGMesh& mesh, int elem_id,
+                                                 std::uint8_t var_mask) const;
+    [[nodiscard]] bool prepare_residual_local_selective(const std::vector<DView2>& state,
+                                                        const DGMesh& mesh,
+                                                        const std::vector<int>& elements,
+                                                        std::uint8_t var_mask) const;
 
     /** Non-positive diagonal estimate of d(source)/d(rho nu_tilde) per element (mean-flow
      *  entries zero): min over volume points of -2 destruction/(rho nu_tilde). */
@@ -276,8 +319,8 @@ private:
     void build_element_face_lists(const DGMesh& mesh) const;
     void add_interior_face_lift_rhs(const std::vector<DView2>& state, const DGMesh& mesh, int f,
                                     bool do_L, bool do_R) const;
-    void add_boundary_face_lift_rhs(const std::vector<DView2>& state, const DGMesh& mesh,
-                                    int b) const;
+    void add_boundary_face_lift_rhs(const std::vector<DView2>& state, const DGMesh& mesh, int b,
+                                    std::uint8_t lift_bits = 0x0Fu) const;
     void accumulate_lift_rhs(const std::vector<DView2>& state, const DGMesh& mesh,
                              const std::vector<int>& elements) const;
     void solve_element_lift(int elem_id, const DView2& state) const;
@@ -321,7 +364,10 @@ private:
     mutable std::uint64_t av_generation_ = 0;
     mutable std::uint64_t av_settings_generation_ = 0;
     mutable std::vector<LiftCache> lift_;
+    mutable std::vector<LiftCache> base_lift_;
     mutable std::vector<DView2> lift_rhs_;
+    mutable std::vector<double> lift_face_jumps_;
+    mutable int lift_face_n_fq_ = 0;
     mutable std::vector<DView2> mass_inverse_;
     mutable std::uint64_t mass_inverse_generation_ = 0;
     mutable std::uint64_t lift_generation_ = 0;
@@ -329,6 +375,9 @@ private:
     mutable std::uint64_t face_lists_generation_ = 0;
     mutable std::vector<std::vector<int>> element_interior_faces_;
     mutable std::vector<std::vector<int>> element_boundary_faces_;
+    mutable std::vector<char> elem_has_coupled_vel_bface_;
+    mutable std::vector<char> elem_has_noslip_bface_;
+    mutable std::vector<char> elem_has_dirichlet_bface_;
     mutable std::vector<int> all_elements_;
     mutable std::vector<char> local_mark_;
     mutable std::vector<int> local_faces_;
@@ -360,10 +409,18 @@ public:
     [[nodiscard]] State compute_rhs(const State& state) const;
     [[nodiscard]] State compute_rhs_localized(const State& state) const;
     [[nodiscard]] std::vector<double> compute_rhs_localized_flat(const State& state) const;
+    /// Precomputed-topology single-TeamPolicy fused FD Jacobian color probe
+    /// (PseudoTransientProblem::color_probe_jacobian). Returns false to fall back to rhs_flat.
+    [[nodiscard]] bool probe_color_jacobian(const ColorProbeTopology& topo, int basis_idx,
+                                            int var_idx, const State& u_state, bool verify_base,
+                                            const std::vector<double>& eps_of_elem,
+                                            const std::vector<double>& F0,
+                                            ElementBlockJacobian& jacobian) const;
     [[nodiscard]] std::vector<double> stability_rates(const State& state) const;
 
     void invalidate_base() const noexcept {
         base_valid_ = false;
+        base_lam_valid_ = false;
         assembler_.invalidate_base();
     }
 
@@ -381,7 +438,8 @@ public:
     }
 
 private:
-    void update_base_from_residual_buf(int n_basis, int n_vars) const;
+    void update_base_from_residual_buf(const State& state, int n_basis, int n_vars) const;
+    void ensure_base_laminar_cache(int n_basis, int n_vars) const;
 
     std::shared_ptr<DGMesh> mesh_;
     std::shared_ptr<SANegCoupledResidualOperator> op_;
@@ -391,13 +449,48 @@ private:
     std::vector<double> element_h_;
 
     mutable bool base_valid_ = false;
+    mutable bool base_lam_valid_ = false;
     mutable std::uint64_t base_mesh_generation_ = 0;
     mutable std::uint64_t base_settings_generation_ = 0;
+    mutable State base_state_;
+    mutable State probe_state_;
     mutable State base_rhs_;
     mutable std::vector<double> base_rhs_flat_;
     mutable State localized_res_buf_;
     mutable std::vector<int> localized_affected_;
     mutable std::vector<char> localized_affected_mark_;
+
+    // Precomputed per-color face topology and compact contiguous per-probe buffers.
+    struct ColorFaceTopology {
+        std::uint64_t group_hash = 0;
+        std::size_t group_size = 0;
+        std::vector<int> changed_ifaces;
+        std::vector<int> changed_bfaces;
+        std::vector<int> iface_changed_slot;
+        std::vector<int> bface_changed_slot;
+        std::vector<int> lift_ifaces;
+        std::vector<std::uint8_t> lift_iface_flags;
+        std::vector<int> coupled_vel_lift_ifaces;
+    };
+    mutable std::uint64_t color_face_cache_generation_ = 0;
+    mutable std::vector<ColorFaceTopology> color_face_cache_;
+    mutable std::vector<double> probe_vol_flat_;
+    mutable std::vector<double> probe_face_L_flat_;
+    mutable std::vector<double> probe_face_R_flat_;
+    mutable std::vector<double> probe_bface_flat_;
+    mutable State probe_vol_views_;
+    mutable State probe_face_L_views_;
+    mutable State probe_face_R_views_;
+    mutable State probe_bface_views_;
+    // Lazy base laminar residual pieces (populated once per Jacobian refresh on first v == 4).
+    mutable std::vector<double> base_lam_vol_flat_;
+    mutable std::vector<double> base_lam_fL_flat_;
+    mutable std::vector<double> base_lam_fR_flat_;
+    mutable std::vector<double> base_lam_bf_flat_;
+    mutable State base_lam_vol_views_;
+    mutable State base_lam_fL_views_;
+    mutable State base_lam_fR_views_;
+    mutable State base_lam_bf_views_;
 };
 
 }  // namespace dgfem

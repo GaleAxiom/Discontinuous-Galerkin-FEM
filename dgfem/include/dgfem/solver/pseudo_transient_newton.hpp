@@ -153,6 +153,13 @@ struct PseudoTransientConfig {
     /// steps each. Reuse is up to ~2x faster, but age 2 failed on the channel, so it stays opt-in;
     /// the CRS pattern and the symbolic factorisation are reused always.
     int jacobian_max_age = 1;
+    /// Optional CFL ceiling for smart Jacobian reuse when jacobian_max_age > 1 (<= 0 = disabled,
+    /// preserving legacy unconditional reuse behavior bitwise). When > 0 and jacobian_max_age > 1,
+    /// reusing J is allowed only while cfl <= jacobian_reuse_max_cfl, the previous step was clean
+    /// (alpha == 1, loc == 0, rej == 0), contracted well (prev_ratio <= 0.85 or prev_cfl <= 50),
+    /// and GMRES did not struggle (prev_lin <= max(50, gmres_max_iters / 4)). If a stale-J trial
+    /// fails, J is refreshed once and retried at the same CFL before cutting CFL.
+    double jacobian_reuse_max_cfl = 0.0;
     /// Also refresh after an accepted stale-J step with rhat_{n+1}/rhat_n above this.
     double jacobian_refresh_ratio = 0.5;
     /// Reject a trial step whose combined residual q (file comment) exceeds this factor times

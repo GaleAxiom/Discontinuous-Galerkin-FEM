@@ -1020,6 +1020,8 @@ int main(int argc, char** argv) {
             config.get<int>("solver", "ptc_stagnation_window", ptc.stagnation_window);
         ptc.criterion.relative_tol = config.get<double>("solver", "ptc_rel_tol", 1.0e-10);
         ptc.jacobian_max_age = config.get<int>("solver", "ptc_jacobian_max_age", 1);
+        ptc.jacobian_reuse_max_cfl =
+            config.get<double>("solver", "ptc_jacobian_reuse_max_cfl", 0.0);
         ptc.time_limit_seconds = config.get<double>("solver", "ptc_time_limit", 0.0);
         ptc.max_residual_growth =
             config.get<double>("solver", "ptc_max_residual_growth", ptc.max_residual_growth);

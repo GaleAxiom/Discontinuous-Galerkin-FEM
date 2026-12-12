@@ -1279,3 +1279,115 @@ TEST(BlockILU0Test, LapackInvertMatchesGaussJordanToMachinePrecision) {
         EXPECT_LT(err, 1.0e-13) << "n=" << n;
     }
 }
+
+TEST(PseudoTransientNewtonTest, CflGatedJacobianReuseCutsLowCflRefreshesAndRefreshesAboveCeiling) {
+    const int n_elem = 8;
+    const auto problem = linear_problem(n_elem, 1.0, 0.35);
+    const State u0 = make_state(n_elem, 3, [](int e, int v) { return 0.5 + std::sin(e + v); });
+
+    // Default (jacobian_reuse_max_cfl = 0.0) leaves max_age = 1 and max_age = 2 bitwise unchanged.
+    PseudoTransientConfig base_cfg;
+    base_cfg.cfl_initial = 1.0;
+    base_cfg.cfl_growth_max = 2.0;
+    base_cfg.jacobian_max_age = 1;
+    base_cfg.criterion.relative_tol = 1.0e-10;
+    const PseudoTransientResult base = PseudoTransientNewtonSolver(base_cfg).solve(problem, u0);
+    ASSERT_TRUE(base.converged) << base.stop_reason;
+
+    PseudoTransientConfig off_cfg = base_cfg;
+    off_cfg.jacobian_reuse_max_cfl = 0.0;
+    const PseudoTransientResult off = PseudoTransientNewtonSolver(off_cfg).solve(problem, u0);
+    ASSERT_TRUE(off.converged);
+    EXPECT_EQ(off.steps, base.steps);
+    EXPECT_EQ(off.jacobian_refreshes, base.jacobian_refreshes);
+    for (int e = 0; e < n_elem; ++e) {
+        for (int v = 0; v < 3; ++v) {
+            EXPECT_EQ(std::memcmp(&off.state[e](0, v), &base.state[e](0, v), sizeof(double)), 0);
+        }
+    }
+
+    // CFL-gated reuse: reuse J while CFL <= 10, force fresh J above CFL > 10.
+    PseudoTransientConfig gated_cfg = base_cfg;
+    gated_cfg.jacobian_max_age = 2;
+    gated_cfg.jacobian_reuse_max_cfl = 10.0;
+    const PseudoTransientResult gated = PseudoTransientNewtonSolver(gated_cfg).solve(problem, u0);
+    ASSERT_TRUE(gated.converged) << gated.stop_reason;
+    EXPECT_LT(gated.jacobian_refreshes, base.jacobian_refreshes);
+    bool saw_reuse_low_cfl = false;
+    bool saw_high_cfl = false;
+    for (size_t i = 1; i < gated.history.size(); ++i) {
+        const auto& row = gated.history[i];
+        if (!row.jacobian_refreshed) {
+            saw_reuse_low_cfl = true;
+            EXPECT_LE(row.cfl, gated_cfg.jacobian_reuse_max_cfl);
+        }
+        if (row.cfl > gated_cfg.jacobian_reuse_max_cfl) {
+            saw_high_cfl = true;
+            EXPECT_TRUE(row.jacobian_refreshed) << "step=" << row.step << " cfl=" << row.cfl;
+        }
+    }
+    EXPECT_TRUE(saw_reuse_low_cfl);
+    EXPECT_TRUE(saw_high_cfl);
+    for (int e = 0; e < n_elem; ++e) {
+        for (int v = 0; v < 3; ++v) {
+            EXPECT_NEAR(gated.state[e](0, v), base.state[e](0, v), 1.0e-9);
+        }
+    }
+
+    PseudoTransientConfig bad = gated_cfg;
+    bad.jacobian_reuse_max_cfl = -1.0;
+    EXPECT_THROW((void)PseudoTransientNewtonSolver(bad), std::invalid_argument);
+    bad.jacobian_reuse_max_cfl = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW((void)PseudoTransientNewtonSolver(bad), std::invalid_argument);
+}
+
+TEST(PseudoTransientNewtonTest, CflGatedStaleJacobianFailureRetriesFreshAtSameCfl) {
+    // Nonlinear 1-var problem: L(u) = -(u^3 - 1), root u = 1. Start at u0 = 3.0.
+    // On step 1 (CFL = 1), J = -27 -> u1 ~ 2.07. On step 2 (CFL = 2), reusing the stale
+    // J(u0) = -27 underestimates step or with a steep slope flip triggers a stale-J failure;
+    // inject a max_step that rejects only when the step size differs from the fresh-J direction
+    // (specifically, a steep slope change where stale J violates max_residual_growth).
+    const int n_elem = 2;
+    PseudoTransientProblem problem;
+    problem.rhs = [n_elem](const State& u) {
+        State out = make_state(n_elem, 1, [](int, int) { return 0.0; });
+        for (int e = 0; e < n_elem; ++e) {
+            const double x = u[e](0, 0);
+            // Smooth slope change around x = 0.5: steep for x > 0.5, gentler for x < 0.5,
+            // plus a sharp curvature jump so stale J at x0 = 2.0 overshoots badly on step 2.
+            out[e](0, 0) = -(std::exp(2.0 * (x - 1.0)) - 1.0);
+        }
+        return out;
+    };
+    problem.stability_rates = [n_elem](const State&) { return std::vector<double>(n_elem, 1.0); };
+    problem.adjacency = chain(n_elem);
+    int step2_calls = 0;
+    // Reject the first trial (the stale-J trial) on step 2 via max_step = 0, then allow the
+    // fresh-J retry; verify step 2 accepts at the EXACT same CFL with 0 rejections!
+    problem.max_step = [&step2_calls](const State& u, const State& /*du*/) -> double {
+        if (u[0](0, 0) < 2.9) {
+            ++step2_calls;
+            if (step2_calls == 1) {
+                return 0.0;  // reject stale-J trial
+            }
+        }
+        return 1.0;
+    };
+
+    const State u0 = make_state(n_elem, 1, [](int, int) { return 3.0; });
+    PseudoTransientConfig cfg;
+    cfg.cfl_initial = 1.0;
+    cfg.cfl_growth_max = 2.0;
+    cfg.jacobian_max_age = 2;
+    cfg.jacobian_reuse_max_cfl = 100.0;
+    cfg.criterion.relative_tol = 1.0e-10;
+    const PseudoTransientResult r = PseudoTransientNewtonSolver(cfg).solve(problem, u0);
+    ASSERT_TRUE(r.converged) << r.stop_reason;
+    ASSERT_GE(r.history.size(), 3u);
+    EXPECT_GE(step2_calls, 2);
+    // Step 2 attempted stale-J (rejected by max_step=0), refreshed J, and accepted at the SAME
+    // ramped CFL (> step 1's CFL = 1.0) with 0 CFL-cutting rejections!
+    EXPECT_GT(r.history[2].cfl, r.history[1].cfl);
+    EXPECT_TRUE(r.history[2].jacobian_refreshed);
+    EXPECT_EQ(r.history[2].rejections, 0);
+}
