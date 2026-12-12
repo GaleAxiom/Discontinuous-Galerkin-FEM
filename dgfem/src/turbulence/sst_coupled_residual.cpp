@@ -2466,6 +2466,13 @@ void SSTCoupledResidualOperator::volume_residual_pass_into(int elem_id, const DV
             : nullptr;
     GradUDyn grad_scratch(kSSTVariables);
     DynVec state_q(kSSTVariables);
+    static_assert(std::is_same_v<DView2::array_layout, Kokkos::LayoutRight>);
+    const bool contiguous_fast = state.span_is_contiguous() && phi.span_is_contiguous() &&
+                                 elem_data.dphi_dx_vol.span_is_contiguous() &&
+                                 residual.span_is_contiguous() &&
+                                 (lift == nullptr || lift->span_is_contiguous()) &&
+                                 (!has_vel_lift || cache->velocity_lift.span_is_contiguous()) &&
+                                 (!lifted_cd || cache->cd_lift.span_is_contiguous());
     const double* __restrict__ state_ptr = state.data();
     const double* __restrict__ phi_base = phi.data();
     const double* __restrict__ dphi_base = elem_data.dphi_dx_vol.data();
@@ -2475,7 +2482,7 @@ void SSTCoupledResidualOperator::volume_residual_pass_into(int elem_id, const DV
     double* __restrict__ res_ptr = residual.data();
     for (int q = 0; q < n_vq; ++q) {
         const Vec2 x = row2(elem_data.quad_points_vol, q);
-        // Single fused raw-pointer basis pass for state_q, gradient_q, and all active BR2 lifts.
+        // Single fused basis pass for state_q, gradient_q, and all active BR2 lifts.
         const double* __restrict__ phi_q = phi_base + static_cast<size_t>(q) * n_basis;
         const double* __restrict__ dp_q = dphi_base + static_cast<size_t>(q) * n_basis * 2;
         double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0, s5 = 0.0;
@@ -2484,50 +2491,97 @@ void SSTCoupledResidualOperator::volume_residual_pass_into(int elem_id, const DV
         double lp_x = 0.0, lp_y = 0.0;
         double vg0x = 0.0, vg0y = 0.0, vg1x = 0.0, vg1y = 0.0, vg2x = 0.0, vg2y = 0.0;
         double cdk_x = 0.0, cdk_y = 0.0, cdp_x = 0.0, cdp_y = 0.0;
-        for (int i = 0; i < n_basis; ++i) {
-            const double p = phi_q[i];
-            const double gx = dp_q[2 * i];
-            const double gy = dp_q[2 * i + 1];
-            const double* __restrict__ si = state_ptr + i * 6;
-            const double c0 = si[0], c1 = si[1], c2 = si[2];
-            const double c3 = si[3], c4 = si[4], c5 = si[5];
-            s0 += p * c0;
-            s1 += p * c1;
-            s2 += p * c2;
-            s3 += p * c3;
-            s4 += p * c4;
-            s5 += p * c5;
-            gx0 += c0 * gx;
-            gy0 += c0 * gy;
-            gx1 += c1 * gx;
-            gy1 += c1 * gy;
-            gx2 += c2 * gx;
-            gy2 += c2 * gy;
-            gx3 += c3 * gx;
-            gy3 += c3 * gy;
-            gx4 += c4 * gx;
-            gy4 += c4 * gy;
-            gx5 += c5 * gx;
-            gy5 += c5 * gy;
-            if (lift_ptr != nullptr) {
-                lp_x += p * lift_ptr[2 * i];
-                lp_y += p * lift_ptr[2 * i + 1];
+        if (contiguous_fast) {
+            for (int i = 0; i < n_basis; ++i) {
+                const double p = phi_q[i];
+                const double gx = dp_q[2 * i];
+                const double gy = dp_q[2 * i + 1];
+                const double* __restrict__ si = state_ptr + i * 6;
+                const double c0 = si[0], c1 = si[1], c2 = si[2];
+                const double c3 = si[3], c4 = si[4], c5 = si[5];
+                s0 += p * c0;
+                s1 += p * c1;
+                s2 += p * c2;
+                s3 += p * c3;
+                s4 += p * c4;
+                s5 += p * c5;
+                gx0 += c0 * gx;
+                gy0 += c0 * gy;
+                gx1 += c1 * gx;
+                gy1 += c1 * gy;
+                gx2 += c2 * gx;
+                gy2 += c2 * gy;
+                gx3 += c3 * gx;
+                gy3 += c3 * gy;
+                gx4 += c4 * gx;
+                gy4 += c4 * gy;
+                gx5 += c5 * gx;
+                gy5 += c5 * gy;
+                if (lift_ptr != nullptr) {
+                    lp_x += p * lift_ptr[2 * i];
+                    lp_y += p * lift_ptr[2 * i + 1];
+                }
+                if (vel_lift_ptr != nullptr) {
+                    const double* __restrict__ vl = vel_lift_ptr + i * 6;
+                    vg0x = (vg0x + c0 * gx) + p * vl[0];
+                    vg0y = (vg0y + c0 * gy) + p * vl[1];
+                    vg1x = (vg1x + c1 * gx) + p * vl[2];
+                    vg1y = (vg1y + c1 * gy) + p * vl[3];
+                    vg2x = (vg2x + c2 * gx) + p * vl[4];
+                    vg2y = (vg2y + c2 * gy) + p * vl[5];
+                }
+                if (cd_lift_ptr != nullptr) {
+                    const double* __restrict__ cl = cd_lift_ptr + i * 4;
+                    cdk_x += p * cl[0];
+                    cdk_y += p * cl[1];
+                    cdp_x += p * cl[2];
+                    cdp_y += p * cl[3];
+                }
             }
-            if (vel_lift_ptr != nullptr) {
-                const double* __restrict__ vl = vel_lift_ptr + i * 6;
-                vg0x = (vg0x + c0 * gx) + p * vl[0];
-                vg0y = (vg0y + c0 * gy) + p * vl[1];
-                vg1x = (vg1x + c1 * gx) + p * vl[2];
-                vg1y = (vg1y + c1 * gy) + p * vl[3];
-                vg2x = (vg2x + c2 * gx) + p * vl[4];
-                vg2y = (vg2y + c2 * gy) + p * vl[5];
-            }
-            if (cd_lift_ptr != nullptr) {
-                const double* __restrict__ cl = cd_lift_ptr + i * 4;
-                cdk_x += p * cl[0];
-                cdk_y += p * cl[1];
-                cdp_x += p * cl[2];
-                cdp_y += p * cl[3];
+        } else {
+            for (int i = 0; i < n_basis; ++i) {
+                const double p = phi(q, i);
+                const Vec2 grad_phi = row2(elem_data.dphi_dx_vol, q * n_basis + i);
+                const double gx = grad_phi[0];
+                const double gy = grad_phi[1];
+                const double c0 = state(i, 0), c1 = state(i, 1), c2 = state(i, 2);
+                const double c3 = state(i, 3), c4 = state(i, 4), c5 = state(i, 5);
+                s0 += p * c0;
+                s1 += p * c1;
+                s2 += p * c2;
+                s3 += p * c3;
+                s4 += p * c4;
+                s5 += p * c5;
+                gx0 += c0 * gx;
+                gy0 += c0 * gy;
+                gx1 += c1 * gx;
+                gy1 += c1 * gy;
+                gx2 += c2 * gx;
+                gy2 += c2 * gy;
+                gx3 += c3 * gx;
+                gy3 += c3 * gy;
+                gx4 += c4 * gx;
+                gy4 += c4 * gy;
+                gx5 += c5 * gx;
+                gy5 += c5 * gy;
+                if (lift != nullptr) {
+                    lp_x += p * (*lift)(i, 0);
+                    lp_y += p * (*lift)(i, 1);
+                }
+                if (has_vel_lift) {
+                    vg0x = (vg0x + c0 * gx) + p * cache->velocity_lift(i, 0);
+                    vg0y = (vg0y + c0 * gy) + p * cache->velocity_lift(i, 1);
+                    vg1x = (vg1x + c1 * gx) + p * cache->velocity_lift(i, 2);
+                    vg1y = (vg1y + c1 * gy) + p * cache->velocity_lift(i, 3);
+                    vg2x = (vg2x + c2 * gx) + p * cache->velocity_lift(i, 4);
+                    vg2y = (vg2y + c2 * gy) + p * cache->velocity_lift(i, 5);
+                }
+                if (lifted_cd) {
+                    cdk_x += p * cache->cd_lift(i, 0);
+                    cdk_y += p * cache->cd_lift(i, 1);
+                    cdp_x += p * cache->cd_lift(i, 2);
+                    cdp_y += p * cache->cd_lift(i, 3);
+                }
             }
         }
         state_q[0] = s0;
@@ -2608,17 +2662,34 @@ void SSTCoupledResidualOperator::volume_residual_pass_into(int elem_id, const DV
         const double gwx = point.grad_phi5[0], gwy = point.grad_phi5[1];
         const double src_k = point.evaluation.sources.source_k();
         const double src_w = point.source_phi5;
-        for (int i = 0; i < n_basis; ++i) {
-            const double gx = dp_q[2 * i];
-            const double gy = dp_q[2 * i + 1];
-            const double test = phi_q[i];
-            double* __restrict__ ri = res_ptr + i * 6;
-            ri[1] -= weight * (gx * tF1 + gy * tG1);
-            ri[2] -= weight * (gx * tF2 + gy * tG2);
-            ri[3] -= weight * (gx * tF3 + gy * tG3);
-            const double v_dot_g = vx * gx + vy * gy;
-            ri[4] += weight * (rk_q * v_dot_g - dk * (gkx * gx + gky * gy) + src_k * test);
-            ri[5] += weight * (rw_q * v_dot_g - dw * (gwx * gx + gwy * gy) + src_w * test);
+        if (contiguous_fast) {
+            for (int i = 0; i < n_basis; ++i) {
+                const double gx = dp_q[2 * i];
+                const double gy = dp_q[2 * i + 1];
+                const double test = phi_q[i];
+                double* __restrict__ ri = res_ptr + i * 6;
+                ri[1] -= weight * (gx * tF1 + gy * tG1);
+                ri[2] -= weight * (gx * tF2 + gy * tG2);
+                ri[3] -= weight * (gx * tF3 + gy * tG3);
+                const double v_dot_g = vx * gx + vy * gy;
+                ri[4] += weight * (rk_q * v_dot_g - dk * (gkx * gx + gky * gy) + src_k * test);
+                ri[5] += weight * (rw_q * v_dot_g - dw * (gwx * gx + gwy * gy) + src_w * test);
+            }
+        } else {
+            for (int i = 0; i < n_basis; ++i) {
+                const Vec2 grad_test = row2(elem_data.dphi_dx_vol, q * n_basis + i);
+                const double gx = grad_test[0];
+                const double gy = grad_test[1];
+                const double test = phi(q, i);
+                residual(i, 1) -= weight * (gx * tF1 + gy * tG1);
+                residual(i, 2) -= weight * (gx * tF2 + gy * tG2);
+                residual(i, 3) -= weight * (gx * tF3 + gy * tG3);
+                const double v_dot_g = vx * gx + vy * gy;
+                residual(i, 4) +=
+                    weight * (rk_q * v_dot_g - dk * (gkx * gx + gky * gy) + src_k * test);
+                residual(i, 5) +=
+                    weight * (rw_q * v_dot_g - dw * (gwx * gx + gwy * gy) + src_w * test);
+            }
         }
     }
 }
@@ -2717,10 +2788,8 @@ void SSTCoupledResidualOperator::interior_face_residual_pass_into(
         const double un_L = point_L.velocity[0] * normal[0] + point_L.velocity[1] * normal[1];
         const double un_R = point_R.velocity[0] * normal[0] + point_R.velocity[1] * normal[1];
         const double s_max = std::max(std::abs(un_L) + c_L, std::abs(un_R) + c_R);
-        const double fn_L = point_L.density * point_L.velocity[0] * normal[0] +
-                            point_L.density * point_L.velocity[1] * normal[1];
-        const double fn_R = point_R.density * point_R.velocity[0] * normal[0] +
-                            point_R.density * point_R.velocity[1] * normal[1];
+        const double fn_L = U_L[1] * normal[0] + U_L[2] * normal[1];
+        const double fn_R = U_R[1] * normal[0] + U_R[2] * normal[1];
         const double mass_flux = 0.5 * (fn_L + fn_R) - 0.5 * s_max * (U_R[0] - U_L[0]);
         const bool left_upwind = mass_flux >= 0.0;
         const double flux_k = mass_flux * (left_upwind ? point_L.k : point_R.k);

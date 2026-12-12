@@ -349,7 +349,7 @@ double SSTAdmissibility::max_admissible_step_element(const DView2& state_e, cons
     const auto& face_phis = dg_space.get_face_basis_values();
     const double fraction = options.fraction_to_boundary;
     const bool log_path = options.omega_variable == SSTOmegaVariable::RHO_LOG_OMEGA;
-    const bool check_step_limit = log_path && std::isfinite(options.log_omega_step_limit);
+    const bool check_step_limit = log_path && is_finite_strict(options.log_omega_step_limit);
 
     // Check one (base, candidate) quadrature point pair.
     auto check_table = [&](const DView2& phi, double alpha, bool check_base,

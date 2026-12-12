@@ -66,10 +66,28 @@ public:
         }
     }
     void resize(std::size_t n) {
-        n_ = n;
-        if (n_ > kInlineCapacity) {
-            heap_.resize(n_);
+        const std::size_t old_n = n_;
+        if (n > kInlineCapacity) {
+            if (old_n <= kInlineCapacity) {
+                heap_.assign(n, Vec2{0.0, 0.0});
+                for (std::size_t i = 0; i < old_n; ++i) {
+                    heap_[i] = inline_[i];
+                }
+            } else {
+                heap_.resize(n, Vec2{0.0, 0.0});
+            }
+        } else {
+            if (old_n > kInlineCapacity) {
+                for (std::size_t i = 0; i < n; ++i) {
+                    inline_[i] = heap_[i];
+                }
+            } else {
+                for (std::size_t i = old_n; i < n; ++i) {
+                    inline_[i] = Vec2{0.0, 0.0};
+                }
+            }
         }
+        n_ = n;
     }
 
     [[nodiscard]] std::size_t size() const noexcept { return n_; }

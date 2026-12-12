@@ -484,3 +484,47 @@ TEST(SSTLocalizedResidualTest, FusedColorProbeJacobianMatchesNonFusedBitwiseP1An
                                 << " b=" << first_b;
     }
 }
+
+TEST(GradUDynTest, ResizePreservesValuesAndZeroInitsAcrossInlineHeapBoundary) {
+    GradUDyn g(4);
+    for (std::size_t i = 0; i < 4; ++i) {
+        g[i] = Vec2{static_cast<double>(i + 1), -static_cast<double>(i + 1)};
+    }
+    // Grow inline (4) -> heap (10): preserve 0..3, zero-init 4..9.
+    g.resize(10);
+    ASSERT_EQ(g.size(), 10u);
+    for (std::size_t i = 0; i < 4; ++i) {
+        EXPECT_DOUBLE_EQ(g[i][0], static_cast<double>(i + 1));
+        EXPECT_DOUBLE_EQ(g[i][1], -static_cast<double>(i + 1));
+    }
+    for (std::size_t i = 4; i < 10; ++i) {
+        EXPECT_DOUBLE_EQ(g[i][0], 0.0);
+        EXPECT_DOUBLE_EQ(g[i][1], 0.0);
+    }
+    // Mutate heap entries and shrink heap (10) -> inline (4): preserve heap 0..3.
+    for (std::size_t i = 0; i < 10; ++i) {
+        g[i] = Vec2{100.0 + static_cast<double>(i), 200.0 + static_cast<double>(i)};
+    }
+    g.resize(4);
+    ASSERT_EQ(g.size(), 4u);
+    for (std::size_t i = 0; i < 4; ++i) {
+        EXPECT_DOUBLE_EQ(g[i][0], 100.0 + static_cast<double>(i));
+        EXPECT_DOUBLE_EQ(g[i][1], 200.0 + static_cast<double>(i));
+    }
+    // Dirty inline slots 2..5, shrink to 2, then grow inline (2) -> (6): preserve 0..1, zero 2..5.
+    g.resize(6);
+    for (std::size_t i = 0; i < 6; ++i) {
+        g[i] = Vec2{50.0 + static_cast<double>(i), -50.0 - static_cast<double>(i)};
+    }
+    g.resize(2);
+    g.resize(6);
+    ASSERT_EQ(g.size(), 6u);
+    for (std::size_t i = 0; i < 2; ++i) {
+        EXPECT_DOUBLE_EQ(g[i][0], 50.0 + static_cast<double>(i));
+        EXPECT_DOUBLE_EQ(g[i][1], -50.0 - static_cast<double>(i));
+    }
+    for (std::size_t i = 2; i < 6; ++i) {
+        EXPECT_DOUBLE_EQ(g[i][0], 0.0);
+        EXPECT_DOUBLE_EQ(g[i][1], 0.0);
+    }
+}

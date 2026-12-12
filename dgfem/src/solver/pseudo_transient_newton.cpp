@@ -459,10 +459,14 @@ public:
             using TeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultHostExecutionSpace>;
             using MemberType = typename TeamPolicy::member_type;
             FirstError error;
+            std::atomic<bool> failed{false};
             Kokkos::parallel_for(
                 "block_ilu_factor_wavefront", TeamPolicy(1, team_size),
                 [&](const MemberType& team) {
                     for (int lv = 0; lv < n_levels; ++lv) {
+                        if (failed.load(std::memory_order_relaxed)) {
+                            return;
+                        }
                         const int begin = fwd_level_offsets_[lv];
                         const int end = fwd_level_offsets_[lv + 1];
                         Kokkos::parallel_for(
@@ -470,6 +474,7 @@ public:
                                 try {
                                     factor_idx(idx);
                                 } catch (...) {
+                                    failed.store(true, std::memory_order_relaxed);
                                     error.capture(static_cast<std::size_t>(fwd_level_elems_[idx]));
                                 }
                             });
@@ -971,7 +976,7 @@ private:
     void gemm_sub(const double* a, const double* b, double* c) const noexcept {
         gemm_acc(a, b, c, -1.0);
     }
-    /** Row-major C += sign * A * B (BLAS DGEMM for n >= 24, 4-row blocked below). */
+    /** Row-major C += sign * A * B (BLAS DGEMM for n >= 36, 4-row blocked below). */
     void gemm_acc(const double* a, const double* b, double* c, double sign) const noexcept {
         const int n = n_;
         if (n >= kLapackInvertThreshold) {
@@ -1084,7 +1089,7 @@ private:
             y[r] = acc;
         }
     }
-    /** In-place dense inverse: LAPACK GETRF+GETRI for n >= 24 (row-major A is col-major A^T,
+    /** In-place dense inverse: LAPACK GETRF+GETRI for n >= 36 (row-major A is col-major A^T,
      *  so (A^T)^{-1} = (A^{-1})^T in-place without transpose), Gauss-Jordan for smaller blocks. */
     void invert(double* a, int* piv, double* lapack_work, int lwork) const {
         if (n_ >= kLapackInvertThreshold) {
