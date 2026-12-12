@@ -831,6 +831,11 @@ int main(int argc, char** argv) {
                     config.get<int>("solver", "ptc_gmres_max_iters", ptc.gmres_max_iters);
                 ptc.gmres_restart =
                     config.get<int>("solver", "ptc_gmres_restart", ptc.gmres_restart);
+                // GMRES_BLOCK_ILU operator from the element blocks (not bitwise; default off).
+                ptc.gmres_block_operator = config.get<bool>("solver", "ptc_gmres_block_operator",
+                                                            ptc.gmres_block_operator);
+                ptc.gmres_ortho =
+                    config.get<std::string>("solver", "ptc_gmres_ortho", ptc.gmres_ortho);
                 ptc.line_coupling_ratio = config.get<double>("solver", "ptc_line_coupling_ratio",
                                                              ptc.line_coupling_ratio);
                 ptc.jfnk_precond_age =
@@ -894,6 +899,7 @@ int main(int argc, char** argv) {
             // physics.freeze_mean_flow (diagnostic): zero the rho, rho u, rho v, rho E residual so
             // only k and omega evolve on the (initial / restart) mean flow.
             if (config.get<bool>("physics", "freeze_mean_flow", false)) {
+                problem.rhs_flat = {};
                 problem.rhs = [rhs = problem.rhs](const SSTCoupledSolver::State& current) {
                     auto r = rhs(current);
                     for (auto& block : r) {
@@ -907,6 +913,7 @@ int main(int argc, char** argv) {
                 };
             }
             if (config.get<bool>("physics", "freeze_turbulence", false)) {
+                problem.rhs_flat = {};
                 problem.rhs = [rhs = problem.rhs](const SSTCoupledSolver::State& current) {
                     auto r = rhs(current);
                     for (auto& block : r) {

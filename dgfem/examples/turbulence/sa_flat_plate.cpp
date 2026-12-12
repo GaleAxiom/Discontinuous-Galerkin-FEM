@@ -1156,6 +1156,10 @@ int main(int argc, char** argv) {
             ptc.gmres_max_iters =
                 config.get<int>("solver", "ptc_gmres_max_iters", ptc.gmres_max_iters);
             ptc.gmres_restart = config.get<int>("solver", "ptc_gmres_restart", ptc.gmres_restart);
+            // GMRES_BLOCK_ILU operator from the element blocks (not bitwise; default off).
+            ptc.gmres_block_operator =
+                config.get<bool>("solver", "ptc_gmres_block_operator", ptc.gmres_block_operator);
+            ptc.gmres_ortho = config.get<std::string>("solver", "ptc_gmres_ortho", ptc.gmres_ortho);
             ptc.line_coupling_ratio =
                 config.get<double>("solver", "ptc_line_coupling_ratio", ptc.line_coupling_ratio);
             ptc.jfnk_precond_age =

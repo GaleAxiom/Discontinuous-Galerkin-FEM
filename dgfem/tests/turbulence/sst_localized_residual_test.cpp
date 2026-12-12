@@ -286,3 +286,32 @@ TEST(SSTLocalizedResidualTest, DsaturColouringIsValidAndGivesTheGreedyJacobianBi
     }
     EXPECT_EQ(differ, 0);
 }
+
+TEST(SSTLocalizedResidualTest, LocalizedFlatRhsMatchesFullRhsBitwise) {
+    Case c = make_case();
+    const int n_basis = c.mesh->get_dg_space()->get_basis()->get_n_basis();
+    const int n_vars = SSTStateLayout::N_VARIABLES;
+    // Prime base with full evaluation via localized flat path.
+    const std::vector<double> base_flat = c.solver->compute_rhs_localized_flat(c.state);
+    const std::vector<double> base_full =
+        newton_detail::flatten(c.solver->compute_rhs(c.state), n_basis, n_vars);
+    ASSERT_EQ(base_flat.size(), base_full.size());
+    for (size_t i = 0; i < base_flat.size(); ++i) {
+        EXPECT_EQ(std::memcmp(&base_flat[i], &base_full[i], sizeof(double)), 0) << "base dof=" << i;
+    }
+    // Check both mean-flow (v=1) and turbulence-only (v=4) localized perturbations.
+    for (int var : {1, 4}) {
+        auto perturbed = copy_state(c.state);
+        perturbed[0](0, var) += 1.0e-6 * (1.0 + std::abs(perturbed[0](0, var)));
+        const std::vector<double> loc_flat = c.solver->compute_rhs_localized_flat(perturbed);
+        const std::vector<double> ref_full =
+            newton_detail::flatten(c.solver->compute_rhs(perturbed), n_basis, n_vars);
+        // Re-prime base at c.state after compute_rhs(perturbed) moved the base.
+        (void)c.solver->compute_rhs(c.state);
+        ASSERT_EQ(loc_flat.size(), ref_full.size());
+        for (size_t i = 0; i < loc_flat.size(); ++i) {
+            EXPECT_EQ(std::memcmp(&loc_flat[i], &ref_full[i], sizeof(double)), 0)
+                << "var=" << var << " dof=" << i;
+        }
+    }
+}

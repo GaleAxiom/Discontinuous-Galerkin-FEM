@@ -6,7 +6,9 @@
  */
 
 #include <cmath>
+#include <cstring>
 #include <dgfem/solver/pseudo_transient_newton.hpp>
+#include <dgfem/time_integration/colored_fd_jacobian.hpp>
 
 #include <algorithm>
 #include <functional>
@@ -1030,4 +1032,94 @@ TEST(PseudoTransientConstrainedTest, RelativeChangeFractionHonoursLimitedVariabl
     EXPECT_DOUBLE_EQ(relative_change_fraction(u, du, 0.2, {1}), 0.5);  // 0.2 * 10 / 4
     EXPECT_DOUBLE_EQ(relative_change_fraction(u, du, 0.5, {1}), 1.0);  // capped at 1
     EXPECT_THROW((void)relative_change_fraction(u, du, 0.2, {2}), std::invalid_argument);
+}
+
+TEST(PseudoTransientNewtonTest, GmresBlockOperatorMatchesCrsBlockIlu) {
+    const int n_elem = 8;
+    const auto problem = linear_problem(n_elem, 1.0, 0.5);
+    const State u0 = make_state(n_elem, 3, [](int e, int v) { return std::sin(e + 2.0 * v); });
+    for (PTCBlockIluOrdering ordering : {PTCBlockIluOrdering::NATURAL, PTCBlockIluOrdering::MDF}) {
+        auto run = [&](bool use_block_op) {
+            PseudoTransientConfig config;
+            config.linear_solver = PTCLinearSolver::GMRES_BLOCK_ILU;
+            config.block_ilu_ordering = ordering;
+            config.gmres_block_operator = use_block_op;
+            config.jacobian_max_age = 2;
+            config.criterion.relative_tol = 1.0e-11;
+            return PseudoTransientNewtonSolver(config).solve(problem, u0);
+        };
+        const PseudoTransientResult crs = run(false);
+        const PseudoTransientResult block = run(true);
+        ASSERT_TRUE(crs.converged) << crs.stop_reason;
+        ASSERT_TRUE(block.converged) << block.stop_reason;
+        EXPECT_EQ(block.steps, crs.steps);
+        EXPECT_EQ(block.linear_iterations, crs.linear_iterations);
+        EXPECT_EQ(block.symbolic_factorizations, 1);
+        EXPECT_EQ(block.numeric_factorizations, crs.numeric_factorizations);
+        for (int e = 0; e < n_elem; ++e) {
+            for (int v = 0; v < 3; ++v) {
+                EXPECT_NEAR(block.state[e](0, v), crs.state[e](0, v), 1.0e-11);
+            }
+        }
+    }
+}
+
+TEST(BlockILU0Test, WavefrontApplyIsBitwiseIdenticalToSerial) {
+    // 12x12 structured quad mesh (144 elements, max wavefront width = 12..23 >= parallel threshold
+    // 16 on 16x16), n_basis=4, n_vars=6 (n_local=24, matching P1 SST). Use 18x18 (324 elements) so
+    // multiple forward/backward DAG levels exceed kParallelLevelThreshold=16 under OpenMP.
+    constexpr int nx = 18;
+    constexpr int ny = 18;
+    constexpr int n_elem = nx * ny;
+    std::vector<std::vector<int>> adjacency(n_elem);
+    for (int iy = 0; iy < ny; ++iy) {
+        for (int ix = 0; ix < nx; ++ix) {
+            const int e = iy * nx + ix;
+            if (ix > 0)
+                adjacency[e].push_back(e - 1);
+            if (ix + 1 < nx)
+                adjacency[e].push_back(e + 1);
+            if (iy > 0)
+                adjacency[e].push_back(e - nx);
+            if (iy + 1 < ny)
+                adjacency[e].push_back(e + nx);
+        }
+    }
+    ElementBlockJacobian jac(adjacency, /*n_basis=*/4, /*n_vars=*/6);
+    const int n_local = jac.n_local();
+    const int n_dofs = jac.n_dofs();
+    for (int e = 0; e < n_elem; ++e) {
+        const auto& cols = jac.column_elements(e);
+        for (size_t s = 0; s < cols.size(); ++s) {
+            for (int r = 0; r < n_local; ++r) {
+                for (int k = 0; k < n_local; ++k) {
+                    double v =
+                        0.05 * std::sin(0.31 * (e + 1) + 0.73 * (s + 1) + 0.17 * r - 0.23 * k);
+                    if (s == 0 && r == k) {
+                        v -= 6.0;  // diagonally dominant A = diag(shift) - J
+                    }
+                    jac.at(e, static_cast<int>(s), r, k) = v;
+                }
+            }
+        }
+    }
+    std::vector<double> shift(static_cast<size_t>(n_dofs));
+    std::vector<double> rhs(static_cast<size_t>(n_dofs));
+    for (int i = 0; i < n_dofs; ++i) {
+        shift[static_cast<size_t>(i)] = 2.0 + 0.01 * (i % 17);
+        rhs[static_cast<size_t>(i)] = std::cos(0.13 * i + 0.4);
+    }
+    for (PTCBlockIluOrdering ordering : {PTCBlockIluOrdering::NATURAL, PTCBlockIluOrdering::MDF}) {
+        std::vector<double> parallel_out;
+        std::vector<double> serial_out;
+        ptc_detail::compare_block_ilu0_apply(jac, shift, rhs, ordering, parallel_out, serial_out);
+        ASSERT_EQ(parallel_out.size(), static_cast<size_t>(n_dofs));
+        ASSERT_EQ(serial_out.size(), static_cast<size_t>(n_dofs));
+        for (int i = 0; i < n_dofs; ++i) {
+            EXPECT_EQ(std::memcmp(&parallel_out[static_cast<size_t>(i)],
+                                  &serial_out[static_cast<size_t>(i)], sizeof(double)),
+                      0)
+                << "ordering=" << static_cast<int>(ordering) << " dof=" << i;
+        }
+    }
 }

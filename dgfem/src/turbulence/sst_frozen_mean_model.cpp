@@ -38,8 +38,7 @@ void require_nonnegative_finite(double value, const char* name) {
 
 void warn_k_clip_smoothing_ignored(SSTNegativeK mode, double k_clip_smoothing) {
     static std::atomic<bool> warned{false};
-    if (mode == SSTNegativeK::SA_NEG_STYLE && k_clip_smoothing != 0.0 &&
-        !warned.exchange(true)) {
+    if (mode == SSTNegativeK::SA_NEG_STYLE && k_clip_smoothing != 0.0 && !warned.exchange(true)) {
         std::cerr << "WARNING: sst.k_clip_smoothing=" << k_clip_smoothing
                   << " is ignored with sst.negative_k=sa_neg_style (k_plus uses sst.k_delta)\n";
     }
@@ -164,9 +163,10 @@ SSTFrozenMeanEvaluation SSTFrozenMeanModel::evaluate_closure(double rho, double 
     evaluation.k_closure = k;
     evaluation.cross_diffusion_kw = cd_kw;
     evaluation.k_clipped = k_clipped;
+    const double arg1_2 = arg1 * arg1;
     evaluation.coefficients.F1 =
-        blending_override_ ? *blending_override_ : std::tanh(std::pow(arg1, 4.0));
-    evaluation.coefficients.F2 = std::tanh(std::pow(arg2, 2.0));
+        blending_override_ ? *blending_override_ : std::tanh(arg1_2 * arg1_2);
+    evaluation.coefficients.F2 = std::tanh(arg2 * arg2);
     evaluation.coefficients.sigma_k =
         blend(sigma_k_inner(), sigma_k_outer(), evaluation.coefficients.F1);
     evaluation.coefficients.sigma_omega =
@@ -276,10 +276,10 @@ SSTLogOmegaEvaluation SSTFrozenMeanModel::evaluate_log_omega(const SSTLogOmegaSt
     // The SST mu_t = a1 rho k_bar / max(a1 omega, Omega F2) <= rho k_bar/omega, so the bound is
     // sufficient for the limited mu_t as well; k_bar cancels, so it holds for any k_bar >= 0.
     // (Incompressible 2D: lambda_max = sqrt((S_xx - S_yy)^2/4 + S_xy^2) = |S|/sqrt(2).)
-    result.log_omega_r0 = result.lambda_max > 0.0
+    const bool limiter_on = realizability_ == SSTRealizabilityLimiter::ON;
+    result.log_omega_r0 = (limiter_on && result.lambda_max > 0.0)
                               ? std::log(3.0 * result.lambda_max / state.omega_ref)
                               : -std::numeric_limits<double>::infinity();
-    const bool limiter_on = realizability_ == SSTRealizabilityLimiter::ON;
     result.realizability_clipped = limiter_on && state.log_omega < result.log_omega_r0;
     const double delta = limited_state_smoothing_;
     if (limiter_on && delta > 0.0 && result.lambda_max > 0.0) {

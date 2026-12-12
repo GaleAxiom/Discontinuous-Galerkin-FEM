@@ -59,6 +59,18 @@ void size_blocks(std::vector<DView2>& blocks, std::size_t n, int rows, int cols)
     }
 }
 
+/// SERIAL ONLY: size every block slot to (rows, cols) without zero-init (callers overwrite).
+void size_blocks_uninit(std::vector<DView2>& blocks, std::size_t n, int rows, int cols) {
+    blocks.resize(n);
+    for (DView2& block : blocks) {
+        if (static_cast<int>(block.extent(0)) != rows ||
+            static_cast<int>(block.extent(1)) != cols) {
+            block =
+                DView2(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg_residual"), rows, cols);
+        }
+    }
+}
+
 /// dst <- src element-wise (same shape; no allocation, safe inside parallel bodies).
 void copy_block(const DView2& dst, const DView2& src) {
     for (int i = 0; i < static_cast<int>(dst.extent(0)); ++i) {
@@ -123,6 +135,20 @@ std::vector<DView2> DGResidualAssembler::assemble(const std::vector<DView2>& sta
 }
 
 std::vector<DView2> DGResidualAssembler::assemble_full(const std::vector<DView2>& state) const {
+    const int n_elem = mesh_->get_n_elements();
+    const int n_basis = mesh_->get_dg_space()->get_basis()->get_n_basis();
+    const int n_vars = op_->get_n_vars();
+    std::vector<DView2> residual(n_elem);
+    for (DView2& element : residual) {
+        element = DView2(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg_residual"), n_basis,
+                         n_vars);  // serial; every entry is written by the gather
+    }
+    assemble_full_into(state, residual);
+    return residual;
+}
+
+void DGResidualAssembler::assemble_full_into(const std::vector<DView2>& state,
+                                             std::vector<DView2>& residual) const {
     const int n_basis = mesh_->get_dg_space()->get_basis()->get_n_basis();
     const int n_vars = op_->get_n_vars();
     ++n_full_;
@@ -134,11 +160,7 @@ std::vector<DView2> DGResidualAssembler::assemble_full(const std::vector<DView2>
         n_basis, static_cast<int>(mesh_->get_dg_space()->get_volume_quad()->weights.extent(0)));
 
     const int n_elem = mesh_->get_n_elements();
-    std::vector<DView2> residual(n_elem);
-    for (DView2& element : residual) {
-        element = DView2(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg_residual"), n_basis,
-                         n_vars);  // serial; every entry is written by the gather
-    }
+    size_blocks_uninit(residual, static_cast<std::size_t>(n_elem), n_basis, n_vars);
     // Base copies of this evaluation (state, volume terms, face slots, result) for the localized
     // re-evaluation (assemble_localized). Sized once, serially.
     size_blocks(base_state_, static_cast<size_t>(n_elem), n_basis, n_vars);
@@ -221,19 +243,44 @@ std::vector<DView2> DGResidualAssembler::assemble_full(const std::vector<DView2>
     base_valid_ = true;
     base_mesh_generation_ = mesh_->generation();
     base_settings_generation_ = op_->settings_generation();
-    return residual;
 }
 
 std::vector<DView2>
 DGResidualAssembler::assemble_localized(const std::vector<DView2>& state) const {
     validate_state(state);
     const int n_elem = mesh_->get_n_elements();
+    const int n_basis = mesh_->get_dg_space()->get_basis()->get_n_basis();
+    const int n_vars = op_->get_n_vars();
+    std::vector<DView2> residual(n_elem);
+    for (DView2& element : residual) {
+        element =
+            DView2(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg_residual"), n_basis, n_vars);
+    }
+    std::vector<int> affected_tmp;
+    (void)assemble_localized_into(state, residual, affected_tmp, /*copy_unchanged=*/true);
+    return residual;
+}
+
+bool DGResidualAssembler::assemble_localized_into(const std::vector<DView2>& state,
+                                                  std::vector<DView2>& residual,
+                                                  std::vector<int>& affected_out,
+                                                  bool copy_unchanged) const {
+    validate_state(state);
+    const int n_elem = mesh_->get_n_elements();
+    auto fallback_full = [&]() {
+        assemble_full_into(state, residual);
+        affected_out.resize(static_cast<std::size_t>(n_elem));
+        for (int e = 0; e < n_elem; ++e) {
+            affected_out[static_cast<std::size_t>(e)] = e;
+        }
+        return false;
+    };
     // The base is reusable only for the same mesh configuration (boundary conditions included)
     // and the same operator settings.
     if (!base_valid_ || static_cast<int>(base_state_.size()) != n_elem ||
         base_mesh_generation_ != mesh_->generation() ||
         base_settings_generation_ != op_->settings_generation()) {
-        return assemble_full(state);
+        return fallback_full();
     }
     // Elements whose coefficients differ (bitwise) from the base evaluation's state.
     changed_.clear();
@@ -247,7 +294,7 @@ DGResidualAssembler::assemble_localized(const std::vector<DView2>& state) const 
     // Beyond a fraction of the elements the localized pass saves little: full evaluation (which
     // also makes this state the new base).
     if (2 * static_cast<int>(changed_.size()) > n_elem) {
-        return assemble_full(state);
+        return fallback_full();
     }
     build_element_face_lists();
     const auto& interior_faces = mesh_->get_interior_faces();
@@ -279,7 +326,7 @@ DGResidualAssembler::assemble_localized(const std::vector<DView2>& state) const 
     }
     // SERIAL: refresh the operator's pre-pass data of the affected elements only.
     if (!op_->prepare_residual_local(state, *mesh_, affected_)) {
-        return assemble_full(state);
+        return fallback_full();
     }
     const int n_basis = mesh_->get_dg_space()->get_basis()->get_n_basis();
     const int n_vars = op_->get_n_vars();
@@ -289,6 +336,7 @@ DGResidualAssembler::assemble_localized(const std::vector<DView2>& state) const 
     size_blocks(local_face_L_, n_if, n_basis, n_vars);
     size_blocks(local_face_R_, n_if, n_basis, n_vars);
     size_blocks(local_bface_, n_bf, n_basis, n_vars);
+    size_blocks_uninit(residual, static_cast<size_t>(n_elem), n_basis, n_vars);
     changed_faces_.clear();
     for (std::size_t f = 0; f < n_if; ++f) {
         if (face_changed_[f] != 0) {
@@ -300,11 +348,6 @@ DGResidualAssembler::assemble_localized(const std::vector<DView2>& state) const 
         if (bface_changed_[b] != 0) {
             changed_bfaces_.push_back(static_cast<int>(b));
         }
-    }
-    std::vector<DView2> residual(n_elem);
-    for (DView2& element : residual) {
-        element = DView2(Kokkos::view_alloc(Kokkos::WithoutInitializing, "dg_residual"), n_basis,
-                         n_vars);  // serial; every entry is written by the gather
     }
 
     ++n_localized_;
@@ -354,27 +397,49 @@ DGResidualAssembler::assemble_localized(const std::vector<DView2>& state) const 
 
     // Gather: affected rows re-summed in the full pass's order (fresh terms where changed, base
     // terms elsewhere) -> bitwise the full evaluation; other rows are the base rows.
-    Kokkos::parallel_for("dg_residual_gather_local", n_elem, [&](const int e) {
-        DView2& row = residual[e];
-        if (affected_mark_[e] == 0) {
-            copy_block(row, base_residual_[e]);
-            return;
-        }
-        copy_block(row, local_volume_[e]);
-        for (const int f : element_interior_faces_[e]) {
-            const bool fresh = face_changed_[f] != 0;
-            if (interior_faces[f].elem_L == e) {
-                axpy(row, 1.0, fresh ? local_face_L_[f] : face_buf_L_[f]);
+    if (copy_unchanged) {
+        Kokkos::parallel_for("dg_residual_gather_local", n_elem, [&](const int e) {
+            DView2& row = residual[e];
+            if (affected_mark_[e] == 0) {
+                copy_block(row, base_residual_[e]);
+                return;
             }
-            if (interior_faces[f].elem_R == e) {
-                axpy(row, 1.0, fresh ? local_face_R_[f] : face_buf_R_[f]);
+            copy_block(row, local_volume_[e]);
+            for (const int f : element_interior_faces_[e]) {
+                const bool fresh = face_changed_[f] != 0;
+                if (interior_faces[f].elem_L == e) {
+                    axpy(row, 1.0, fresh ? local_face_L_[f] : face_buf_L_[f]);
+                }
+                if (interior_faces[f].elem_R == e) {
+                    axpy(row, 1.0, fresh ? local_face_R_[f] : face_buf_R_[f]);
+                }
             }
-        }
-        for (const int b : element_boundary_faces_[e]) {
-            axpy(row, 1.0, bface_changed_[b] != 0 ? local_bface_[b] : bface_buf_[b]);
-        }
-    });
-    return residual;
+            for (const int b : element_boundary_faces_[e]) {
+                axpy(row, 1.0, bface_changed_[b] != 0 ? local_bface_[b] : bface_buf_[b]);
+            }
+        });
+    } else {
+        Kokkos::parallel_for(
+            "dg_residual_gather_affected", affected_.size(), [&](const std::size_t k) {
+                const int e = affected_[k];
+                DView2& row = residual[e];
+                copy_block(row, local_volume_[e]);
+                for (const int f : element_interior_faces_[e]) {
+                    const bool fresh = face_changed_[f] != 0;
+                    if (interior_faces[f].elem_L == e) {
+                        axpy(row, 1.0, fresh ? local_face_L_[f] : face_buf_L_[f]);
+                    }
+                    if (interior_faces[f].elem_R == e) {
+                        axpy(row, 1.0, fresh ? local_face_R_[f] : face_buf_R_[f]);
+                    }
+                }
+                for (const int b : element_boundary_faces_[e]) {
+                    axpy(row, 1.0, bface_changed_[b] != 0 ? local_bface_[b] : bface_buf_[b]);
+                }
+            });
+    }
+    affected_out = affected_;
+    return true;
 }
 
 std::vector<DView2> DGResidualAssembler::assemble_mass_inverse_blocks() const {

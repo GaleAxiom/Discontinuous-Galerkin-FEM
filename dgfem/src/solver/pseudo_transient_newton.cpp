@@ -6,6 +6,7 @@
 #include "dgfem/solver/pseudo_transient_newton.hpp"
 
 #include "dgfem/profiling.hpp"
+#include "dgfem/solver/first_error.hpp"
 #include "dgfem/time_integration/colored_fd_jacobian.hpp"
 #include "dgfem/time_integration/newton_integrator_detail.hpp"
 #include "dgfem/trilinos_types.hpp"
@@ -362,6 +363,9 @@ private:
  */
 class BlockILU0 final : public TpetraOperator {
 public:
+    static constexpr int kParallelLevelThreshold = 16;
+    static constexpr int kStackVecLimit = 64;
+
     BlockILU0(const ElementBlockJacobian& pattern, Teuchos::RCP<const TpetraMap> map,
               PTCBlockIluOrdering ordering = PTCBlockIluOrdering::NATURAL, int reorder_age = 1)
         : map_(std::move(map)), n_(pattern.n_local()), ordering_(ordering),
@@ -371,50 +375,136 @@ public:
             identity[e] = e;
         }
         build(pattern, identity);
-        work_.resize(n_);
-        tmp_.resize(static_cast<size_t>(n_) * n_);
+        const size_t bs = static_cast<size_t>(n_) * n_;
+        factor_scratch_.for_each_slot([&](FactorScratch& sc) {
+            sc.dinv.resize(bs);
+            sc.aij.resize(bs);
+            sc.prod.resize(bs);
+            sc.tmp.resize(bs);
+            sc.piv.resize(static_cast<size_t>(n_));
+            sc.apply_tmp.resize(static_cast<size_t>(n_));
+        });
     }
 
-    /** Copy A = diag(shift) - J and factor it (MDF: reorder first when due). */
-    void compute(const ElementBlockJacobian& jacobian, const std::vector<double>& shift) {
+    /** Copy A = diag(shift) - J and factor it (MDF: reorder first when due on fresh J). */
+    void compute(const ElementBlockJacobian& jacobian, const std::vector<double>& shift,
+                 bool jacobian_refreshed = true) {
         DGFEM_SCOPED_TIMER("ptc_block_ilu_compute");
         if (ordering_ == PTCBlockIluOrdering::MDF &&
-            (computes_ == 0 || (reorder_age_ > 0 && computes_ % reorder_age_ == 0))) {
+            (computes_ == 0 ||
+             (jacobian_refreshed && reorder_age_ > 0 && refresh_computes_ % reorder_age_ == 0))) {
             DGFEM_SCOPED_TIMER("ptc_block_ilu_mdf_order");
             build(jacobian, mdf_order(jacobian, shift));
         }
         ++computes_;
+        if (jacobian_refreshed || refresh_computes_ == 0) {
+            ++refresh_computes_;
+        }
         const int n_elem = static_cast<int>(row_.size());
         const size_t bs = static_cast<size_t>(n_) * n_;
-        for (int p = 0; p < n_elem; ++p) {
-            for (int s = 0; s < offsets_[p + 1] - offsets_[p]; ++s) {
-                load_shifted(jacobian, shift, perm_[p], s, block(p, s));
+        auto load_elem = [&](const int p) {
+            const int elem = perm_[p];
+            const int n_slots = offsets_[p + 1] - offsets_[p];
+            for (int s = 0; s < n_slots; ++s) {
+                load_shifted(jacobian, shift, elem, s, block(p, s));
+            }
+        };
+        if (n_elem >= kParallelLevelThreshold) {
+            Kokkos::parallel_for("block_ilu_load",
+                                 Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, n_elem),
+                                 load_elem);
+        } else {
+            for (int p = 0; p < n_elem; ++p) {
+                load_elem(p);
             }
         }
-        std::size_t u = 0;
-        for (int i = 0; i < n_elem; ++i) {
-            u = 0;
-            for (const Entry& ik : row_[i]) {
-                if (ik.col >= i) {
-                    continue;
+        const int n_levels = static_cast<int>(fwd_level_offsets_.size()) - 1;
+        FirstError error;
+        for (int lv = 0; lv < n_levels; ++lv) {
+            const int begin = fwd_level_offsets_[lv];
+            const int end = fwd_level_offsets_[lv + 1];
+            auto factor_idx = [&](const int idx) {
+                const int i = fwd_level_elems_[idx];
+                FactorScratch& sc = factor_scratch_.local();
+                std::size_t u = 0;
+                for (const Entry& ik : row_[i]) {
+                    if (ik.col >= i) {
+                        continue;
+                    }
+                    // L_ik = A_ik inv(U_kk)
+                    double* a_ik = block(i, ik.slot);
+                    std::copy(a_ik, a_ik + bs, sc.tmp.begin());
+                    gemm_set(sc.tmp.data(), block(ik.col, 0), a_ik);
+                    // A_ij -= L_ik U_kj for j > k in both patterns (precomputed list, in k order).
+                    while (u < updates_[i].size() && updates_[i][u].ik == ik.slot) {
+                        const Update& up = updates_[i][u];
+                        gemm_sub(a_ik, block(ik.col, up.kj), block(i, up.ij));
+                        ++u;
+                    }
                 }
-                // L_ik = A_ik inv(U_kk)
-                double* a_ik = block(i, ik.slot);
-                std::copy(a_ik, a_ik + bs, tmp_.begin());
-                gemm_set(tmp_.data(), block(ik.col, 0), a_ik);
-                // A_ij -= L_ik U_kj for j > k in both patterns (precomputed list, in k order).
-                while (u < updates_[i].size() && updates_[i][u].ik == ik.slot) {
-                    const Update& up = updates_[i][u];
-                    gemm_sub(a_ik, block(ik.col, up.kj), block(i, up.ij));
-                    ++u;
+                invert(block(i, 0), sc.piv.data());
+            };
+            if (end - begin >= kParallelLevelThreshold) {
+                Kokkos::parallel_for(
+                    "block_ilu_factor_level",
+                    Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(begin, end),
+                    [&](const int idx) {
+                        try {
+                            factor_idx(idx);
+                        } catch (...) {
+                            error.capture(static_cast<std::size_t>(fwd_level_elems_[idx]));
+                        }
+                    });
+                error.rethrow();
+            } else {
+                for (int idx = begin; idx < end; ++idx) {
+                    factor_idx(idx);
                 }
             }
-            invert(block(i, 0));
         }
     }
 
     /** Elimination order: position p eliminates element permutation()[p]. */
     [[nodiscard]] const std::vector<int>& permutation() const noexcept { return perm_; }
+
+    /** Strictly single-threaded forward+backward reference sweep (bitwise baseline for tests). */
+    void apply_serial_reference(const double* x_ptr, double* y_ptr) const {
+        const int n_elem = static_cast<int>(row_.size());
+        const int n = n_;
+        const size_t bs = static_cast<size_t>(n) * n;
+        z_.resize(static_cast<size_t>(n_elem) * n);
+        std::vector<double> work(static_cast<size_t>(n));
+        for (int i = 0; i < n_elem; ++i) {
+            double* zi = &z_[static_cast<size_t>(i) * n];
+            const size_t gi = static_cast<size_t>(perm_[i]) * n;
+            for (int r = 0; r < n; ++r) {
+                zi[r] = x_ptr[gi + r];
+            }
+            for (int p = lower_offsets_[i]; p < lower_offsets_[i + 1]; ++p) {
+                const BlockRef& ref = lower_entries_[p];
+                gemv_sub(blocks_.data() + ref.block_offset, &z_[static_cast<size_t>(ref.col) * n],
+                         zi);
+            }
+        }
+        for (int i = n_elem - 1; i >= 0; --i) {
+            double* zi = &z_[static_cast<size_t>(i) * n];
+            for (int p = upper_offsets_[i]; p < upper_offsets_[i + 1]; ++p) {
+                const BlockRef& ref = upper_entries_[p];
+                gemv_sub(blocks_.data() + ref.block_offset, &z_[static_cast<size_t>(ref.col) * n],
+                         zi);
+            }
+            const double* d = blocks_.data() + static_cast<size_t>(offsets_[i]) * bs;
+            gemv_mul(d, zi, work.data());
+            std::copy(work.begin(), work.end(), zi);
+        }
+        for (int i = 0; i < n_elem; ++i) {
+            const size_t gi = static_cast<size_t>(perm_[i]) * n;
+            const double* zi = &z_[static_cast<size_t>(i) * n];
+            for (int r = 0; r < n; ++r) {
+                y_ptr[gi + r] = zi[r];
+            }
+        }
+    }
 
     void apply(const TpetraMultiVector& X, TpetraMultiVector& Y, Teuchos::ETransp mode,
                TpetraScalar alpha, TpetraScalar beta) const override {
@@ -423,49 +513,173 @@ public:
         }
         DGFEM_SCOPED_TIMER("ptc_block_ilu_apply");
         const int n_elem = static_cast<int>(row_.size());
+        const int n = n_;
+        const size_t bs = static_cast<size_t>(n) * n;
         auto x = X.getLocalViewHost(Tpetra::Access::ReadOnly);
         auto y = Y.getLocalViewHost(Tpetra::Access::ReadWrite);
-        z_.resize(static_cast<size_t>(n_elem) * n_);
+        z_.resize(static_cast<size_t>(n_elem) * n);
+        double* z_ptr = z_.data();
+        const double* blocks_ptr = blocks_.data();
+        const int* perm_ptr = perm_.data();
+        const int* offsets_ptr = offsets_.data();
+        const int* lower_off = lower_offsets_.data();
+        const BlockRef* lower_ent = lower_entries_.data();
+        const int* upper_off = upper_offsets_.data();
+        const BlockRef* upper_ent = upper_entries_.data();
+        const int* fwd_elems = fwd_level_elems_.data();
+        const int* bwd_elems = bwd_level_elems_.data();
+        const int n_fwd_levels = static_cast<int>(fwd_level_offsets_.size()) - 1;
+        const int n_bwd_levels = static_cast<int>(bwd_level_offsets_.size()) - 1;
+
+        const int team_size = std::max(
+            1, std::min(static_cast<int>(Kokkos::DefaultHostExecutionSpace().concurrency()), 64));
+        const bool use_team = (team_size > 1 && n_elem >= kParallelLevelThreshold);
+
         for (size_t col = 0; col < X.getNumVectors(); ++col) {
-            // Forward (positions): z_i = x_{perm(i)} - sum_{k<i} L_ik z_k.
-            for (int i = 0; i < n_elem; ++i) {
-                double* zi = &z_[static_cast<size_t>(i) * n_];
-                const size_t gi = static_cast<size_t>(perm_[i]) * n_;
-                for (int r = 0; r < n_; ++r) {
-                    zi[r] = x(gi + r, col);
-                }
-                for (const Entry& ik : row_[i]) {
-                    if (ik.col < i) {
-                        gemv_sub(block(i, ik.slot), &z_[static_cast<size_t>(ik.col) * n_], zi);
+            if (!use_team) {
+                for (int i = 0; i < n_elem; ++i) {
+                    double* zi = z_ptr + static_cast<size_t>(i) * n;
+                    const size_t gi = static_cast<size_t>(perm_ptr[i]) * n;
+                    for (int r = 0; r < n; ++r) {
+                        zi[r] = x(gi + r, col);
+                    }
+                    const int p0 = lower_off[i];
+                    const int p1 = lower_off[i + 1];
+                    for (int p = p0; p < p1; ++p) {
+                        const BlockRef& ref = lower_ent[p];
+                        gemv_sub(blocks_ptr + ref.block_offset,
+                                 z_ptr + static_cast<size_t>(ref.col) * n, zi);
                     }
                 }
-            }
-            // Backward: z_i = inv(U_ii) (z_i - sum_{j>i} U_ij z_j).
-            for (int i = n_elem - 1; i >= 0; --i) {
-                double* zi = &z_[static_cast<size_t>(i) * n_];
-                for (const Entry& ij : row_[i]) {
-                    if (ij.col > i) {
-                        gemv_sub(block(i, ij.slot), &z_[static_cast<size_t>(ij.col) * n_], zi);
+                for (int i = n_elem - 1; i >= 0; --i) {
+                    double* zi = z_ptr + static_cast<size_t>(i) * n;
+                    const int p0 = upper_off[i];
+                    const int p1 = upper_off[i + 1];
+                    for (int p = p0; p < p1; ++p) {
+                        const BlockRef& ref = upper_ent[p];
+                        gemv_sub(blocks_ptr + ref.block_offset,
+                                 z_ptr + static_cast<size_t>(ref.col) * n, zi);
+                    }
+                    const double* d = blocks_ptr + static_cast<size_t>(offsets_ptr[i]) * bs;
+                    if (n <= kStackVecLimit) {
+                        double tmp[kStackVecLimit];
+                        gemv_mul(d, zi, tmp);
+                        for (int r = 0; r < n; ++r) {
+                            zi[r] = tmp[r];
+                        }
+                    } else {
+                        double* tmp = factor_scratch_.local().apply_tmp.data();
+                        gemv_mul(d, zi, tmp);
+                        for (int r = 0; r < n; ++r) {
+                            zi[r] = tmp[r];
+                        }
                     }
                 }
-                const double* d = block(i, 0);
-                for (int r = 0; r < n_; ++r) {
-                    double acc = 0.0;
-                    for (int c = 0; c < n_; ++c) {
-                        acc += d[static_cast<size_t>(r) * n_ + c] * zi[c];
+                for (int i = 0; i < n_elem; ++i) {
+                    const size_t gi = static_cast<size_t>(perm_ptr[i]) * n;
+                    const double* zi = z_ptr + static_cast<size_t>(i) * n;
+                    if (beta == 0.0) {
+                        for (int r = 0; r < n; ++r) {
+                            y(gi + r, col) = alpha * zi[r];
+                        }
+                    } else {
+                        for (int r = 0; r < n; ++r) {
+                            y(gi + r, col) = alpha * zi[r] + beta * y(gi + r, col);
+                        }
                     }
-                    work_[r] = acc;
                 }
-                std::copy(work_.begin(), work_.end(), zi);
+                continue;
             }
-            for (int i = 0; i < n_elem; ++i) {
-                const size_t gi = static_cast<size_t>(perm_[i]) * n_;
-                const double* zi = &z_[static_cast<size_t>(i) * n_];
-                for (int r = 0; r < n_; ++r) {
-                    y(gi + r, col) =
-                        beta == 0.0 ? alpha * zi[r] : alpha * zi[r] + beta * y(gi + r, col);
-                }
-            }
+
+            // Single Kokkos::TeamPolicy dispatch across all forward + backward DAG levels:
+            // eliminates per-level OpenMP fork/join barriers while remaining 100% Kokkos-portable
+            // and bitwise identical to the serial sweep.
+            using TeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultHostExecutionSpace>;
+            using MemberType = TeamPolicy::member_type;
+            const int* fwd_off = fwd_level_offsets_.data();
+            const int* bwd_off = bwd_level_offsets_.data();
+            Kokkos::parallel_for(
+                "block_ilu_apply_wavefront", TeamPolicy(1, team_size), [&](const MemberType& team) {
+                    // 1. Pre-gather z_i = x_{perm(i)}.
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 0, n_elem),
+                                         [&](const int i) {
+                                             double* zi = z_ptr + static_cast<size_t>(i) * n;
+                                             const size_t gi = static_cast<size_t>(perm_ptr[i]) * n;
+                                             for (int r = 0; r < n; ++r) {
+                                                 zi[r] = x(gi + r, col);
+                                             }
+                                         });
+                    team.team_barrier();
+
+                    // 2. Forward DAG levels: z_i -= sum_{k<i} L_ik z_k.
+                    for (int lv = 0; lv < n_fwd_levels; ++lv) {
+                        const int begin = fwd_off[lv];
+                        const int end = fwd_off[lv + 1];
+                        Kokkos::parallel_for(
+                            Kokkos::TeamThreadRange(team, begin, end), [&](const int idx) {
+                                const int i = fwd_elems[idx];
+                                double* zi = z_ptr + static_cast<size_t>(i) * n;
+                                const int p0 = lower_off[i];
+                                const int p1 = lower_off[i + 1];
+                                for (int p = p0; p < p1; ++p) {
+                                    const BlockRef& ref = lower_ent[p];
+                                    gemv_sub(blocks_ptr + ref.block_offset,
+                                             z_ptr + static_cast<size_t>(ref.col) * n, zi);
+                                }
+                            });
+                        team.team_barrier();
+                    }
+
+                    // 3. Backward DAG levels: z_i = inv(U_ii) (z_i - sum_{j>i} U_ij z_j).
+                    for (int lv = 0; lv < n_bwd_levels; ++lv) {
+                        const int begin = bwd_off[lv];
+                        const int end = bwd_off[lv + 1];
+                        Kokkos::parallel_for(
+                            Kokkos::TeamThreadRange(team, begin, end), [&](const int idx) {
+                                const int i = bwd_elems[idx];
+                                double* zi = z_ptr + static_cast<size_t>(i) * n;
+                                const int p0 = upper_off[i];
+                                const int p1 = upper_off[i + 1];
+                                for (int p = p0; p < p1; ++p) {
+                                    const BlockRef& ref = upper_ent[p];
+                                    gemv_sub(blocks_ptr + ref.block_offset,
+                                             z_ptr + static_cast<size_t>(ref.col) * n, zi);
+                                }
+                                const double* d =
+                                    blocks_ptr + static_cast<size_t>(offsets_ptr[i]) * bs;
+                                if (n <= kStackVecLimit) {
+                                    double tmp[kStackVecLimit];
+                                    gemv_mul(d, zi, tmp);
+                                    for (int r = 0; r < n; ++r) {
+                                        zi[r] = tmp[r];
+                                    }
+                                } else {
+                                    double* tmp = factor_scratch_.local().apply_tmp.data();
+                                    gemv_mul(d, zi, tmp);
+                                    for (int r = 0; r < n; ++r) {
+                                        zi[r] = tmp[r];
+                                    }
+                                }
+                            });
+                        team.team_barrier();
+                    }
+
+                    // 4. Scatter y_{perm(i)} = alpha * z_i + beta * y_{perm(i)}.
+                    Kokkos::parallel_for(
+                        Kokkos::TeamThreadRange(team, 0, n_elem), [&](const int i) {
+                            const size_t gi = static_cast<size_t>(perm_ptr[i]) * n;
+                            const double* zi = z_ptr + static_cast<size_t>(i) * n;
+                            if (beta == 0.0) {
+                                for (int r = 0; r < n; ++r) {
+                                    y(gi + r, col) = alpha * zi[r];
+                                }
+                            } else {
+                                for (int r = 0; r < n; ++r) {
+                                    y(gi + r, col) = alpha * zi[r] + beta * y(gi + r, col);
+                                }
+                            }
+                        });
+                });
         }
     }
 
@@ -477,15 +691,28 @@ private:
         int col;
         int slot;
     };
+    struct BlockRef {
+        int col;
+        size_t block_offset;
+    };
     struct Update {
         int ik;
         int ij;
         int kj;
     };
+    struct FactorScratch {
+        std::vector<double> dinv;
+        std::vector<double> aij;
+        std::vector<double> prod;
+        std::vector<double> tmp;
+        std::vector<int> piv;
+        std::vector<double> apply_tmp;
+    };
 
-    /** Symbolic structure for elimination order perm (perm[p] = element at position p). */
+    /** Symbolic structure + DAG wavefront levels for elimination order perm. */
     void build(const ElementBlockJacobian& pattern, std::vector<int> perm) {
         const int n_elem = pattern.n_elements();
+        const size_t bs = static_cast<size_t>(n_) * n_;
         perm_ = std::move(perm);
         std::vector<int> pos(n_elem);
         for (int p = 0; p < n_elem; ++p) {
@@ -497,8 +724,12 @@ private:
             offsets_[p + 1] =
                 offsets_[p] + static_cast<int>(pattern.column_elements(perm_[p]).size());
         }
-        blocks_.assign(static_cast<size_t>(offsets_[n_elem]) * n_ * n_, 0.0);
+        blocks_.assign(static_cast<size_t>(offsets_[n_elem]) * bs, 0.0);
         updates_.assign(n_elem, {});
+        lower_offsets_.assign(n_elem + 1, 0);
+        upper_offsets_.assign(n_elem + 1, 0);
+        lower_entries_.clear();
+        upper_entries_.clear();
         for (int i = 0; i < n_elem; ++i) {
             const auto& cols = pattern.column_elements(perm_[i]);
             for (int s = 0; s < static_cast<int>(cols.size()); ++s) {
@@ -507,19 +738,79 @@ private:
             std::sort(row_[i].begin(), row_[i].end(),
                       [](const Entry& a, const Entry& b) { return a.col < b.col; });
             for (const Entry& ik : row_[i]) {
-                if (ik.col >= i) {
-                    continue;
-                }
-                const int k = ik.col;
-                for (const Entry& ij : row_[i]) {
-                    if (ij.col <= k) {
-                        continue;
+                if (ik.col < i) {
+                    lower_entries_.push_back(
+                        {ik.col, static_cast<size_t>(offsets_[i] + ik.slot) * bs});
+                    const int k = ik.col;
+                    for (const Entry& ij : row_[i]) {
+                        if (ij.col <= k) {
+                            continue;
+                        }
+                        const int kj = pattern.slot(perm_[k], perm_[ij.col]);
+                        if (kj >= 0) {
+                            updates_[i].push_back({ik.slot, ij.slot, kj});
+                        }
                     }
-                    const int kj = pattern.slot(perm_[k], perm_[ij.col]);
-                    if (kj >= 0) {
-                        updates_[i].push_back({ik.slot, ij.slot, kj});
-                    }
+                } else if (ik.col > i) {
+                    upper_entries_.push_back(
+                        {ik.col, static_cast<size_t>(offsets_[i] + ik.slot) * bs});
                 }
+            }
+            lower_offsets_[i + 1] = static_cast<int>(lower_entries_.size());
+            upper_offsets_[i + 1] = static_cast<int>(upper_entries_.size());
+        }
+
+        // Forward DAG levels: level[i] = max_{k < i, (i,k) in row[i]} (level[k] + 1).
+        std::vector<int> fwd_lvl(n_elem, 0);
+        int max_fwd = 0;
+        for (int i = 0; i < n_elem; ++i) {
+            int lv = 0;
+            for (int p = lower_offsets_[i]; p < lower_offsets_[i + 1]; ++p) {
+                lv = std::max(lv, fwd_lvl[lower_entries_[p].col] + 1);
+            }
+            fwd_lvl[i] = lv;
+            max_fwd = std::max(max_fwd, lv);
+        }
+        const int n_fwd = n_elem > 0 ? max_fwd + 1 : 0;
+        fwd_level_offsets_.assign(static_cast<size_t>(n_fwd) + 1, 0);
+        for (int i = 0; i < n_elem; ++i) {
+            ++fwd_level_offsets_[fwd_lvl[i] + 1];
+        }
+        for (int lv = 0; lv < n_fwd; ++lv) {
+            fwd_level_offsets_[lv + 1] += fwd_level_offsets_[lv];
+        }
+        fwd_level_elems_.resize(n_elem);
+        {
+            std::vector<int> cursor = fwd_level_offsets_;
+            for (int i = 0; i < n_elem; ++i) {
+                fwd_level_elems_[cursor[fwd_lvl[i]]++] = i;
+            }
+        }
+
+        // Backward DAG levels: level[i] = max_{j > i, (i,j) in row[i]} (level[j] + 1).
+        std::vector<int> bwd_lvl(n_elem, 0);
+        int max_bwd = 0;
+        for (int i = n_elem - 1; i >= 0; --i) {
+            int lv = 0;
+            for (int p = upper_offsets_[i]; p < upper_offsets_[i + 1]; ++p) {
+                lv = std::max(lv, bwd_lvl[upper_entries_[p].col] + 1);
+            }
+            bwd_lvl[i] = lv;
+            max_bwd = std::max(max_bwd, lv);
+        }
+        const int n_bwd = n_elem > 0 ? max_bwd + 1 : 0;
+        bwd_level_offsets_.assign(static_cast<size_t>(n_bwd) + 1, 0);
+        for (int i = 0; i < n_elem; ++i) {
+            ++bwd_level_offsets_[bwd_lvl[i] + 1];
+        }
+        for (int lv = 0; lv < n_bwd; ++lv) {
+            bwd_level_offsets_[lv + 1] += bwd_level_offsets_[lv];
+        }
+        bwd_level_elems_.resize(n_elem);
+        {
+            std::vector<int> cursor = bwd_level_offsets_;
+            for (int i = n_elem - 1; i >= 0; --i) {
+                bwd_level_elems_[cursor[bwd_lvl[i]]++] = i;
             }
         }
     }
@@ -527,52 +818,62 @@ private:
     /** dst = A(e, slot s) = (s == 0 ? diag(shift_e) : 0) - J(e, s), row-major. */
     void load_shifted(const ElementBlockJacobian& jacobian, const std::vector<double>& shift, int e,
                       int s, double* dst) const {
-        for (int r = 0; r < n_; ++r) {
-            for (int c = 0; c < n_; ++c) {
-                dst[static_cast<size_t>(r) * n_ + c] = -jacobian.at(e, s, r, c);
-            }
+        const double* src = jacobian.block_data(e, s);
+        const size_t bs = static_cast<size_t>(n_) * n_;
+        for (size_t idx = 0; idx < bs; ++idx) {
+            dst[idx] = -src[idx];
         }
         if (s == 0) {
+            const size_t row0 = static_cast<size_t>(e) * n_;
             for (int r = 0; r < n_; ++r) {
-                dst[static_cast<size_t>(r) * n_ + r] += shift[static_cast<size_t>(e) * n_ + r];
+                dst[static_cast<size_t>(r) * n_ + r] += shift[row0 + r];
             }
         }
     }
 
     /**
-     * Greedy Minimum Discarded Fill ordering (Persson & Peraire 2008, Sec. 4.2). Coupling weights
-     * C_ij = ||A_ii^{-1} A_ij||_F (scale-free, relative to the receiving diagonal block).
-     * Eliminating element m would create fill A_jm A_mm^{-1} A_mk in block (j,k); relative to
-     * A_jj this is A_jj^{-1} A_jm A_mm^{-1} A_mk, bounded by C_jm C_mk. The discarded fill of m
-     * is d_m = sqrt( sum over ordered pairs j != k of not-yet-eliminated neighbours of m with
-     * (j,k) outside the block pattern of (C_jm C_mk)^2 ). Repeatedly eliminate the remaining
-     * element with the smallest d (ties: smallest index) and recompute d of its remaining
-     * neighbours. The weights use the unfactored A (no Schur-complement update), as in the
-     * paper's practical variant. Cost: one n x n inverse + one n x n GEMM per block (~ one ILU
-     * factorisation) plus O(N deg^3 log N) for the greedy pass.
+     * Greedy Minimum Discarded Fill ordering (Persson & Peraire 2008, Sec. 4.2). Element weight
+     * computation (invert + GEMM per neighbour block) is Kokkos-parallel across elements using
+     * pre-sized per-thread scratch; the greedy pass stays deterministic and serial.
      */
     std::vector<int> mdf_order(const ElementBlockJacobian& jacobian,
                                const std::vector<double>& shift) {
         const int n_elem = jacobian.n_elements();
-        const size_t bs = static_cast<size_t>(n_) * n_;
-        std::vector<double> dinv(bs);
-        std::vector<double> aij(bs);
-        std::vector<double> prod(bs);
-        // weight[e][s] = C_{e, col(e,s)} (s > 0).
+        // weight[e][s] = C_{e, col(e,s)} (s > 0). Pre-allocated serially before parallel loop.
         std::vector<std::vector<double>> weight(n_elem);
         for (int e = 0; e < n_elem; ++e) {
-            const int ns = static_cast<int>(jacobian.column_elements(e).size());
-            weight[e].assign(ns, 0.0);
-            load_shifted(jacobian, shift, e, 0, dinv.data());
-            invert(dinv.data());
+            weight[e].assign(jacobian.column_elements(e).size(), 0.0);
+        }
+        auto compute_elem_weights = [&](const int e) {
+            FactorScratch& sc = factor_scratch_.local();
+            const int ns = static_cast<int>(weight[e].size());
+            load_shifted(jacobian, shift, e, 0, sc.dinv.data());
+            invert(sc.dinv.data(), sc.piv.data());
             for (int s = 1; s < ns; ++s) {
-                load_shifted(jacobian, shift, e, s, aij.data());
-                gemm_set(dinv.data(), aij.data(), prod.data());
+                load_shifted(jacobian, shift, e, s, sc.aij.data());
+                gemm_set(sc.dinv.data(), sc.aij.data(), sc.prod.data());
                 double f = 0.0;
-                for (double v : prod) {
+                for (double v : sc.prod) {
                     f += v * v;
                 }
                 weight[e][s] = std::sqrt(f);
+            }
+        };
+        if (n_elem >= kParallelLevelThreshold) {
+            FirstError error;
+            Kokkos::parallel_for("block_ilu_mdf_weights",
+                                 Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, n_elem),
+                                 [&](const int e) {
+                                     try {
+                                         compute_elem_weights(e);
+                                     } catch (...) {
+                                         error.capture(static_cast<std::size_t>(e));
+                                     }
+                                 });
+            error.rethrow();
+        } else {
+            for (int e = 0; e < n_elem; ++e) {
+                compute_elem_weights(e);
             }
         }
         std::vector<char> done(n_elem, 0);
@@ -630,18 +931,47 @@ private:
         return &blocks_[static_cast<size_t>(offsets_[e] + s) * n_ * n_];
     }
     /** C = A B (row-major n x n). */
-    void gemm_set(const double* a, const double* b, double* c) const {
+    void gemm_set(const double* a, const double* b, double* c) const noexcept {
         std::fill(c, c + static_cast<size_t>(n_) * n_, 0.0);
         gemm_acc(a, b, c, 1.0);
     }
     /** C -= A B. */
-    void gemm_sub(const double* a, const double* b, double* c) const { gemm_acc(a, b, c, -1.0); }
-    void gemm_acc(const double* a, const double* b, double* c, double sign) const {
+    void gemm_sub(const double* a, const double* b, double* c) const noexcept {
+        gemm_acc(a, b, c, -1.0);
+    }
+    /** 4-row register-blocked row-major C += sign * A * B (bitwise identical k-order per entry). */
+    void gemm_acc(const double* a, const double* b, double* c, double sign) const noexcept {
         const int n = n_;
-        for (int r = 0; r < n; ++r) {
-            double* cr = c + static_cast<size_t>(r) * n;
+        int r = 0;
+        for (; r + 3 < n; r += 4) {
+            double* c0 = c + static_cast<size_t>(r) * n;
+            double* c1 = c0 + n;
+            double* c2 = c1 + n;
+            double* c3 = c2 + n;
+            const double* a0 = a + static_cast<size_t>(r) * n;
+            const double* a1 = a0 + n;
+            const double* a2 = a1 + n;
+            const double* a3 = a2 + n;
             for (int k = 0; k < n; ++k) {
-                const double ark = sign * a[static_cast<size_t>(r) * n + k];
+                const double s0 = sign * a0[k];
+                const double s1 = sign * a1[k];
+                const double s2 = sign * a2[k];
+                const double s3 = sign * a3[k];
+                const double* bk = b + static_cast<size_t>(k) * n;
+                for (int j = 0; j < n; ++j) {
+                    const double bkj = bk[j];
+                    c0[j] += s0 * bkj;
+                    c1[j] += s1 * bkj;
+                    c2[j] += s2 * bkj;
+                    c3[j] += s3 * bkj;
+                }
+            }
+        }
+        for (; r < n; ++r) {
+            double* cr = c + static_cast<size_t>(r) * n;
+            const double* ar = a + static_cast<size_t>(r) * n;
+            for (int k = 0; k < n; ++k) {
+                const double ark = sign * ar[k];
                 const double* bk = b + static_cast<size_t>(k) * n;
                 for (int j = 0; j < n; ++j) {
                     cr[j] += ark * bk[j];
@@ -649,22 +979,77 @@ private:
             }
         }
     }
-    /** y -= A x. */
-    void gemv_sub(const double* a, const double* x, double* y) const {
-        for (int r = 0; r < n_; ++r) {
+    /** 4-row register-blocked y -= A x (bitwise identical c-order per row). */
+    void gemv_sub(const double* a, const double* x, double* y) const noexcept {
+        const int n = n_;
+        int r = 0;
+        for (; r + 3 < n; r += 4) {
+            const double* r0 = a + static_cast<size_t>(r) * n;
+            const double* r1 = r0 + n;
+            const double* r2 = r1 + n;
+            const double* r3 = r2 + n;
+            double s0 = 0.0;
+            double s1 = 0.0;
+            double s2 = 0.0;
+            double s3 = 0.0;
+            for (int c = 0; c < n; ++c) {
+                const double xc = x[c];
+                s0 += r0[c] * xc;
+                s1 += r1[c] * xc;
+                s2 += r2[c] * xc;
+                s3 += r3[c] * xc;
+            }
+            y[r] -= s0;
+            y[r + 1] -= s1;
+            y[r + 2] -= s2;
+            y[r + 3] -= s3;
+        }
+        for (; r < n; ++r) {
             double acc = 0.0;
-            const double* ar = a + static_cast<size_t>(r) * n_;
-            for (int c = 0; c < n_; ++c) {
+            const double* ar = a + static_cast<size_t>(r) * n;
+            for (int c = 0; c < n; ++c) {
                 acc += ar[c] * x[c];
             }
             y[r] -= acc;
         }
     }
-    /** In-place Gauss-Jordan inverse with partial pivoting. */
-    void invert(double* a) {
+    /** 4-row register-blocked y = A x (bitwise identical c-order per row). */
+    void gemv_mul(const double* a, const double* x, double* y) const noexcept {
         const int n = n_;
-        std::vector<int>& piv = piv_;
-        piv.resize(n);
+        int r = 0;
+        for (; r + 3 < n; r += 4) {
+            const double* r0 = a + static_cast<size_t>(r) * n;
+            const double* r1 = r0 + n;
+            const double* r2 = r1 + n;
+            const double* r3 = r2 + n;
+            double s0 = 0.0;
+            double s1 = 0.0;
+            double s2 = 0.0;
+            double s3 = 0.0;
+            for (int c = 0; c < n; ++c) {
+                const double xc = x[c];
+                s0 += r0[c] * xc;
+                s1 += r1[c] * xc;
+                s2 += r2[c] * xc;
+                s3 += r3[c] * xc;
+            }
+            y[r] = s0;
+            y[r + 1] = s1;
+            y[r + 2] = s2;
+            y[r + 3] = s3;
+        }
+        for (; r < n; ++r) {
+            double acc = 0.0;
+            const double* ar = a + static_cast<size_t>(r) * n;
+            for (int c = 0; c < n; ++c) {
+                acc += ar[c] * x[c];
+            }
+            y[r] = acc;
+        }
+    }
+    /** In-place Gauss-Jordan inverse with partial pivoting (thread-safe with caller piv buffer). */
+    void invert(double* a, int* piv) const {
+        const int n = n_;
         for (int c = 0; c < n; ++c) {
             int p = c;
             double best = std::abs(a[static_cast<size_t>(c) * n + c]);
@@ -719,14 +1104,21 @@ private:
     PTCBlockIluOrdering ordering_;
     int reorder_age_;
     int computes_ = 0;
+    int refresh_computes_ = 0;
     std::vector<int> perm_;  ///< perm_[p] = element eliminated at position p
     std::vector<std::vector<Entry>> row_;
     std::vector<int> offsets_;
     std::vector<std::vector<Update>> updates_;
+    std::vector<int> lower_offsets_;
+    std::vector<BlockRef> lower_entries_;
+    std::vector<int> upper_offsets_;
+    std::vector<BlockRef> upper_entries_;
+    std::vector<int> fwd_level_offsets_;
+    std::vector<int> fwd_level_elems_;
+    std::vector<int> bwd_level_offsets_;
+    std::vector<int> bwd_level_elems_;
     std::vector<double> blocks_;
-    std::vector<double> tmp_;
-    std::vector<int> piv_;
-    mutable std::vector<double> work_;
+    mutable PerThreadScratch<FactorScratch> factor_scratch_;
     mutable std::vector<double> z_;
 };
 
@@ -1188,18 +1580,30 @@ public:
     ShiftedJacobianLinearSolver(const ElementBlockJacobian& pattern,
                                 const PseudoTransientConfig& config)
         : config_(config), kind_(preconditioner_kind(config)) {
-        matrix_ = pattern.make_crs_pattern();
-        map_ = matrix_->getRowMap();
+        if (block_operator()) {
+            map_ = make_serial_map(pattern.n_dofs());
+        } else {
+            matrix_ = pattern.make_crs_pattern();
+            map_ = matrix_->getRowMap();
+        }
         rhs_ = Teuchos::rcp(new TpetraMultiVector(map_, 1));
         sol_ = Teuchos::rcp(new TpetraMultiVector(map_, 1));
     }
 
     /** New values A = diag(shift) - J, then numeric factorisation (symbolic reused). */
-    void refactor(const ElementBlockJacobian& jacobian, const std::vector<double>& shift) {
+    void refactor(const ElementBlockJacobian& jacobian, const std::vector<double>& shift,
+                  bool jacobian_refreshed = true) {
         // The CRS matrix is needed by KLU2 / RILUK and as the GMRES operator; JFNK with a
-        // block-ILU or line preconditioner works on the ElementBlockJacobian blocks only.
-        if (config_.linear_solver != PTCLinearSolver::JFNK || kind_ == PrecKind::KLU ||
-            two_level() || pmg()) {
+        // block-ILU or line preconditioner and one-level GMRES_BLOCK_ILU with
+        // gmres_block_operator work on the ElementBlockJacobian blocks only.
+        if (block_operator()) {
+            // GMRES operator straight from the blocks: no CRS matrix needed at all.
+            if (block_op_.is_null()) {
+                block_op_ = Teuchos::rcp(new ShiftedBlockJacobianOperator(map_, jacobian));
+            }
+            block_op_->update(jacobian, shift);
+        } else if (config_.linear_solver != PTCLinearSolver::JFNK || kind_ == PrecKind::KLU ||
+                   two_level() || pmg()) {
             DGFEM_SCOPED_TIMER("ptc_fill_matrix");
             jacobian.fill_shifted_negative(*matrix_, shift);
         }
@@ -1218,7 +1622,7 @@ public:
                                                         config_.block_ilu_reorder_age));
                 ++symbolic_;
             }
-            block_ilu_->compute(jacobian, shift);
+            block_ilu_->compute(jacobian, shift, jacobian_refreshed);
             if (two_level()) {
                 if (coarse_.is_null()) {
                     coarse_ = Teuchos::rcp(new TwoLevelCoarseCorrection(
@@ -1304,8 +1708,7 @@ public:
                 Belos::LinearProblem<TpetraScalar, TpetraMultiVector, TpetraOperator>;
             using SolverManager =
                 Belos::PseudoBlockGmresSolMgr<TpetraScalar, TpetraMultiVector, TpetraOperator>;
-            auto problem = Teuchos::rcp(new LinearProblem(
-                Teuchos::rcp_implicit_cast<const TpetraOperator>(matrix_), sol_, rhs_));
+            auto problem = Teuchos::rcp(new LinearProblem(gmres_operator(), sol_, rhs_));
             if (pmg()) {
                 problem->setRightPrec(pmg_);
             } else if (kind_ == PrecKind::BLOCK_ILU && two_level()) {
@@ -1324,6 +1727,12 @@ public:
             params->set("Maximum Iterations", config_.gmres_max_iters);
             params->set("Num Blocks", config_.gmres_restart);
             params->set("Convergence Tolerance", config_.gmres_tol);
+            const std::string ortho = !config_.gmres_ortho.empty()
+                                          ? config_.gmres_ortho
+                                          : (block_operator() ? "DGKS" : "");
+            if (!ortho.empty()) {
+                params->set("Orthogonalization", ortho);
+            }
             if (pmg()) {
                 double achieved = 0.0;
                 const Belos::ReturnType status =
@@ -1441,6 +1850,16 @@ private:
     /** Block ILU(0) smoothers inside the p-multigrid V-cycle (config.pmg); overrides two_level. */
     [[nodiscard]] bool pmg() const noexcept { return kind_ == PrecKind::BLOCK_ILU && config_.pmg; }
 
+    /** GMRES_BLOCK_ILU, one level: GMRES operator from the blocks (config.gmres_block_operator). */
+    [[nodiscard]] bool block_operator() const noexcept {
+        return config_.gmres_block_operator &&
+               config_.linear_solver == PTCLinearSolver::GMRES_BLOCK_ILU &&
+               kind_ == PrecKind::BLOCK_ILU && !two_level() && !pmg();
+    }
+
+    /** Out-of-line GMRES operator selection (keeps CRS path bitwise identical when disabled). */
+    [[nodiscard]] Teuchos::RCP<const TpetraOperator> gmres_operator() const;
+
     static PrecKind preconditioner_kind(const PseudoTransientConfig& config) {
         switch (config.linear_solver) {
         case PTCLinearSolver::KLU2:
@@ -1492,6 +1911,7 @@ private:
     PseudoTransientConfig config_;
     PrecKind kind_;
     Teuchos::RCP<TpetraCrsMatrix> matrix_;
+    Teuchos::RCP<ShiftedBlockJacobianOperator> block_op_;
     Teuchos::RCP<const TpetraMap> map_;
     Teuchos::RCP<TpetraMultiVector> rhs_;
     Teuchos::RCP<TpetraMultiVector> sol_;
@@ -1507,6 +1927,13 @@ private:
     int numeric_ = 0;
     int symbolic_ = 0;
 };
+
+Teuchos::RCP<const TpetraOperator> ShiftedJacobianLinearSolver::gmres_operator() const {
+    if (block_operator()) {
+        return Teuchos::rcp_implicit_cast<const TpetraOperator>(block_op_);
+    }
+    return Teuchos::rcp_implicit_cast<const TpetraOperator>(matrix_);
+}
 
 bool all_finite(const std::vector<double>& v) {
     return std::all_of(v.begin(), v.end(), [](double x) { return is_finite_strict(x); });
@@ -1632,6 +2059,9 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
     auto eval_rhs = [&](const std::vector<double>& flat) {
         unflatten_into(flat, n_elem, n_basis, n_vars, scratch.pert_state);
         ++result.residual_evaluations;
+        if (problem.rhs_flat) {
+            return problem.rhs_flat(scratch.pert_state);
+        }
         return flatten(problem.rhs(scratch.pert_state), n_basis, n_vars);
     };
 
@@ -1680,6 +2110,7 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
     std::vector<double> delta;
     const bool jfnk = config_.linear_solver == PTCLinearSolver::JFNK;
     bool need_factor = true;  // JFNK: the lagged preconditioner must be refactored
+    int last_factored_refresh = -1;
     // JFNK matrix-free operator y = diag(shift) v - [L(u + eps v) - L(u)] / eps at the current
     // (u, F = L(u)); eps = sqrt(eps_mach) (1 + ||u||) / ||v||, shrunk until u + eps v is an
     // admissible FD probe (fd_feasibility).
@@ -1800,11 +2231,17 @@ PseudoTransientResult PseudoTransientNewtonSolver::solve(const PseudoTransientPr
                         }
                     }
                     if (!jfnk) {
-                        linear->refactor(jacobian, shift);
+                        const bool jac_refreshed =
+                            (result.jacobian_refreshes != last_factored_refresh);
+                        linear->refactor(jacobian, shift, jac_refreshed);
+                        last_factored_refresh = result.jacobian_refreshes;
                         linear_iters += linear->solve(F, delta);
                     } else {
                         if (need_factor) {
-                            linear->refactor(jacobian, shift);
+                            const bool jac_refreshed =
+                                (result.jacobian_refreshes != last_factored_refresh);
+                            linear->refactor(jacobian, shift, jac_refreshed);
+                            last_factored_refresh = result.jacobian_refreshes;
                             need_factor = false;
                         }
                         linear_iters += linear->solve_jfnk(F, delta, jfnk_matvec);
@@ -2468,5 +2905,38 @@ void ptc_report_rightmost_eigenvalues(const PseudoTransientProblem& problem,
         csv << "," << std::sqrt(tot) << "\n";
     }
 }
+
+namespace ptc_detail {
+
+void compare_block_ilu0_apply(const ElementBlockJacobian& jacobian,
+                              const std::vector<double>& shift, const std::vector<double>& rhs,
+                              PTCBlockIluOrdering ordering, std::vector<double>& parallel_out,
+                              std::vector<double>& serial_out) {
+    const int n_dofs = jacobian.n_dofs();
+    auto map = make_serial_map(n_dofs);
+    BlockILU0 ilu(jacobian, map, ordering, /*reorder_age=*/1);
+    ilu.compute(jacobian, shift, /*jacobian_refreshed=*/true);
+
+    TpetraMultiVector X(map, 1);
+    TpetraMultiVector Y(map, 1);
+    {
+        auto xv = X.getLocalViewHost(Tpetra::Access::OverwriteAll);
+        for (int i = 0; i < n_dofs; ++i) {
+            xv(i, 0) = rhs[static_cast<size_t>(i)];
+        }
+    }
+    ilu.apply(X, Y, Teuchos::NO_TRANS, 1.0, 0.0);
+    parallel_out.resize(static_cast<size_t>(n_dofs));
+    {
+        auto yv = Y.getLocalViewHost(Tpetra::Access::ReadOnly);
+        for (int i = 0; i < n_dofs; ++i) {
+            parallel_out[static_cast<size_t>(i)] = yv(i, 0);
+        }
+    }
+    serial_out.resize(static_cast<size_t>(n_dofs));
+    ilu.apply_serial_reference(rhs.data(), serial_out.data());
+}
+
+}  // namespace ptc_detail
 
 }  // namespace dgfem

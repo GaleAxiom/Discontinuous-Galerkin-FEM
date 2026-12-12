@@ -59,10 +59,17 @@ public:
     [[nodiscard]] int slot(int e, int c) const;
     /** Entry (local row r of block row e, local column k of column slot s). */
     [[nodiscard]] double& at(int e, int s, int r, int k) {
-        return values_[offsets_[e] + s][static_cast<size_t>(r) * n_local_ + k];
+        return block_data(e, s)[static_cast<size_t>(r) * n_local_ + k];
     }
     [[nodiscard]] double at(int e, int s, int r, int k) const {
-        return values_[offsets_[e] + s][static_cast<size_t>(r) * n_local_ + k];
+        return block_data(e, s)[static_cast<size_t>(r) * n_local_ + k];
+    }
+    /** Contiguous row-major n_local x n_local block pointer for (element e, column slot s). */
+    [[nodiscard]] double* block_data(int e, int s) noexcept {
+        return values_.data() + static_cast<size_t>(offsets_[e] + s) * block_stride_;
+    }
+    [[nodiscard]] const double* block_data(int e, int s) const noexcept {
+        return values_.data() + static_cast<size_t>(offsets_[e] + s) * block_stride_;
     }
     void set_zero();
     /** Number of pattern entries (all stored, including exact zeros). */
@@ -93,12 +100,42 @@ public:
 private:
     int n_local_ = 0;
     int n_basis_ = 0;
+    size_t block_stride_ = 0;
     std::vector<std::vector<int>> columns_;
     std::vector<int> offsets_;
-    std::vector<std::vector<double>> values_;
+    std::vector<double> values_;
     /// fill_shifted_negative's cached CRS value positions, keyed by a hash of the matrix graph.
     mutable std::uint64_t fill_key_ = 0;
     mutable std::vector<long long> fill_position_;
+};
+
+/**
+ * The operator A = diag(shift) - J of an ElementBlockJacobian as a Tpetra::Operator (GMRES
+ * operator): block-sparse SpMV straight from the element blocks (apply_shifted_negative),
+ * Kokkos-parallel, no CRS copy. Holds a pointer to the Jacobian (must outlive it, and its blocks
+ * are read at apply time) and a copy of the shift set by update(). Y = alpha A X + beta Y.
+ */
+class ShiftedBlockJacobianOperator : public TpetraOperator {
+public:
+    ShiftedBlockJacobianOperator(Teuchos::RCP<const TpetraMap> map,
+                                 const ElementBlockJacobian& jacobian)
+        : map_(std::move(map)), jacobian_(&jacobian) {}
+    void update(const ElementBlockJacobian& jacobian, const std::vector<double>& shift) {
+        jacobian_ = &jacobian;
+        shift_ = shift;
+    }
+    [[nodiscard]] Teuchos::RCP<const TpetraMap> getDomainMap() const override { return map_; }
+    [[nodiscard]] Teuchos::RCP<const TpetraMap> getRangeMap() const override { return map_; }
+    void apply(const TpetraMultiVector& X, TpetraMultiVector& Y,
+               Teuchos::ETransp mode = Teuchos::NO_TRANS,
+               TpetraScalar alpha = Teuchos::ScalarTraits<TpetraScalar>::one(),
+               TpetraScalar beta = Teuchos::ScalarTraits<TpetraScalar>::zero()) const override;
+
+private:
+    Teuchos::RCP<const TpetraMap> map_;
+    const ElementBlockJacobian* jacobian_;
+    std::vector<double> shift_;
+    mutable std::vector<double> work_;
 };
 
 struct FDJacobianOptions {

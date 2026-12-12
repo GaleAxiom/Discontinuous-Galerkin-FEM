@@ -43,6 +43,24 @@ DynVec interpolate(const DView2& coefficients, const DView2& phi, int q) {
     return state;
 }
 
+/** Fused state + gradient interpolation at quad point q into thread-local GradUDyn scratch. */
+void interpolate_and_gradient(const DView2& coefficients, const DView2& phi, const DView2& dphi_dx,
+                              int q, DynVec& state_out, GradUDyn& grad_out) {
+    const int n_basis = static_cast<int>(coefficients.extent(0));
+    const int n_vars = static_cast<int>(coefficients.extent(1));
+    state_out = DynVec(n_vars);
+    grad_out.assign(static_cast<size_t>(n_vars), Vec2{0.0, 0.0});
+    for (int i = 0; i < n_basis; ++i) {
+        const double phi_qi = phi(q, i);
+        const Vec2 grad_phi = row2(dphi_dx, q * n_basis + i);
+        for (int v = 0; v < n_vars; ++v) {
+            const double c = coefficients(i, v);
+            state_out[v] += phi_qi * c;
+            grad_out[v] += c * grad_phi;
+        }
+    }
+}
+
 /** Gradient at quadrature point q, written into a reusable per-slot buffer (no allocation after
  *  the first call; same zero-then-accumulate arithmetic as a fresh vector). The returned
  *  reference is valid until the next call with the same slot. */
@@ -266,32 +284,57 @@ SSTCoupledResidualOperator::PointKey SSTCoupledResidualOperator::point_key(const
 }
 
 void SSTCoupledResidualOperator::cache_wall_distances(const DGMesh& mesh) const {
-    // SERIAL: the raw wall distance of every volume and face quadrature point of the mesh, keyed
-    // by the exact coordinates (floored_wall_distance looks the point up first; the residual
-    // kernels only ever pass these points). Same values as calling the field -- it is pure.
+    // SERIAL: cache raw wall distances in flat (elem, q) and (elem, face, q) arrays for O(1)
+    // lookup in the hot residual loops, plus the coordinate hash table for standalone calls.
     if (wall_distance_generation_ == mesh.generation() || !wall_distance_) {
         return;
     }
     wall_distance_cache_.clear();
-    const auto add = [&](const Vec2& x) {
+    const auto lookup_or_eval = [&](const Vec2& x) {
         const PointKey key = point_key(x);
-        if (wall_distance_cache_.find(key) == wall_distance_cache_.end()) {
-            wall_distance_cache_.emplace(key, wall_distance_(x));
+        const auto it = wall_distance_cache_.find(key);
+        if (it != wall_distance_cache_.end()) {
+            return it->second;
         }
+        const double d = wall_distance_(x);
+        wall_distance_cache_.emplace(key, d);
+        return d;
     };
     const auto space = mesh.get_dg_space();
+    const int n_elem = mesh.get_n_elements();
     const int n_vq = static_cast<int>(space->get_volume_quad()->weights.extent(0));
     const int n_fq = static_cast<int>(space->get_face_quad()->weights.extent(0));
-    for (int e = 0; e < mesh.get_n_elements(); ++e) {
+    int max_faces = 0;
+    for (const auto& face : mesh.get_interior_faces()) {
+        max_faces = std::max(max_faces, std::max(face.face_L, face.face_R) + 1);
+    }
+    for (const auto& [e, f] : mesh.get_boundary_faces()) {
+        (void)e;
+        max_faces = std::max(max_faces, f + 1);
+    }
+    n_elem_cached_ = n_elem;
+    n_vol_quad_cached_ = n_vq;
+    n_face_quad_cached_ = n_fq;
+    max_faces_cached_ = max_faces;
+    vol_elem_ptrs_.assign(static_cast<size_t>(n_elem), nullptr);
+    vol_wall_dist_.assign(static_cast<size_t>(n_elem) * n_vq, 0.0);
+    face_data_ptrs_.assign(static_cast<size_t>(n_elem) * max_faces, nullptr);
+    face_wall_dist_.assign(static_cast<size_t>(n_elem) * max_faces * n_fq, 0.0);
+
+    for (int e = 0; e < n_elem; ++e) {
         const auto& elem = mesh.get_element_data(e);
+        vol_elem_ptrs_[static_cast<size_t>(e)] = &elem;
         for (int q = 0; q < n_vq; ++q) {
-            add(row2(elem.quad_points_vol, q));
+            vol_wall_dist_[static_cast<size_t>(e) * n_vq + q] =
+                lookup_or_eval(row2(elem.quad_points_vol, q));
         }
     }
     const auto add_face = [&](int e, int f) {
         const FaceData& fd = mesh.get_element_face_data(e, f);
+        const size_t slot = static_cast<size_t>(e) * max_faces + f;
+        face_data_ptrs_[slot] = &fd;
         for (int q = 0; q < n_fq; ++q) {
-            add(row2(fd.quad_points, q));
+            face_wall_dist_[slot * n_fq + q] = lookup_or_eval(row2(fd.quad_points, q));
         }
     };
     for (const auto& face : mesh.get_interior_faces()) {
@@ -304,14 +347,22 @@ void SSTCoupledResidualOperator::cache_wall_distances(const DGMesh& mesh) const 
     wall_distance_generation_ = mesh.generation();
 }
 
-double SSTCoupledResidualOperator::floored_wall_distance(const Vec2& x) const {
-    double raw = 0.0;
-    const auto cached = wall_distance_cache_.find(point_key(x));
-    if (cached != wall_distance_cache_.end()) {
-        raw = cached->second;
-    } else {
-        raw = wall_distance_(x);
+const double*
+SSTCoupledResidualOperator::find_cached_face_wall_dist(int elem_id,
+                                                       const FaceData& face_data) const noexcept {
+    if (elem_id < 0 || elem_id >= n_elem_cached_ || max_faces_cached_ <= 0) {
+        return nullptr;
     }
+    const size_t base = static_cast<size_t>(elem_id) * max_faces_cached_;
+    for (int f = 0; f < max_faces_cached_; ++f) {
+        if (face_data_ptrs_[base + f] == &face_data) {
+            return face_wall_dist_.data() + (base + f) * n_face_quad_cached_;
+        }
+    }
+    return nullptr;
+}
+
+double SSTCoupledResidualOperator::floored_wall_distance_from_raw(double raw) const {
     if (!is_finite_strict(raw) || raw < 0.0) {
         throw std::invalid_argument(
             "SST wall-distance field must return finite, non-negative values");
@@ -323,9 +374,21 @@ double SSTCoupledResidualOperator::floored_wall_distance(const Vec2& x) const {
     return raw;
 }
 
+double SSTCoupledResidualOperator::floored_wall_distance(const Vec2& x) const {
+    double raw = 0.0;
+    const auto cached = wall_distance_cache_.find(point_key(x));
+    if (cached != wall_distance_cache_.end()) {
+        raw = cached->second;
+    } else {
+        raw = wall_distance_(x);
+    }
+    return floored_wall_distance_from_raw(raw);
+}
+
 SSTCoupledResidualOperator::PointData SSTCoupledResidualOperator::evaluate_point(
     const DynVec& state, const GradUDyn& gradient, const Vec2& x, const Vec2* lifted_grad_phi5,
-    const std::array<Vec2, 2>* model_grad_uv, const std::array<Vec2, 2>* cd_grads) const {
+    const std::array<Vec2, 2>* model_grad_uv, const std::array<Vec2, 2>* cd_grads,
+    const double* precomputed_raw_wall_dist) const {
     if (state.size() != kSSTVariables || gradient.size() != kSSTVariables) {
         throw std::invalid_argument(
             "SST coupled point data requires a six-state and six gradients");
@@ -352,7 +415,9 @@ SSTCoupledResidualOperator::PointData SSTCoupledResidualOperator::evaluate_point
     const Vec2 model_grad_u = model_grad_uv != nullptr ? (*model_grad_uv)[0] : grad_u;
     const Vec2 model_grad_v = model_grad_uv != nullptr ? (*model_grad_uv)[1] : grad_v;
     const double vorticity = std::abs(model_grad_v[0] - model_grad_u[1]);
-    const double wall_distance = floored_wall_distance(x);
+    const double wall_distance = precomputed_raw_wall_dist != nullptr
+                                     ? floored_wall_distance_from_raw(*precomputed_raw_wall_dist)
+                                     : floored_wall_distance(x);
 
     PointData result;
     result.density = rho;
@@ -1411,36 +1476,99 @@ void SSTCoupledResidualOperator::volume_residual_into(int elem_id, const DView2&
     const DView2& phi = dg_space->get_volume_basis_values();
     const LiftCache* cache = prepared_lift(elem_id, state, "volume_residual");
     const DView2* lift = uses_lifted_gradient() ? &cache->lift : nullptr;
-    for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+    const bool has_vel_lift = cache != nullptr && cache->velocity_lift.extent(0) > 0;
+    const bool lifted_cd = uses_lifted_cross_diffusion();
+    const bool clip_cd =
+        uses_consistent_cross_diffusion() && model_.negative_k() != SSTNegativeK::SA_NEG_STYLE;
+    const int n_vq = static_cast<int>(weights.extent(0));
+    const double* vol_wd =
+        (elem_id >= 0 && elem_id < n_elem_cached_ && n_vq == n_vol_quad_cached_ &&
+         vol_elem_ptrs_[static_cast<size_t>(elem_id)] == &elem_data)
+            ? (vol_wall_dist_.data() + static_cast<size_t>(elem_id) * n_vq)
+            : nullptr;
+    static thread_local GradUDyn grad_scratch;
+    grad_scratch.resize(kSSTVariables);
+    for (int q = 0; q < n_vq; ++q) {
         const Vec2 x = row2(elem_data.quad_points_vol, q);
-        const DynVec state_q = interpolate(state, phi, q);
-        const GradUDyn& gradient_q = gradient(state, elem_data.dphi_dx_vol, q);
-        Vec2 lifted_grad{0.0, 0.0};
-        if (lift != nullptr) {
-            const double rho_q = state_q[SSTStateLayout::DENSITY];
-            lifted_grad = (1.0 / rho_q) * (gradient_q[SSTStateLayout::DENSITY_LOG_OMEGA] -
-                                           (state_q[SSTStateLayout::DENSITY_LOG_OMEGA] / rho_q) *
-                                               gradient_q[SSTStateLayout::DENSITY]);
-            for (int i = 0; i < n_basis; ++i) {
-                lifted_grad += phi(q, i) * Vec2{(*lift)(i, 0), (*lift)(i, 1)};
+        // Single fused basis pass for state_q, gradient_q, BR2 lift, velocity lift, and CD lift.
+        DynVec state_q(kSSTVariables);
+        for (int v = 0; v < kSSTVariables; ++v) {
+            grad_scratch[v] = {0.0, 0.0};
+        }
+        Vec2 lift_phi5_acc{0.0, 0.0};
+        std::array<Vec2, 3> vel_grad_lifted{{{0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}}};
+        Vec2 cd_lift_k{0.0, 0.0};
+        Vec2 cd_lift_phi5{0.0, 0.0};
+        for (int i = 0; i < n_basis; ++i) {
+            const double phi_qi = phi(q, i);
+            const Vec2 grad_phi = row2(elem_data.dphi_dx_vol, q * n_basis + i);
+            for (int v = 0; v < kSSTVariables; ++v) {
+                const double c = state(i, v);
+                state_q[v] += phi_qi * c;
+                grad_scratch[v] += c * grad_phi;
+            }
+            if (lift != nullptr) {
+                lift_phi5_acc += phi_qi * Vec2{(*lift)(i, 0), (*lift)(i, 1)};
+            }
+            if (has_vel_lift) {
+                for (int c = 0; c < 3; ++c) {
+                    vel_grad_lifted[c] += state(i, c) * grad_phi;
+                    vel_grad_lifted[c] += phi_qi * Vec2{cache->velocity_lift(i, 2 * c),
+                                                        cache->velocity_lift(i, 2 * c + 1)};
+                }
+            }
+            if (lifted_cd) {
+                cd_lift_k += phi_qi * Vec2{cache->cd_lift(i, 0), cache->cd_lift(i, 1)};
+                cd_lift_phi5 += phi_qi * Vec2{cache->cd_lift(i, 2), cache->cd_lift(i, 3)};
             }
         }
-        // Model velocity gradient: the DIAGNOSTIC ONLY override if set, else lifted / broken.
+        const double rho_q = state_q[SSTStateLayout::DENSITY];
+        const Vec2 broken_grad_phi5 =
+            (1.0 / rho_q) * (grad_scratch[SSTStateLayout::DENSITY_OMEGA] -
+                             (state_q[SSTStateLayout::DENSITY_OMEGA] / rho_q) *
+                                 grad_scratch[SSTStateLayout::DENSITY]);
+        const Vec2 lifted_grad = broken_grad_phi5 + lift_phi5_acc;
+
+        // Model velocity gradient: DIAGNOSTIC ONLY override if set, else lifted / broken.
         std::array<Vec2, 2> model_grad_uv{};
         if (!diagnostic_model_grad_uv_.empty()) {
             model_grad_uv = diagnostic_model_grad_uv_.at(elem_id).at(q);
+        } else if (has_vel_lift) {
+            model_grad_uv = {
+                (1.0 / rho_q) * (vel_grad_lifted[1] - (state_q[1] / rho_q) * vel_grad_lifted[0]),
+                (1.0 / rho_q) * (vel_grad_lifted[2] - (state_q[2] / rho_q) * vel_grad_lifted[0])};
         } else {
-            model_grad_uv = model_velocity_gradient_at(cache, state, phi, elem_data.dphi_dx_vol, q);
+            model_grad_uv = {
+                (1.0 / rho_q) * (grad_scratch[1] - (state_q[1] / rho_q) * grad_scratch[0]),
+                (1.0 / rho_q) * (grad_scratch[2] - (state_q[2] / rho_q) * grad_scratch[0])};
         }
-        // Lifted CD_kw (W47) in a separate (non-inlined) path, so the default path's code -- and
-        // its floating-point result under -ffast-math -- is unchanged.
-        const PointData point =
-            uses_lifted_cross_diffusion()
-                ? evaluate_volume_point_lifted_cd(
-                      *cache, state, phi, elem_data.dphi_dx_vol, q, state_q, gradient_q, x,
-                      lift != nullptr ? &lifted_grad : nullptr, model_grad_uv)
-                : evaluate_point(state_q, gradient_q, x, lift != nullptr ? &lifted_grad : nullptr,
-                                 &model_grad_uv);
+
+        const double* wd_ptr = vol_wd != nullptr ? &vol_wd[q] : nullptr;
+        PointData point;
+        if (lifted_cd) {
+            const Vec2 broken_grad_k =
+                (1.0 / rho_q) * (grad_scratch[SSTStateLayout::DENSITY_K] -
+                                 (state_q[SSTStateLayout::DENSITY_K] / rho_q) *
+                                     grad_scratch[SSTStateLayout::DENSITY]);
+            std::array<Vec2, 2> cd_grads = {broken_grad_k + cd_lift_k,
+                                            broken_grad_phi5 + cd_lift_phi5};
+            if (clip_cd) {
+                cd_grads = clip_consistent_cd_gradients(cd_grads[0], cd_grads[1],
+                                                        state_q[SSTStateLayout::DENSITY_K] / rho_q);
+            }
+            if (omega_variable_ != SSTOmegaVariable::RHO_LOG_OMEGA) {
+                point = evaluate_point(state_q, grad_scratch, x, nullptr, &model_grad_uv, &cd_grads,
+                                       wd_ptr);
+            } else {
+                point = evaluate_point(state_q, grad_scratch, x,
+                                       lift != nullptr ? &lifted_grad : &broken_grad_phi5,
+                                       &model_grad_uv, &cd_grads, wd_ptr);
+            }
+        } else {
+            point =
+                evaluate_point(state_q, grad_scratch, x, lift != nullptr ? &lifted_grad : nullptr,
+                               &model_grad_uv, nullptr, wd_ptr);
+        }
         const TurbulentFlux turbulent = turbulent_flux(point);
         const double weight = weights[q] * std::abs(elem_data.J_det_vol(q, 0));
         for (int i = 0; i < n_basis; ++i) {
@@ -1515,17 +1643,28 @@ void SSTCoupledResidualOperator::interior_face_residual_into(
     const int p = dg_space->get_order();
     const double theta = laminar_form_.get_symmetry_parameter();
 
-    for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+    const int n_fq = static_cast<int>(weights.extent(0));
+    const double* wd_L =
+        (n_fq == n_face_quad_cached_) ? find_cached_face_wall_dist(elem_L, face_data_L) : nullptr;
+    const double* wd_R =
+        (n_fq == n_face_quad_cached_) ? find_cached_face_wall_dist(elem_R, face_data_R) : nullptr;
+    static thread_local GradUDyn grad_L_buf;
+    static thread_local GradUDyn grad_R_buf;
+    DynVec U_L(kSSTVariables);
+    DynVec U_R(kSSTVariables);
+
+    for (int q = 0; q < n_fq; ++q) {
         const int q_R = permutation.extent(0) > 0 ? permutation(q) : q;
-        const DynVec U_L = interpolate(state_L, phi_L, q);
-        const DynVec U_R = interpolate(state_R, phi_R, q_R);
+        interpolate_and_gradient(state_L, phi_L, face_data_L.dphi_dx_face, q, U_L, grad_L_buf);
+        interpolate_and_gradient(state_R, phi_R, face_data_R.dphi_dx_face, q_R, U_R, grad_R_buf);
         // Face-point closures keep the broken model velocity gradient (see
         // SSTModelVelocityGradient: a lifted one would widen the stencil beyond face neighbours).
-        const PointData point_L = evaluate_point(
-            U_L, gradient(state_L, face_data_L.dphi_dx_face, q), row2(face_data_L.quad_points, q));
+        const PointData point_L =
+            evaluate_point(U_L, grad_L_buf, row2(face_data_L.quad_points, q), nullptr, nullptr,
+                           nullptr, wd_L != nullptr ? &wd_L[q] : nullptr);
         const PointData point_R =
-            evaluate_point(U_R, gradient(state_R, face_data_R.dphi_dx_face, q_R, 1),
-                           row2(face_data_R.quad_points, q_R));
+            evaluate_point(U_R, grad_R_buf, row2(face_data_R.quad_points, q_R), nullptr, nullptr,
+                           nullptr, wd_R != nullptr ? &wd_R[q_R] : nullptr);
         const TurbulentFlux turbulent_L = turbulent_flux(point_L);
         const TurbulentFlux turbulent_R = turbulent_flux(point_R);
         // R1 (spec L12): the rho k / rho omega advective fluxes are the discrete continuity
@@ -1673,11 +1812,23 @@ void SSTCoupledResidualOperator::boundary_face_residual_into(
     const int p = dg_space->get_order();
     const double theta = laminar_form_.get_symmetry_parameter();
     const DView1& weights = dg_space->get_face_quad()->weights;
-    for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+    const int n_fq = static_cast<int>(weights.extent(0));
+    const double* bface_wd = nullptr;
+    if (elem_id >= 0 && elem_id < n_elem_cached_ && face_id >= 0 && face_id < max_faces_cached_ &&
+        n_fq == n_face_quad_cached_) {
+        const size_t slot = static_cast<size_t>(elem_id) * max_faces_cached_ + face_id;
+        if (face_data_ptrs_[slot] == &face_data) {
+            bface_wd = face_wall_dist_.data() + slot * n_fq;
+        }
+    }
+    static thread_local GradUDyn bgrad_buf;
+    DynVec U_L(kSSTVariables);
+    for (int q = 0; q < n_fq; ++q) {
         const Vec2 x = row2(face_data.quad_points, q);
-        const DynVec U_L = interpolate(state, face_data.phi, q);
-        const GradUDyn& gradient_L = gradient(state, face_data.dphi_dx_face, q);
-        const PointData point = evaluate_point(U_L, gradient_L, x);
+        interpolate_and_gradient(state, face_data.phi, face_data.dphi_dx_face, q, U_L, bgrad_buf);
+        const GradUDyn& gradient_L = bgrad_buf;
+        const PointData point = evaluate_point(U_L, gradient_L, x, nullptr, nullptr, nullptr,
+                                               bface_wd != nullptr ? &bface_wd[q] : nullptr);
         // Turbulent stress/heat flux boundary terms use the laminar viscous boundary state U_b
         // (wall velocity and interior density at a no-slip wall, T_wall at an isothermal one,
         // the prescribed state at a far field, the interior trace at slip walls and outflows),

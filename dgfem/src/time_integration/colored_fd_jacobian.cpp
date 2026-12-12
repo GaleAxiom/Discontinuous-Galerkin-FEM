@@ -23,7 +23,8 @@ using namespace newton_detail;
 
 ElementBlockJacobian::ElementBlockJacobian(const std::vector<std::vector<int>>& adjacency,
                                            int n_basis, int n_vars)
-    : n_local_(n_basis * n_vars), n_basis_(n_basis) {
+    : n_local_(n_basis * n_vars), n_basis_(n_basis),
+      block_stride_(static_cast<size_t>(n_local_) * n_local_) {
     if (n_basis <= 0 || n_vars <= 0) {
         throw std::invalid_argument("ElementBlockJacobian: n_basis and n_vars must be positive");
     }
@@ -40,7 +41,7 @@ ElementBlockJacobian::ElementBlockJacobian(const std::vector<std::vector<int>>& 
         }
         offsets_[e + 1] = offsets_[e] + static_cast<int>(columns_[e].size());
     }
-    values_.assign(offsets_[n_elem], std::vector<double>(static_cast<size_t>(n_local_) * n_local_));
+    values_.assign(static_cast<size_t>(offsets_[n_elem]) * block_stride_, 0.0);
 }
 
 int ElementBlockJacobian::slot(int e, int c) const {
@@ -54,13 +55,11 @@ int ElementBlockJacobian::slot(int e, int c) const {
 }
 
 void ElementBlockJacobian::set_zero() {
-    for (auto& block : values_) {
-        std::fill(block.begin(), block.end(), 0.0);
-    }
+    std::fill(values_.begin(), values_.end(), 0.0);
 }
 
 long long ElementBlockJacobian::n_entries() const noexcept {
-    return static_cast<long long>(values_.size()) * n_local_ * n_local_;
+    return static_cast<long long>(values_.size());
 }
 
 void ElementBlockJacobian::apply(const std::vector<double>& x, std::vector<double>& y) const {
@@ -69,10 +68,10 @@ void ElementBlockJacobian::apply(const std::vector<double>& x, std::vector<doubl
         double* y_e = y.data() + static_cast<size_t>(e) * n_local_;
         for (size_t s = 0; s < columns_[e].size(); ++s) {
             const double* x_c = x.data() + static_cast<size_t>(columns_[e][s]) * n_local_;
-            const std::vector<double>& block = values_[offsets_[e] + s];
+            const double* block = block_data(e, static_cast<int>(s));
             for (int r = 0; r < n_local_; ++r) {
                 double sum = 0.0;
-                const double* row = block.data() + static_cast<size_t>(r) * n_local_;
+                const double* row = block + static_cast<size_t>(r) * n_local_;
                 for (int k = 0; k < n_local_; ++k) {
                     sum += row[k] * x_c[k];
                 }
@@ -84,33 +83,90 @@ void ElementBlockJacobian::apply(const std::vector<double>& x, std::vector<doubl
 
 void ElementBlockJacobian::apply_shifted_negative(const double* x, double* y,
                                                   const std::vector<double>& shift) const {
-    // y = (diag(shift) - J) x by element block rows (block-sparse, Kokkos-parallel over rows;
-    // each row's sum runs over its column blocks in slot order, then the shift term).
+    // y = (diag(shift) - J) x by element block rows (block-sparse, Kokkos-parallel over rows,
+    // 4-row register-blocked over contiguous block storage).
     const int n_local = n_local_;
-    Kokkos::parallel_for(
-        "block_jacobian_apply_shifted",
-        Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, n_elements()), [&](const int e) {
-            double* y_e = y + static_cast<size_t>(e) * n_local;
-            for (int r = 0; r < n_local; ++r) {
-                y_e[r] = 0.0;
+    const size_t stride = block_stride_;
+    const double* vals = values_.data();
+    const double* shift_ptr = shift.data();
+    Kokkos::parallel_for("block_jacobian_apply_shifted",
+                         Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>(0, n_elements()),
+                         [&](const int e) {
+                             const size_t row0 = static_cast<size_t>(e) * n_local;
+                             double* y_e = y + row0;
+                             const double* x_e = x + row0;
+                             for (int r = 0; r < n_local; ++r) {
+                                 y_e[r] = shift_ptr[row0 + r] * x_e[r];
+                             }
+                             const auto& cols = columns_[e];
+                             const size_t n_cols = cols.size();
+                             const int off = offsets_[e];
+                             for (size_t s = 0; s < n_cols; ++s) {
+                                 const double* x_c = x + static_cast<size_t>(cols[s]) * n_local;
+                                 const double* block = vals + static_cast<size_t>(off + s) * stride;
+                                 int r = 0;
+                                 for (; r + 3 < n_local; r += 4) {
+                                     const double* r0 = block + static_cast<size_t>(r) * n_local;
+                                     const double* r1 = r0 + n_local;
+                                     const double* r2 = r1 + n_local;
+                                     const double* r3 = r2 + n_local;
+                                     double s0 = 0.0;
+                                     double s1 = 0.0;
+                                     double s2 = 0.0;
+                                     double s3 = 0.0;
+                                     for (int k = 0; k < n_local; ++k) {
+                                         const double xk = x_c[k];
+                                         s0 += r0[k] * xk;
+                                         s1 += r1[k] * xk;
+                                         s2 += r2[k] * xk;
+                                         s3 += r3[k] * xk;
+                                     }
+                                     y_e[r] -= s0;
+                                     y_e[r + 1] -= s1;
+                                     y_e[r + 2] -= s2;
+                                     y_e[r + 3] -= s3;
+                                 }
+                                 for (; r < n_local; ++r) {
+                                     const double* rr = block + static_cast<size_t>(r) * n_local;
+                                     double sum = 0.0;
+                                     for (int k = 0; k < n_local; ++k) {
+                                         sum += rr[k] * x_c[k];
+                                     }
+                                     y_e[r] -= sum;
+                                 }
+                             }
+                         });
+}
+
+void ShiftedBlockJacobianOperator::apply(const TpetraMultiVector& X, TpetraMultiVector& Y,
+                                         Teuchos::ETransp mode, TpetraScalar alpha,
+                                         TpetraScalar beta) const {
+    if (mode != Teuchos::NO_TRANS) {
+        throw std::invalid_argument("ShiftedBlockJacobianOperator: only NO_TRANS is supported");
+    }
+    const size_t n = X.getLocalLength();
+    if (static_cast<int>(n) != jacobian_->n_dofs() || shift_.size() != n ||
+        Y.getLocalLength() != n || Y.getNumVectors() != X.getNumVectors()) {
+        throw std::invalid_argument("ShiftedBlockJacobianOperator: size mismatch (update() first)");
+    }
+    auto xv = X.getLocalViewHost(Tpetra::Access::ReadOnly);
+    const bool plain = alpha == 1.0 && beta == 0.0;
+    auto yv = plain ? Y.getLocalViewHost(Tpetra::Access::OverwriteAll)
+                    : Y.getLocalViewHost(Tpetra::Access::ReadWrite);
+    for (size_t col = 0; col < X.getNumVectors(); ++col) {
+        // Multivector columns are contiguous (LayoutLeft).
+        const double* x = &xv(0, col);
+        double* y = &yv(0, col);
+        if (plain) {
+            jacobian_->apply_shifted_negative(x, y, shift_);
+        } else {
+            work_.resize(n);
+            jacobian_->apply_shifted_negative(x, work_.data(), shift_);
+            for (size_t i = 0; i < n; ++i) {
+                y[i] = alpha * work_[i] + (beta == 0.0 ? 0.0 : beta * y[i]);
             }
-            for (size_t s = 0; s < columns_[e].size(); ++s) {
-                const double* x_c = x + static_cast<size_t>(columns_[e][s]) * n_local;
-                const double* block = values_[offsets_[e] + s].data();
-                for (int r = 0; r < n_local; ++r) {
-                    const double* row = block + static_cast<size_t>(r) * n_local;
-                    double sum = 0.0;
-                    for (int k = 0; k < n_local; ++k) {
-                        sum += row[k] * x_c[k];
-                    }
-                    y_e[r] -= sum;
-                }
-            }
-            const double* x_e = x + static_cast<size_t>(e) * n_local;
-            for (int r = 0; r < n_local; ++r) {
-                y_e[r] += shift[static_cast<size_t>(e) * n_local + r] * x_e[r];
-            }
-        });
+        }
+    }
 }
 
 std::map<TpetraGlobalOrdinal, std::map<TpetraGlobalOrdinal, double>>
@@ -118,7 +174,7 @@ ElementBlockJacobian::to_rows(double drop_tol) const {
     std::map<TpetraGlobalOrdinal, std::map<TpetraGlobalOrdinal, double>> rows;
     for (int e = 0; e < n_elements(); ++e) {
         for (size_t s = 0; s < columns_[e].size(); ++s) {
-            const std::vector<double>& block = values_[offsets_[e] + s];
+            const double* block = block_data(e, static_cast<int>(s));
             const TpetraGlobalOrdinal col0 =
                 static_cast<TpetraGlobalOrdinal>(columns_[e][s]) * n_local_;
             for (int r = 0; r < n_local_; ++r) {
@@ -250,7 +306,7 @@ void ElementBlockJacobian::fill_shifted_negative(TpetraCrsMatrix& matrix,
                     const int row = e * n_local + r;
                     const size_t begin = row_map(row);
                     for (size_t s = 0; s < columns_[e].size(); ++s) {
-                        const std::vector<double>& block = values_[offsets_[e] + s];
+                        const double* block = block_data(e, static_cast<int>(s));
                         for (int k = 0; k < n_local; ++k) {
                             double value = -block[static_cast<size_t>(r) * n_local + k];
                             // Column slot 0 is the element itself: the diagonal is k == r.
@@ -479,13 +535,16 @@ FDJacobianStats assemble_colored_fd_jacobian(
         return options.fd_eps_rel * std::max(std::abs(u_flat[j]), fl);
     };
 
+    // Reuse a single probe buffer across all (i, v, colour) probes: perturb only `group` indices
+    // in place and restore them immediately after the residual call.
+    std::vector<double> u_pert_flat = u_flat;
+    std::vector<int> affected;
     for (int i = 0; i < n_basis; ++i) {
         for (int v = 0; v < n_vars; ++v) {
             for (const std::vector<int>& group : coloring.groups) {
                 if (group.empty()) {
                     continue;
                 }
-                std::vector<double> u_pert_flat = u_flat;
                 if (parallel_probes) {
                     // Element-local feasibility probes are independent (thread_local buffers in
                     // choose_feasible_eps, no shared scratch): evaluate the group in parallel,
@@ -539,9 +598,16 @@ FDJacobianStats assemble_colored_fd_jacobian(
                 const std::vector<double> F_pert = F(u_pert_flat);
                 ++stats.residual_evaluations;
 
+                // Restore perturbed entries immediately so u_pert_flat == u_flat for the next
+                // probe.
+                for (int e : group) {
+                    const size_t j = (static_cast<size_t>(e) * n_basis + i) * n_vars + v;
+                    u_pert_flat[j] = u_flat[j];
+                }
+
                 // Only this colour's elements and their face neighbours can have a changed
                 // residual (single-hop coupling).
-                std::vector<int> affected;
+                affected.clear();
                 affected.reserve(group.size() * 5);
                 for (int e : group) {
                     if (!visited[e]) {

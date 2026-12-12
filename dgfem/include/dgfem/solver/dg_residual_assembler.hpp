@@ -40,6 +40,17 @@ public:
      */
     [[nodiscard]] std::vector<DView2> assemble_localized(const std::vector<DView2>& state) const;
 
+    /**
+     * Zero-allocation localized assembly into pre-sized `residual_out` (reusing Views across
+     * calls). Returns true when the localized path ran (populating `affected_out` with elements
+     * whose residual changed; when `copy_unchanged` is false, unaffected entries of `residual_out`
+     * are not written). Returns false when falling back to a full assembly (all entries of
+     * `residual_out` are written and `affected_out` is filled with 0..n_elem-1).
+     */
+    bool assemble_localized_into(const std::vector<DView2>& state,
+                                 std::vector<DView2>& residual_out, std::vector<int>& affected_out,
+                                 bool copy_unchanged = true) const;
+
     /// Forget the base evaluation (the next assemble_localized evaluates in full).
     void invalidate_base() const noexcept { base_valid_ = false; }
 
@@ -65,6 +76,8 @@ private:
     // (ascending face index) and work buffers. Serial-only bookkeeping, sized outside the loops.
     void validate_state(const std::vector<DView2>& state) const;
     [[nodiscard]] std::vector<DView2> assemble_full(const std::vector<DView2>& state) const;
+    void assemble_full_into(const std::vector<DView2>& state,
+                            std::vector<DView2>& residual_out) const;
     void build_element_face_lists() const;
     mutable bool base_valid_ = false;
     mutable std::uint64_t base_mesh_generation_ = 0;

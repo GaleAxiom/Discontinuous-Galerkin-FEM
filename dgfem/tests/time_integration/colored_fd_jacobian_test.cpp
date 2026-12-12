@@ -217,3 +217,107 @@ TEST(ColoredFDJacobianTest, ElementLocalVariableFloorResolvesMultiScaleDerivativ
         EXPECT_NEAR(got, exact, 1.0e-6 * exact) << "elem=" << e;
     }
 }
+
+TEST(ShiftedBlockJacobianOperatorTest, MatchesCrsMatrixApplyAndHandlesAlphaBetaAndErrors) {
+    const std::vector<std::vector<int>> adjacency{{1}, {0, 2}, {1, 3}, {2}};
+    constexpr int n_basis = 2;
+    constexpr int n_vars = 3;
+    ElementBlockJacobian jac(adjacency, n_basis, n_vars);
+    const int n_local = jac.n_local();
+    const int n_dofs = jac.n_dofs();
+    for (int e = 0; e < jac.n_elements(); ++e) {
+        for (size_t s = 0; s < jac.column_elements(e).size(); ++s) {
+            for (int r = 0; r < n_local; ++r) {
+                for (int k = 0; k < n_local; ++k) {
+                    jac.at(e, static_cast<int>(s), r, k) =
+                        std::sin(0.7 * (e + 1) + 0.3 * (s + 1) + 0.13 * r - 0.19 * k);
+                }
+            }
+        }
+    }
+    std::vector<double> shift(static_cast<size_t>(n_dofs));
+    for (int i = 0; i < n_dofs; ++i) {
+        shift[static_cast<size_t>(i)] = 2.5 + 0.1 * i;
+    }
+
+    auto crs = jac.make_crs_pattern();
+    jac.fill_shifted_negative(*crs, shift);
+    auto map = crs->getRowMap();
+    ShiftedBlockJacobianOperator block_op(map, jac);
+
+    // Calling apply() before update() throws due to unset shift.
+    TpetraMultiVector X(map, 2);
+    TpetraMultiVector Y_block(map, 2);
+    TpetraMultiVector Y_crs(map, 2);
+    {
+        auto xv = X.getLocalViewHost(Tpetra::Access::OverwriteAll);
+        for (int i = 0; i < n_dofs; ++i) {
+            xv(i, 0) = std::cos(0.4 * i + 0.2);
+            xv(i, 1) = std::sin(0.9 * i - 0.5);
+        }
+    }
+    EXPECT_THROW(block_op.apply(X, Y_block), std::invalid_argument);
+
+    block_op.update(jac, shift);
+    EXPECT_THROW(block_op.apply(X, Y_block, Teuchos::TRANS), std::invalid_argument);
+
+    // Plain apply (alpha = 1, beta = 0) across multiple columns.
+    crs->apply(X, Y_crs);
+    block_op.apply(X, Y_block);
+    {
+        auto yb = Y_block.getLocalViewHost(Tpetra::Access::ReadOnly);
+        auto yc = Y_crs.getLocalViewHost(Tpetra::Access::ReadOnly);
+        for (int col = 0; col < 2; ++col) {
+            for (int i = 0; i < n_dofs; ++i) {
+                EXPECT_NEAR(yb(i, col), yc(i, col), 1.0e-13 * (1.0 + std::abs(yc(i, col))))
+                    << "col=" << col << " i=" << i;
+            }
+        }
+    }
+
+    // General apply (alpha != 1, beta != 0) with updated shift.
+    for (int i = 0; i < n_dofs; ++i) {
+        shift[static_cast<size_t>(i)] += 3.0;
+    }
+    jac.fill_shifted_negative(*crs, shift);
+    block_op.update(jac, shift);
+    {
+        auto yb = Y_block.getLocalViewHost(Tpetra::Access::OverwriteAll);
+        auto yc = Y_crs.getLocalViewHost(Tpetra::Access::OverwriteAll);
+        for (int i = 0; i < n_dofs; ++i) {
+            yb(i, 0) = yc(i, 0) = 0.5 * i - 1.0;
+            yb(i, 1) = yc(i, 1) = -0.25 * i + 2.0;
+        }
+    }
+    crs->apply(X, Y_crs, Teuchos::NO_TRANS, -1.5, 0.75);
+    block_op.apply(X, Y_block, Teuchos::NO_TRANS, -1.5, 0.75);
+    {
+        auto yb = Y_block.getLocalViewHost(Tpetra::Access::ReadOnly);
+        auto yc = Y_crs.getLocalViewHost(Tpetra::Access::ReadOnly);
+        for (int col = 0; col < 2; ++col) {
+            for (int i = 0; i < n_dofs; ++i) {
+                EXPECT_NEAR(yb(i, col), yc(i, col), 1.0e-13 * (1.0 + std::abs(yc(i, col))))
+                    << "col=" << col << " i=" << i;
+            }
+        }
+    }
+}
+
+TEST(KokkosMathStrictFiniteTest, BranchlessIsFiniteStrictHandlesAllIeee754EdgeCases) {
+    EXPECT_TRUE(is_finite_strict(0.0));
+    EXPECT_TRUE(is_finite_strict(-0.0));
+    EXPECT_TRUE(is_finite_strict(1.0));
+    EXPECT_TRUE(is_finite_strict(-42.5));
+    EXPECT_TRUE(is_finite_strict(std::numeric_limits<double>::min()));
+    EXPECT_TRUE(is_finite_strict(-std::numeric_limits<double>::min()));
+    EXPECT_TRUE(is_finite_strict(std::numeric_limits<double>::denorm_min()));
+    EXPECT_TRUE(is_finite_strict(-std::numeric_limits<double>::denorm_min()));
+    EXPECT_TRUE(is_finite_strict(std::numeric_limits<double>::max()));
+    EXPECT_TRUE(is_finite_strict(std::numeric_limits<double>::lowest()));
+
+    EXPECT_FALSE(is_finite_strict(std::numeric_limits<double>::infinity()));
+    EXPECT_FALSE(is_finite_strict(-std::numeric_limits<double>::infinity()));
+    EXPECT_FALSE(is_finite_strict(std::numeric_limits<double>::quiet_NaN()));
+    EXPECT_FALSE(is_finite_strict(-std::numeric_limits<double>::quiet_NaN()));
+    EXPECT_FALSE(is_finite_strict(std::numeric_limits<double>::signaling_NaN()));
+}

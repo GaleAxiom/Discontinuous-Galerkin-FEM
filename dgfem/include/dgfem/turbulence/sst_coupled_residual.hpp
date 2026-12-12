@@ -408,7 +408,8 @@ private:
     [[nodiscard]] PointData evaluate_point(const DynVec& state, const GradUDyn& gradient,
                                            const Vec2& x, const Vec2* lifted_grad_phi5 = nullptr,
                                            const std::array<Vec2, 2>* model_grad_uv = nullptr,
-                                           const std::array<Vec2, 2>* cd_grads = nullptr) const;
+                                           const std::array<Vec2, 2>* cd_grads = nullptr,
+                                           const double* precomputed_raw_wall_dist = nullptr) const;
     [[nodiscard]] bool uses_lifted_gradient() const noexcept;
     [[nodiscard]] bool uses_lifted_velocity_gradient() const noexcept {
         return model_velocity_gradient_ == SSTModelVelocityGradient::LIFTED;
@@ -455,8 +456,12 @@ private:
         const LiftCache& cache, const DView2& state, const DView2& phi, const DView2& dphi_dx,
         int q, const DynVec& state_q, const GradUDyn& gradient_q, const Vec2& x,
         const Vec2* lifted_grad_phi5, const std::array<Vec2, 2>& model_grad_uv) const;
-    /// Wall distance (floored); quadrature points of the last prepared mesh come from a cache.
+    /// Wall distance (floored); quadrature points of the last prepared mesh come from flat arrays
+    /// (hot path) or the coordinate hash cache (standalone diagnostic calls).
     [[nodiscard]] double floored_wall_distance(const Vec2& x) const;
+    [[nodiscard]] double floored_wall_distance_from_raw(double raw) const;
+    [[nodiscard]] const double*
+    find_cached_face_wall_dist(int elem_id, const FaceData& face_data) const noexcept;
     using PointKey = std::array<std::uint64_t, 2>;
     struct PointKeyHash {
         [[nodiscard]] std::size_t operator()(const PointKey& key) const noexcept;
@@ -526,6 +531,14 @@ private:
     /// wall_distance_generation_; written only in prepare_residual (serial), read-only in the
     /// kernels.
     mutable std::unordered_map<PointKey, double, PointKeyHash> wall_distance_cache_;
+    mutable std::vector<const ElementData*> vol_elem_ptrs_;
+    mutable std::vector<double> vol_wall_dist_;
+    mutable std::vector<const FaceData*> face_data_ptrs_;
+    mutable std::vector<double> face_wall_dist_;
+    mutable int n_elem_cached_ = 0;
+    mutable int n_vol_quad_cached_ = 0;
+    mutable int n_face_quad_cached_ = 0;
+    mutable int max_faces_cached_ = 0;
     mutable std::uint64_t wall_distance_generation_ = 0;  ///< DGMesh::generation() cached
     /// Mesh generation and settings of the last full prepare_residual (prepare_residual_local
     /// requires both unchanged).

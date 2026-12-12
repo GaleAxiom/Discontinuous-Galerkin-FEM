@@ -19,6 +19,8 @@
 #include <KokkosBlas_util.hpp>
 #include <Kokkos_Core.hpp>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 
 #include <algorithm>
 #include <array>
@@ -150,7 +152,8 @@ public:
         }
     }
 
-    DynVec(std::initializer_list<double> vals) : DynVec(static_cast<int>(vals.size())) {
+    DynVec(std::initializer_list<double> vals)
+        : DynVec(static_cast<int>(vals.size()), UninitializedTag{}) {
         std::copy(vals.begin(), vals.end(), data());
     }
 
@@ -160,9 +163,9 @@ public:
     // those signatures are generalized to take a DynVec, since the compiler performs this one
     // user-defined conversion automatically at the call site. Widens a fixed-4 tuple to an
     // n_vars=4 DynVec.
-    DynVec(const Vec4& v) : DynVec(4) {  // NOLINT(google-explicit-constructor)
+    DynVec(const Vec4& v) : DynVec(4, UninitializedTag{}) {  // NOLINT(google-explicit-constructor)
         for (int i = 0; i < 4; ++i) {
-            (*this)[i] = v[i];
+            inline_[i] = v[i];
         }
     }
 
@@ -171,6 +174,18 @@ public:
     [[nodiscard]] double operator[](int i) const noexcept { return data()[i]; }
 
 private:
+    struct UninitializedTag {};
+    DynVec(int n, UninitializedTag) : n_(n) {
+        if (n_ > kInlineCapacity) {
+            heap_.resize(static_cast<std::size_t>(n_));
+        }
+    }
+
+    friend DynVec operator+(const DynVec& a, const DynVec& b);
+    friend DynVec operator-(const DynVec& a, const DynVec& b);
+    friend DynVec operator*(double s, const DynVec& a);
+    friend DynVec operator-(const DynVec& a);
+
     [[nodiscard]] double* data() noexcept {
         return n_ > kInlineCapacity ? heap_.data() : inline_.data();
     }
@@ -179,26 +194,26 @@ private:
     }
 
     int n_;
-    std::array<double, kInlineCapacity> inline_{};
+    std::array<double, kInlineCapacity> inline_;
     std::vector<double> heap_;  // only touched when n_ > kInlineCapacity
 };
 
 [[nodiscard]] inline DynVec operator+(const DynVec& a, const DynVec& b) {
-    DynVec r(a.size());
+    DynVec r(a.size(), DynVec::UninitializedTag{});
     for (int i = 0; i < a.size(); ++i) {
         r[i] = a[i] + b[i];
     }
     return r;
 }
 [[nodiscard]] inline DynVec operator-(const DynVec& a, const DynVec& b) {
-    DynVec r(a.size());
+    DynVec r(a.size(), DynVec::UninitializedTag{});
     for (int i = 0; i < a.size(); ++i) {
         r[i] = a[i] - b[i];
     }
     return r;
 }
 [[nodiscard]] inline DynVec operator*(double s, const DynVec& a) {
-    DynVec r(a.size());
+    DynVec r(a.size(), DynVec::UninitializedTag{});
     for (int i = 0; i < a.size(); ++i) {
         r[i] = s * a[i];
     }
@@ -208,7 +223,7 @@ private:
     return s * a;
 }
 [[nodiscard]] inline DynVec operator-(const DynVec& a) {
-    DynVec r(a.size());
+    DynVec r(a.size(), DynVec::UninitializedTag{});
     for (int i = 0; i < a.size(); ++i) {
         r[i] = -a[i];
     }
@@ -323,16 +338,15 @@ inline void set_row2(DView2& m, int i, const Vec2& v) {
     return s;
 }
 
-// Strict IEEE-754 finiteness check. Even though dgfem/CMakeLists.txt now compiles Release
-// with strict IEEE flags (-O3 -fno-math-errno -fno-trapping-math, without -ffast-math /
-// -ffinite-math-only), `#pragma clang optimize off` keeps this helper immune to any
-// external fast-math flags so divergence/convergence checks can never be optimized away.
-#pragma clang optimize off
-[[nodiscard]] inline bool is_finite_strict(double x) {
-    return x == x && x != std::numeric_limits<double>::infinity() &&
-           x != -std::numeric_limits<double>::infinity();
+// Strict IEEE-754 finiteness check via integer exponent bit-mask: an IEEE-754 binary64 value is
+// infinite or NaN iff all 11 exponent bits (bits 62..52) are set. Pure integer bit ops compile
+// to ~2 instructions and stay immune even to external -ffast-math / -ffinite-math-only flags.
+[[nodiscard]] inline bool is_finite_strict(double x) noexcept {
+    static_assert(sizeof(double) == sizeof(std::uint64_t));
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    return (bits & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
 }
-#pragma clang optimize on
 
 /// True if every entry is finite (replaces Eigen's `.allFinite()`).
 [[nodiscard]] inline bool all_finite(const DView1& v) {

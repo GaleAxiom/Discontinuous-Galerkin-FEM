@@ -45,6 +45,9 @@ public:
     /// compute_rhs via DGResidualAssembler::assemble_localized (bitwise the same result; used by
     /// make_pseudo_transient_problem's rhs so FD Jacobian probes re-evaluate locally).
     [[nodiscard]] State compute_rhs_localized(const State& state) const;
+    /// Zero-View-alloc flattened equivalent of compute_rhs_localized (DOF order
+    /// (e * n_basis + i) * n_vars + v) for PseudoTransientProblem::rhs_flat.
+    [[nodiscard]] std::vector<double> compute_rhs_localized_flat(const State& state) const;
     [[nodiscard]] State advance(const State& state, const std::vector<double>& dt) const;
     [[nodiscard]] State advance_point_implicit(const State& state,
                                                const std::vector<double>& dt) const;
@@ -123,19 +126,29 @@ private:
 
     std::shared_ptr<DGMesh> mesh_;
     std::shared_ptr<SSTCoupledResidualOperator> residual_operator_;
-    /// SERIAL (KokkosBlas gemm per element): rhs = M^-1 R in place. Not re-entrant (scratch).
+    /// Kokkos-parallel direct M^-1 R in place (no OpenBLAS lock contention).
     [[nodiscard]] State apply_mass_inverse(State residual) const;
+    /// Runs localized turbulent (+ optional laminar) assembly into persistent scratch buffers and
+    /// populates `affected_out` (returns false if it fell back to full compute_rhs).
+    bool assemble_localized_scratch(const State& state, bool& mean_changed_out,
+                                    std::vector<int>& affected_out) const;
     mutable DView2 rhs_scratch_;
     DGResidualAssembler assembler_;
     DGResidualAssembler turb_assembler_;
-    // Cached full laminar residual for fast localized re-evaluation: when only turbulence
-    // variables (k, omega) change (e.g. col=4,5 FD Jacobian probes), laminar terms are unchanged
-    // and reused without re-assembling.
+    // Cached full laminar residual and mass-inverted RHS for zero-alloc localized re-evaluation.
     mutable bool base_laminar_valid_ = false;
     mutable std::uint64_t base_laminar_mesh_generation_ = 0;
     mutable std::uint64_t base_laminar_settings_generation_ = 0;
     mutable State base_laminar_state_;
     mutable State base_laminar_residual_;
+    mutable State base_rhs_;
+    mutable std::vector<double> base_rhs_flat_;
+    mutable State localized_turb_buf_;
+    mutable State localized_lam_buf_;
+    mutable std::vector<int> localized_turb_affected_;
+    mutable std::vector<int> localized_lam_affected_;
+    mutable std::vector<char> localized_lam_mark_;
+    mutable std::vector<char> localized_union_mark_;
     std::vector<DView2> mass_inverse_blocks_;
     std::vector<std::vector<int>> element_adjacency_;
     mutable SSTStepControlStats stats_;

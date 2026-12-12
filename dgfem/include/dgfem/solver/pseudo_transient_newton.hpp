@@ -185,6 +185,19 @@ struct PseudoTransientConfig {
     double gmres_tol = 1.0e-10;
     int gmres_max_iters = 400;
     int gmres_restart = 100;
+    /// GMRES_BLOCK_ILU (one-level block ILU, no two-level coarse correction or p-multigrid):
+    /// apply A = diag(shift) - J straight from the ElementBlockJacobian element blocks
+    /// (ShiftedBlockJacobianOperator, Kokkos block SpMV) instead of the assembled Tpetra CRS
+    /// matrix, which is then neither allocated nor filled. Same operator; the products sum in
+    /// another order (~1e-16 relative per matvec), so GMRES iterates are not bitwise identical
+    /// to the CRS operator. Off by default (sst_flat_plate / sa_flat_plate:
+    /// solver.ptc_gmres_block_operator).
+    bool gmres_block_operator = false;
+    /// Belos GMRES orthogonalization manager: "" (empty = Belos default "ICGS" when
+    /// gmres_block_operator is false so the legacy CRS path stays bitwise identical; "DGKS"
+    /// when gmres_block_operator is true for conditional single-pass reorthogonalization),
+    /// or an explicit Belos value ("ICGS", "DGKS", "IMGS").
+    std::string gmres_ortho;
     /// GMRES_LINE: a neighbour c joins the line of e only if ||J_ec|| >= line_coupling_ratio
     /// times the next-strongest coupling of e (and e is among c's two strongest couplings).
     double line_coupling_ratio = 2.0;
@@ -299,6 +312,9 @@ struct PseudoTransientProblem {
     using State = std::vector<DView2>;
     /// du/dt = L(u) (mass-inverted, complete right-hand side).
     std::function<State(const State&)> rhs;
+    /// Optional zero-View-alloc flat equivalent of `rhs` returning flattened L(u) directly in
+    /// DOF order (e * n_basis + i) * n_vars + v. Must be cleared if a caller wraps `rhs`.
+    std::function<std::vector<double>(const State&)> rhs_flat;
     /// Per-element explicit stability rate (1/time); the local stable dt at CFL 1 is 1/rate.
     std::function<std::vector<double>(const State&)> stability_rates;
     /// Optional: largest alpha in [0, 1] with u + alpha delta admissible (global).
@@ -460,5 +476,16 @@ void ptc_report_rightmost_eigenvalues(const PseudoTransientProblem& problem,
                                       bool variable_floor, double sigma, int n_krylov, int n_report,
                                       const std::string& csv_path, std::ostream& out,
                                       double fd_floor_min = 1.0e-4);
+
+class ElementBlockJacobian;
+
+namespace ptc_detail {
+/// Runs BlockILU0::compute + wavefront-parallel apply and strictly serial reference apply on the
+/// same Jacobian/shift/rhs (for verifying bitwise thread invariance in unit tests).
+void compare_block_ilu0_apply(const ElementBlockJacobian& jacobian,
+                              const std::vector<double>& shift, const std::vector<double>& rhs,
+                              PTCBlockIluOrdering ordering, std::vector<double>& parallel_out,
+                              std::vector<double>& serial_out);
+}  // namespace ptc_detail
 
 }  // namespace dgfem
