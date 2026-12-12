@@ -80,8 +80,11 @@ enum class SSTRealizabilityLimiter { ON, OFF };
  *        keeps F1 = 1 at the wall where k <= 0);
  *      * with lifted_consistent cross diffusion, un-scaled lifted grad k enters CD_kw in arg1
  *        (consistent with the floored k_cd, keeping F1 smooth across k = 0 at the boundary-layer
- *        edge), while grad k_plus = (dk_plus/dk) grad k enters the omega cross-diffusion source
- *        so k <= 0 pockets contribute zero source.
+ *        edge). In the omega cross-diffusion source, stabilizing positive cross-diffusion
+ *        (grad k . grad ln(omega) >= 0) stays un-scaled across k = 0 (avoiding an O(1/k_delta)
+ *        step jump at BL-edge crossings), while negative cross-diffusion is gated by the monotone
+ *        C^1 smoothstep s(k/k_delta) = 3t^2 - 2t^3 in [0, 1] so k <= 0 pockets cannot inject
+ *        destabilizing negative source into log(omega), while k >= k_delta is exact.
  *    For k < 0: k_plus = 0, so mu_t = 0, P_k = 0, D_k = beta* rho omega k < 0 (a source
  *    -D_k > 0 pushing k back to 0) and the k diffusion coefficient is mu + sigma_k mu_t = mu > 0:
  *    the k equation is linear, dissipative and restoring in the k < 0 region (the SA-neg

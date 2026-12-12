@@ -119,6 +119,20 @@ void add_first_four(const DView2& destination, const DView2& contribution) {
     }
 }
 
+/// Monotone C^1 smoothstep s(k / delta) = 3t^2 - 2t^3 in [0, 1] (zero derivative at both
+/// endpoints, no overshoot): zeroes omega cross-diffusion source in k <= 0 pockets while exact
+/// (= 1) for k >= delta.
+double smoothstep_unit(double k, double delta) noexcept {
+    if (k <= 0.0) {
+        return 0.0;
+    }
+    if (delta > 0.0 && k < delta) {
+        const double t = k / delta;
+        return t * t * (3.0 - 2.0 * t);
+    }
+    return 1.0;
+}
+
 }  // namespace
 
 struct SSTCoupledResidualOperator::PointData {
@@ -384,15 +398,20 @@ SSTCoupledResidualOperator::PointData SSTCoupledResidualOperator::evaluate_point
         result.realizability_clipped = log_evaluation.realizability_clipped;
         result.d_log_omega_r = log_evaluation.d_log_omega_r_d_log_omega;
         // SA_NEG_STYLE + LIFTED_CONSISTENT: CD_kw in arg1 uses the un-zeroed lifted grad k
-        // (matching the floored k_cd = smooth_k_cd(k, k_delta) and avoiding a t^-12 F1 cliff
-        // at boundary-layer-edge crossings), while the omega cross-diffusion source uses
-        // grad(k_plus) = (dk_plus/dk) grad k so k <= 0 pockets contribute zero source.
-        const double cd_source_scale = (cd_grads != nullptr && uses_consistent_cross_diffusion() &&
-                                        model_.negative_k() == SSTNegativeK::SA_NEG_STYLE)
-                                           ? model_.closure_k_derivative(k)
-                                           : 1.0;
-        result.evaluation.sources.cross_diffusion_omega *= cd_source_scale;
+        // (matching floored smooth_k_cd and avoiding a t^-12 F1 cliff at BL-edge crossings).
+        // For the omega cross-diffusion source, positive cross-diffusion (grad k . grad ln w >= 0)
+        // is stabilizing and stays unscaled across k = 0 (eliminating the O(1/k_delta) step jump
+        // at BL-edge k = 0 crossings where grad k . grad ln w > 0 is large), while negative
+        // cross-diffusion is gated by the monotone C^1 smoothstep s(k / k_delta) so k <= 0
+        // undershoot pockets cannot inject destabilizing negative source that drives omega -> 0.
+        // For k >= k_delta, s = 1 and the exact Menter SST-Vm equation is recovered.
         const auto& sources = log_evaluation.sources;
+        const double cd_source_scale =
+            (cd_grads != nullptr && uses_consistent_cross_diffusion() &&
+             model_.negative_k() == SSTNegativeK::SA_NEG_STYLE && sources.cross_diffusion < 0.0)
+                ? smoothstep_unit(k, model_.k_delta())
+                : 1.0;
+        result.evaluation.sources.cross_diffusion_omega *= cd_source_scale;
         const double cd_source = sources.cross_diffusion * cd_source_scale;
         const double grad_source = lifted_grad_phi5 != nullptr
                                        ? result.evaluation.coefficients.diffusion_omega *
@@ -420,8 +439,9 @@ SSTCoupledResidualOperator::PointData SSTCoupledResidualOperator::evaluate_point
     model_state.grad_specific_dissipation_rate = cd_grads != nullptr ? (*cd_grads)[1] : grad_phi5;
     result.evaluation = model_.evaluate(model_state);
     if (cd_grads != nullptr && uses_consistent_cross_diffusion() &&
-        model_.negative_k() == SSTNegativeK::SA_NEG_STYLE) {
-        result.evaluation.sources.cross_diffusion_omega *= model_.closure_k_derivative(k);
+        model_.negative_k() == SSTNegativeK::SA_NEG_STYLE &&
+        result.evaluation.sources.cross_diffusion_omega < 0.0) {
+        result.evaluation.sources.cross_diffusion_omega *= smoothstep_unit(k, model_.k_delta());
     }
     result.omega = phi5;
     result.grad_omega = grad_phi5;
@@ -1323,8 +1343,6 @@ std::array<Vec2, 2> SSTCoupledResidualOperator::cross_diffusion_gradients_at(con
 [[gnu::noinline]] std::array<Vec2, 2>
 SSTCoupledResidualOperator::clip_consistent_cd_gradients(const Vec2& grad_k, const Vec2& grad_phi5,
                                                          double k) const {
-    // W52: closure_k_derivative is this same d k_bar/dk for sst.negative_k = clip and
-    // dk_plus/dk (C^1 continuation) for sa_neg_style.
     const double dk_bar = model_.closure_k_derivative(k);
     return {dk_bar * grad_k, grad_phi5};
 }

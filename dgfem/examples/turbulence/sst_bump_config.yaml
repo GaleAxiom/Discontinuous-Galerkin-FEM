@@ -1,0 +1,62 @@
+# dashboard: SST-Vm Bump-in-Channel default
+config:
+  # NASA TMR 2D bump-in-channel, k-omega SST-Vm (sst_bump.cpp;
+  # https://tmbwg.github.io/turbmodels/bump_sstv.html).
+  # Reference curves: dgfem/examples/turbulence/reference/tmr_bump_sstv_finest.csv
+  # Reference forces (1409x641 CFL3D, L_ref=1.5):
+  #   C_D = 3.5993e-3, C_Dp = 3.9420e-4, C_Dv = 3.2051e-3, C_L = 2.5015e-2.
+  mesh:
+    order: 1
+    n_upstream: 18
+    n_lead: 20
+    n_bump: 24
+    n_trail: 20
+    n_downstream: 18
+    ny: 28
+    first_dx_wall: 0.001
+    target_first_y_plus: 1.0
+    cf_for_y_plus: 0.006
+    bump_spline_points: 201
+  physics:
+    gamma: 1.4
+    mach: 0.2
+    reynolds_per_length: 3000000.0
+    prandtl: 0.72
+    turbulent_prandtl: 0.9
+    penalty_prefactor: 5.0
+    k_inf_over_a2: 0.000000009
+    omega_inf_mu_over_rho_a2: 0.000001
+    omega_ref: 1.0
+    delta_d1_plus: 0.1
+    wall_omega_x_min: 0.01
+  bc:
+    inflow: total
+  sst:
+    realizability: on
+    model_velocity_gradient: lifted
+    cross_diffusion_gradient: lifted_consistent
+    negative_k: sa_neg_style
+    k_delta: 0.000000000009
+  initial:
+    wall_ramp_height: 0.0
+  solver:
+    method: ptc
+    ptc_linear_solver: gmres_block_ilu
+    ptc_block_ilu_ordering: mdf
+    ptc_gmres_tol: 0.000001
+    ptc_gmres_max_iters: 400
+    ptc_gmres_restart: 200
+    ptc_cfl0: 1.0
+    ptc_max_steps: 200
+    ptc_rel_tol: 0.0000000001
+    ptc_jacobian_max_age: 1
+    ptc_fd_variable_floor: true
+    ptc_fd_element_local_floor: true
+    ptc_stagnation_window: 25
+    ptc_time_limit: 0.0
+    ptc_verbose: true
+    live_wall_every: 2
+  output:
+    dir: output/verification/sst_bump
+    profile_x: 0.75
+    profile_points_per_element: 5

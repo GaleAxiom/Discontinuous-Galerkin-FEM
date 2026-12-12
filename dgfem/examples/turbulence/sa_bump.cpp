@@ -91,6 +91,7 @@ constexpr int kNVars = Layout::N_VARIABLES;
 constexpr double kXMin = -25.0;
 constexpr double kXLeadingEdge = 0.0;
 constexpr double kXTrailingEdge = 1.5;
+constexpr double kWallRefLength = kXTrailingEdge - kXLeadingEdge;
 constexpr double kXMax = 26.5;
 constexpr double kYMax = 5.0;
 constexpr std::array<double, 3> kStations{0.6321975, 0.75, 0.8678025};
@@ -476,12 +477,15 @@ NuTildeScan scan_nu_tilde(const DGMesh& mesh, const State& s) {
 struct WallRow {
     double x = 0.0;
     double length = 0.0;
+    double nx = 0.0;
+    double ny = -1.0;
     double cf = 0.0;
     double y_plus_1 = 0.0;
     double re_x = 0.0;
     double cp = 0.0;
     double cf_viscous = 0.0;     ///< consistency + SIPG penalty part of cf
     double cf_convective = 0.0;  ///< Rusanov (mirrored-ghost) wall dissipation part of cf
+    double tau_x_over_qinf = 0.0;
 };
 
 std::vector<WallRow> wall_rows(const State& state, const std::shared_ptr<DGMesh>& mesh,
@@ -491,6 +495,7 @@ std::vector<WallRow> wall_rows(const State& state, const std::shared_ptr<DGMesh>
     const double q_inf = 0.5 * inf.rho * inf.u * inf.u;
     const auto space = mesh->get_dg_space();
     const DView1& weights = space->get_volume_quad()->weights;
+    const DView1& face_weights = space->get_face_quad()->weights;
     const DView2& phi = space->get_volume_basis_values();
     for (const auto& face : mesh->get_boundary_face_data()) {
         if (face.bc_tag != "Wall") {
@@ -506,10 +511,13 @@ std::vector<WallRow> wall_rows(const State& state, const std::shared_ptr<DGMesh>
         const double tau_x = -diagnostic.total();
         double x_sum = 0.0;
         double p_sum = 0.0;
+        double w_sum = 0.0;
         const int n_face_q = static_cast<int>(face_data.quad_points.extent(0));
         const int n_basis = static_cast<int>(face_data.phi.extent(1));
         for (int q = 0; q < n_face_q; ++q) {
-            x_sum += face_data.quad_points(q, 0);
+            const double wq = face_weights[q];
+            w_sum += wq;
+            x_sum += wq * face_data.quad_points(q, 0);
             std::array<double, kNVars> u_q{};
             for (int i = 0; i < n_basis; ++i) {
                 for (int variable = 0; variable < kNVars; ++variable) {
@@ -517,15 +525,19 @@ std::vector<WallRow> wall_rows(const State& state, const std::shared_ptr<DGMesh>
                 }
             }
             const double rho_q = u_q[Layout::DENSITY];
-            p_sum += (inf.gamma - 1.0) * (u_q[Layout::TOTAL_ENERGY] -
-                                          0.5 *
-                                              (u_q[Layout::MOMENTUM_X] * u_q[Layout::MOMENTUM_X] +
-                                               u_q[Layout::MOMENTUM_Y] * u_q[Layout::MOMENTUM_Y]) /
-                                              rho_q);
+            const double p_q =
+                (inf.gamma - 1.0) * (u_q[Layout::TOTAL_ENERGY] -
+                                     0.5 *
+                                         (u_q[Layout::MOMENTUM_X] * u_q[Layout::MOMENTUM_X] +
+                                          u_q[Layout::MOMENTUM_Y] * u_q[Layout::MOMENTUM_Y]) /
+                                         rho_q);
+            p_sum += wq * p_q;
         }
         // face_data.normal is the straight face's constant unit normal, a (2, 1) view
         // (normal(0, 0) = n_x, normal(1, 0) = n_y); t_x = -n_y.
-        const double t_x = std::max(1.0e-3, std::abs(face_data.normal(1, 0)));
+        const double nx = face_data.normal(0, 0);
+        const double ny = face_data.normal(1, 0);
+        const double t_x = std::max(1.0e-3, std::abs(ny));
         const double tau_w = tau_x / t_x;
         const auto& element = mesh->get_element_data(face.elem_L);
         double density = 0.0;
@@ -546,15 +558,18 @@ std::vector<WallRow> wall_rows(const State& state, const std::shared_ptr<DGMesh>
             height = std::max(height, vertices(v, 1) - tmr_bump::bump_height(vertices(v, 0)));
         }
         WallRow row;
-        row.x = x_sum / n_face_q;
+        row.x = x_sum / w_sum;
         row.length = face_data.length(0, 0);
+        row.nx = nx;
+        row.ny = ny;
         row.cf = tau_w / q_inf;
         row.cf_viscous = -diagnostic.shear_viscous_only() / t_x / q_inf;
         row.cf_convective = -diagnostic.convective_shear / t_x / q_inf;
+        row.tau_x_over_qinf = tau_x / q_inf;
         const double u_tau = std::sqrt(std::abs(tau_w) / density);
         row.y_plus_1 = height * u_tau * density / op->molecular_viscosity();
         row.re_x = inf.re * row.x;
-        row.cp = (p_sum / n_face_q - inf.p) / q_inf;
+        row.cp = (p_sum / w_sum - inf.p) / q_inf;
         rows.push_back(row);
     }
     std::sort(rows.begin(), rows.end(),
@@ -566,19 +581,35 @@ struct WallMetrics {
     double cf_097 = 0.0;
     double cf_190 = 0.0;
     double c_d = 0.0;
+    double c_d_p = 0.0;
+    double c_d_v = 0.0;
+    double c_l = 0.0;
     std::array<double, 3> cf_stations{};
 };
 
 WallMetrics wall_metrics(const std::vector<WallRow>& rows) {
     std::vector<flat_plate::WallSample> samples;
     samples.reserve(rows.size());
+    double c_d_p = 0.0;
+    double c_d_v = 0.0;
+    double c_l = 0.0;
     for (const auto& row : rows) {
         samples.push_back({row.x, row.length, row.cf});
+        c_d_p += row.cp * row.nx * row.length;
+        c_d_v += row.tau_x_over_qinf * row.length;
+        // Outward normal (fluid -> wall) has ny < 0; +x tangent is t = (-ny, nx).
+        c_l += (row.cp * row.ny + row.cf * row.nx) * row.length;
     }
-    WallMetrics metrics{flat_plate::interpolate_cf(samples, 0.97),
-                        flat_plate::interpolate_cf(samples, 1.90),
-                        flat_plate::drag_coefficient(samples),
-                        {}};
+    c_d_p /= kWallRefLength;
+    c_d_v /= kWallRefLength;
+    c_l /= kWallRefLength;
+    WallMetrics metrics;
+    metrics.cf_097 = flat_plate::interpolate_cf(samples, 0.97);
+    metrics.cf_190 = flat_plate::interpolate_cf(samples, 1.90);
+    metrics.c_d_p = c_d_p;
+    metrics.c_d_v = c_d_v;
+    metrics.c_d = c_d_p + c_d_v;
+    metrics.c_l = c_l;
     for (std::size_t i = 0; i < kStations.size(); ++i) {
         metrics.cf_stations[i] = flat_plate::interpolate_cf(samples, kStations[i]);
     }
@@ -663,11 +694,61 @@ void write_profile(const std::string& path, double x_station, int n_per_element,
     }
 }
 
+/**
+ * Lightweight 2D cell-center field snapshot (written atomically to live/field.csv) for live
+ * pressure (Cp) and velocity-magnitude (|u|/U_inf) contour plots on the bump dashboard.
+ */
+void write_live_field(const std::string& path, const State& state,
+                      const std::shared_ptr<DGMesh>& mesh, const Freestream& inf) {
+    const auto space = mesh->get_dg_space();
+    const DView2& phi = space->get_volume_basis_values();
+    const DView1& weights = space->get_volume_quad()->weights;
+    const int n_q = static_cast<int>(weights.extent(0));
+    const int n_basis = static_cast<int>(phi.extent(1));
+    const double q_inf = 0.5 * inf.rho * inf.u * inf.u;
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream out(tmp);
+        out << std::setprecision(8) << "x,y,rho,u,v,vel_mag,vel_mag_over_uinf,p,cp\n";
+        for (int e = 0; e < mesh->get_n_elements(); ++e) {
+            const auto& elem = mesh->get_element_data(e);
+            double area = 0.0;
+            double xc = 0.0, yc = 0.0;
+            std::array<double, 4> u_avg{};
+            for (int q = 0; q < n_q; ++q) {
+                const double w = weights[q] * std::abs(elem.J_det_vol(q, 0));
+                area += w;
+                xc += w * elem.quad_points_vol(q, 0);
+                yc += w * elem.quad_points_vol(q, 1);
+                for (int i = 0; i < n_basis; ++i) {
+                    const double b = w * phi(q, i);
+                    for (int v = 0; v < 4; ++v) {
+                        u_avg[v] += b * state[e](i, v);
+                    }
+                }
+            }
+            if (!(area > 0.0)) {
+                continue;
+            }
+            xc /= area;
+            yc /= area;
+            const Vec4 cons{u_avg[0] / area, u_avg[1] / area, u_avg[2] / area, u_avg[3] / area};
+            const Vec4 prim = conserved_to_primitive(cons, inf.gamma);
+            const double vel_mag = std::hypot(prim[1], prim[2]);
+            const double cp = (prim[3] - inf.p) / q_inf;
+            out << xc << ',' << yc << ',' << prim[0] << ',' << prim[1] << ',' << prim[2] << ','
+                << vel_mag << ',' << (vel_mag / inf.u) << ',' << prim[3] << ',' << cp << '\n';
+        }
+    }
+    std::filesystem::rename(tmp, path);
+}
+
 constexpr const char* kPtcHistoryHeader =
     "step,cfl,step_fraction,rejections,local_limited,jacobian_refreshed,segment_wall_s,"
     "mass_weighted_scaled_l2,max_relative,r_rho,r_rho_u,r_rho_v,r_rho_E,r_rho_nu_tilde,"
     "rhs_inf,cf_x0.97,cf_x1.90,c_d,max_admissible,line_search_halvings,"
-    "negative_nu_tilde_points,min_nu_tilde,av_cells,max_av,cf_x0.6321975,cf_x0.75,cf_x0.8678025";
+    "negative_nu_tilde_points,min_nu_tilde,av_cells,max_av,cf_x0.6321975,cf_x0.75,cf_x0.8678025,"
+    "c_d_p,c_d_v,c_l";
 
 /** Artificial-viscosity summary of the last prepare_residual (av.scale = 0 -> zeros). */
 struct AvStats {
@@ -701,7 +782,7 @@ void write_ptc_history_row(std::ostream& out, long long global_step, const Pseud
     for (double cf : wall.cf_stations) {
         out << ',' << cf;
     }
-    out << '\n';
+    out << ',' << wall.c_d_p << ',' << wall.c_d_v << ',' << wall.c_l << '\n';
 }
 
 /**
@@ -717,7 +798,8 @@ void write_ptc_history_row(std::ostream& out, long long global_step, const Pseud
  */
 void run_jacobian_check(const PseudoTransientProblem& problem, const State& state,
                         const std::shared_ptr<DGMesh>& mesh, const std::string& output_dir,
-                        double fd_eps_rel, unsigned seed, int n_vectors, bool variable_floor) {
+                        double fd_eps_rel, unsigned seed, int n_vectors, bool variable_floor,
+                        double fd_floor_min) {
     const int n_elem = static_cast<int>(state.size());
     const int n_basis = static_cast<int>(state[0].extent(0));
     const int n_vars = static_cast<int>(state[0].extent(1));
@@ -766,7 +848,8 @@ void run_jacobian_check(const PseudoTransientProblem& problem, const State& stat
     std::cout << "jacobian_check: assembling coloured FD Jacobian (fd_eps_rel=" << fd_eps_rel
               << ")\n";
     const auto t0 = std::chrono::steady_clock::now();
-    const auto jmatvec = ptc_fd_jacobian_matvec(problem, state, fd_eps_rel, variable_floor);
+    const auto jmatvec =
+        ptc_fd_jacobian_matvec(problem, state, fd_eps_rel, variable_floor, fd_floor_min);
     std::cout << "jacobian_check: Jacobian assembled in "
               << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()
               << " s\n";
@@ -1151,8 +1234,11 @@ int main(int argc, char** argv) {
         ptc.max_steps = config.get<int>("solver", "ptc_max_steps", 50);
         ptc.slow_growth_tolerance = config.get<double>("solver", "ptc_slow_growth_tolerance", 0.0);
         ptc.slow_growth_factor = config.get<double>("solver", "ptc_slow_growth_factor", 1.2);
+        ptc.fd_eps_rel = config.get<double>("solver", "ptc_fd_eps_rel", ptc.fd_eps_rel);
         ptc.fd_variable_floor = config.get<bool>("solver", "ptc_fd_variable_floor", true);
         ptc.fd_floor_min = config.get<double>("solver", "ptc_fd_floor_min", ptc.fd_floor_min);
+        ptc.stagnation_window =
+            config.get<int>("solver", "ptc_stagnation_window", ptc.stagnation_window);
         ptc.criterion.relative_tol = config.get<double>("solver", "ptc_rel_tol", 1.0e-10);
         ptc.jacobian_max_age = config.get<int>("solver", "ptc_jacobian_max_age", 1);
         ptc.time_limit_seconds = config.get<double>("solver", "ptc_time_limit", 0.0);
@@ -1301,7 +1387,7 @@ int main(int argc, char** argv) {
             ptc_report_rightmost_eigenvalues(
                 problem, state, ptc.fd_eps_rel, true, std::stod(eig),
                 std::getenv("DGFEM_EIG_KRYLOV") ? std::atoi(std::getenv("DGFEM_EIG_KRYLOV")) : 60,
-                12, output_dir + "/eigenvector.csv", std::cout);
+                12, output_dir + "/eigenvector.csv", std::cout, ptc.fd_floor_min);
             gmsh::finalize();
             return 0;
         }
@@ -1311,7 +1397,7 @@ int main(int argc, char** argv) {
                 config.get<double>("solver", "ptc_fd_eps_rel", ptc.fd_eps_rel),
                 static_cast<unsigned>(config.get<int>("solver", "jacobian_check_seed", 12345)),
                 config.get<int>("solver", "jacobian_check_vectors", 3),
-                config.get<bool>("solver", "ptc_fd_variable_floor", true));
+                config.get<bool>("solver", "ptc_fd_variable_floor", true), ptc.fd_floor_min);
             gmsh::finalize();
             return 0;
         }
@@ -1358,6 +1444,7 @@ int main(int argc, char** argv) {
                               config.get<double>("output", "profile_x", 0.75),
                               config.get<int>("output", "profile_points_per_element", 5), s, mesh,
                               inf.mu);
+                write_live_field((live_dir / "field.csv").string(), s, mesh, inf);
             }
             if (static_cast<int>(extras.size()) != step) {
                 throw std::runtime_error("PTC step observer out of order");
@@ -1462,19 +1549,36 @@ int main(int argc, char** argv) {
             write_wall_rows(wall_out, true, "", 0, rows);
         }
         {
-            // Field dump at every volume quadrature point.
+            // Field dump at every volume quadrature point (+ final cell-center live/field.csv).
+            write_live_field((live_dir / "field.csv").string(), state, mesh, inf);
             op->prepare_residual(state, *mesh);
+            const DView2& phi = space->get_volume_basis_values();
             const int n_q = static_cast<int>(space->get_volume_quad()->weights.extent(0));
+            const int n_basis = static_cast<int>(phi.extent(1));
+            const double q_inf = 0.5 * inf.rho * inf.u * inf.u;
             std::ofstream field(output_dir + "/field_points.csv");
             field << std::setprecision(10)
-                  << "x,y,nu_tilde,mu_t_over_mu,chi,production,destruction\n";
+                  << "x,y,rho,u,v,vel_mag,vel_mag_over_uinf,p,cp,nu_tilde,mu_t_over_mu,chi,"
+                     "production,destruction\n";
             for (int e = 0; e < mesh->get_n_elements(); ++e) {
                 const auto& element = mesh->get_element_data(e);
                 for (int q = 0; q < n_q; ++q) {
+                    Vec4 cons{};
+                    for (int i = 0; i < n_basis; ++i) {
+                        const double b = phi(q, i);
+                        for (int v = 0; v < 4; ++v) {
+                            cons[v] += b * state[e](i, v);
+                        }
+                    }
+                    const Vec4 prim = conserved_to_primitive(cons, inf.gamma);
+                    const double vel_mag = std::hypot(prim[1], prim[2]);
+                    const double cp = (prim[3] - inf.p) / q_inf;
                     const auto p = op->point_diagnostics(e, state[e], element, space, q);
                     field << element.quad_points_vol(q, 0) << ',' << element.quad_points_vol(q, 1)
-                          << ',' << p.nu_tilde << ',' << p.turbulent_viscosity / inf.mu << ','
-                          << p.chi << ',' << p.production << ',' << p.destruction << '\n';
+                          << ',' << prim[0] << ',' << prim[1] << ',' << prim[2] << ',' << vel_mag
+                          << ',' << (vel_mag / inf.u) << ',' << prim[3] << ',' << cp << ','
+                          << p.nu_tilde << ',' << p.turbulent_viscosity / inf.mu << ',' << p.chi
+                          << ',' << p.production << ',' << p.destruction << '\n';
                 }
             }
         }
@@ -1510,7 +1614,8 @@ int main(int argc, char** argv) {
                    "n_trail,n_downstream,ny,first_dx_wall,x_growth_upstream,x_growth_lead,"
                    "x_growth_downstream,lead_last_over_bump_dx,first_dy,y_growth,"
                    "max_y_plus_1_0.1_lt_x_lt_1.4,initial_rhs_inf,final_rhs_inf,converged,"
-                   "completed_steps,cf_x0.97,c_d,cf_x0.6321975,cf_x0.75,cf_x0.8678025\n";
+                   "completed_steps,cf_x0.97,c_d,cf_x0.6321975,cf_x0.75,cf_x0.8678025,c_d_p,"
+                   "c_d_v,c_l\n";
             const MeshParameters& m = mesh_parameters;
             out << mach << ',' << inf.re << ',' << inf.mu << ',' << inf.nu_tilde << ','
                 << mesh->get_n_elements() << ',' << order << ',' << m.n_upstream << ',' << m.n_lead
@@ -1520,16 +1625,21 @@ int main(int argc, char** argv) {
                 << m.first_dy << ',' << m.y_growth << ',' << max_y_plus_1 << ',' << initial_rhs
                 << ',' << final_rhs << ',' << (converged ? 1 : 0) << ',' << completed << ','
                 << metrics.cf_097 << ',' << metrics.c_d << ',' << metrics.cf_stations[0] << ','
-                << metrics.cf_stations[1] << ',' << metrics.cf_stations[2] << '\n';
+                << metrics.cf_stations[1] << ',' << metrics.cf_stations[2] << ',' << metrics.c_d_p
+                << ',' << metrics.c_d_v << ',' << metrics.c_l << '\n';
         }
         std::cout << "SA bump model=SA-neg elements=" << mesh->get_n_elements()
                   << " steps=" << completed << " rhs_inf=" << final_rhs
                   << " cf(0.6321975)=" << metrics.cf_stations[0]
                   << " cf(0.75)=" << metrics.cf_stations[1]
                   << " cf(0.8678025)=" << metrics.cf_stations[2] << " C_D=" << metrics.c_d
-                  << " max y+_1(0.1<x<1.4)=" << max_y_plus_1
+                  << " (C_Dp=" << metrics.c_d_p << " C_Dv=" << metrics.c_d_v
+                  << ") C_L=" << metrics.c_l << " max y+_1(0.1<x<1.4)=" << max_y_plus_1
                   << " negative_nu_tilde_points=" << nu_scan.negative
                   << " converged=" << (converged ? 1 : 0) << "\n";
+        if (!converged) {
+            status = 2;
+        }
     } catch (const std::exception& error) {
         std::cerr << "sa_bump failed: " << error.what() << '\n';
         status = 1;

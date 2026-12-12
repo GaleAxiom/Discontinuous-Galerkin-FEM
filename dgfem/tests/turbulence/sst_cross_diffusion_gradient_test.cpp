@@ -448,8 +448,9 @@ TEST(SSTCrossDiffusionGradientTest, ConsistentUsesTheGradientOfTheClippedK) {
 
 // W52 sa_neg_style + LIFTED_CONSISTENT: CD_kw in arg1 uses the un-zeroed lifted grad k (matching
 // the floored k_cd = smooth_k_cd(k, k_delta) so F1 stays smooth across k = 0 without a t^-12
-// cliff that flips F1 from 0 to 1 at the boundary-layer edge), while the omega cross-diffusion
-// source is scaled by dk_plus/dk so k <= 0 pockets contribute zero source.
+// cliff that flips F1 from 0 to 1 at the boundary-layer edge). In the omega cross-diffusion
+// source, positive cross-diffusion stays un-scaled across k = 0 while negative cross-diffusion
+// is gated by the monotone C^1 smoothstep s(k / k_delta) = 3t^2 - 2t^3 in [0, 1].
 TEST(SSTCrossDiffusionGradientTest, SaNegStyleConsistentUsesTheGradientOfKPlus) {
     const auto variable = SSTOmegaVariable::RHO_LOG_OMEGA;
     const double delta = 3.0;
@@ -518,9 +519,9 @@ TEST(SSTCrossDiffusionGradientTest, SaNegStyleConsistentUsesTheGradientOfKPlus) 
     EXPECT_GT(n_blend, 0);
     EXPECT_GT(n_above, 0);
 
-    // Check that the omega-equation residual actually differs where k < delta (because the
-    // cross-diffusion source is scaled by dk_plus/dk, vanishing for k <= 0) and agrees where
-    // k >= delta everywhere in an element.
+    // Check that the omega-equation residual actually differs where k < delta and grad k . grad
+    // ln(omega) < 0 (because negative cross-diffusion is gated by smoothstep s(k / k_delta)) and
+    // agrees where k >= delta everywhere in an element.
     double max_omega_diff = 0.0;
     for (int e = 0; e < mesh->get_n_elements(); ++e) {
         const auto& elem = mesh->get_element_data(e);
@@ -533,4 +534,193 @@ TEST(SSTCrossDiffusionGradientTest, SaNegStyleConsistentUsesTheGradientOfKPlus) 
         }
     }
     EXPECT_GT(max_omega_diff, 1e-6);
+}
+
+// Verify directly on a constant-gradient field with k <= 0 everywhere:
+//   - grad k . grad ln(omega) > 0: LIFTED_CONSISTENT equals LIFTED (un-scaled positive source,
+//     no O(1/k_delta) cliff across k = 0);
+//   - grad k . grad ln(omega) < 0: LIFTED_CONSISTENT zeroes the negative source (so k <= 0
+//     undershoot pockets cannot drive omega -> 0), whereas LIFTED keeps it.
+TEST(SSTCrossDiffusionGradientTest, SaNegStylePositiveSourceUnscaledAndNegativeSourceGated) {
+    const auto variable = SSTOmegaVariable::RHO_LOG_OMEGA;
+    const double delta = 0.2;
+    auto mesh = square_mesh(4, 1);  // 4x4: interior elements have no boundary faces
+    const auto space = mesh->get_dg_space();
+    std::vector<bool> is_boundary_elem(static_cast<size_t>(mesh->get_n_elements()), false);
+    for (const auto& [e, f] : mesh->get_boundary_faces()) {
+        (void)f;
+        is_boundary_elem[static_cast<size_t>(e)] = true;
+    }
+    const auto make_linear_state = [&](double k_base, double k_slope_y) {
+        // rho = 1, u = 0.2, v = 0, p = 1/gamma, k = k_base + k_slope_y * y,
+        // log_omega = 1.0 - 2.0 * y (d(log_omega)/dy = -2 < 0).
+        const int n_basis = space->get_basis()->get_n_basis();
+        const DView1& weights = space->get_volume_quad()->weights;
+        const DView2& phi = space->get_volume_basis_values();
+        std::vector<DView2> state(static_cast<size_t>(mesh->get_n_elements()));
+        for (int e = 0; e < mesh->get_n_elements(); ++e) {
+            const auto& elem = mesh->get_element_data(e);
+            std::vector<double> m(static_cast<size_t>(n_basis * n_basis), 0.0);
+            std::vector<double> b(static_cast<size_t>(n_basis * 6), 0.0);
+            for (int q = 0; q < static_cast<int>(weights.extent(0)); ++q) {
+                const Vec2 x = row2(elem.quad_points_vol, q);
+                const double w = weights[q] * std::abs(elem.J_det_vol(q, 0));
+                const double k_val = k_base + k_slope_y * x[1];
+                const double lw_val = 1.0 - 2.0 * x[1];
+                const std::array<double, 6> u = {
+                    1.0, 0.2, 0.0, 1.0 / (kGamma * (kGamma - 1.0)) + 0.02, k_val, lw_val};
+                for (int i = 0; i < n_basis; ++i) {
+                    for (int j = 0; j < n_basis; ++j) {
+                        m[i * n_basis + j] += w * phi(q, i) * phi(q, j);
+                    }
+                    for (int v = 0; v < 6; ++v) {
+                        b[i * 6 + v] += w * phi(q, i) * u[v];
+                    }
+                }
+            }
+            // Solve M c = b via Gauss-Jordan (small 4x4 system).
+            for (int c = 0; c < n_basis; ++c) {
+                const double piv = m[c * n_basis + c];
+                for (int j = 0; j < n_basis; ++j) {
+                    m[c * n_basis + j] /= piv;
+                }
+                for (int v = 0; v < 6; ++v) {
+                    b[c * 6 + v] /= piv;
+                }
+                for (int r = 0; r < n_basis; ++r) {
+                    if (r == c)
+                        continue;
+                    const double f = m[r * n_basis + c];
+                    for (int j = 0; j < n_basis; ++j) {
+                        m[r * n_basis + j] -= f * m[c * n_basis + j];
+                    }
+                    for (int v = 0; v < 6; ++v) {
+                        b[r * 6 + v] -= f * b[c * 6 + v];
+                    }
+                }
+            }
+            DView2 coeffs("linear_state", n_basis, 6);
+            for (int i = 0; i < n_basis; ++i) {
+                for (int v = 0; v < 6; ++v) {
+                    coeffs(i, v) = b[i * 6 + v];
+                }
+            }
+            state[e] = coeffs;
+        }
+        return state;
+    };
+
+    auto make_op_pair = [&]() {
+        SSTBoundaryProvider boundaries = [](int, int) {
+            SSTTurbulenceBoundaryData data;
+            data.k_value = [](const Vec2&) { return 0.0; };
+            data.omega_value = [](const Vec2& x) { return std::exp(1.0 - 2.0 * x[1]); };
+            return data;
+        };
+        auto consistent = std::make_shared<SSTCoupledResidualOperator>(
+            kGamma, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2& x) { return 0.5 + x[1]; }, boundaries,
+            1.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor, variable, 1.0);
+        consistent->set_cross_diffusion_gradient(SSTCrossDiffusionGradient::LIFTED_CONSISTENT);
+        SSTFrozenMeanModel model = consistent->model();
+        model.set_negative_k(SSTNegativeK::SA_NEG_STYLE, delta);
+        model.set_blending_override_for_testing(
+            0.0);  // F1 = 0 so 1 - F1 = 1 (pure outer cross-diffusion)
+        consistent->set_model(model);
+        auto lifted = std::make_shared<SSTCoupledResidualOperator>(
+            kGamma, 1.0e-3, 0.72, 0.9, 5.0, [](const Vec2& x) { return 0.5 + x[1]; },
+            std::move(boundaries), 1.0, SSTCoupledResidualOperator::kDefaultWallDistanceFloor,
+            variable, 1.0);
+        lifted->set_cross_diffusion_gradient(SSTCrossDiffusionGradient::LIFTED);
+        lifted->set_model(model);
+        return std::make_pair(consistent, lifted);
+    };
+
+    // Case 1: k < 0, k_slope_y = -0.2, d(lw)/dy = -2.0 -> grad k . grad lw = +0.4 > 0 (positive
+    // source stays unscaled across k <= 0).
+    {
+        auto [consistent, lifted] = make_op_pair();
+        const auto state = make_linear_state(-0.5, -0.2);
+        consistent->prepare_residual(state, *mesh);
+        lifted->prepare_residual(state, *mesh);
+        double max_diff = 0.0;
+        int n_interior = 0;
+        for (int e = 0; e < mesh->get_n_elements(); ++e) {
+            if (is_boundary_elem[static_cast<size_t>(e)])
+                continue;
+            ++n_interior;
+            const auto& elem = mesh->get_element_data(e);
+            const DView2 rc = consistent->volume_residual(e, state[e], elem, space);
+            const DView2 rl = lifted->volume_residual(e, state[e], elem, space);
+            for (int i = 0; i < static_cast<int>(rc.extent(0)); ++i) {
+                max_diff = std::max(max_diff, std::abs(rc(i, SSTStateLayout::DENSITY_OMEGA) -
+                                                       rl(i, SSTStateLayout::DENSITY_OMEGA)));
+            }
+        }
+        EXPECT_GT(n_interior, 0);
+        EXPECT_LT(max_diff, 1e-12);
+    }
+
+    // Case 2: k < 0, k_slope_y = +0.2, d(lw)/dy = -2.0 -> grad k . grad lw = -0.4 < 0 (negative
+    // source is gated to 0 for k <= 0).
+    {
+        auto [consistent, lifted] = make_op_pair();
+        const auto state = make_linear_state(-0.5, +0.2);
+        consistent->prepare_residual(state, *mesh);
+        lifted->prepare_residual(state, *mesh);
+        double max_diff = 0.0;
+        for (int e = 0; e < mesh->get_n_elements(); ++e) {
+            if (is_boundary_elem[static_cast<size_t>(e)])
+                continue;
+            const auto& elem = mesh->get_element_data(e);
+            const DView2 rc = consistent->volume_residual(e, state[e], elem, space);
+            const DView2 rl = lifted->volume_residual(e, state[e], elem, space);
+            for (int i = 0; i < static_cast<int>(rc.extent(0)); ++i) {
+                max_diff = std::max(max_diff, std::abs(rc(i, SSTStateLayout::DENSITY_OMEGA) -
+                                                       rl(i, SSTStateLayout::DENSITY_OMEGA)));
+            }
+        }
+        EXPECT_GT(max_diff, 1e-3);
+    }
+
+    // Case 3: intermediate 0 < k < delta (k in [0.04, 0.06], delta = 0.1) — positive source stays
+    // unscaled while negative source is partially gated by smoothstep_unit(k, delta) in (0, 1).
+    {
+        auto [consistent_pos, lifted_pos] = make_op_pair();
+        const auto state_pos = make_linear_state(0.06, -0.02);
+        consistent_pos->prepare_residual(state_pos, *mesh);
+        lifted_pos->prepare_residual(state_pos, *mesh);
+        double max_diff_pos = 0.0;
+        for (int e = 0; e < mesh->get_n_elements(); ++e) {
+            if (is_boundary_elem[static_cast<size_t>(e)])
+                continue;
+            const auto& elem = mesh->get_element_data(e);
+            const DView2 rc = consistent_pos->volume_residual(e, state_pos[e], elem, space);
+            const DView2 rl = lifted_pos->volume_residual(e, state_pos[e], elem, space);
+            for (int i = 0; i < static_cast<int>(rc.extent(0)); ++i) {
+                max_diff_pos =
+                    std::max(max_diff_pos, std::abs(rc(i, SSTStateLayout::DENSITY_OMEGA) -
+                                                    rl(i, SSTStateLayout::DENSITY_OMEGA)));
+            }
+        }
+        EXPECT_LT(max_diff_pos, 1e-12);
+
+        auto [consistent_neg, lifted_neg] = make_op_pair();
+        const auto state_neg = make_linear_state(0.04, +0.02);
+        consistent_neg->prepare_residual(state_neg, *mesh);
+        lifted_neg->prepare_residual(state_neg, *mesh);
+        double max_diff_neg = 0.0;
+        for (int e = 0; e < mesh->get_n_elements(); ++e) {
+            if (is_boundary_elem[static_cast<size_t>(e)])
+                continue;
+            const auto& elem = mesh->get_element_data(e);
+            const DView2 rc = consistent_neg->volume_residual(e, state_neg[e], elem, space);
+            const DView2 rl = lifted_neg->volume_residual(e, state_neg[e], elem, space);
+            for (int i = 0; i < static_cast<int>(rc.extent(0)); ++i) {
+                max_diff_neg =
+                    std::max(max_diff_neg, std::abs(rc(i, SSTStateLayout::DENSITY_OMEGA) -
+                                                    rl(i, SSTStateLayout::DENSITY_OMEGA)));
+            }
+        }
+        EXPECT_GT(max_diff_neg, 1e-4);
+    }
 }

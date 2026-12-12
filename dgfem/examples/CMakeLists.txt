@@ -92,5 +92,7 @@ dgfem_add_example(sa_flat_plate turbulence/sa_flat_plate.cpp)
 dgfem_add_example(sa_wall_flow turbulence/sa_wall_flow.cpp)
 # W37: TMR 2D bump-in-channel (M=0.2, Re=3e6) with SA-neg; sa_flat_plate driver + bump mesh.
 dgfem_add_example(sa_bump turbulence/sa_bump.cpp)
+# TMR 2D bump-in-channel (M=0.2, Re=3e6) with k-omega SST-Vm.
+dgfem_add_example(sst_bump turbulence/sst_bump.cpp)
 # W15: plane Couette (moving top wall, no forcing), same driver (sst_wall_flow_common.hpp).
 dgfem_add_example(sst_couette turbulence/sst_couette.cpp)
